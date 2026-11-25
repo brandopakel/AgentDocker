@@ -46,11 +46,50 @@ pub struct ModelEvidence {
     /// What the reviewer's record asked for at launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured: Option<Configured>,
+    /// Of which launch `configured` is.
+    #[serde(default)]
+    pub configured_by: ConfiguredBy,
     /// The provider's session id on the reviewer's record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<Observed>,
+}
+
+/// Of which launch a record's provider and model are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfiguredBy {
+    /// The run that was under way: what its own launch or registration
+    /// stated.
+    ThisRun,
+    /// Not known. Evidence kept before this was: a session that came back
+    /// under its record carried an earlier launch's provider and model
+    /// until it was fixed. Also a record no daemon that keeps it has
+    /// written since its run began, and a word a newer build wrote.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ConfiguredBy {
+    /// Of which launch `record`'s provider and model are, as it says.
+    pub fn of(record: &crate::AgentRecord) -> ConfiguredBy {
+        if record.model_of_run {
+            ConfiguredBy::ThisRun
+        } else {
+            ConfiguredBy::Unknown
+        }
+    }
+
+    /// What a reader adds to a provider and model: nothing when they are
+    /// the run's.
+    pub fn said(self) -> &'static str {
+        match self {
+            ConfiguredBy::ThisRun => "",
+            ConfiguredBy::Unknown => " (of which launch is not known)",
+        }
+    }
 }
 
 /// A provider and model as recorded, either absent when not recorded.
@@ -549,6 +588,7 @@ mod tests {
                 provider: Some("openai".into()),
                 model: Some("model-a".into()),
             }),
+            configured_by: ConfiguredBy::ThisRun,
             session: Some("session-1".into()),
             observed: Some(Observed {
                 window: None,
@@ -572,6 +612,27 @@ mod tests {
             FindingsPresence::Stated
         );
         assert_eq!(FindingsPresence::default(), FindingsPresence::Unknown);
+    }
+
+    /// Evidence kept before it said of which launch its provider and model
+    /// are reads as of an unknown one, as does a newer word.
+    #[test]
+    fn evidence_that_does_not_say_its_launch_is_of_an_unknown_one() {
+        let kept: ModelEvidence = serde_json::from_value(serde_json::json!({
+            "configured": {"provider": "openai", "model": "model-a"},
+            "session": "session-1",
+        }))
+        .unwrap();
+        assert!(kept.configured.is_some());
+        assert_eq!(kept.configured_by, ConfiguredBy::Unknown);
+        assert_eq!(
+            serde_json::from_str::<ConfiguredBy>("\"the_fleet\"").unwrap(),
+            ConfiguredBy::Unknown
+        );
+        assert_eq!(
+            serde_json::to_value(ConfiguredBy::ThisRun).unwrap(),
+            "this_run"
+        );
     }
 
     /// A word a newer build writes reads as unknown, never as a decoding

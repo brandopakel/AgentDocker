@@ -549,6 +549,9 @@ pub struct AuthorSnapshot {
     pub runtime: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured: Option<crate::evidence::Configured>,
+    /// Of which launch `configured` is.
+    #[serde(default)]
+    pub configured_by: crate::evidence::ConfiguredBy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
@@ -564,6 +567,7 @@ impl AuthorSnapshot {
                     model: record.spec.model.clone(),
                 },
             ),
+            configured_by: crate::evidence::ConfiguredBy::of(record),
             session: record.spec.labels.get("session_id").cloned(),
         }
     }
@@ -1002,6 +1006,31 @@ mod tests {
             at,
             superseded: Vec::new(),
         }
+    }
+
+    /// An author's snapshot says of which launch its model is, as the
+    /// record does; a receipt kept before it did reads as an unknown one.
+    #[test]
+    fn a_snapshot_says_of_which_launch_its_model_is() {
+        use crate::evidence::ConfiguredBy;
+        let spec = crate::AgentSpec {
+            name: "writer".into(),
+            model: Some("model-a".into()),
+            ..Default::default()
+        };
+        let mut record = crate::AgentRecord::new(spec, false, chrono::Utc::now());
+        let own = AuthorSnapshot::of(&record);
+        assert_eq!(own.configured_by, ConfiguredBy::ThisRun);
+        record.model_of_run = false;
+        assert_eq!(
+            AuthorSnapshot::of(&record).configured_by,
+            ConfiguredBy::Unknown
+        );
+        let mut kept = serde_json::to_value(&own).unwrap();
+        kept.as_object_mut().unwrap().remove("configured_by");
+        let kept: AuthorSnapshot = serde_json::from_value(kept).unwrap();
+        assert!(kept.configured.is_some());
+        assert_eq!(kept.configured_by, ConfiguredBy::Unknown);
     }
 
     #[test]

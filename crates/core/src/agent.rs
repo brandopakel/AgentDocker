@@ -419,6 +419,16 @@ pub struct AgentRecord {
     /// this was kept: unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ending: Option<RunEnd>,
+    /// Whether `spec`'s provider and model are what its current run's own
+    /// launch or registration stated, a statement of none included. Set
+    /// when a run begins under this id ([`AgentRecord::begin_run`]); where
+    /// a fresh process's record is folded into this one, the fresh one's
+    /// comes with its provider and model ([`AgentRecord::take_model`]).
+    /// `false` on a record no daemon that keeps this has written since its
+    /// run began: its provider and model may be an earlier run's, and are
+    /// evidence of no launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_of_run: bool,
     /// The restart policy a stop cleared, kept beside the `No` the stop
     /// writes into `spec.restart` (which an older daemon reads, so it is
     /// written as before). Written in the same commit as that `No` and
@@ -833,6 +843,13 @@ impl AgentRecord {
         self.spec.runtime == crate::HUMAN_RUNTIME || self.launched_by_person()
     }
 
+    /// Launched by the daemon from `spec` (managed, in a pane it opened, in
+    /// a container): its next run is launched from the same `spec`, so what
+    /// is true of one run alone is not written there.
+    pub fn launched_from_spec(&self) -> bool {
+        self.managed || self.spec.in_pane || self.container.is_some()
+    }
+
     /// A session that registered itself whose starter the daemon may still
     /// find from its process's parents: live, not the person, not launched
     /// by the daemon (managed, in a pane it opened, in a container), not a
@@ -841,9 +858,7 @@ impl AgentRecord {
     pub fn starter_traceable(&self) -> bool {
         self.status.is_live()
             && self.spec.runtime != crate::HUMAN_RUNTIME
-            && !self.managed
-            && !self.spec.in_pane
-            && self.container.is_none()
+            && !self.launched_from_spec()
             && !self.via_connector()
             && self.pid.is_some()
             && self.process_started_at.is_some()
@@ -893,9 +908,29 @@ impl AgentRecord {
 
     /// A run begins under this id. Whatever stop was asked of the run
     /// before, and however it ended, belongs to that run, not to this one.
+    /// Its provider and model are `spec`'s, which a launch runs from; a run
+    /// that is not launched from `spec` states its own
+    /// ([`AgentRecord::state_model`]).
     pub fn begin_run(&mut self) {
         self.stop_requested = Some(false);
         self.ending = None;
+        self.model_of_run = true;
+    }
+
+    /// Its current run states this provider and model, replacing both: one
+    /// left unstated is none, never an earlier run's.
+    pub fn state_model(&mut self, provider: Option<String>, model: Option<String>) {
+        self.spec.provider = provider;
+        self.spec.model = model;
+        self.model_of_run = true;
+    }
+
+    /// The provider and model of `run`, a fresh run folded into this
+    /// record, as that run's record has them.
+    pub fn take_model(&mut self, run: &AgentRecord) {
+        self.spec.provider = run.spec.provider.clone();
+        self.spec.model = run.spec.model.clone();
+        self.model_of_run = run.model_of_run;
     }
 
     /// Its current run ends in `status`, with the evidence of how, or
@@ -947,6 +982,7 @@ impl AgentRecord {
             restarts: 0,
             stop_requested: Some(false),
             ending: None,
+            model_of_run: true,
             restart_before_stop: None,
             host: "local".to_owned(),
             pid: None,
@@ -1068,6 +1104,40 @@ mod tests {
         live.ending = Some(RunEnd::Signal { signal: 9 });
         live.status = AgentStatus::Running;
         assert_eq!(live.ended_words(), "running");
+    }
+
+    /// A provider and model are a run's own where the record says so: an
+    /// older record does not, through storage, until its next run begins.
+    #[test]
+    fn a_model_is_its_run_s_where_the_record_says_so() {
+        let new = AgentRecord::new(AgentSpec::default(), false, chrono::Utc::now());
+        assert!(new.model_of_run, "a new run");
+        let mut older = serde_json::to_value(&new).unwrap();
+        assert_eq!(older["model_of_run"], true);
+        older.as_object_mut().unwrap().remove("model_of_run");
+        let mut older: AgentRecord = serde_json::from_value(older).unwrap();
+        assert!(!older.model_of_run, "an older record does not say");
+        assert!(
+            serde_json::to_value(&older)
+                .unwrap()
+                .get("model_of_run")
+                .is_none(),
+            "nor once it is written again"
+        );
+        older.begin_run();
+        assert!(older.model_of_run);
+        // A run's own statement replaces both, one left unstated too; and
+        // what a fresh run's record says of it comes with it.
+        older.spec.provider = Some("provider-a".into());
+        older.spec.model = Some("model-a".into());
+        older.state_model(None, Some("model-b".into()));
+        assert_eq!(older.spec.provider, None);
+        assert_eq!(older.spec.model.as_deref(), Some("model-b"));
+        let mut unsaid = new;
+        unsaid.model_of_run = false;
+        older.take_model(&unsaid);
+        assert_eq!((&older.spec.provider, &older.spec.model), (&None, &None));
+        assert!(!older.model_of_run);
     }
 
     /// A stop is marked on the run it was asked of, outlives the exit,

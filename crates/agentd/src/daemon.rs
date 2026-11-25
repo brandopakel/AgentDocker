@@ -5555,6 +5555,9 @@ impl State {
                 self.free_name(&mut record);
                 record.status = AgentStatus::Running;
                 record.begin_run();
+                // A contact says nothing of the model the conversation was
+                // brought back with.
+                record.state_model(None, None);
                 record.finished_at = None;
                 record.started_at = Some(now);
                 record.last_seen = now;
@@ -5692,6 +5695,7 @@ impl State {
         record.process_started_at = Some(born);
         record.status = AgentStatus::Running;
         record.begin_run();
+        record.state_model(spec.provider.clone(), spec.model.clone());
         record.finished_at = None;
         record.started_at = Some(now);
         record.last_seen = now;
@@ -7090,6 +7094,9 @@ impl State {
                     return error;
                 }
             }
+            if let Some(error) = self.learn_model(&id, &record.spec) {
+                return error;
+            }
             let agent = self.registry.get(&id).cloned().expect("just found");
             return Response::Agent {
                 agent: if resume {
@@ -7256,6 +7263,53 @@ impl State {
         );
     }
 
+    /// What a joining half of `id`'s session states of its provider and
+    /// model, where the record states none: whichever half registers first
+    /// owns the record, and the one that states a model may come second. A
+    /// half that contradicts what the record states teaches it nothing, so
+    /// the two are never a mixture nobody stated. Nor does any half teach one
+    /// the daemon launched: its next run is launched from the same `spec`,
+    /// which would carry what was stated of this run alone into that one.
+    /// A refusal when it could not be kept.
+    fn learn_model(&mut self, id: &AgentId, joining: &AgentSpec) -> Option<Response> {
+        let stated = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
+        let (provider, model) = (stated(&joining.provider), stated(&joining.model));
+        let mut updated = self.registry.get(id).cloned()?;
+        if updated.launched_from_spec() {
+            return None;
+        }
+        let differs = |kept: &Option<String>, said: &Option<String>| {
+            kept.is_some() && said.is_some() && kept != said
+        };
+        if differs(&updated.spec.provider, &provider) || differs(&updated.spec.model, &model) {
+            return None;
+        }
+        let provider = updated.spec.provider.clone().or(provider);
+        let model = updated.spec.model.clone().or(model);
+        if provider == updated.spec.provider && model == updated.spec.model {
+            return None;
+        }
+        updated.spec.provider = provider.clone();
+        updated.spec.model = model.clone();
+        let event = Event::new(
+            EventKind::AgentModelStated {
+                agent: id.clone(),
+                provider,
+                model,
+            },
+            Utc::now(),
+        );
+        let _ = self.transition(
+            "model stated",
+            event,
+            |store, event| store.agent_transition(&updated, event),
+            |state| {
+                *state.registry.get_mut(id).expect("just found") = updated.clone();
+            },
+        );
+        self.write_failure()
+    }
+
     /// A session that came back as a new process takes up the record it
     /// ended with. The hooks adapter vouches for the session (its
     /// `session_id` label), the rule in core says which ended records held
@@ -7360,6 +7414,8 @@ impl State {
         // not this one's.
         canonical.stop_requested = fresh.stop_requested;
         canonical.ending = fresh.ending;
+        // And with what its own launch stated of its provider and model.
+        canonical.take_model(&fresh);
         canonical.started_at = fresh.started_at;
         canonical.finished_at = None;
         canonical.last_seen = now;

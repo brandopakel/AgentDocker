@@ -521,6 +521,17 @@ pub enum EventKind {
         agent: AgentId,
         session: String,
     },
+    /// A record that stated no provider or no model has learned it from
+    /// another half of the same session registering: which half states one
+    /// is not which registers first. What the record already states is
+    /// never replaced by a half that joins it.
+    AgentModelStated {
+        agent: AgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
     /// A record has learned what its provider says of its conversation:
     /// the role the provider gave the thread and the thread that spawned
     /// it (Codex's multi-agent threads), from the rollout's first record or
@@ -1261,6 +1272,7 @@ impl EventKind {
         "human_location_changed",
         "agent_started",
         "agent_session_bound",
+        "agent_model_stated",
         "agent_thread_learned",
         "agent_reconciled",
         "contest_opened",
