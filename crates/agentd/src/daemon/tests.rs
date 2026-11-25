@@ -690,6 +690,112 @@ async fn a_bound_session_is_stored_and_announced_before_it_is_answered() {
     );
 }
 
+/// A session that comes back carries what its own launch stated of its
+/// provider and model, not what an earlier life's did: the new ones, or
+/// none when the launch states none; durable across a reopen.
+#[tokio::test]
+async fn a_session_that_comes_back_carries_its_own_launch_s_model() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+    let register = async |daemon: &Arc<Daemon>, pid: u32, model: Option<(&str, &str)>| {
+        let mut spec = spec_here("claude-aaaa");
+        spec.runtime = "claude-code".to_owned();
+        spec.labels
+            .insert("session_id".to_owned(), "session-a".to_owned());
+        spec.provider = model.map(|(provider, _)| provider.to_owned());
+        spec.model = model.map(|(_, model)| model.to_owned());
+        match daemon
+            .handle(Request::Register {
+                spec,
+                pid: Some(pid),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut first: Option<AgentId> = None;
+    let mut stated = None;
+    for (life, model) in [
+        Some(("provider-a", "model-a")),
+        Some(("provider-b", "model-b")),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut process = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let record = register(&daemon, process.id(), model).await;
+        let id = first.get_or_insert_with(|| record.id.clone()).clone();
+        assert_eq!(record.id, id, "life {life} takes up the record");
+        assert_eq!(
+            (record.spec.provider.as_deref(), record.spec.model.as_deref()),
+            model.unzip(),
+            "life {life} carries what its own launch stated"
+        );
+        stated = model;
+        process.kill().unwrap();
+        process.wait().unwrap();
+        lock(&daemon.state).mark_exited(&id, AgentStatus::Exited { code: Some(0) });
+    }
+    drop(daemon);
+    let daemon = open(&dir);
+    let state = lock(&daemon.state);
+    let record = state.registry.get(&first.unwrap()).unwrap();
+    assert_eq!(
+        (record.spec.provider.as_deref(), record.spec.model.as_deref()),
+        stated.unzip()
+    );
+}
+
+/// The half of a session that states a model may register second: the
+/// record takes what it lacks from the joining half, says so, and a later
+/// half never overwrites what is there.
+#[tokio::test]
+async fn a_joining_half_fills_the_model_a_record_lacks_and_overwrites_none() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+    let me = std::process::id();
+    let register = async |name: &str, session: Option<&str>, model: Option<&str>| {
+        let mut spec = spec_here(name);
+        spec.runtime = "claude-code".to_owned();
+        if let Some(session) = session {
+            spec.labels
+                .insert("session_id".to_owned(), session.to_owned());
+        }
+        spec.model = model.map(str::to_owned);
+        match daemon
+            .handle(Request::Register {
+                spec,
+                pid: Some(me),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("{other:?}"),
+        }
+    };
+    let hooks = register("claude-aaaa", Some("session-a"), None).await;
+    assert_eq!(hooks.spec.model, None);
+    let mcp = register("claude-code-1", None, Some("model-b")).await;
+    assert_eq!(mcp.id, hooks.id, "the MCP half joins its hooks half");
+    assert_eq!(mcp.spec.model.as_deref(), Some("model-b"));
+    let again = register("claude-code-2", None, Some("model-c")).await;
+    assert_eq!(again.id, hooks.id);
+    assert_eq!(again.spec.model.as_deref(), Some("model-b"), "never overwritten");
+    drop(daemon);
+    let daemon = open(&dir);
+    let state = lock(&daemon.state);
+    assert_eq!(
+        state.registry.get(&hooks.id).unwrap().spec.model.as_deref(),
+        Some("model-b"),
+        "durable"
+    );
+}
+
 /// A session that comes back as a new process is the record it ended
 /// with: same id, the new pid on it, every queue the session left —
 /// the record that ended last stays, an earlier life's and the
