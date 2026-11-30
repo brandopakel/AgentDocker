@@ -993,6 +993,16 @@ impl AgentRecord {
         self.model_of_run = run.model_of_run;
     }
 
+    /// The stop of `run`, a fresh run folded into this record, as that
+    /// run's record has it: whether one was asked of it, and how hard.
+    /// What was asked of the run this record held before is not the new
+    /// one's, the strength least of all: a kill kept from the last run
+    /// would make the next plain stop a kill.
+    pub fn take_stop(&mut self, run: &AgentRecord) {
+        self.stop_requested = run.stop_requested;
+        self.stop_intent = run.stop_intent;
+    }
+
     /// Its current run ends in `status`, with the evidence of how, or
     /// none: every write of an ending status goes through here, so an
     /// ending from an earlier run is never left beside a later one. When
@@ -1267,6 +1277,33 @@ mod tests {
         // A mark that is unknown owes nothing.
         record.stop_requested = None;
         assert_eq!(record.stop_owed(), None);
+
+        // A fresh run folded into a record whose last run was killed
+        // brings its own stop, which is none: the next plain stop is a
+        // plain stop.
+        let mut killed = AgentRecord::new(AgentSpec::default(), true, chrono::Utc::now());
+        killed.status = AgentStatus::Running;
+        killed.ask_stop(StopIntent::Kill);
+        killed.status = AgentStatus::Exited { code: None };
+        let fresh = AgentRecord::new(AgentSpec::default(), true, chrono::Utc::now());
+        killed.take_stop(&fresh);
+        killed.status = AgentStatus::Running;
+        assert_eq!(
+            (killed.stop_requested, killed.stop_intent),
+            (Some(false), None)
+        );
+        killed.ask_stop(StopIntent::Graceful);
+        assert_eq!(killed.stop_owed(), Some(StopIntent::Graceful));
+        // And one that was itself asked to stop keeps what was asked.
+        let mut asked = AgentRecord::new(AgentSpec::default(), true, chrono::Utc::now());
+        asked.status = AgentStatus::Running;
+        asked.ask_stop(StopIntent::Kill);
+        let mut taking = AgentRecord::new(AgentSpec::default(), true, chrono::Utc::now());
+        taking.take_stop(&asked);
+        assert_eq!(
+            (taking.stop_requested, taking.stop_intent),
+            (Some(true), Some(StopIntent::Kill))
+        );
     }
 
     /// A stop is marked on the run it was asked of, outlives the exit,

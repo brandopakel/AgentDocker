@@ -1169,7 +1169,7 @@ impl State {
         // The caller's run, now under the prior id, with its own stop
         // evidence and ending: a stop asked of the prior run, or how it
         // ended, is not this one's.
-        canonical.stop_requested = caller.stop_requested;
+        canonical.take_stop(&caller);
         canonical.ending = caller.ending;
         // Nor is what that run's launch stated of its model.
         canonical.take_model(&caller);
@@ -2285,6 +2285,7 @@ mod tests {
             panic!("the prior run could not be stopped");
         };
         assert!(stopping.stopped_on_request());
+        assert!(stopping.stop_intent.is_some(), "with its strength");
         drop(old_provider);
         drop(controller);
 
@@ -2331,6 +2332,11 @@ mod tests {
         assert_eq!(memory.pid, Some(std::process::id()), "the new run");
         assert_eq!(memory.stop_requested, Some(false), "not inherited");
         assert_eq!(stored.stop_requested, Some(false), "nor on disk");
+        assert_eq!(
+            (memory.stop_intent, stored.stop_intent),
+            (None, None),
+            "nor how hard the prior run was asked"
+        );
         for record in [&memory, &stored] {
             assert_eq!(
                 record.spec.model.as_deref(),
@@ -2342,6 +2348,7 @@ mod tests {
         drop(daemon);
         let (reopened, _) = marks(&open(&dir));
         assert_eq!(reopened.stop_requested, Some(false), "nor after a reopen");
+        assert_eq!(reopened.stop_intent, None);
     }
 
     /// Resuming refuses to guess: a generation still running, two prior

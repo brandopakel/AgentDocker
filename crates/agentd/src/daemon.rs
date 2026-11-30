@@ -7883,7 +7883,7 @@ impl State {
         // The fresh process's run, under the record that stays, with its
         // own stop evidence: whatever stop the record's last run had is
         // not this one's.
-        canonical.stop_requested = fresh.stop_requested;
+        canonical.take_stop(&fresh);
         canonical.ending = fresh.ending;
         // And with what its own launch stated of its provider and model.
         canonical.take_model(&fresh);
