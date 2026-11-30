@@ -14,8 +14,10 @@
 //! One entry is one run. The first reading is held to where the run
 //! stood; from then on the commit that was read is the subject, and
 //! nothing that speaks of another commit, another branch or an earlier
-//! moment changes what is recorded of it. A card passes to the successor only when the checks here
-//! all hold; anything else is left where it is, named with why, and kept
+//! moment adds to what is recorded of it. A later look at a checkout that
+//! still holds that commit can only clear: commits it finds in their
+//! target, changes it finds gone. A card passes to the successor only
+//! when the checks here all hold; anything else is left where it is, named with why, and kept
 //! until it is resolved or the person settles it. Nothing unresolved is
 //! ever dropped for want of room, and nothing that could not be counted
 //! or read is taken for nothing.
@@ -95,6 +97,17 @@ pub struct Stood {
     pub head: Option<String>,
 }
 
+impl Stood {
+    /// A checkout of that folder, read as `remains`, stands where the
+    /// run ended: on the branch its record knew, at the commit it knew
+    /// or holding it (`holds`). What the record did not know cannot be
+    /// held to.
+    fn is_where(&self, remains: &Remains, holds: Option<&str>) -> bool {
+        (self.branch.is_none() || self.branch == remains.branch)
+            && (self.head.is_none() || self.head == remains.head || self.head.as_deref() == holds)
+    }
+}
+
 /// What a checkout's remains come to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Left {
@@ -137,6 +150,38 @@ impl Remains {
             && self.unmerged == other.unmerged
             && self.uncommitted == other.uncommitted
     }
+
+    /// Nothing is here that `before` did not have: the same subject and
+    /// target, and each fact as it was, lower, or cleared. A fact that
+    /// could be taken before and cannot now is not less.
+    fn no_more_than(&self, before: &Remains) -> bool {
+        let commits = match (before.unmerged, self.unmerged) {
+            (was, now) if was == now => true,
+            (Some(was), Some(now)) => now < was,
+            (None, Some(0)) => true,
+            _ => false,
+        };
+        let changes = before.uncommitted == self.uncommitted || self.uncommitted == Some(false);
+        self.same_subject(before) && self.target == before.target && commits && changes
+    }
+
+    /// What `later` clears of these: a look at the same folder and
+    /// branch, at a later commit of a checkout that still holds this one.
+    /// It can only clear. The commits are cleared where it counts none
+    /// beyond the same target, this commit being behind its head and so
+    /// in the target too; the uncommitted changes where it lists none.
+    /// What it holds beyond that is not this run's: another session's
+    /// commits and changes add nothing. The subject stays this commit.
+    fn cleared_by(&self, later: &Remains) -> Remains {
+        let mut cleared = self.clone();
+        if self.target.is_some() && self.target == later.target && later.unmerged == Some(0) {
+            cleared.unmerged = Some(0);
+        }
+        if later.uncommitted == Some(false) {
+            cleared.uncommitted = Some(false);
+        }
+        cleared
+    }
 }
 
 /// What is known of the checkout an earlier session worked in.
@@ -149,7 +194,10 @@ pub enum Observed {
     Read {
         remains: Remains,
     },
-    /// The checkout or its git state could not be read.
+    /// What the run left could not be read: the folder is gone, its git
+    /// state could not be taken, or it no longer stands where the run
+    /// ended ([`MOVED_SINCE_IT_ENDED`]). Owed, and the person's to settle;
+    /// a later look that does find it where the run ended is still taken.
     Unreadable {
         why: String,
     },
@@ -162,22 +210,28 @@ pub enum Observed {
 pub enum Reading {
     Remains {
         remains: Remains,
-        /// Whether the checkout that was read holds the commit the run's
-        /// record last knew (it stands at that commit or past it). Asked
-        /// of a first reading; `None` where it could not be told.
-        holds_ending_head: Option<bool>,
+        /// A commit the checkout that was read is known to hold besides
+        /// its head: it stands past that commit, with it behind. The
+        /// daemon asks about the commit the entry is held to, the one the
+        /// run's record last knew before a first reading and the one
+        /// recorded after it, and names here the commit it asked about.
+        /// `None` where the checkout does not hold it, that could not be
+        /// told, or nothing was asked.
+        holds: Option<String>,
     },
-    Unreadable {
-        why: String,
-    },
-    /// The folder it worked in is no checkout of the project.
+    /// The folder is gone, or its git state could not be taken.
+    Unreadable { why: String },
+    /// The folder it worked in is there and is no checkout of the
+    /// project. A folder that is gone is [`Reading::Unreadable`], never
+    /// this: a removed worktree's branch may still hold commits that are
+    /// in no other, and this reading would hand its cards over with
+    /// nothing said.
     None,
-    /// This commit is in its target now. Asked of the repository, not of
+    /// This commit is in this target now. Asked of the repository, not of
     /// the checkout, which may stand elsewhere by now; it speaks only of
-    /// the commit it names.
-    HeadMerged {
-        head: String,
-    },
+    /// the commit and the target it names, and is taken only where both
+    /// are the ones recorded.
+    HeadMerged { head: String, target: String },
 }
 
 /// What became of a reading offered to an entry ([`Earlier::observe`]).
@@ -194,7 +248,11 @@ pub enum Taken {
 pub const READING_OF_ANOTHER_RUN: &str = "the reading is of another run of this session";
 pub const READING_OLDER: &str =
     "the reading was made before the one that stands, and does not replace it";
-pub const READING_NOT_WHERE_IT_ENDED: &str = "the reading is not of the folder, branch and commit its record says it ended on; what it left there is still unread";
+pub const READING_OF_ANOTHER_FOLDER: &str =
+    "the reading is of another folder than the one its record says it worked in";
+/// Why a checkout is unreadable though its folder was read: it stands
+/// elsewhere than the run ended.
+pub const MOVED_SINCE_IT_ENDED: &str = "its folder no longer stands where its record says the run ended: it is on another branch, or at a commit that does not hold the run's last one, so what the run left cannot be read from it";
 pub const READING_OF_ANOTHER_COMMIT: &str = "the reading is of another folder, branch or commit than the one recorded; what was recorded stands until that commit is known to be in its target";
 pub const READING_FOUND_LESS: &str =
     "what was found before stands; a reading that found no checkout does not replace it";
@@ -204,6 +262,8 @@ pub const MERGED_ANOTHER_COMMIT: &str =
     "the commit said to be merged is not the one recorded of its checkout";
 pub const NO_TARGET_RECORDED: &str =
     "no target is recorded for its branch, so nothing says what its commit would be merged into";
+pub const MERGED_INTO_ANOTHER_TARGET: &str =
+    "the commit is said to be in another branch than the target recorded for it";
 pub const NO_CHECKOUT: &str = "it worked in no checkout of the project";
 
 /// The person's word that what an earlier session left is dealt with. It
@@ -279,6 +339,13 @@ pub struct Earlier {
     pub read_at: Option<DateTime<Utc>>,
     /// Counted from one, and raised each time the evidence changes.
     pub revision: u64,
+    /// The revision since which what is recorded has only become less:
+    /// commits found in their target, changes found gone. A settlement of
+    /// the checkout made at that revision or after still covers what is
+    /// recorded, since it covered more. Absent where the latest change
+    /// was not of that kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_since: Option<u64>,
     /// Every settlement made of it, each kept with its note and time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled: Vec<Settlement>,
@@ -312,6 +379,7 @@ impl Earlier {
             observed,
             read_at: None,
             revision: 1,
+            cleared_since: None,
             settled: Vec::new(),
         }
     }
@@ -323,10 +391,16 @@ impl Earlier {
             .any(|settlement| settlement.run == self.run && settlement.cards.contains(card))
     }
 
-    /// The person settled the checkout as it stands now.
+    /// The person settled the checkout as it stands now, or as it stood
+    /// when it held everything it holds now and more
+    /// ([`Earlier::cleared_since`]).
     pub fn settled_checkout(&self) -> bool {
+        let covering = self.cleared_since.unwrap_or(self.revision)..=self.revision;
         self.settled.iter().any(|settlement| {
-            settlement.run == self.run && settlement.checkout == Some(self.revision)
+            settlement.run == self.run
+                && settlement
+                    .checkout
+                    .is_some_and(|revision| covering.contains(&revision))
         })
     }
 
@@ -392,34 +466,33 @@ impl Earlier {
         }
     }
 
-    /// The first reading is of where the run stood: that folder, the
-    /// branch its record knew, and a checkout that holds the commit its
-    /// record knew. What the record did not know cannot be held to.
-    fn where_it_ended(&self, remains: &Remains, holds_ending_head: Option<bool>) -> bool {
-        self.stood.as_ref().is_some_and(|stood| {
-            stood.path == remains.path
-                && (stood.branch.is_none() || stood.branch == remains.branch)
-                && (stood.head.is_none()
-                    || stood.head == remains.head
-                    || holds_ending_head == Some(true))
-        })
-    }
-
     /// Offer a reading of its checkout, made at `at` for run `run`.
     ///
     /// A reading speaks for the entry only where it is of this run and
-    /// not older than the one that stands. The first one is held to where
-    /// the run stood when it ended ([`Stood`]): a folder switched to
-    /// another branch before anyone looked is not what the run left. From
-    /// then on the commit that was read is the subject. A later reading
-    /// replaces what is recorded only where it is of that folder, branch
-    /// and commit; one of another commit (the branch moved on, was reset,
-    /// or was made again elsewhere) or one that found less is refused,
-    /// and the commits recorded are owed until that very commit is known
-    /// to be in its target ([`Reading::HeadMerged`]), which clears the
-    /// commits and leaves what was uncommitted as it was recorded. Who
-    /// shares the checkout is kept up to date without that counting as
-    /// new evidence.
+    /// not older than the one that stands.
+    ///
+    /// The first one is held to where the run stood when it ended
+    /// ([`Stood`]). Of another folder it is refused. Of that folder
+    /// standing elsewhere (switched to another branch before anyone
+    /// looked, or reset behind the run's last commit) it is not what the
+    /// run left, and it is not nothing either: the entry becomes
+    /// unreadable with that why ([`MOVED_SINCE_IT_ENDED`]), owed, the
+    /// person's to settle, and still open to a later look that finds the
+    /// folder where the run ended.
+    ///
+    /// From the first reading on, the commit that was read is the
+    /// subject. A later reading of that folder, branch and commit
+    /// replaces what is recorded. One made at a later commit of a
+    /// checkout that still holds the recorded one can only clear
+    /// ([`Remains::cleared_by`]): what else it shows is another session's.
+    /// One of any other commit (the branch was reset, or made again
+    /// elsewhere), of another branch or folder, or one that found less is
+    /// refused, and the commits recorded are owed until that very commit
+    /// is known to be in its target ([`Reading::HeadMerged`]), which
+    /// clears the commits and leaves what was uncommitted as recorded.
+    ///
+    /// Who shares the checkout, and why an unreadable one could not be
+    /// read, are kept up to date without that counting as new evidence.
     pub fn observe(&mut self, run: &RunId, reading: Reading, at: DateTime<Utc>) -> Taken {
         if *run != self.run {
             return Taken::Refused(READING_OF_ANOTHER_RUN);
@@ -427,33 +500,48 @@ impl Earlier {
         if self.read_at.is_some_and(|read_at| at < read_at) {
             return Taken::Refused(READING_OLDER);
         }
-        let next = match (&mut self.observed, reading) {
+        // What is recorded next, and whether it is only less than what
+        // is recorded now.
+        let (next, less) = match (&self.observed, reading) {
             (Observed::None, _) => return Taken::Refused(NO_CHECKOUT),
-            (Observed::Read { remains }, Reading::Remains { remains: read, .. }) => {
-                if !remains.same_subject(&read) {
+            (
+                Observed::Read { remains },
+                Reading::Remains {
+                    remains: read,
+                    holds,
+                },
+            ) => {
+                if remains.same_subject(&read) {
+                    let less = read.no_more_than(remains);
+                    (Observed::Read { remains: read }, less)
+                } else if remains.path == read.path
+                    && remains.branch == read.branch
+                    && remains.head.is_some()
+                    && remains.head == holds
+                {
+                    let mut cleared = remains.cleared_by(&read);
+                    if cleared.same_work(remains) {
+                        return Taken::Refused(READING_OF_ANOTHER_COMMIT);
+                    }
+                    cleared.shared_with = read.shared_with;
+                    (Observed::Read { remains: cleared }, true)
+                } else {
                     return Taken::Refused(READING_OF_ANOTHER_COMMIT);
                 }
-                if remains.same_work(&read) {
-                    remains.shared_with = read.shared_with;
-                    self.read_at = Some(at);
-                    return Taken::Same;
-                }
-                Observed::Read { remains: read }
             }
-            (Observed::Read { remains }, Reading::HeadMerged { head }) => {
+            (Observed::Read { remains }, Reading::HeadMerged { head, target }) => {
                 if remains.head.as_deref() != Some(head.as_str()) {
                     return Taken::Refused(MERGED_ANOTHER_COMMIT);
                 }
-                if remains.target.is_none() {
+                let Some(recorded) = remains.target.as_deref() else {
                     return Taken::Refused(NO_TARGET_RECORDED);
-                }
-                if remains.unmerged == Some(0) {
-                    self.read_at = Some(at);
-                    return Taken::Same;
+                };
+                if recorded != target {
+                    return Taken::Refused(MERGED_INTO_ANOTHER_TARGET);
                 }
                 let mut merged = remains.clone();
                 merged.unmerged = Some(0);
-                Observed::Read { remains: merged }
+                (Observed::Read { remains: merged }, true)
             }
             (Observed::Read { .. }, Reading::Unreadable { .. } | Reading::None) => {
                 return Taken::Refused(READING_FOUND_LESS);
@@ -465,29 +553,49 @@ impl Earlier {
                 Observed::Pending | Observed::Unreadable { .. },
                 Reading::Remains {
                     remains: read,
-                    holds_ending_head,
+                    holds,
                 },
             ) => {
-                if !self.where_it_ended(&read, holds_ending_head) {
-                    return Taken::Refused(READING_NOT_WHERE_IT_ENDED);
+                let Some(stood) = &self.stood else {
+                    return Taken::Refused(NO_CHECKOUT);
+                };
+                if stood.path != read.path {
+                    return Taken::Refused(READING_OF_ANOTHER_FOLDER);
                 }
-                Observed::Read { remains: read }
+                if stood.is_where(&read, holds.as_deref()) {
+                    (Observed::Read { remains: read }, false)
+                } else {
+                    let why = MOVED_SINCE_IT_ENDED.into();
+                    (Observed::Unreadable { why }, false)
+                }
             }
             (Observed::Pending | Observed::Unreadable { .. }, Reading::Unreadable { why }) => {
-                Observed::Unreadable { why }
+                (Observed::Unreadable { why }, false)
             }
             // Only where nothing was found yet: a look that could not
             // read the folder is not undone by one that found no folder.
-            (Observed::Pending, Reading::None) => Observed::None,
+            (Observed::Pending, Reading::None) => (Observed::None, false),
             (Observed::Unreadable { .. }, Reading::None) => {
                 return Taken::Refused(READING_FOUND_LESS);
             }
         };
         self.read_at = Some(at);
-        if self.observed == next {
+        // Not new evidence of its work: the same thing found again, the
+        // same work in other company, or another reason it cannot be
+        // read. Kept up to date at the revision that stands, so that a
+        // settlement of it stands too.
+        let no_news = match (&self.observed, &next) {
+            (Observed::Read { remains }, Observed::Read { remains: read }) => {
+                remains.same_work(read)
+            }
+            (Observed::Unreadable { .. }, Observed::Unreadable { .. }) => true,
+            (was, now) => was == now,
+        };
+        self.observed = next;
+        if no_news {
             return Taken::Same;
         }
-        self.observed = next;
+        self.cleared_since = less.then(|| self.cleared_since.unwrap_or(self.revision));
         self.revision += 1;
         Taken::Recorded
     }
@@ -823,10 +931,19 @@ mod tests {
         ended_at("run-one", &remains("/work/app", 0, false))
     }
 
+    /// A reading of a checkout standing at the commit it reports.
     fn found(remains: Remains) -> Reading {
         Reading::Remains {
             remains,
-            holds_ending_head: Some(true),
+            holds: None,
+        }
+    }
+
+    /// A reading of a checkout that stands past `commit`, holding it.
+    fn holding(remains: Remains, commit: &str) -> Reading {
+        Reading::Remains {
+            remains,
+            holds: Some(commit.into()),
         }
     }
 
@@ -1051,10 +1168,13 @@ mod tests {
     /// A session ends on a branch in the shared checkout with two
     /// commits; before anyone looks, somebody switches that folder to
     /// main. The first reading is of main, clean, and it is not what the
-    /// run left: the entry stays unread and owed. So is a reading of
-    /// another folder, and of that branch at a commit that does not hold
-    /// the one the record knew. What the record did not know cannot be
-    /// held to.
+    /// run left, and it is not nothing: the entry is unreadable, saying
+    /// that the folder moved, owed, and the person's to settle, after
+    /// which its card is handed over with where the run stood. So is a
+    /// reading of that branch at a commit that does not hold the one the
+    /// record knew. A later look that finds the folder where the run
+    /// ended is still taken. A reading of another folder is refused.
+    /// What the record did not know cannot be held to.
     #[test]
     fn the_first_reading_is_held_to_where_the_run_ended() {
         let one = run("run-one");
@@ -1067,30 +1187,63 @@ mod tests {
             head: Some("fff0000".into()),
             ..remains("/work/app", 0, false)
         };
-        let refused = [
-            found(switched),
-            found(remains("/work/other", 0, false)),
-            Reading::Remains {
-                remains: reset.clone(),
-                holds_ending_head: Some(false),
-            },
-            Reading::Remains {
-                remains: reset.clone(),
-                holds_ending_head: None,
-            },
+        let moved = Observed::Unreadable {
+            why: MOVED_SINCE_IT_ENDED.into(),
+        };
+        let elsewhere = [
+            found(switched.clone()),
+            found(reset.clone()),
+            // It holds some other commit, not the one the record knew.
+            holding(reset, "0123456"),
         ];
-        for reading in refused {
+        for reading in elsewhere {
             let mut entry = pending();
             assert_eq!(
                 entry.observe(&one, reading.clone(), at(NOON)),
-                Taken::Refused(READING_NOT_WHERE_IT_ENDED),
+                Taken::Recorded,
                 "{reading:?}"
             );
-            assert_eq!(entry.observed, Observed::Pending);
+            assert_eq!(entry.observed, moved);
             assert!(entry.owes_checkout());
+            assert_eq!(
+                work(&entry, given("/work/other")),
+                Work::Unknown {
+                    why: MOVED_SINCE_IT_ENDED.into()
+                }
+            );
         }
-        // The same after a look that could not read it.
+        // Found moved again: no new evidence, so a settlement of it
+        // stands. Settled, its card is handed over, with where the run
+        // stood.
         let mut entry = pending();
+        entry.observe(&one, found(switched.clone()), at(NOON));
+        entry.settle(settles(&entry, &[], true), &[]).unwrap();
+        assert_eq!(entry.observe(&one, found(switched), at(LATER)), Taken::Same);
+        assert!(!entry.owes_checkout());
+        let settled = work(&entry, given("/work/other"));
+        assert_eq!(
+            settled,
+            Work::Settled {
+                path: Some("/work/app".into()),
+                branch: Some("team/writer".into())
+            }
+        );
+        assert_eq!(hand_over(SOUND, &settled), HandOver::Hand);
+        // Switched back: where the run ended is read after all, and that
+        // is new evidence, which the settlement of "moved" did not see.
+        assert_eq!(
+            entry.observe(&one, found(remains("/work/app", 2, false)), at(LATER)),
+            Taken::Recorded
+        );
+        assert!(entry.owes_checkout());
+        // Another folder is no reading of its checkout at all, before a
+        // reading and after one that could not read it.
+        let mut entry = pending();
+        assert_eq!(
+            entry.observe(&one, found(remains("/work/other", 0, false)), at(NOON)),
+            Taken::Refused(READING_OF_ANOTHER_FOLDER)
+        );
+        assert_eq!(entry.observed, Observed::Pending);
         entry.observe(
             &one,
             Reading::Unreadable {
@@ -1100,8 +1253,27 @@ mod tests {
         );
         assert_eq!(
             entry.observe(&one, found(remains("/work/other", 0, false)), at(LATER)),
-            Taken::Refused(READING_NOT_WHERE_IT_ENDED)
+            Taken::Refused(READING_OF_ANOTHER_FOLDER)
         );
+        // Why it cannot be read is kept up to date at the same revision.
+        let revision = entry.revision;
+        assert_eq!(
+            entry.observe(
+                &one,
+                Reading::Unreadable {
+                    why: "the folder is gone".into()
+                },
+                at(LATER)
+            ),
+            Taken::Same
+        );
+        assert_eq!(
+            entry.observed,
+            Observed::Unreadable {
+                why: "the folder is gone".into()
+            }
+        );
+        assert_eq!(entry.revision, revision);
         // That branch, past the commit the record knew (the record's
         // last look was before the run's last commit): taken, and the
         // commit that was read is the subject from here.
@@ -1111,7 +1283,7 @@ mod tests {
             ..remains("/work/app", 2, false)
         };
         assert_eq!(
-            entry.observe(&one, found(past.clone()), at(NOON)),
+            entry.observe(&one, holding(past.clone(), "abc1234"), at(NOON)),
             Taken::Recorded
         );
         assert_eq!(entry.observed, Observed::Read { remains: past });
@@ -1131,14 +1303,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            bare.observe(
-                &one,
-                Reading::Remains {
-                    remains: remains("/work/app", 1, false),
-                    holds_ending_head: None,
-                },
-                at(NOON)
-            ),
+            bare.observe(&one, found(remains("/work/app", 1, false)), at(NOON)),
             Taken::Recorded
         );
     }
@@ -1148,9 +1313,10 @@ mod tests {
     /// changes what is recorded of it. The branch reset or made again
     /// elsewhere under the same name; a reading made before the one that
     /// stands; a commit said to be merged that is not this one, or with
-    /// no target recorded; a look that finds no checkout after one that
-    /// could not read it. Its own commit known to be in its target clears
-    /// the commits, and not what was uncommitted.
+    /// no target recorded, or into a branch that is not its target; a
+    /// look that finds no checkout after one that could not read it. Its
+    /// own commit known to be in its target clears the commits, and not
+    /// what was uncommitted.
     #[test]
     fn once_read_the_recorded_commit_is_the_subject() {
         let one = run("run-one");
@@ -1191,7 +1357,8 @@ mod tests {
             entry.observe(
                 &run("run-two"),
                 Reading::HeadMerged {
-                    head: "abc1234".into()
+                    head: "abc1234".into(),
+                    target: "main".into(),
                 },
                 at(LATER)
             ),
@@ -1202,11 +1369,24 @@ mod tests {
             entry.observe(
                 &one,
                 Reading::HeadMerged {
-                    head: "fff0000".into()
+                    head: "fff0000".into(),
+                    target: "main".into(),
                 },
                 at(LATER)
             ),
             Taken::Refused(MERGED_ANOTHER_COMMIT)
+        );
+        // Its own commit, said to be in a branch that is not its target.
+        assert_eq!(
+            entry.observe(
+                &one,
+                Reading::HeadMerged {
+                    head: "abc1234".into(),
+                    target: "release".into(),
+                },
+                at(LATER)
+            ),
+            Taken::Refused(MERGED_INTO_ANOTHER_TARGET)
         );
         assert!(entry.owes_checkout());
         assert_eq!(entry.revision, revision, "nothing was recorded");
@@ -1214,6 +1394,7 @@ mod tests {
         // the uncommitted changes are as they were recorded.
         let merged = Reading::HeadMerged {
             head: "abc1234".into(),
+            target: "main".into(),
         };
         assert_eq!(
             entry.observe(&one, merged.clone(), at(LATER)),
@@ -1287,6 +1468,134 @@ mod tests {
             Taken::Refused(READING_FOUND_LESS)
         );
         assert!(unreadable.owes_checkout());
+    }
+
+    /// A later look at a checkout that still holds the recorded commit
+    /// can clear what was recorded and can add nothing to it. In the
+    /// project's shared checkout on its target the uncommitted changes
+    /// are the whole checkout's: an entry read dirty there is resolved
+    /// once the tree is found clean, though somebody committed in
+    /// between, so a member working there does not fill its seat with
+    /// entries only the person could clear. On a shared branch another
+    /// session's commits and changes add nothing to a clean entry. What
+    /// the person settled still covers what is left after a clearing. A
+    /// checkout that does not hold the recorded commit clears nothing.
+    #[test]
+    fn a_later_commit_that_holds_the_recorded_one_clears_and_never_adds() {
+        let one = run("run-one");
+        let on_main = |head: &str, uncommitted: bool| Remains {
+            branch: Some("main".into()),
+            head: Some(head.into()),
+            ..remains("/work/app", 0, uncommitted)
+        };
+        // Dirty on main; another session commits; the tree is clean.
+        let mut entry = read(on_main("abc1234", true));
+        assert!(entry.owes_checkout());
+        assert_eq!(
+            entry.observe(
+                &one,
+                holding(on_main("def5678", true), "abc1234"),
+                at(LATER)
+            ),
+            Taken::Refused(READING_OF_ANOTHER_COMMIT),
+            "still dirty: nothing is cleared and nothing added"
+        );
+        assert_eq!(
+            entry.observe(
+                &one,
+                holding(on_main("def5678", false), "abc1234"),
+                at(LATER)
+            ),
+            Taken::Recorded
+        );
+        assert!(!entry.owes_checkout());
+        assert_eq!(
+            entry.observed,
+            Observed::Read {
+                remains: on_main("abc1234", false)
+            },
+            "the subject is still the commit that was read"
+        );
+        assert_eq!(work(&entry, given("/work/other")), Work::None);
+        // On a shared feature branch: another's commit and another's
+        // changes add nothing to a clean entry.
+        let mut clean = read(remains("/work/app", 0, false));
+        let theirs = Remains {
+            head: Some("def5678".into()),
+            ..remains("/work/app", 1, true)
+        };
+        assert_eq!(
+            clean.observe(&one, holding(theirs, "abc1234"), at(LATER)),
+            Taken::Refused(READING_OF_ANOTHER_COMMIT)
+        );
+        assert!(!clean.owes_checkout());
+        // Two commits and changes, settled as they were read. The changes
+        // are found gone at a later commit that counts three: the changes
+        // are cleared, the commits stay as recorded, and the settlement,
+        // which covered more, still covers it.
+        let mut settled = read(remains("/work/app", 2, true));
+        settled.settle(settles(&settled, &[], true), &[]).unwrap();
+        let revision = settled.revision;
+        let committed = Remains {
+            head: Some("def5678".into()),
+            ..remains("/work/app", 3, false)
+        };
+        assert_eq!(
+            settled.observe(&one, holding(committed, "abc1234"), at(LATER)),
+            Taken::Recorded
+        );
+        assert_eq!(
+            settled.observed,
+            Observed::Read {
+                remains: remains("/work/app", 2, false)
+            }
+        );
+        assert_eq!(settled.revision, revision + 1);
+        assert!(settled.settled_checkout());
+        // The branch found merged clears the commits too, and the
+        // settlement covers that as well.
+        let merged = Remains {
+            head: Some("fed9876".into()),
+            ..remains("/work/app", 0, false)
+        };
+        assert_eq!(
+            settled.observe(&one, holding(merged, "abc1234"), at(LATER)),
+            Taken::Recorded
+        );
+        assert!(settled.settled_checkout());
+        assert!(!settled.owes_checkout());
+        // More found at the recorded commit itself is new evidence, and
+        // no earlier settlement covers it.
+        assert_eq!(
+            settled.observe(&one, found(remains("/work/app", 0, true)), at(LATER)),
+            Taken::Recorded
+        );
+        assert!(!settled.settled_checkout());
+        assert!(settled.owes_checkout());
+        // A count against another target clears no commits.
+        let mut entry = read(remains("/work/app", 2, false));
+        let other_target = Remains {
+            head: Some("def5678".into()),
+            target: Some("release".into()),
+            ..remains("/work/app", 0, false)
+        };
+        assert_eq!(
+            entry.observe(&one, holding(other_target, "abc1234"), at(LATER)),
+            Taken::Refused(READING_OF_ANOTHER_COMMIT)
+        );
+        // A checkout that does not hold the recorded commit (the branch
+        // was reset) clears nothing, whatever it shows.
+        let reset = Remains {
+            head: Some("fff0000".into()),
+            ..remains("/work/app", 0, false)
+        };
+        for reading in [found(reset.clone()), holding(reset, "0123456")] {
+            assert_eq!(
+                entry.observe(&one, reading, at(LATER)),
+                Taken::Refused(READING_OF_ANOTHER_COMMIT)
+            );
+        }
+        assert!(entry.owes_checkout());
     }
 
     /// Who shares a checkout is company, not work, and so are the commits
