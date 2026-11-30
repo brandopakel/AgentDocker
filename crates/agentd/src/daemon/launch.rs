@@ -2,6 +2,10 @@ use super::*;
 
 impl Daemon {
     pub(super) async fn run(self: &Arc<Self>, spec: AgentSpec) -> Response {
+        let mut spec = spec;
+        if let Err(refusal) = held_to_command(&mut spec) {
+            return *refusal;
+        }
         // A pane is somebody else's to own, so that path registers what
         // tmux starts rather than supervising a child of ours.
         if spec.in_pane {
@@ -56,6 +60,9 @@ impl Daemon {
         }
         // The checkout as the record spells it: canonical, existing.
         let mut spec = spec;
+        if let Err(refusal) = held_to_command(&mut spec) {
+            return *refusal;
+        }
         if let Some(workdir) = spec.workdir.take() {
             let resolved = tokio::task::spawn_blocking(move || {
                 let path = std::fs::canonicalize(&workdir)?;
@@ -788,6 +795,14 @@ fn activation_refusal(error: &anyhow::Error) -> Response {
         None => ErrorCode::Unconfirmed,
     };
     Response::error(code, format!("failed to execute command: {error:#}"))
+}
+
+/// A launch's provider and model held to what its command gives the
+/// provider's CLI ([`agentdocker_core::model_choice::hold_to_command`]):
+/// a launch marks them as its run's, so they must be what runs.
+pub(super) fn held_to_command(spec: &mut AgentSpec) -> Result<(), Box<Response>> {
+    agentdocker_core::model_choice::hold_to_command(spec)
+        .map_err(|why| Box::new(Response::error(ErrorCode::Invalid, why)))
 }
 
 #[cfg(test)]

@@ -322,6 +322,17 @@ impl fmt::Display for AgentStatus {
     }
 }
 
+/// Why a hook's report of a model was not kept ([`AgentRecord::take_report`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportRefusal {
+    /// The report itself is malformed, or dated after now.
+    Invalid(&'static str),
+    /// Of a session other than the record's.
+    OtherSession,
+    /// Of a process generation other than the record's.
+    OtherProcess,
+}
+
 /// How a run ended, where the daemon held evidence of it at the moment
 /// it ended; kept beside [`AgentStatus`], which it never changes. A run
 /// ended without such evidence has none, which reads as unknown: never
@@ -429,6 +440,14 @@ pub struct AgentRecord {
     /// evidence of no launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub model_of_run: bool,
+    /// The model its provider's hook last reported for a root turn of its
+    /// current run ([`AgentRecord::take_report`]). Run-scoped like
+    /// `spec`'s provider and model: cleared when a run begins or states
+    /// its own, carried with a fresh run folded into this record. `None`
+    /// when nothing was reported, and on a record written before this was
+    /// kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<crate::evidence::ReportedModel>,
     /// The restart policy a stop cleared, kept beside the `No` the stop
     /// writes into `spec.restart` (which an older daemon reads, so it is
     /// written as before). Written in the same commit as that `No` and
@@ -915,6 +934,7 @@ impl AgentRecord {
         self.stop_requested = Some(false);
         self.ending = None;
         self.model_of_run = true;
+        self.reported_model = None;
     }
 
     /// Its current run states this provider and model, replacing both: one
@@ -923,6 +943,7 @@ impl AgentRecord {
         self.spec.provider = provider;
         self.spec.model = model;
         self.model_of_run = true;
+        self.reported_model = None;
     }
 
     /// The provider and model of `run`, a fresh run folded into this
@@ -931,6 +952,51 @@ impl AgentRecord {
         self.spec.provider = run.spec.provider.clone();
         self.spec.model = run.spec.model.clone();
         self.model_of_run = run.model_of_run;
+        self.reported_model = run.reported_model.clone();
+    }
+
+    /// Keep `report`, a model its provider's hook named for a root turn,
+    /// when it is of this record's own session (`session_id`) and process
+    /// generation (`process_started_at`; a record known by its key alone
+    /// has none) and newer, by the hook's clock, than the one kept for
+    /// that session. `Ok(false)` leaves the kept one: an older or equal
+    /// report, which hooks racing within one prompt can give. Its model
+    /// and turn are bounded labels. After the clock steps back, reports
+    /// are passed over until it passes the kept one again.
+    pub fn take_report(
+        &mut self,
+        report: crate::evidence::ReportedModel,
+        generation: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ReportRefusal> {
+        if !crate::model_choice::plain_choice(&report.model) {
+            return Err(ReportRefusal::Invalid("a model is one word"));
+        }
+        if report.turn.is_empty()
+            || report.turn.len() > 128
+            || !report
+                .turn
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        {
+            return Err(ReportRefusal::Invalid("a turn is one bounded label"));
+        }
+        if report.observed_at > now {
+            return Err(ReportRefusal::Invalid("a report from the future"));
+        }
+        if self.spec.labels.get("session_id") != Some(&report.session) {
+            return Err(ReportRefusal::OtherSession);
+        }
+        if self.process_started_at != generation {
+            return Err(ReportRefusal::OtherProcess);
+        }
+        if self.reported_model.as_ref().is_some_and(|kept| {
+            kept.session == report.session && kept.observed_at >= report.observed_at
+        }) {
+            return Ok(false);
+        }
+        self.reported_model = Some(report);
+        Ok(true)
     }
 
     /// Its current run ends in `status`, with the evidence of how, or
@@ -983,6 +1049,7 @@ impl AgentRecord {
             stop_requested: Some(false),
             ending: None,
             model_of_run: true,
+            reported_model: None,
             restart_before_stop: None,
             host: "local".to_owned(),
             pid: None,
@@ -1265,6 +1332,8 @@ mod tests {
         managed.managed = true;
         let mut paned = session();
         paned.spec.in_pane = true;
+        let mut contained = session();
+        contained.container = Some(crate::container::fixture());
         let mut person = session();
         person.spec.runtime = crate::HUMAN_RUNTIME.into();
         let mut said = session();
@@ -1289,6 +1358,7 @@ mod tests {
             (connector, "a connector agent"),
             (managed, "the daemon's launch"),
             (paned, "a pane the daemon opened"),
+            (contained, "a container the daemon runs"),
             (person, "the person"),
             (said, "already said"),
             (by_agent, "said to be an agent's"),
@@ -1297,6 +1367,143 @@ mod tests {
         ] {
             assert!(!record.starter_traceable(), "{why}");
         }
+    }
+
+    #[test]
+    fn a_record_the_daemon_launched_runs_from_its_spec() {
+        let plain = AgentRecord::new(AgentSpec::default(), false, chrono::Utc::now());
+        assert!(!plain.launched_from_spec(), "one that registered itself");
+        let mut managed = plain.clone();
+        managed.managed = true;
+        let mut paned = plain.clone();
+        paned.spec.in_pane = true;
+        let mut contained = plain.clone();
+        contained.container = Some(crate::container::fixture());
+        for (record, why) in [
+            (managed, "managed"),
+            (paned, "in a pane"),
+            (contained, "in a container"),
+        ] {
+            assert!(record.launched_from_spec(), "{why}");
+        }
+    }
+
+    /// A hook's report of a turn's model is kept for the record's own
+    /// session and process, only when newer by the hook's clock, and for
+    /// the current run alone.
+    #[test]
+    fn a_reported_model_is_its_session_s_latest_and_its_run_s_alone() {
+        use crate::evidence::{ReportSource, ReportedModel};
+        let born = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let at = |seconds: i64| born + chrono::Duration::seconds(seconds);
+        let now = at(100);
+        let mut record = AgentRecord::new(
+            AgentSpec {
+                runtime: "codex".into(),
+                labels: [("session_id".to_owned(), "s1".to_owned())].into(),
+                ..AgentSpec::default()
+            },
+            false,
+            born,
+        );
+        record.process_started_at = Some(born);
+        let report = |model: &str, session: &str, seconds: i64| ReportedModel {
+            model: model.into(),
+            session: session.into(),
+            turn: format!("turn-{seconds}"),
+            observed_at: at(seconds),
+            source: ReportSource::CodexHook,
+        };
+        assert_eq!(
+            record.take_report(report("gpt-6", "s1", 10), Some(born), now),
+            Ok(true)
+        );
+        assert_eq!(record.reported_model.as_ref().unwrap().model, "gpt-6");
+        for (older, why) in [
+            (report("o9", "s1", 10), "equal"),
+            (report("o9", "s1", 9), "older"),
+        ] {
+            assert_eq!(
+                record.take_report(older, Some(born), now),
+                Ok(false),
+                "{why}"
+            );
+            assert_eq!(
+                record.reported_model.as_ref().unwrap().model,
+                "gpt-6",
+                "{why}: kept"
+            );
+        }
+        assert_eq!(
+            record.take_report(report("o9", "s1", 11), Some(born), now),
+            Ok(true)
+        );
+        assert_eq!(record.reported_model.as_ref().unwrap().model, "o9");
+        assert_eq!(
+            record.take_report(report("x", "s2", 50), Some(born), now),
+            Err(ReportRefusal::OtherSession)
+        );
+        assert_eq!(
+            record.take_report(report("x", "s1", 50), Some(at(1)), now),
+            Err(ReportRefusal::OtherProcess),
+            "an earlier or later process of the same session"
+        );
+        assert_eq!(
+            record.take_report(report("x", "s1", 50), None, now),
+            Err(ReportRefusal::OtherProcess)
+        );
+        assert!(
+            matches!(
+                record.take_report(report("x", "s1", 101), Some(born), now),
+                Err(ReportRefusal::Invalid(_))
+            ),
+            "from the future"
+        );
+        for bad in ["", "two words", "--flag", &"m".repeat(65)] {
+            assert!(
+                matches!(
+                    record.take_report(report(bad, "s1", 50), Some(born), now),
+                    Err(ReportRefusal::Invalid(_))
+                ),
+                "model {bad:?}"
+            );
+        }
+        let mut odd_turn = report("x", "s1", 50);
+        odd_turn.turn = "a turn".into();
+        assert!(matches!(
+            record.take_report(odd_turn, Some(born), now),
+            Err(ReportRefusal::Invalid(_))
+        ));
+        assert_eq!(
+            record.reported_model.as_ref().unwrap().model,
+            "o9",
+            "nothing refused changed it"
+        );
+
+        // Run-scoped: carried with a fresh run folded in, cleared when a
+        // run begins or states its own.
+        let mut canonical = AgentRecord::new(AgentSpec::default(), false, born);
+        canonical.take_model(&record);
+        assert_eq!(canonical.reported_model, record.reported_model);
+        let mut began = record.clone();
+        began.begin_run();
+        assert_eq!(began.reported_model, None);
+        let mut stated = record.clone();
+        stated.state_model(None, Some("gpt-6".into()));
+        assert_eq!(stated.reported_model, None);
+
+        // Kept only while present: an older record reads none.
+        let mut older = serde_json::to_value(&record).unwrap();
+        assert!(older.get("reported_model").is_some());
+        older.as_object_mut().unwrap().remove("reported_model");
+        let older: AgentRecord = serde_json::from_value(older).unwrap();
+        assert_eq!(older.reported_model, None);
+        assert!(
+            serde_json::to_value(&older)
+                .unwrap()
+                .get("reported_model")
+                .is_none()
+        );
     }
 
     #[test]

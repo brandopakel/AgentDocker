@@ -1026,6 +1026,14 @@ pub fn event_line(event: &Event) -> String {
             crate::out::text::shown(provider.as_deref().unwrap_or("?")),
             crate::out::text::shown(model.as_deref().unwrap_or("?"))
         ),
+        EventKind::AgentModelReported {
+            agent, model, turn, ..
+        } => format!(
+            "agent model      {} reported {} for turn {}",
+            agent.short(),
+            crate::out::text::shown(model),
+            crate::out::text::shown(turn)
+        ),
         EventKind::AgentThreadLearned {
             agent,
             role,

@@ -416,12 +416,18 @@ fn legacy_create_attempted() -> bool {
     true
 }
 
+/// A container record for tests elsewhere in this crate.
+#[cfg(test)]
+pub(crate) fn fixture() -> ManagedContainer {
+    tests::container()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::AgentStatus;
 
-    fn container() -> ManagedContainer {
+    pub(super) fn container() -> ManagedContainer {
         ManagedContainer {
             inputs: None,
             build: "build".into(),

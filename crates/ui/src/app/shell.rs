@@ -5723,12 +5723,6 @@ impl App {
             .ok_or("This tool has no launchable command-line executable")?;
         let args = shell_words(&self.shell.launch_arguments)
             .ok_or("The launch arguments have unbalanced quotes")?;
-        let chosen = agentdocker_core::model_choice::choice_args(
-            &runtime.name,
-            self.shell.launch_model.as_deref(),
-            self.shell.launch_effort.as_deref(),
-            &args,
-        )?;
         // What it runs with, said on its record: the person's own
         // arguments, else the choice, else the provider's default.
         let (given_model, given_effort) =
@@ -5740,6 +5734,19 @@ impl App {
         let effort = given_effort
             .or_else(|| self.shell.launch_effort.clone())
             .or_else(|| defaults.and_then(|c| c.default_effort.clone()));
+        // A Codex launch is held to the model its command gives Codex, so
+        // the one its record says, the provider's default included, is
+        // given to it.
+        let chosen = agentdocker_core::model_choice::choice_args(
+            &runtime.name,
+            if runtime.name == "codex" {
+                model.as_deref()
+            } else {
+                self.shell.launch_model.as_deref()
+            },
+            self.shell.launch_effort.as_deref(),
+            &args,
+        )?;
         let mut command = vec![cli.to_string_lossy().into_owned()];
         command.extend(chosen);
         command.extend(args);
@@ -7600,8 +7607,8 @@ mod tests {
         let spec = app.launch_spec().unwrap();
         assert_eq!(
             spec.command,
-            ["/fixture/provider"],
-            "the provider's own default"
+            ["/fixture/provider", "--model", "gpt-6-astra"],
+            "the provider's own default, given to Codex as its record says it"
         );
         assert_eq!(spec.model.as_deref(), Some("gpt-6-astra"));
         assert_eq!(
