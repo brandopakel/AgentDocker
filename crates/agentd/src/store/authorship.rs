@@ -648,6 +648,7 @@ mod tests {
             configured: None,
             configured_by: Default::default(),
             session: Some("s1".into()),
+            reported: None,
         });
         let (events, added) = store.record_authorship(&first, 1).unwrap();
         assert!(added && events.len() == 1);

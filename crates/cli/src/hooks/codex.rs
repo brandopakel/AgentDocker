@@ -11,9 +11,13 @@
 //!
 //! A subagent's start and stop are its conversation's activity, never an
 //! agent of their own; `SessionEnd` ends a plain terminal session as Claude
-//! Code's does, and leaves every other kind to its own lifecycle. The
-//! `turn_id` Codex adds to turn-scoped events is not read: nothing here is
-//! kept between hooks to compare it with.
+//! Code's does, and leaves every other kind to its own lifecycle.
+//!
+//! A root `UserPromptSubmit` also reports the model Codex names for that
+//! turn, with its `turn_id`, once the turn's delivery is done and within
+//! the same deadline (`report_model`): best effort, never failing the
+//! hook. A child's prompt, which carries its parent's `session_id`, is
+//! told apart by its `agent_id` and reports nothing.
 
 use std::path::PathBuf;
 
@@ -22,7 +26,7 @@ use agentdocker_core::{
     Response,
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -56,6 +60,55 @@ pub(super) struct Input {
     /// what the person last asked; never stored or sent.
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
+    /// The model Codex names for the event's turn (every event but
+    /// `SessionEnd`): reported at a root prompt.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Codex's id for the turn (every event but `SessionStart` and
+    /// `SessionEnd`): opaque, reported with the model.
+    #[serde(default)]
+    pub turn_id: Option<String>,
+}
+
+impl Input {
+    /// The model and turn a root prompt reports, where Codex named both.
+    fn reported_model(&self) -> Option<(String, String)> {
+        if !(self.is_root() && self.hook_event_name == "UserPromptSubmit") {
+            return None;
+        }
+        let model = self.model.clone().filter(|model| !model.is_empty())?;
+        let turn = self.turn_id.clone().filter(|turn| !turn.is_empty())?;
+        Some((model, turn))
+    }
+}
+
+/// The report of a root prompt's model for `agent`'s record, as the daemon
+/// takes it (`report_model`).
+fn model_report(input: &Input, agent: &AgentRecord, observed_at: DateTime<Utc>) -> Option<Request> {
+    let (model, turn) = input.reported_model()?;
+    Some(Request::ReportModel {
+        agent: agent.id.to_string(),
+        session: input.session_id.clone(),
+        process_started_at: agent.process_started_at,
+        turn,
+        model,
+        observed_at,
+    })
+}
+
+/// Send a root prompt's model report, within the hook's one `deadline`. A
+/// refusal (an older daemon's included) or no time left leaves it unsent;
+/// nothing else changes.
+async fn report_model(
+    client: &impl Backend,
+    input: &Input,
+    agent: &AgentRecord,
+    observed_at: DateTime<Utc>,
+    deadline: tokio::time::Instant,
+) {
+    if let Some(request) = model_report(input, agent, observed_at) {
+        let _ = tokio::time::timeout_at(deadline, client.call(request)).await;
+    }
 }
 
 impl Input {
@@ -389,6 +442,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         if !start.is_empty() {
             deliver(client, Some(agent.id.as_str()), start, 1, deadline).await?;
         }
+        report_model(client, &input, &agent, observed_at, deadline).await;
         return Ok(());
     }
     let started_at =
@@ -419,6 +473,8 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     // package cache proves one: where a terminal's conversation runs.
     // A dedicated server (a launch's own) proves none.
     let mut shared = None;
+    // The record a root prompt's model is reported for, once delivered.
+    let mut reporting = None;
     let delivery = tokio::time::timeout_at(deadline, async {
         let checkout = input.cwd.canonicalize()?;
         let native = crate::mcp::native_identity::Context::from_host(pid, checkout.clone(), &table)?;
@@ -489,6 +545,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         let prompting = agent
             .clone()
             .filter(|_| input.is_root() && input.hook_event_name == "UserPromptSubmit");
+        reporting = prompting.clone();
         let delivery = match agent {
             // Hooks in the shared server: a terminal's conversation, or one
             // a binding already names. Its receiver reaches it at idle
@@ -562,7 +619,11 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     })
     .await
     .context("coordination exceeded the four-second hook budget")??;
-    deliver(client, emission_agent.as_deref(), delivery, 1, deadline).await
+    let delivered = deliver(client, emission_agent.as_deref(), delivery, 1, deadline).await;
+    if let Some(agent) = &reporting {
+        report_model(client, &input, agent, observed_at, deadline).await;
+    }
+    delivered
 }
 
 /// Whether the hook's host is a `codex` command itself, its hooks run
@@ -1013,7 +1074,90 @@ mod tests {
             prompt: None,
             source: None,
             transcript_path: None,
+            model: None,
+            turn_id: None,
         }
+    }
+
+    /// A root prompt reports the model Codex names for its turn, in the
+    /// shape Codex sends it; a child's prompt, which carries its parent's
+    /// session with its own `agent_id`, and every other event report
+    /// nothing. The report goes once delivery is done, and a refusal of it
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_root_prompt_reports_its_turn_s_model_and_a_child_s_does_not() {
+        let root = json!({
+            "session_id": "parent", "turn_id": "turn-1", "cwd": "/root",
+            "hook_event_name": "UserPromptSubmit", "model": "gpt-6",
+            "permission_mode": "default", "prompt": "go", "transcript_path": null
+        });
+        let mut child = root.clone();
+        child["agent_id"] = json!("child-1");
+        child["agent_type"] = json!("default");
+        child["turn_id"] = json!("turn-2");
+        child["model"] = json!("gpt-6-luna");
+        let born = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut agent = AgentRecord::new(AgentSpec::default(), false, born);
+        agent.process_started_at = Some(born);
+        let observed_at = Utc::now();
+        let root: Input = serde_json::from_value(root).unwrap();
+        let Some(Request::ReportModel {
+            agent: id,
+            session,
+            process_started_at,
+            turn,
+            model,
+            observed_at: at,
+        }) = model_report(&root, &agent, observed_at)
+        else {
+            panic!("a root prompt reports its model")
+        };
+        assert_eq!(
+            (id.as_str(), session.as_str(), turn.as_str(), model.as_str()),
+            (agent.id.as_str(), "parent", "turn-1", "gpt-6")
+        );
+        assert_eq!((process_started_at, at), (Some(born), observed_at));
+        let child: Input = serde_json::from_value(child).unwrap();
+        assert!(
+            model_report(&child, &agent, observed_at).is_none(),
+            "a child's prompt"
+        );
+        for event in ["SessionStart", "PreToolUse", "Stop", "SubagentStart"] {
+            let mut other = input(event);
+            other.model = Some("gpt-6".into());
+            other.turn_id = Some("turn-1".into());
+            assert!(
+                model_report(&other, &agent, observed_at).is_none(),
+                "{event}"
+            );
+        }
+        for (model, turn) in [
+            (None, Some("t")),
+            (Some("m"), None),
+            (Some(""), Some("t")),
+            (Some("m"), Some("")),
+        ] {
+            let mut unnamed = input("UserPromptSubmit");
+            unnamed.model = model.map(str::to_owned);
+            unnamed.turn_id = turn.map(str::to_owned);
+            assert!(
+                model_report(&unnamed, &agent, observed_at).is_none(),
+                "{model:?} {turn:?}"
+            );
+        }
+        let backend = Mock::with(vec![Response::error(
+            agentdocker_core::ErrorCode::Invalid,
+            "an older daemon",
+        )]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        report_model(&backend, &root, &agent, observed_at, deadline).await;
+        assert!(matches!(
+            &backend.requests()[..],
+            [Request::ReportModel { .. }]
+        ));
+        let quiet = Mock::default();
+        report_model(&quiet, &child, &agent, observed_at, deadline).await;
+        assert!(quiet.requests().is_empty(), "nothing sent for a child");
     }
 
     /// A prompt's memories follow its context, or are its context when it
@@ -1824,6 +1968,8 @@ mod tests {
                     prompt: None,
                     source: None,
                     transcript_path: None,
+                    model: None,
+                    turn_id: None,
                 },
                 42,
                 now,
@@ -1884,6 +2030,8 @@ mod tests {
             prompt: None,
             source: None,
             transcript_path: None,
+            model: None,
+            turn_id: None,
         };
         let registered = report(&backend, &input, 42, now, now)
             .await
@@ -2180,6 +2328,8 @@ mod tests {
             prompt: None,
             source: None,
             transcript_path: None,
+            model: None,
+            turn_id: None,
         };
         let backend = Mock::with(vec![
             Response::Agent {

@@ -116,6 +116,10 @@ impl Daemon {
         options: ContainerRunOptions,
         connection: Option<String>,
     ) -> Response {
+        let mut spec = spec;
+        if let Err(refusal) = super::launch::held_to_command(&mut spec) {
+            return *refusal;
+        }
         if spec.command.first().is_none_or(String::is_empty)
             || spec.command.iter().any(|s| s.contains('\0'))
             || spec

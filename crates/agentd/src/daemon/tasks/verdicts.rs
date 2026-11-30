@@ -689,6 +689,7 @@ impl Daemon {
                     configured_by: now.map(ConfiguredBy::of).unwrap_or_default(),
                     session: session(now),
                     observed: Some(observed),
+                    reported: now.and_then(agentdocker_core::evidence::ReportedModel::of_session),
                 }
             }),
             note: note.map(|n| n.trim().to_owned()).unwrap_or_default(),
@@ -1489,6 +1490,13 @@ mod tests {
             record.spec.labels.insert("session_id".into(), "s1".into());
             let id = reviewer.to_string();
             let earlier = now - chrono::Duration::minutes(30);
+            record.reported_model = Some(agentdocker_core::evidence::ReportedModel {
+                model: "model-b".into(),
+                session: "s1".into(),
+                turn: "t1".into(),
+                observed_at: earlier,
+                source: agentdocker_core::evidence::ReportSource::CodexHook,
+            });
             state
                 .store
                 .insert_test_sample(
@@ -1537,6 +1545,14 @@ mod tests {
             })
         );
         assert_eq!(evidence.session.as_deref(), Some("s1"));
+        assert_eq!(
+            evidence
+                .reported
+                .as_ref()
+                .map(|r| (r.model.as_str(), r.turn.as_str())),
+            Some(("model-b", "t1")),
+            "what its hook reported for a turn of the same session"
+        );
         let observed = evidence.observed.unwrap();
         assert_eq!(
             observed.window.as_ref().unwrap().source,
@@ -1585,11 +1601,22 @@ mod tests {
             None,
             None,
         );
+        // A report its record still keeps of another session is not this
+        // session's evidence.
+        lock(&daemon.state)
+            .registry
+            .get_mut(&reviewer)
+            .unwrap()
+            .reported_model
+            .as_mut()
+            .unwrap()
+            .session = "s0".into();
         let second = given(
             &daemon,
             worded(&reviewer, "none", Findings::default(), Some(false), None),
         )
         .await;
+        assert_eq!(second.evidence.as_ref().unwrap().reported, None);
         let observed = second.evidence.unwrap().observed.unwrap();
         let window = observed.window.clone().unwrap();
         let named = Predecessor {

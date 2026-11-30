@@ -489,12 +489,17 @@ impl Startup<'_> {
             );
             Some(birth)
         };
+        // What the launch's own options give Codex is what this run is
+        // registered as configured with: none when they state none.
+        let (model, _) = agentdocker_core::model_choice::given_choices("codex", self.options);
         let spec = AgentSpec {
             name: self
                 .name
                 .clone()
                 .unwrap_or_else(|| format!("codex-{}", provider.process.pid)),
             runtime: "codex".into(),
+            provider: agentdocker_core::model_choice::given_provider("codex", self.options),
+            model,
             workdir: Some(self.cwd.into()),
             labels: [("session_id".into(), session)].into(),
             ..Default::default()

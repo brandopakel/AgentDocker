@@ -532,6 +532,15 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    /// Its provider's hook reported the model of one of its current run's
+    /// root turns, and the record keeps it ([`crate::AgentRecord::take_report`]).
+    AgentModelReported {
+        agent: AgentId,
+        model: String,
+        session: String,
+        turn: String,
+        observed_at: DateTime<Utc>,
+    },
     /// A record has learned what its provider says of its conversation:
     /// the role the provider gave the thread and the thread that spawned
     /// it (Codex's multi-agent threads), from the rollout's first record or
@@ -1273,6 +1282,7 @@ impl EventKind {
         "agent_started",
         "agent_session_bound",
         "agent_model_stated",
+        "agent_model_reported",
         "agent_thread_learned",
         "agent_reconciled",
         "contest_opened",

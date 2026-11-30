@@ -878,23 +878,43 @@ async fn a_launched_record_is_taught_no_model_by_a_half_that_joins_it() {
             .count()
     };
     let launched = register("claude-aaaa", None).await;
-    for (managed, in_pane, learns) in [
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    let container = || agentdocker_core::container::ManagedContainer {
+        inputs: None,
+        build: "build".into(),
+        engine: agentdocker_core::container::ContainerEngine::Podman,
+        connection: None,
+        image_id: "sha256:image".into(),
+        name: "agent-container".into(),
+        owner: "owner-label".into(),
+        id: None,
+        intent: agentdocker_core::container::ContainerIntent::Run,
+        start_attempted: false,
+        create_attempted: false,
+        last_error: None,
+        options: Default::default(),
+        workspace: None,
+        deadline: None,
+        dead_end: None,
+    };
+    for (managed, in_pane, contained, learns) in [
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
     ] {
         {
             let mut state = lock(&daemon.state);
             let record = state.registry.get_mut(&launched.id).unwrap();
             record.managed = managed;
             record.spec.in_pane = in_pane;
+            record.container = contained.then(container);
         }
         let joined = register("claude-code-1", Some("model-b")).await;
         assert_eq!(joined.id, launched.id, "the half joins it");
         assert_eq!(
             joined.spec.model.as_deref(),
             learns.then_some("model-b"),
-            "managed {managed}, in a pane {in_pane}"
+            "managed {managed}, in a pane {in_pane}, in a container {contained}"
         );
         assert_eq!(stated(), usize::from(learns));
     }
@@ -16786,4 +16806,295 @@ fn every_request_is_sent_to_the_route_that_answers_it() {
         sent += dispatched.len();
     }
     assert!(routes > 1 && sent > 100, "{routes} routes, {sent} requests");
+}
+
+/// A Codex launch names only the model its command gives Codex: one the
+/// command leaves unstated, or contradicts, is refused with nothing made;
+/// one the command states and the launch leaves unnamed becomes the spec's.
+#[tokio::test]
+async fn a_codex_launch_is_held_to_the_model_its_command_gives_codex() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+    let codex = |name: &str, model: Option<&str>, command: &[&str]| {
+        let mut spec = spec(name);
+        spec.workdir = Some(dir.path().to_path_buf());
+        spec.runtime = "codex".into();
+        spec.model = model.map(str::to_owned);
+        spec.command = command.iter().map(|a| (*a).to_owned()).collect();
+        spec
+    };
+    // At runtime `custom`, `run`'s default, a command that runs Codex is
+    // held too; it is refused before anything starts.
+    for (runtime, name, command, why) in [
+        (
+            "codex",
+            "unstated",
+            &["sleep", "30"][..],
+            "does not give Codex",
+        ),
+        (
+            "codex",
+            "contradicted",
+            &["sleep", "-m", "o9", "30"],
+            "runs o9",
+        ),
+        (
+            "custom",
+            "custom-unstated",
+            &["codex"],
+            "does not give Codex",
+        ),
+        (
+            "custom",
+            "custom-contradicted",
+            &["/opt/tools/codex", "-m", "o9"],
+            "runs o9",
+        ),
+        (
+            "custom",
+            "custom-supervised",
+            &["/bin/agentdocker", "codex-input", "--", "codex"],
+            "does not give Codex",
+        ),
+    ] {
+        let mut spec = codex(name, Some("gpt-6"), command);
+        spec.runtime = runtime.into();
+        let response = daemon.handle(Request::Run { spec }).await;
+        let Response::Error { code, message, .. } = response else {
+            panic!("{name}: {response:?}")
+        };
+        assert_eq!(code, ErrorCode::Invalid, "{name}");
+        assert!(message.contains(why), "{name}: {message}");
+        assert!(
+            lock(&daemon.state).registry.resolve(name).is_err(),
+            "{name}: nothing made"
+        );
+    }
+    let Response::Agent { agent } = daemon
+        .handle(Request::Run {
+            spec: codex("stated", None, &["sleep", "-m", "o9", "30"]),
+        })
+        .await
+    else {
+        panic!("a launch whose command states the model runs");
+    };
+    assert_eq!(agent.spec.model.as_deref(), Some("o9"));
+    assert!(agent.model_of_run);
+    daemon
+        .handle(Request::Stop {
+            agent: agent.id.to_string(),
+            force: true,
+        })
+        .await;
+}
+
+/// A hook's report of a root turn's model is kept for the record's own
+/// session and process, announced once, and only when newer; another
+/// session's or process's is refused, and nothing it refuses changes the
+/// record.
+#[tokio::test]
+async fn a_reported_model_is_kept_for_the_agent_s_own_session_and_process() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+    let mut spec = spec_here("reviewer");
+    spec.runtime = "codex".into();
+    spec.labels.insert("session_id".into(), "s1".into());
+    let Response::Agent { agent } = daemon
+        .handle(Request::Register {
+            spec,
+            pid: Some(std::process::id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("registration failed");
+    };
+    let born = agent.process_started_at;
+    assert!(born.is_some());
+    let now = Utc::now();
+    let report = |session: &str, generation, model: &str, seconds: i64| Request::ReportModel {
+        agent: "reviewer".into(),
+        session: session.into(),
+        process_started_at: generation,
+        turn: format!("turn-{seconds}"),
+        model: model.into(),
+        observed_at: now - chrono::Duration::seconds(seconds),
+    };
+    let reported = || {
+        lock(&daemon.state)
+            .store
+            .recent_events(50)
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::AgentModelReported { .. }))
+            .count()
+    };
+    let kept = || {
+        lock(&daemon.state)
+            .registry
+            .get(&agent.id)
+            .unwrap()
+            .reported_model
+            .clone()
+    };
+    assert!(matches!(
+        daemon.handle(report("s1", born, "gpt-6", 5)).await,
+        Response::Ok
+    ));
+    assert_eq!(kept().unwrap().model, "gpt-6");
+    assert_eq!(reported(), 1);
+    assert!(
+        matches!(
+            daemon.handle(report("s1", born, "o9", 9)).await,
+            Response::Ok
+        ),
+        "an older report is passed over"
+    );
+    assert_eq!(kept().unwrap().model, "gpt-6");
+    assert_eq!(reported(), 1, "nothing announced for it");
+    for (request, why) in [
+        (report("s0", born, "o9", 1), "another session"),
+        (report("s1", None, "o9", 1), "another process"),
+    ] {
+        let Response::Error { code, .. } = daemon.handle(request).await else {
+            panic!("{why}: accepted")
+        };
+        assert_eq!(code, ErrorCode::Conflict, "{why}");
+    }
+    let Response::Error { code, .. } = daemon.handle(report("s1", born, "two words", 1)).await
+    else {
+        panic!("a malformed model is accepted")
+    };
+    assert_eq!(code, ErrorCode::Invalid);
+    assert_eq!(kept().unwrap().model, "gpt-6", "nothing refused changed it");
+    assert!(matches!(
+        daemon.handle(report("s1", born, "o9", 1)).await,
+        Response::Ok
+    ));
+    assert_eq!(kept().unwrap().model, "o9");
+    assert_eq!(reported(), 2);
+    let Response::Error { code, .. } = daemon
+        .handle(Request::ReportModel {
+            agent: "nobody".into(),
+            session: "s1".into(),
+            process_started_at: born,
+            turn: "turn-0".into(),
+            model: "o9".into(),
+            observed_at: now,
+        })
+        .await
+    else {
+        panic!("a report for nobody is accepted")
+    };
+    assert_eq!(code, ErrorCode::NotFound); // Sent from inside another agent's session, it is not this agent's.
+    let Response::Error { code, .. } = daemon.report_model(
+        "reviewer",
+        "s1".into(),
+        born,
+        "turn-late".into(),
+        "gpt-6".into(),
+        now,
+        Some(AgentId::generate()),
+    ) else {
+        panic!("a report authenticated for another agent is accepted")
+    };
+    assert_eq!(code, ErrorCode::Forbidden);
+    assert_eq!(kept().unwrap().model, "o9");
+    // A run that has ended takes no report of a turn.
+    lock(&daemon.state)
+        .registry
+        .get_mut(&agent.id)
+        .unwrap()
+        .status = AgentStatus::Exited { code: Some(0) };
+    let Response::Error { code, .. } = daemon.handle(report("s1", born, "gpt-7", 0)).await else {
+        panic!("an ended run's report is kept")
+    };
+    assert_eq!(code, ErrorCode::Conflict);
+    assert_eq!(kept().unwrap().model, "o9");
+}
+
+/// A model report is the named agent's own session's to send: from the
+/// daemon's own process it is named by its id and goes on; from a process
+/// outside every session, the person's terminal say, it is refused.
+#[tokio::test]
+async fn a_model_report_is_held_to_the_agent_s_own_session() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+    // The agent's own process, beside this test rather than above it.
+    let mut own_process = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut spec = spec_here("reviewer");
+    spec.runtime = "codex".into();
+    spec.labels.insert("session_id".into(), "s1".into());
+    let Response::Agent { agent } = daemon
+        .handle(Request::Register {
+            spec,
+            pid: Some(own_process.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("registration failed");
+    };
+    let request = || Request::ReportModel {
+        agent: "reviewer".into(),
+        session: "s1".into(),
+        process_started_at: agent.process_started_at,
+        turn: "t1".into(),
+        model: "gpt-6".into(),
+        observed_at: Utc::now(),
+    };
+    let own = Some((
+        std::process::id(),
+        agentdocker_host::procinfo::start_time(std::process::id()),
+    ));
+    let mut named = request();
+    assert!(matches!(
+        daemon.authenticate_model_report(own, &mut named).await,
+        Ok(None)
+    ));
+    let Request::ReportModel { agent: id, .. } = &named else {
+        unreachable!()
+    };
+    assert_eq!(id, &agent.id.to_string(), "named by its id from here on");
+    let mut unknown = Request::ReportModel {
+        agent: "nobody".into(),
+        session: "s1".into(),
+        process_started_at: agent.process_started_at,
+        turn: "t1".into(),
+        model: "gpt-6".into(),
+        observed_at: Utc::now(),
+    };
+    assert!(matches!(
+        daemon.authenticate_model_report(own, &mut unknown).await,
+        Err(response) if matches!(*response, Response::Error { code: ErrorCode::NotFound, .. })
+    ));
+    if !daemon.person_check {
+        let _ = own_process.kill();
+        let _ = own_process.wait();
+        return;
+    }
+    // A sibling of the agent's process, under this test: outside the
+    // agent's session, as the person's terminal or another agent's is.
+    let mut outside = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = outside.id();
+    let peer = Some((pid, agentdocker_host::procinfo::start_time(pid)));
+    let refused = daemon.authenticate_model_report(peer, &mut request()).await;
+    for child in [&mut outside, &mut own_process] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let Err(response) = refused else {
+        panic!("a report from outside the agent's session is let through")
+    };
+    let Response::Error { code, message, .. } = *response else {
+        panic!("{response:?}")
+    };
+    assert_eq!(code, ErrorCode::Forbidden);
+    assert!(message.contains("inside the session"), "{message}");
 }

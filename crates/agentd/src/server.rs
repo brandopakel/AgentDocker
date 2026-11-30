@@ -221,6 +221,14 @@ async fn handle(daemon: Arc<Daemon>, stream: Stream) -> io::Result<()> {
             Ok(Some(owner)) => authorized = Some(owner),
             Ok(None) => {}
         }
+        match daemon.authenticate_model_report(peer, &mut request).await {
+            Err(answer) => {
+                write(&mut writer, &answer).await?;
+                continue;
+            }
+            Ok(Some(reporter)) => authorized = Some(reporter),
+            Ok(None) => {}
+        }
         // Streaming requests own the connection until it closes.
         match request {
             Request::Subscribe {

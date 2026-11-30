@@ -70,6 +70,7 @@ mod judge;
 mod launch;
 mod leases;
 mod markers;
+mod model_report;
 pub(crate) mod otlp;
 mod panes;
 mod pause;
@@ -2640,6 +2641,7 @@ impl Daemon {
             | Request::Heartbeat { .. }
             | Request::Report { .. }
             | Request::ReportActivity { .. }
+            | Request::ReportModel { .. }
             | Request::Role { .. }
             | Request::RoleAssign { .. }
             | Request::Rename { .. }
@@ -3019,6 +3021,30 @@ impl Daemon {
             Request::Report { agent, vcs } => lock(&self.state).report(&agent, vcs),
             Request::ReportActivity { agent, observation } => {
                 lock(&self.state).report_activity(&agent, observation, Utc::now())
+            }
+            Request::ReportModel {
+                agent,
+                session,
+                process_started_at,
+                turn,
+                model,
+                observed_at,
+            } => {
+                // The agent the socket authenticated the report for, beside
+                // the request; an in-process caller has none.
+                let reporter = match authorized.take() {
+                    Some(acting::Authorized::ModelReporter(agent)) => Some(agent),
+                    _ => None,
+                };
+                self.report_model(
+                    &agent,
+                    session,
+                    process_started_at,
+                    turn,
+                    model,
+                    observed_at,
+                    reporter,
+                )
             }
             Request::Role { agent, role } => lock(&self.state).set_role(&agent, role, Utc::now()),
             Request::RoleAssign {

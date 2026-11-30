@@ -554,6 +554,9 @@ pub struct AuthorSnapshot {
     pub configured_by: crate::evidence::ConfiguredBy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The model its provider last reported for a turn of that session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<crate::evidence::ReportedModel>,
 }
 
 impl AuthorSnapshot {
@@ -569,6 +572,7 @@ impl AuthorSnapshot {
             ),
             configured_by: crate::evidence::ConfiguredBy::of(record),
             session: record.spec.labels.get("session_id").cloned(),
+            reported: crate::evidence::ReportedModel::of_session(record),
         }
     }
 }

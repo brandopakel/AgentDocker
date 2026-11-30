@@ -477,6 +477,22 @@ pub enum Request {
         agent: String,
         observation: crate::ActivityObservation,
     },
+    /// The model a provider's hook named for one of the agent's root turns:
+    /// Codex's `UserPromptSubmit`, sent from inside the agent's own session
+    /// (the sender is held to it as a verdict's is), for its exact
+    /// `session` and process generation (`process_started_at`, none for a
+    /// record known by its key). `observed_at` is when the hook began; an
+    /// older or equal one than the kept report is passed over. Answers
+    /// `ok`.
+    ReportModel {
+        agent: String,
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_started_at: Option<chrono::DateTime<chrono::Utc>>,
+        turn: String,
+        model: String,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    },
     /// Actual adapter contact, bound to a live provider process generation.
     /// It does not establish idle wake or provider message consumption.
     ReportAdapter {
