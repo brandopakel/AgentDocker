@@ -1589,7 +1589,9 @@ mod tests {
             let (result, commands) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
                     async {
-                        let result = spawned.reconnect(dir.path(), &id).await;
+                        let result = spawned
+                            .reconnect(dir.path(), &id, &Address::for_test())
+                            .await;
                         let _ = finished.send(());
                         result
                     },
@@ -1716,9 +1718,15 @@ mod tests {
             let (outcome, first) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
                     async {
-                        let result =
-                            relay_until_exit(&daemon, &id, &mut spawned, &mut keys, &mut sizes)
-                                .await;
+                        let supervision = daemon.supervision_of(&id, &spawned);
+                        let result = relay_until_exit(
+                            &daemon,
+                            &supervision,
+                            &mut spawned,
+                            &mut keys,
+                            &mut sizes,
+                        )
+                        .await;
                         let _ = finished.send(());
                         result
                     },

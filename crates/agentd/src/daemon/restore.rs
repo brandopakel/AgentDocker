@@ -1415,12 +1415,12 @@ mod tests {
         let holder = of(&daemon, &id, &owner);
         let (control, _stop) = watch::channel(None);
         daemon.install(&holder, control.clone(), None, true);
-        daemon.recover_owner_exit(report(&id), &waiting);
+        daemon.recover_owner_exit(report(&id), &waiting, claimed(&daemon, &id));
         assert!(daemon.is_live(&id), "the run is its holder's to end");
         assert!(installed(&daemon, &id, &control));
         assert!(lock(&daemon.state).holds(&holder));
         // The holder records it.
-        daemon.recover_owner_exit(report(&id), &holder);
+        daemon.recover_owner_exit(report(&id), &holder, claimed(&daemon, &id));
         assert!(!daemon.is_live(&id));
         daemon.clear_restart(&id);
 
@@ -1428,7 +1428,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (daemon, id) = holding(&dir, &owner);
         let found = of(&daemon, &id, &owner);
-        daemon.recover_owner_exit(report(&id), &found);
+        daemon.recover_owner_exit(report(&id), &found, claimed(&daemon, &id));
         assert!(!daemon.is_live(&id));
         assert_eq!(
             lock(&daemon.state).registry.get(&id).unwrap().status,
@@ -2078,6 +2078,18 @@ mod tests {
         }
     }
 
+    /// The claim on `id`'s address, which nobody holds.
+    fn claimed(daemon: &Daemon, id: &AgentId) -> crate::daemon::Address {
+        daemon.address_for_launch(id).expect("the address is free")
+    }
+
+    /// Let `owed` go as the pass of a daemon that opens would: with the
+    /// claim on its address where that is to be had.
+    async fn let_go(daemon: &Arc<Daemon>, owed: &Unacknowledged) {
+        let address = lock(&daemon.state).address_for_acknowledgement(owed);
+        supervisor::acknowledge_owner(daemon.clone(), owed.clone(), address).await;
+    }
+
     /// The owners still to be let go, as the store holds them, which is
     /// as the daemon does.
     fn still_owed(daemon: &Daemon) -> Vec<Unacknowledged> {
@@ -2260,7 +2272,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (daemon, id) = holding(&dir, &owner);
         let owed = ended(&daemon, &id, &owner);
-        supervisor::acknowledge_owner(daemon.clone(), owed, true).await;
+        let_go(&daemon, &owed).await;
         assert!(still_owed(&daemon).is_empty());
 
         // Its report is.
@@ -2268,7 +2280,7 @@ mod tests {
         let (daemon, id) = holding(&dir, &owner);
         let owed = ended(&daemon, &id, &owner);
         let (_, exit) = left_behind(&daemon, &id, &owner);
-        supervisor::acknowledge_owner(daemon.clone(), owed, true).await;
+        let_go(&daemon, &owed).await;
         assert!(!exit.exists(), "its report is removed");
         assert!(still_owed(&daemon).is_empty());
 
@@ -2278,7 +2290,7 @@ mod tests {
         let owed = ended(&daemon, &id, &owner);
         let (_, exit) = left_behind(&daemon, &id, &an_owner(9));
         let theirs = std::fs::read(&exit).unwrap();
-        supervisor::acknowledge_owner(daemon.clone(), owed, true).await;
+        let_go(&daemon, &owed).await;
         assert_eq!(std::fs::read(&exit).unwrap(), theirs, "left where it is");
         assert!(still_owed(&daemon).is_empty());
     }
@@ -2311,7 +2323,7 @@ mod tests {
         };
 
         // No report yet.
-        supervisor::acknowledge_owner(daemon.clone(), owed.clone(), true).await;
+        let_go(&daemon, &owed).await;
         unopened().await;
         assert_eq!(still_owed(&daemon), vec![owed.clone()]);
 
@@ -2329,7 +2341,7 @@ mod tests {
             AgentStatus::Exited { code: Some(3) };
         drop(listener);
         std::fs::remove_file(&socket).unwrap();
-        supervisor::acknowledge_owner(daemon.clone(), owed.clone(), true).await;
+        let_go(&daemon, &owed).await;
         assert!(exit.exists(), "an owner nobody reached keeps its report");
         assert_eq!(still_owed(&daemon), vec![owed]);
     }

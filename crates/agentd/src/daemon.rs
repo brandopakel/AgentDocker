@@ -254,6 +254,14 @@ impl RunKey {
 #[derive(Debug)]
 pub(crate) struct Address(#[allow(dead_code)] Arc<()>);
 
+#[cfg(test)]
+impl Address {
+    /// A claim of no table, for a test of what is done under one.
+    pub(crate) fn for_test() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
 /// What a relay whose link dropped may do about its owner's address.
 #[derive(Debug)]
 pub(crate) enum Reconnect {
