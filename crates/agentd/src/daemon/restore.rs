@@ -1776,6 +1776,11 @@ mod tests {
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         std::fs::write(&socket, b"").unwrap();
         std::fs::write(&lock_path, b"").unwrap();
+        // As an owner makes it where the daemon's umask is 002.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        }
         let report = ExitReport {
             agent: id.clone(),
             owner: owner.clone(),
@@ -1820,6 +1825,50 @@ mod tests {
             !sessions_dir(&daemon.home).exists(),
             "nothing is left behind"
         );
+    }
+
+    /// The shutdown's sweep runs once whatever is still at work when its
+    /// time is up. A supervision that outlasts the budget does not keep
+    /// the files of every other ended session from being removed: the
+    /// sweep leaves by itself what it must (a held lock, a report).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_supervision_that_outlasts_the_budget_does_not_stop_the_sweep() {
+        use agentdocker_core::session::{exit_path, sessions_dir, socket_path};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let daemon = Arc::new(
+            Daemon::open(dir.path().join("state"), dir.path().join("daemon.sock")).unwrap(),
+        );
+        // An ended session's files: its socket and its lock, let go.
+        let ended = AgentId::generate();
+        let socket = socket_path(&daemon.home, &ended);
+        let lock_path = socket.with_extension("lock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::fs::write(&socket, b"").unwrap();
+        std::fs::write(&lock_path, b"").unwrap();
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        // Another's, with a report nobody acknowledged: left.
+        let unacknowledged = AgentId::generate();
+        let kept_lock = socket_path(&daemon.home, &unacknowledged).with_extension("lock");
+        let kept_report = exit_path(&daemon.home, &unacknowledged);
+        std::fs::write(&kept_lock, b"").unwrap();
+        std::fs::write(&kept_report, b"{}").unwrap();
+        // A supervision still at work when the time is up.
+        let at_work = daemon.supervising();
+        daemon
+            .stop_all_within(std::time::Duration::from_millis(150))
+            .await;
+        assert!(
+            !socket.exists() && !lock_path.exists(),
+            "the ended session's files go"
+        );
+        assert!(
+            kept_lock.exists() && kept_report.exists(),
+            "the report is protected"
+        );
+        assert!(sessions_dir(&daemon.home).exists());
+        drop(at_work);
     }
 
     #[tokio::test]

@@ -1110,7 +1110,9 @@ pub(crate) fn sweep_sessions(home: &std::path::Path) -> bool {
         // until both files are gone: an owner for the same id that opens
         // the lock file meanwhile finds it taken, not an inode about to be
         // unlinked from under a lock it just won.
-        let _held = match agentdocker_host::lock::try_exclusive_existing(&path) {
+        // Whatever its mode: an owner makes its lock at the daemon's
+        // umask, and one made group-writable is still its lock.
+        let _held = match agentdocker_host::lock::try_exclusive_present(&path) {
             Ok(Some(held)) => held,
             Ok(None) => {
                 held_owners = true;
@@ -1466,6 +1468,13 @@ impl Daemon {
     }
 
     pub async fn stop_all(self: &Arc<Self>) {
+        self.stop_all_within(std::time::Duration::from_secs(8))
+            .await;
+    }
+
+    /// [`Daemon::stop_all`], waiting at most `budget` for supervised runs
+    /// to end and for what follows their ends to be tidied.
+    pub(crate) async fn stop_all_within(self: &Arc<Self>, budget: std::time::Duration) {
         // Before anything stops: stopping releases leases, so what a
         // restorable agent holds has to be written down while it holds it.
         self.save_restore_points();
@@ -1489,7 +1498,7 @@ impl Daemon {
         self.reconcile_containers();
         // Keep supervision alive during shutdown so owned children are reaped
         // and their groups stop before durable protection is released.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        let deadline = tokio::time::Instant::now() + budget;
         while {
             let state = lock(&self.state);
             !state.supervised.is_empty() || state.registry.live().any(|a| a.container.is_some())
@@ -1511,11 +1520,19 @@ impl Daemon {
         // leave it with its lock and the directory), then owners still
         // holding their locks. Held locks and unacknowledged exit reports
         // remain protected.
-        while self.supervisions.load(std::sync::atomic::Ordering::SeqCst) > 0
-            || sweep_sessions(&self.home)
-        {
+        loop {
+            let tidying = self.supervisions.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            if !tidying && !sweep_sessions(&self.home) {
+                break;
+            }
             if tokio::time::Instant::now() >= deadline {
                 warn!("session owners did not finish retirement; held files retained");
+                // The sweep runs once whatever is still at work: what it
+                // must leave (a held lock, a report) it leaves by itself,
+                // and every other ended session's files go.
+                if tidying {
+                    sweep_sessions(&self.home);
+                }
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;

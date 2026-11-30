@@ -649,9 +649,10 @@ pub(crate) async fn retire_report(home: &Path, report: &ExitReport) {
     let exit = exit_path(home, &report.agent);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        // An existing lock only: one a sweep has removed is not put back,
-        // and with it gone there is no owner's file left here to compare.
-        match agentdocker_host::lock::try_exclusive_existing(&lock_path) {
+        // The lock that is there, whatever its mode (the owner made it at
+        // its umask): one a sweep has removed is not put back, and with it
+        // gone there is no owner's file left here to compare.
+        match agentdocker_host::lock::try_exclusive_present(&lock_path) {
             Ok(Some(held)) => match remove_report_under(&held, &lock_path, &exit, report) {
                 Some(_) => return,
                 // The lock was won on a file the name no longer has (a
@@ -732,8 +733,9 @@ fn remove_socket_under(
 fn remove_unowned_socket(home: &Path, agent: &AgentId) {
     let socket = socket_path(home, agent);
     let lock_path = socket.with_extension("lock");
-    // An existing lock only: one a sweep has removed is not put back.
-    if let Ok(Some(held)) = agentdocker_host::lock::try_exclusive_existing(&lock_path) {
+    // The lock that is there, whatever its mode: one a sweep has removed
+    // is not put back.
+    if let Ok(Some(held)) = agentdocker_host::lock::try_exclusive_present(&lock_path) {
         remove_socket_under(&held, &lock_path, &socket);
     }
 }
@@ -1467,6 +1469,55 @@ mod tests {
             assert!(matches!(first, OwnerCommand::Stop { force: seen } if seen == force));
             assert_eq!(spawned.relayed, b"still writing".len() as u64);
         }
+    }
+
+    /// The owner makes its lock at the daemon's umask, which under 002 is
+    /// group-writable. The report and the socket are still removed under
+    /// it: a lock is not refused for its mode, or every ordinary exit
+    /// would leave its report behind for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_report_is_retired_under_a_lock_made_at_any_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("state");
+        let agent = AgentId::generate();
+        let socket = socket_path(&home, &agent);
+        let lock_path = socket.with_extension("lock");
+        let exit = exit_path(&home, &agent);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::fs::write(&socket, b"").unwrap();
+        std::fs::write(&lock_path, b"").unwrap();
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let now = Utc::now();
+        let report = ExitReport {
+            agent: agent.clone(),
+            owner: SessionOwner {
+                pid: 4242,
+                started_at: now,
+            },
+            child: ChildIdentity {
+                pid: 4243,
+                started_at: now,
+                tty: false,
+            },
+            code: Some(0),
+            signal: None,
+            log_flushed: true,
+            at: now,
+            never_ran: None,
+        };
+        std::fs::write(&exit, serde_json::to_vec(&report).unwrap()).unwrap();
+        retire_report(&home, &report).await;
+        assert!(!exit.exists(), "the report is removed");
+        remove_unowned_socket(&home, &agent);
+        assert!(!socket.exists(), "and the socket");
+        assert!(lock_path.exists(), "the lock itself is never unlinked here");
+        // With no lock there at all, nothing is made and nothing removed.
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::write(&exit, serde_json::to_vec(&report).unwrap()).unwrap();
+        retire_report(&home, &report).await;
+        assert!(exit.exists() && !lock_path.exists());
     }
 
     /// A lock is on a file, not on a name. One taken on a lock file that

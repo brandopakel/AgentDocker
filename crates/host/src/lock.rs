@@ -198,6 +198,40 @@ pub fn try_shared(path: &Path) -> io::Result<Option<Lock>> {
     }
 }
 
+/// Take the exclusive lock on a lock file that is there, without waiting,
+/// without creating one and whatever its mode. For a lock made with
+/// [`try_exclusive`], which makes it at the process's umask: under a umask
+/// of 002 that is group-writable, and it is still the lock its maker
+/// holds. The file holds nothing; what keeps strangers out is the
+/// directory it is in. A missing file is `NotFound`, and a symlink is not
+/// followed.
+#[cfg(unix)]
+pub fn try_exclusive_present(path: &Path) -> io::Result<Option<Lock>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    // SAFETY: `flock` only reads the descriptor and the flags.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(Some(Lock::held(file)));
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
+        _ => Err(error),
+    }
+}
+
+/// As [`try_exclusive_existing`]: a file's mode is not what protects it
+/// here.
+#[cfg(windows)]
+pub fn try_exclusive_present(path: &Path) -> io::Result<Option<Lock>> {
+    try_exclusive_existing(path)
+}
+
 /// Test an existing pin without creating a new filesystem entry.
 #[cfg(unix)]
 pub fn try_exclusive_existing(path: &Path) -> io::Result<Option<Lock>> {
@@ -222,6 +256,39 @@ pub fn try_exclusive_existing(path: &Path) -> io::Result<Option<Lock>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lock file made at a umask of 002 is group-writable. It is still
+    /// the lock: opened where it is, never created, and not refused for
+    /// its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_is_there_is_taken_whatever_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.lock");
+        assert_eq!(
+            try_exclusive_present(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!path.exists(), "none is made");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let held = try_exclusive_present(&path)
+            .expect("a group-writable lock is not refused")
+            .expect("nobody holds it");
+        assert!(try_exclusive_present(&path).unwrap().is_none(), "held");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o664,
+            "its mode is left as it was"
+        );
+        drop(held);
+        assert!(try_exclusive_present(&path).unwrap().is_some());
+        // A symlink in its place is not followed.
+        let link = dir.path().join("link.lock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(try_exclusive_present(&link).is_err());
+    }
 
     #[test]
     fn a_lock_knows_when_its_file_was_replaced_under_it() {
