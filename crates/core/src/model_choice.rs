@@ -74,6 +74,10 @@ enum Setting {
     Effort,
     /// Codex's `model_provider`.
     Provider,
+    /// A Codex flag that has it choose its provider by a name the
+    /// arguments do not give (`--oss`, `--local-provider`, `--profile`):
+    /// the value is the flag.
+    ProviderChosen,
 }
 
 /// Every model and effort `given` sets for `runtime`, in argument order, in
@@ -81,7 +85,8 @@ enum Setting {
 /// `--model=X`; for Codex also `-c`/`--config` with `model=` or
 /// `model_reasoning_effort=` (spaces around `=` allowed, quotes taken off);
 /// for Claude `--effort X` and `--effort=X`; for Codex `model_provider=`
-/// too. The last of each is the one in force. A `-c` value is read as
+/// too, and the flags that choose its provider by a name they do not give.
+/// The last of each is the one in force. A `-c` value is read as
 /// Codex reads one that is not quoted TOML: as the raw string.
 fn settings(runtime: &str, given: &[String]) -> Vec<(Setting, String)> {
     let mut found = Vec::new();
@@ -119,6 +124,12 @@ fn settings(runtime: &str, given: &[String]) -> Vec<(Setting, String)> {
                         "model_provider" => found.push((Setting::Provider, raw)),
                         _ => {}
                     }
+                } else if arg == "--oss" {
+                    found.push((Setting::ProviderChosen, "--oss".to_owned()));
+                } else if value(arg, "--local-provider", None, &mut args).is_some() {
+                    found.push((Setting::ProviderChosen, "--local-provider".to_owned()));
+                } else if value(arg, "--profile", Some("-p"), &mut args).is_some() {
+                    found.push((Setting::ProviderChosen, "--profile".to_owned()));
                 }
             }
             "claude-code" => {
@@ -189,9 +200,24 @@ pub fn given_choices(runtime: &str, given: &[String]) -> (Option<String>, Option
 }
 
 /// The provider `given` puts in force for `runtime`: Codex's last
-/// `model_provider=`, where one is given. Never a default.
+/// `model_provider=`, where one is given and no flag of
+/// [`provider_chosen_by`]'s leaves the provider unknown. Never a default.
 pub fn given_provider(runtime: &str, given: &[String]) -> Option<String> {
+    if provider_chosen_by(runtime, given).is_some() {
+        return None;
+    }
     last_setting(runtime, given, Setting::Provider)
+}
+
+/// The flag of `given`'s, for Codex, that has it choose its provider by a
+/// name the arguments do not give: `--oss` (its configured local provider),
+/// `--local-provider`, or `--profile` (a profile file may name one). The
+/// command then states a provider that is not known from it.
+pub fn provider_chosen_by(runtime: &str, given: &[String]) -> Option<String> {
+    settings(runtime, given)
+        .into_iter()
+        .find(|(setting, _)| *setting == Setting::ProviderChosen)
+        .map(|(_, flag)| flag)
 }
 
 fn last_setting(runtime: &str, given: &[String], which: Setting) -> Option<String> {
@@ -203,22 +229,35 @@ fn last_setting(runtime: &str, given: &[String], which: Setting) -> Option<Strin
         .filter(|value| plain_choice(value))
 }
 
-/// The arguments a launch command gives its provider's CLI: those after
-/// the program, or, for a supervised Codex terminal
-/// (`agentdocker codex-input -- codex …`), those after the Codex program.
-fn provider_arguments(command: &[String]) -> &[String] {
+/// The program a launch command runs as its provider's CLI and the
+/// arguments it gives it: the command's own, or, for a supervised Codex
+/// terminal (`agentdocker codex-input -- codex …`), the Codex program's.
+fn provider_command(command: &[String]) -> (Option<&str>, &[String]) {
     match command {
-        [_, wrapper, separator, _, rest @ ..] if wrapper == "codex-input" && separator == "--" => {
-            rest
+        [_, wrapper, separator, program, rest @ ..]
+            if wrapper == "codex-input" && separator == "--" =>
+        {
+            (Some(program), rest)
         }
-        [_, rest @ ..] => rest,
-        [] => &[],
+        [program, rest @ ..] => (Some(program), rest),
+        [] => (None, &[]),
     }
+}
+
+/// Whether a launch command runs Codex: its provider program's file name
+/// is `codex`, whatever runtime the launch was given.
+fn runs_codex(command: &[String]) -> bool {
+    provider_command(command)
+        .0
+        .and_then(|program| std::path::Path::new(program).file_name())
+        .is_some_and(|name| name == "codex")
 }
 
 /// Hold a launch's `spec` to what its command gives the provider's CLI,
 /// so that its provider and model, which a launch marks as its run's, are
-/// what the process is given. For Codex:
+/// what the process is given. For a launch of runtime `codex`, or one whose
+/// command runs a program named `codex` at any runtime (`run` names its
+/// runtime `custom` unless told):
 /// - a model the launch names (`run --model`) must be the one its command
 ///   states (`-m`/`--model`, or `-c model=`, the last in force): one it
 ///   leaves unstated reaches Codex nowhere, and one it contradicts is not
@@ -226,16 +265,18 @@ fn provider_arguments(command: &[String]) -> &[String] {
 ///   wrapper of the person's.
 /// - a provider the command states (`-c model_provider=`) is the one the
 ///   launch names, where it names any; one the command leaves unstated is
-///   kept as the launch names it, for what the provider label groups.
+///   kept as the launch names it, for what the provider label groups. One
+///   chosen by a flag that does not name it ([`provider_chosen_by`]) is
+///   not known, so a launch that names a provider is refused.
 /// - what the command states and the launch leaves unnamed is the
 ///   launch's.
 ///
 /// Other runtimes are left as they are.
 pub fn hold_to_command(spec: &mut crate::AgentSpec) -> Result<(), String> {
-    if spec.runtime != "codex" {
+    if spec.runtime != "codex" && !runs_codex(&spec.command) {
         return Ok(());
     }
-    let given = provider_arguments(&spec.command);
+    let (_, given) = provider_command(&spec.command);
     let (stated_model, _) = given_choices("codex", given);
     let stated_provider = given_provider("codex", given);
     match (spec.model.clone(), stated_model) {
@@ -252,6 +293,15 @@ pub fn hold_to_command(spec: &mut crate::AgentSpec) -> Result<(), String> {
         }
         (None, Some(stated)) => spec.model = Some(stated),
         _ => {}
+    }
+    if let Some(flag) = provider_chosen_by("codex", given) {
+        return match &spec.provider {
+            Some(named) => Err(format!(
+                "the launch names provider {named}, but its Codex command chooses its \
+                 provider with {flag}, which does not say which: leave the provider out"
+            )),
+            None => Ok(()),
+        };
     }
     match (spec.provider.clone(), stated_provider) {
         (Some(named), Some(stated)) if named != stated => Err(format!(
@@ -444,9 +494,35 @@ mod tests {
         assert_eq!(spec.model.as_deref(), Some("gpt-6"));
         let spec = held(launch("codex", &supervised, None, None)).unwrap();
         assert_eq!(spec.model.as_deref(), Some("gpt-6"));
-        // Another runtime is left as it is.
+        // A command that runs Codex is held at any runtime: `run` names
+        // its runtime `custom` unless told.
+        let custom = held(launch("custom", &["codex"], Some("gpt-6"), None)).unwrap_err();
+        assert!(custom.contains("does not give Codex"), "{custom}");
+        let custom = held(launch(
+            "custom",
+            &["/opt/tools/codex", "-m", "o9"],
+            Some("gpt-6"),
+            None,
+        ))
+        .unwrap_err();
+        assert!(custom.contains("runs o9"), "{custom}");
+        let spec = held(launch(
+            "custom",
+            &["/opt/tools/codex", "-m", "o9"],
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(spec.model.as_deref(), Some("o9"));
+        let spec = held(launch("custom", &supervised, None, None)).unwrap();
+        assert_eq!(spec.model.as_deref(), Some("gpt-6"));
+        // Another program at another runtime is left as it is.
         let spec = held(launch("claude-code", &["claude"], Some("opus"), None)).unwrap();
         assert_eq!(spec.model.as_deref(), Some("opus"));
+        for command in [&["my-codex.sh"][..], &["sleep", "-m", "o9"]] {
+            let spec = held(launch("custom", command, Some("gpt-6"), None)).unwrap();
+            assert_eq!(spec.model.as_deref(), Some("gpt-6"), "{command:?}");
+        }
     }
 
     #[test]
@@ -486,6 +562,31 @@ mod tests {
         assert_eq!(
             given_provider("claude-code", &words(&["-c", "model_provider=a"])),
             None
+        );
+        // A flag that chooses the provider without naming it: a launch
+        // naming one is refused, and none is filled.
+        for (command, flag) in [
+            (&["codex", "--oss"][..], "--oss"),
+            (&["codex", "--local-provider", "ollama"], "--local-provider"),
+            (&["codex", "-p", "work"], "--profile"),
+            (
+                &["codex", "--profile=work", "-c", "model_provider=openai"],
+                "--profile",
+            ),
+        ] {
+            let refused = held(launch("codex", command, None, Some("openai"))).unwrap_err();
+            assert!(refused.contains(flag), "{command:?}: {refused}");
+            let spec = held(launch("codex", command, None, None)).unwrap();
+            assert_eq!(spec.provider, None, "{command:?}");
+        }
+        assert_eq!(
+            given_provider("codex", &words(&["--oss", "-c", "model_provider=a"])),
+            None
+        );
+        assert_eq!(
+            given_choices("codex", &words(&["-p", "work", "--oss", "-m", "o9"])),
+            (Some("o9".into()), None),
+            "the model is still read beside them"
         );
     }
 

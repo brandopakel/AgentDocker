@@ -16792,15 +16792,43 @@ async fn a_codex_launch_is_held_to_the_model_its_command_gives_codex() {
         spec.command = command.iter().map(|a| (*a).to_owned()).collect();
         spec
     };
-    for (name, command, why) in [
-        ("unstated", &["sleep", "30"][..], "does not give Codex"),
-        ("contradicted", &["sleep", "-m", "o9", "30"], "runs o9"),
+    // At runtime `custom`, `run`'s default, a command that runs Codex is
+    // held too; it is refused before anything starts.
+    for (runtime, name, command, why) in [
+        (
+            "codex",
+            "unstated",
+            &["sleep", "30"][..],
+            "does not give Codex",
+        ),
+        (
+            "codex",
+            "contradicted",
+            &["sleep", "-m", "o9", "30"],
+            "runs o9",
+        ),
+        (
+            "custom",
+            "custom-unstated",
+            &["codex"],
+            "does not give Codex",
+        ),
+        (
+            "custom",
+            "custom-contradicted",
+            &["/opt/tools/codex", "-m", "o9"],
+            "runs o9",
+        ),
+        (
+            "custom",
+            "custom-supervised",
+            &["/bin/agentdocker", "codex-input", "--", "codex"],
+            "does not give Codex",
+        ),
     ] {
-        let response = daemon
-            .handle(Request::Run {
-                spec: codex(name, Some("gpt-6"), command),
-            })
-            .await;
+        let mut spec = codex(name, Some("gpt-6"), command);
+        spec.runtime = runtime.into();
+        let response = daemon.handle(Request::Run { spec }).await;
         let Response::Error { code, message, .. } = response else {
             panic!("{name}: {response:?}")
         };
