@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-use agentdocker_core::session::{Transfer, TransferState};
+use agentdocker_core::session::{Transfer, TransferState, Unacknowledged};
 use agentdocker_core::{
     AgentId, AgentRecord, ArchivedMessage, Change, Channel, ConversationId, Envelope, Event,
     EventKind, JournalEntry, JournalKind, Lease, LeaseId, MessageId, ProjectId, ReadCursor,
@@ -116,6 +116,14 @@ pub struct TaskTransition<'a> {
 // it must refuse. Words added later to those facts read as unknown and need
 // no bump.
 pub(crate) const SCHEMA_VERSION: i64 = 33;
+
+/// The kind of the document that says an owner is still to be let go
+/// ([`Unacknowledged`]), keyed by the agent id its files are named by. A
+/// kind of its own and no schema bump: an older daemon neither reads nor
+/// writes it, and one written before an older daemon ran is found
+/// afterwards, by a daemon that reads it, with its owner gone and
+/// nothing of that run left to remove.
+pub(crate) const UNACKNOWLEDGED_EXIT: &str = "unacknowledged_exit";
 
 /// How long a statement waits for a lock another connection holds before
 /// it fails: bounded, so a request never holds the coordination lock long.
@@ -548,16 +556,23 @@ impl Store {
     }
 
     /// Native exit, released protection, closed channels and replay are one commit.
+    /// So is `unacknowledged`, where the run that ended had an owner: what
+    /// says that owner is still to be let go lands with the exit or not at
+    /// all, and takes the place of an earlier run's at the same id.
     pub fn agent_exit(
         &self,
         record: &AgentRecord,
         leases: &[LeaseId],
         journal: &[JournalEntry],
         channels: &[agentdocker_core::channel::Channel],
+        unacknowledged: Option<&Unacknowledged>,
         events: &[Event],
     ) -> Result<()> {
         let tx = write_transaction(&self.conn)?;
         self.upsert_agent(record)?;
+        if let Some(owed) = unacknowledged {
+            self.put_document(UNACKNOWLEDGED_EXIT, owed.agent.as_str(), owed)?;
+        }
         for lease in leases {
             self.delete_lease(lease)?;
         }

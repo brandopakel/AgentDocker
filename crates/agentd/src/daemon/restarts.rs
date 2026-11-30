@@ -455,7 +455,7 @@ impl Daemon {
         let _ = state.commit(
             "failed restart",
             events,
-            |store, events| store.agent_exit(&failed, &[], &[], &[], events),
+            |store, events| store.agent_exit(&failed, &[], &[], &[], None, events),
             |state, _, ()| {
                 *state
                     .registry

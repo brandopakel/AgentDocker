@@ -890,6 +890,12 @@ fn rewrite_document(doc: &Document, kept: &AgentId, old: &AgentId) -> Result<Val
     ) {
         return Ok(doc.value.clone());
     }
+    // An owner still to be let go is named by the address it serves at,
+    // which is the id it was started under: retargeting it would point at
+    // files that do not exist.
+    if doc.kind == super::UNACKNOWLEDGED_EXIT {
+        return Ok(doc.value.clone());
+    }
     if doc.kind == "restore_point" && (doc.id == old.as_str() || doc.id == kept.as_str()) {
         anyhow::bail!("restore intent must be resolved before identity repair");
     }

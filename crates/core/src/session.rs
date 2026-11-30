@@ -200,6 +200,42 @@ pub struct ExitReport {
     pub never_ran: Option<bool>,
 }
 
+/// An owner that has not been let go: its run's exit is on the record,
+/// and the acknowledgement that lets it leave, or the removal of the
+/// exit report it saved, may not have happened yet. Kept from the commit
+/// of the exit until both have, apart from the agent's record, which can
+/// be settled, relaunched or removed in between: it names the address
+/// (the agent id, by which the owner's socket, lock and report are named)
+/// and the run it is owed to there, and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unacknowledged {
+    pub agent: AgentId,
+    pub owner: SessionOwner,
+    /// The child the owner held, as far as it was known when the exit was
+    /// committed: a launch that failed early has an owner and may have no
+    /// child to name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_started_at: Option<DateTime<Utc>>,
+    /// When the exit was committed.
+    pub at: DateTime<Utc>,
+}
+
+impl Unacknowledged {
+    /// `report` is this run's: the same agent and owner, and the same
+    /// child wherever this names one. A report another generation left at
+    /// the same address is not.
+    pub fn reported_by(&self, report: &ExitReport) -> bool {
+        report.agent == self.agent
+            && report.owner == self.owner
+            && self.child_pid.is_none_or(|pid| pid == report.child.pid)
+            && self
+                .child_started_at
+                .is_none_or(|born| born == report.child.started_at)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +277,79 @@ mod tests {
             "absent fields are omitted: {text}"
         );
         assert_eq!(serde_json::from_str::<OwnerReport>(&text).unwrap(), report);
+    }
+
+    /// A run that is owed its acknowledgement knows its own report from
+    /// another generation's at the same address: the agent, the owner and,
+    /// where it names one, the child. It is stored without what it does
+    /// not know.
+    #[test]
+    fn an_unacknowledged_run_knows_its_own_report() {
+        let born = Utc::now();
+        let owner = SessionOwner {
+            pid: 40,
+            started_at: born,
+        };
+        let report = ExitReport {
+            agent: AgentId::from("agent-1"),
+            owner: owner.clone(),
+            child: ChildIdentity {
+                pid: 41,
+                started_at: born,
+                tty: false,
+            },
+            code: Some(0),
+            signal: None,
+            log_flushed: true,
+            at: born,
+            never_ran: None,
+        };
+        let owed = Unacknowledged {
+            agent: AgentId::from("agent-1"),
+            owner: owner.clone(),
+            child_pid: Some(41),
+            child_started_at: Some(born),
+            at: born,
+        };
+        assert!(owed.reported_by(&report));
+        let other = |change: fn(&mut ExitReport)| {
+            let mut report = report.clone();
+            change(&mut report);
+            report
+        };
+        assert!(!owed.reported_by(&other(|r| r.agent = AgentId::from("agent-2"))));
+        assert!(!owed.reported_by(&other(|r| r.owner.pid = 39)));
+        assert!(!owed.reported_by(&other(
+            |r| r.owner.started_at += chrono::Duration::seconds(1)
+        )));
+        assert!(!owed.reported_by(&other(|r| r.child.pid = 42)));
+        assert!(!owed.reported_by(&other(
+            |r| r.child.started_at += chrono::Duration::seconds(1)
+        )));
+        // How it ended is not what makes it this run's.
+        assert!(owed.reported_by(&other(|r| r.code = Some(9))));
+
+        // An owner whose child was never known: any report of that owner.
+        let early = Unacknowledged {
+            child_pid: None,
+            child_started_at: None,
+            ..owed.clone()
+        };
+        assert!(early.reported_by(&report));
+        assert!(early.reported_by(&other(|r| r.child.pid = 42)));
+        assert!(!early.reported_by(&other(|r| r.owner.pid = 39)));
+        let stored = serde_json::to_value(&early).unwrap();
+        assert!(stored.get("child_pid").is_none() && stored.get("child_started_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<Unacknowledged>(stored).unwrap(),
+            early
+        );
+        let stored = serde_json::to_value(&owed).unwrap();
+        assert_eq!(stored["agent"], "agent-1");
+        assert_eq!(
+            serde_json::from_value::<Unacknowledged>(stored).unwrap(),
+            owed
+        );
     }
 
     #[test]

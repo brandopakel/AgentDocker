@@ -261,7 +261,42 @@ impl Daemon {
             agent: supervision.agent.clone(),
             reason: reason.clone(),
         });
-        let _ = state.end_supervised(supervision, AgentStatus::Failed { reason }, None);
+        // Gone, with no report of its own at the address (one would have
+        // been read as its exit): nobody is left to let go.
+        let _ =
+            state.end_supervised_leaving(supervision, AgentStatus::Failed { reason }, None, false);
+    }
+
+    /// Let go the owners the store still holds as owed their leave
+    /// ([`Unacknowledged`]): the ones whose run's exit a daemon committed
+    /// and then went away, or could not finish with, before it had
+    /// acknowledged them and removed their reports. Read from what the
+    /// store kept and not from the registry, whose record of the agent
+    /// may be ended, relaunched or gone. Each is its own task: a slow
+    /// owner holds up nobody else's, and nothing here waits for them.
+    ///
+    /// Called before anything is reattached, restored or restarted, and
+    /// which addresses may be opened is settled here, in one look at the
+    /// registry: an id that is live now runs again, and its address is
+    /// not opened. What is started afterwards under an id whose earlier
+    /// owner still waits does not get ahead of this: its launch waits for
+    /// that owner to leave (`supervisor::spawn`).
+    pub fn acknowledge_owners(self: &Arc<Self>) {
+        let owed: Vec<_> = {
+            let state = lock(&self.state);
+            state
+                .unacknowledged
+                .values()
+                .map(|owed| (owed.clone(), !state.is_live(&owed.agent)))
+                .collect()
+        };
+        for (owed, address_free) in owed {
+            tokio::spawn(supervisor::acknowledge_owner(
+                self.clone(),
+                owed,
+                address_free,
+            ));
+        }
     }
 
     /// Persist a recovered exit before acknowledging its owner, as the
@@ -270,19 +305,43 @@ impl Daemon {
     /// that was restarted while attachment was pending, and must not take
     /// the control, the leases or the acknowledgement from another
     /// receiver that holds the run by now.
-    fn recover_owner_exit(&self, report: agentdocker_core::session::ExitReport, by: &Supervision) {
-        let ended = lock(&self.state).end_supervised(
-            by,
-            supervisor::exit_status(&report),
-            supervisor::exit_ending(&report),
-        );
+    fn recover_owner_exit(
+        self: &Arc<Self>,
+        report: agentdocker_core::session::ExitReport,
+        by: &Supervision,
+    ) {
+        let (ended, owed) = {
+            let mut state = lock(&self.state);
+            let ended = state.end_supervised(
+                by,
+                supervisor::exit_status(&report),
+                supervisor::exit_ending(&report),
+            );
+            let owed = state
+                .unacknowledged
+                .get(&report.agent)
+                .filter(|owed| owed.reported_by(&report))
+                .cloned();
+            (ended, owed)
+        };
         match ended {
-            Ended::Recorded { .. } => {
-                tokio::spawn(supervisor::acknowledge_recovered_exit(
-                    self.home.clone(),
-                    report,
-                ));
-            }
+            // Acknowledged and its report removed as the owner the store
+            // holds as owed, which is then owed nothing more. One whose
+            // exit was found written with nothing kept of its owner is
+            // acknowledged for the report in hand all the same.
+            Ended::Recorded { .. } => match owed {
+                // The run this ended is the one the id carried: its
+                // address is that owner's still.
+                Some(owed) => {
+                    tokio::spawn(supervisor::acknowledge_owner(self.clone(), owed, true));
+                }
+                None => {
+                    tokio::spawn(supervisor::acknowledge_recovered_exit(
+                        self.home.clone(),
+                        report,
+                    ));
+                }
+            },
             Ended::NotWritten => {
                 warn!(agent = %report.agent, "recovered exit not durable; owner report kept without acknowledgement");
             }
@@ -886,7 +945,9 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    use agentdocker_core::session::{ChildIdentity, ExitReport, OwnerCommand, SessionOwner};
+    use agentdocker_core::session::{
+        ChildIdentity, ExitReport, OwnerCommand, SessionOwner, Unacknowledged,
+    };
 
     /// A managed, running record carrying one run, with a policy that
     /// would start it again were its end believed.
@@ -1821,9 +1882,18 @@ mod tests {
         .await
         .expect("the exit is recorded");
         assert!(exit.exists(), "the report waits for the owner to be reaped");
+        assert_eq!(
+            still_owed(&daemon).len(),
+            1,
+            "and its owner is still to be let go"
+        );
 
         daemon.stop_all().await;
         assert!(!exit.exists(), "the report was retired before the sweep");
+        assert!(
+            still_owed(&daemon).is_empty(),
+            "an owner that is gone with its report removed is owed nothing"
+        );
         assert!(!lock_path.exists() && !socket.exists());
         assert!(
             !sessions_dir(&daemon.home).exists(),
@@ -1966,6 +2036,429 @@ mod tests {
         recovered_exit(0, false, true).await;
     }
 
+    /// This test process as an owner: one that lives, as far as its pid
+    /// and birth say. ([`an_owner`] is one that is gone.)
+    fn a_living_owner() -> SessionOwner {
+        let pid = std::process::id();
+        SessionOwner {
+            pid,
+            started_at: agentdocker_host::procinfo::start_time(pid).unwrap(),
+        }
+    }
+
+    /// The owners still to be let go, as the store holds them, which is
+    /// as the daemon does.
+    fn still_owed(daemon: &Daemon) -> Vec<Unacknowledged> {
+        let state = lock(&daemon.state);
+        let stored = state
+            .store
+            .documents::<Unacknowledged>(crate::store::UNACKNOWLEDGED_EXIT, None)
+            .unwrap();
+        let mut held: Vec<_> = state.unacknowledged.values().cloned().collect();
+        held.sort_by(|a, b| a.agent.as_str().cmp(b.agent.as_str()));
+        assert_eq!(stored, held, "the store and the daemon agree");
+        stored
+    }
+
+    /// The run `owner` holds under `id` ends, as a supervision of it
+    /// records its exit; what the store then holds of the owner.
+    fn ended(daemon: &Daemon, id: &AgentId, owner: &SessionOwner) -> Unacknowledged {
+        let ended = daemon.end_supervised(
+            &of(daemon, id, owner),
+            AgentStatus::Exited { code: Some(3) },
+            None,
+        );
+        assert!(matches!(ended, Ended::Recorded { .. }), "{ended:?}");
+        let owed = still_owed(daemon);
+        assert_eq!(owed.len(), 1, "{owed:?}");
+        owed.into_iter().next().unwrap()
+    }
+
+    /// What an owner leaves at the agent's address: its lock, held by
+    /// nobody, and the exit report of its run. The socket's path and the
+    /// report's.
+    fn left_behind(
+        daemon: &Daemon,
+        id: &AgentId,
+        owner: &SessionOwner,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        use agentdocker_core::session::{exit_path, socket_path};
+        let socket = socket_path(&daemon.home, id);
+        let exit = exit_path(&daemon.home, id);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::fs::write(socket.with_extension("lock"), b"").unwrap();
+        let report = ExitReport {
+            agent: id.clone(),
+            owner: owner.clone(),
+            child: ChildIdentity {
+                pid: owner.pid,
+                started_at: owner.started_at,
+                tty: false,
+            },
+            code: Some(3),
+            signal: None,
+            log_flushed: true,
+            at: Utc::now(),
+            never_ran: None,
+        };
+        std::fs::write(&exit, serde_json::to_vec(&report).unwrap()).unwrap();
+        (socket, exit)
+    }
+
+    /// The exit of a run that had an owner is committed with what says
+    /// the owner is still to be let go: the agent, the owner and the
+    /// child, in the store and in the daemon alike. It is only that run's
+    /// to forget: a later run that ends under the same id puts its own in
+    /// its place, which the earlier one's letting-go leaves alone. An
+    /// exit the store refuses leaves nothing owed, and neither does the
+    /// exit of a run with no owner.
+    #[tokio::test]
+    async fn an_exit_is_committed_with_what_its_owner_is_still_owed() {
+        let dir = TempDir::new().unwrap();
+        let owner = an_owner(5);
+        let (daemon, id) = holding(&dir, &owner);
+        assert!(still_owed(&daemon).is_empty());
+        let first = ended(&daemon, &id, &owner);
+        assert_eq!(
+            (
+                &first.agent,
+                &first.owner,
+                first.child_pid,
+                first.child_started_at
+            ),
+            (&id, &owner, Some(owner.pid), Some(owner.started_at))
+        );
+        let another = Unacknowledged {
+            owner: an_owner(9),
+            ..first.clone()
+        };
+        assert!(!daemon.let_go(&another), "not that run's to forget");
+        assert_eq!(still_owed(&daemon), vec![first.clone()]);
+
+        // A later run under the same id, which ends in its turn.
+        let later = an_owner(7);
+        {
+            let mut state = lock(&daemon.state);
+            let record = state.registry.get_mut(&id).unwrap();
+            record.status = AgentStatus::Running;
+            record.owner = Some(later.clone());
+            record.process_started_at = Some(later.started_at);
+        }
+        let second = ended(&daemon, &id, &later);
+        assert_eq!(second.owner, later);
+        assert!(!daemon.let_go(&first), "the later run's is in its place");
+        assert_eq!(still_owed(&daemon), vec![second.clone()]);
+        assert!(daemon.let_go(&second));
+        assert!(still_owed(&daemon).is_empty());
+        assert!(!daemon.let_go(&second), "once");
+
+        // An exit the store refuses: the record and what would be owed
+        // are both as they were.
+        let dir = TempDir::new().unwrap();
+        let (daemon, id) = holding(&dir, &owner);
+        lock(&daemon.state)
+            .store
+            .reject_event_for_test("agent_exited");
+        let refused = daemon.end_supervised(
+            &of(&daemon, &id, &owner),
+            AgentStatus::Exited { code: Some(3) },
+            None,
+        );
+        assert_eq!(refused, Ended::NotWritten);
+        assert!(still_owed(&daemon).is_empty());
+        assert_eq!(
+            daemon.stored_agents_for_test()[0].status,
+            AgentStatus::Running
+        );
+
+        // An exit found by the record alone names the owner the record
+        // carries; a run with no owner owes nothing.
+        let dir = TempDir::new().unwrap();
+        let (daemon, id) = holding(&dir, &owner);
+        assert!(
+            daemon
+                .mark_exited(&id, AgentStatus::Exited { code: Some(0) })
+                .is_some()
+        );
+        let found = still_owed(&daemon);
+        assert_eq!(found.len(), 1);
+        assert_eq!((&found[0].agent, &found[0].owner), (&id, &owner));
+        let dir = TempDir::new().unwrap();
+        let (daemon, id) = holding(&dir, &owner);
+        lock(&daemon.state).registry.get_mut(&id).unwrap().owner = None;
+        assert!(
+            daemon
+                .mark_exited(&id, AgentStatus::Exited { code: Some(0) })
+                .is_some()
+        );
+        assert!(still_owed(&daemon).is_empty());
+
+        // Whoever ends a run having found its owner gone keeps nothing of
+        // it: a reattachment that lost the owner, and the liveness check,
+        // which keeps an owner only where one is still there.
+        let dir = TempDir::new().unwrap();
+        let (daemon, id) = holding(&dir, &owner);
+        daemon.owner_lost(&of(&daemon, &id, &owner), "gone".into());
+        assert!(!daemon.is_live(&id));
+        assert!(still_owed(&daemon).is_empty());
+        for (owner, kept) in [(an_owner(5), 0), (a_living_owner(), 1)] {
+            let dir = TempDir::new().unwrap();
+            let (daemon, id) = holding(&dir, &owner);
+            {
+                // No process of that birth, and no group.
+                let mut state = lock(&daemon.state);
+                let record = state.registry.get_mut(&id).unwrap();
+                record.process_started_at = Some(Utc::now() + Duration::seconds(30));
+                record.process_group = None;
+            }
+            daemon.check_liveness();
+            assert!(!daemon.is_live(&id));
+            assert_eq!(still_owed(&daemon).len(), kept, "{owner:?}");
+        }
+    }
+
+    /// An owner that is gone has nobody to acknowledge: the report of its
+    /// run is removed if it left one, and it is owed nothing more. A
+    /// report another run left at the same address is not its own, and
+    /// stays.
+    #[tokio::test]
+    async fn an_owner_that_is_gone_is_owed_nothing_once_its_report_is_removed() {
+        let owner = an_owner(5);
+        // Nothing of it is left.
+        let dir = TempDir::new().unwrap();
+        let (daemon, id) = holding(&dir, &owner);
+        let owed = ended(&daemon, &id, &owner);
+        supervisor::acknowledge_owner(daemon.clone(), owed, true).await;
+        assert!(still_owed(&daemon).is_empty());
+
+        // Its report is.
+        let dir = TempDir::new().unwrap();
+        let (daemon, id) = holding(&dir, &owner);
+        let owed = ended(&daemon, &id, &owner);
+        let (_, exit) = left_behind(&daemon, &id, &owner);
+        supervisor::acknowledge_owner(daemon.clone(), owed, true).await;
+        assert!(!exit.exists(), "its report is removed");
+        assert!(still_owed(&daemon).is_empty());
+
+        // The report at its address is another run's.
+        let dir = TempDir::new().unwrap();
+        let (daemon, id) = holding(&dir, &owner);
+        let owed = ended(&daemon, &id, &owner);
+        let (_, exit) = left_behind(&daemon, &id, &an_owner(9));
+        let theirs = std::fs::read(&exit).unwrap();
+        supervisor::acknowledge_owner(daemon.clone(), owed, true).await;
+        assert_eq!(std::fs::read(&exit).unwrap(), theirs, "left where it is");
+        assert!(still_owed(&daemon).is_empty());
+    }
+
+    /// An owner that lives is let go for the report it saved and for
+    /// nothing else. With no report it is sent nothing: it has not
+    /// finished, and an acknowledgement would let it leave without
+    /// writing one. While its agent id runs again its address is not
+    /// opened: whoever answers there is the later run's owner. And where
+    /// nobody answers, the report and what is owed both stay for the next
+    /// daemon that opens.
+    #[tokio::test]
+    async fn a_living_owner_is_let_go_only_for_the_report_it_saved() {
+        use agentdocker_core::session::socket_path;
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (daemon, id) = holding(&dir, &owner);
+        let owed = ended(&daemon, &id, &owner);
+        let socket = socket_path(&daemon.home, &id);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let unopened = || async {
+            let quiet = std::time::Duration::from_millis(100);
+            assert!(
+                tokio::time::timeout(quiet, listener.accept())
+                    .await
+                    .is_err(),
+                "its address is not opened"
+            );
+        };
+
+        // No report yet.
+        supervisor::acknowledge_owner(daemon.clone(), owed.clone(), true).await;
+        unopened().await;
+        assert_eq!(still_owed(&daemon), vec![owed.clone()]);
+
+        // Its report, and the agent id running again: the pass of a
+        // daemon that opens decides it, and opens nothing.
+        let (_, exit) = left_behind(&daemon, &id, &owner);
+        relaunched(&daemon, &id);
+        daemon.acknowledge_owners();
+        unopened().await;
+        assert!(exit.exists());
+        assert_eq!(still_owed(&daemon), vec![owed.clone()]);
+
+        // Ended again, and nobody answers at the address.
+        lock(&daemon.state).registry.get_mut(&id).unwrap().status =
+            AgentStatus::Exited { code: Some(3) };
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        supervisor::acknowledge_owner(daemon.clone(), owed.clone(), true).await;
+        assert!(exit.exists(), "an owner nobody reached keeps its report");
+        assert_eq!(still_owed(&daemon), vec![owed]);
+    }
+
+    /// What is left to do for an owner depends on its having been
+    /// released: one that lives and was not acknowledged keeps its report
+    /// and stays owed, and so does one whose report could not be removed
+    /// because its lock did not come free. Once it is released and its
+    /// report gone, it is owed nothing.
+    #[tokio::test]
+    async fn an_owner_stays_owed_while_it_is_not_released_or_its_report_remains() {
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (daemon, id) = holding(&dir, &owner);
+        let owed = ended(&daemon, &id, &owner);
+        let (socket, exit) = left_behind(&daemon, &id, &owner);
+
+        // It lives and nobody acknowledged it.
+        supervisor::retire_owner(&daemon, &owed, false).await;
+        assert!(exit.exists(), "its report is its own until it is released");
+        assert_eq!(still_owed(&daemon), vec![owed.clone()]);
+
+        // Acknowledged, and still holding the id's lock when the wait
+        // for it runs out: the report cannot be removed under it.
+        let held = agentdocker_host::lock::try_exclusive(&socket.with_extension("lock"))
+            .unwrap()
+            .unwrap();
+        supervisor::retire_owner(&daemon, &owed, true).await;
+        assert!(exit.exists());
+        assert_eq!(
+            still_owed(&daemon),
+            vec![owed.clone()],
+            "owed for as long as its report is there"
+        );
+
+        // It lets the lock go.
+        drop(held);
+        supervisor::retire_owner(&daemon, &owed, true).await;
+        assert!(!exit.exists());
+        assert!(still_owed(&daemon).is_empty());
+    }
+
+    /// A daemon commits a run's exit and goes away before it has
+    /// acknowledged the owner. The record is ended, so the reattachment
+    /// of the daemon that opens next does not look at it; what the store
+    /// kept of the owner is what finds it. The owner is acknowledged,
+    /// its report removed once it lets its lock go, and nothing is owed
+    /// it any more.
+    #[tokio::test]
+    async fn an_owner_left_waiting_by_one_daemon_is_let_go_by_the_next() {
+        let_go_after_reopening(false).await;
+    }
+
+    /// The same with the agent's record removed in between: the owner is
+    /// found all the same, by its address and not by a record.
+    #[tokio::test]
+    async fn an_owner_whose_record_was_removed_is_still_let_go() {
+        let_go_after_reopening(true).await;
+    }
+
+    async fn let_go_after_reopening(removed: bool) {
+        use agentdocker_core::session::{FORMAT, OwnerHello};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (daemon, id) = holding(&dir, &owner);
+        lock(&daemon.state)
+            .registry
+            .get_mut(&id)
+            .unwrap()
+            .spec
+            .restart = agentdocker_core::RestartPolicy::No;
+        let owed = ended(&daemon, &id, &owner);
+        // The owner: waiting at its address with its report saved,
+        // holding the id's lock.
+        let (socket, exit) = left_behind(&daemon, &id, &owner);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = agentdocker_host::lock::try_exclusive(&socket.with_extension("lock"))
+            .unwrap()
+            .unwrap();
+        if removed {
+            let response = daemon
+                .handle(Request::Remove {
+                    agent: id.to_string(),
+                })
+                .await;
+            assert_eq!(response, Response::Ok);
+        }
+        // That daemon goes, having acknowledged nobody.
+        drop(daemon);
+
+        let daemon = Arc::new(
+            Daemon::open(dir.path().join("state"), dir.path().join("daemon.sock")).unwrap(),
+        );
+        assert_eq!(still_owed(&daemon), vec![owed.clone()]);
+        assert_eq!(
+            lock(&daemon.state).registry.get(&id).is_some(),
+            !removed,
+            "found whether or not the record is there"
+        );
+        daemon.reattach_owners().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the reattachment looks at live records only"
+        );
+        daemon.acknowledge_owners();
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the owner is connected to")
+                .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let hello = OwnerHello {
+            format: FORMAT,
+            agent: id.clone(),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at,
+            child: Some(ChildIdentity {
+                pid: owner.pid,
+                started_at: owner.started_at,
+                tty: false,
+            }),
+            activated: true,
+            output_offset: 0,
+        };
+        let mut line = serde_json::to_vec(&hello).unwrap();
+        line.push(b'\n');
+        writer.write_all(&line).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<OwnerCommand>(&received.unwrap()).unwrap(),
+            OwnerCommand::Acknowledge
+        );
+        // Acknowledged, and owed its report's removal for as long as it
+        // holds its lock.
+        assert!(exit.exists());
+        assert_eq!(still_owed(&daemon), vec![owed]);
+        drop(held);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while exit.exists() || !still_owed(&daemon).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the owner was not let go"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        if !removed {
+            assert_eq!(
+                lock(&daemon.state).registry.get(&id).unwrap().status,
+                AgentStatus::Exited { code: Some(3) },
+                "the record is as the daemon before left it"
+            );
+        }
+    }
+
     /// The owner's proof that the program never began survives the exit
     /// file: recovered, the ending is NeverStarted beside the status the
     /// report always gave; a write that fails keeps the proof in the file
@@ -2077,6 +2570,11 @@ mod tests {
                 std::fs::read(&exit).unwrap(),
                 serde_json::to_vec(&report).unwrap()
             );
+            drop(state);
+            assert!(
+                still_owed(&daemon).is_empty(),
+                "an exit that was not kept leaves no owner to let go"
+            );
             return;
         }
         let (stream, _) =
@@ -2109,6 +2607,11 @@ mod tests {
         if wrong_agent {
             assert!(received.is_none(), "a different agent must receive no ACK");
             assert!(exit.exists());
+            assert_eq!(
+                still_owed(&daemon).len(),
+                1,
+                "the owner it could not reach is still to be let go"
+            );
             return;
         }
         assert_eq!(
@@ -2145,6 +2648,16 @@ mod tests {
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
+        }
+        // Acknowledged, and nothing of that run left at its address: the
+        // owner is owed nothing more.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !still_owed(&daemon).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the owner is still held as owed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     }
 
@@ -2527,6 +3040,186 @@ mod tests {
             record
         };
         (dir, daemon, record, marker)
+    }
+
+    /// A session to be restored whose earlier owner still waits at its
+    /// address when the next daemon starts: the owner is acknowledged
+    /// first, nothing is started and nothing else connects while it is
+    /// there, and the restored run is a new owner's, started once the
+    /// earlier one has left.
+    #[tokio::test]
+    async fn a_restore_waits_for_the_earlier_owner_to_be_let_go() {
+        use agentdocker_core::session::{FORMAT, OwnerHello, exit_path, socket_path};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (_dir, daemon, record, marker) = saved().await;
+        assert!(still_owed(&daemon).is_empty());
+        // The earlier owner, as a daemon that went away before it had
+        // acknowledged it left things: the owner kept as owed, waiting at
+        // the address with its report saved, holding the id's lock.
+        let owner = a_living_owner();
+        let child = ChildIdentity {
+            pid: 1,
+            started_at: Utc::now() - Duration::seconds(60),
+            tty: false,
+        };
+        let owed = Unacknowledged {
+            agent: record.id.clone(),
+            owner: owner.clone(),
+            child_pid: Some(child.pid),
+            child_started_at: Some(child.started_at),
+            at: Utc::now(),
+        };
+        {
+            let mut state = lock(&daemon.state);
+            state
+                .store
+                .put_document(
+                    crate::store::UNACKNOWLEDGED_EXIT,
+                    owed.agent.as_str(),
+                    &owed,
+                )
+                .unwrap();
+            state
+                .unacknowledged
+                .insert(owed.agent.clone(), owed.clone());
+        }
+        let socket = socket_path(&daemon.home, &record.id);
+        let exit = exit_path(&daemon.home, &record.id);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let report = ExitReport {
+            agent: record.id.clone(),
+            owner: owner.clone(),
+            child: child.clone(),
+            code: Some(0),
+            signal: None,
+            log_flushed: true,
+            at: Utc::now(),
+            never_ran: None,
+        };
+        std::fs::write(&exit, serde_json::to_vec(&report).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = agentdocker_host::lock::try_exclusive(&socket.with_extension("lock"))
+            .unwrap()
+            .unwrap();
+
+        // As a daemon starts: the owners left waiting, then the restore.
+        daemon.acknowledge_owners();
+        let restoring = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { daemon.restore_agents().await }
+        });
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the earlier owner is connected to")
+                .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let hello = OwnerHello {
+            format: FORMAT,
+            agent: record.id.clone(),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at,
+            child: Some(child.clone()),
+            activated: true,
+            output_offset: 0,
+        };
+        let mut line = serde_json::to_vec(&hello).unwrap();
+        line.push(b'\n');
+        writer.write_all(&line).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<OwnerCommand>(&received.unwrap()).unwrap(),
+            OwnerCommand::Acknowledge,
+            "what the earlier owner hears is its acknowledgement"
+        );
+        // While it is still there nothing else comes to its address, and
+        // the restored command has not begun.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "the restore does not connect to the earlier owner"
+        );
+        assert!(!marker.exists() && !restoring.is_finished());
+        // It leaves, as an acknowledged owner does: its socket, then its
+        // lock.
+        drop(lines);
+        drop(writer);
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(20), restoring)
+            .await
+            .expect("the restore goes on once the address is free")
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() || !still_owed(&daemon).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the restored command did not start, or the earlier owner is still owed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let restored = lock(&daemon.state)
+            .registry
+            .get(&record.id)
+            .unwrap()
+            .clone();
+        assert_eq!(restored.status, AgentStatus::Running);
+        assert_ne!(
+            (restored.pid, restored.process_started_at),
+            (Some(child.pid), Some(child.started_at)),
+            "the run on the record is the restored one's, not the earlier owner's"
+        );
+        daemon.stop_all().await;
+    }
+
+    /// An owner that does not leave: a launch under its id fails once it
+    /// has waited, having started no owner and connected to nothing, and
+    /// the earlier owner's report is where it was. For a session that was
+    /// to be restored that is a restore that failed, said on its record
+    /// with why.
+    #[tokio::test]
+    async fn a_launch_fails_while_an_earlier_owner_holds_the_address() {
+        use agentdocker_core::session::socket_path;
+        let (_dir, daemon, record, marker) = saved().await;
+        let owner = a_living_owner();
+        let (_, exit) = left_behind(&daemon, &record.id, &owner);
+        let theirs = std::fs::read(&exit).unwrap();
+        let socket = socket_path(&daemon.home, &record.id);
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let _held = agentdocker_host::lock::try_exclusive(&socket.with_extension("lock"))
+            .unwrap()
+            .unwrap();
+        daemon.restore_agents().await;
+        let status = lock(&daemon.state)
+            .registry
+            .get(&record.id)
+            .unwrap()
+            .status
+            .clone();
+        let AgentStatus::Failed { reason } = &status else {
+            panic!("the restore failed: {status:?}")
+        };
+        assert!(
+            reason.contains("another session owner holds this agent"),
+            "{reason}"
+        );
+        assert!(!marker.exists(), "nothing was started");
+        assert!(lock(&daemon.state).supervised.is_empty());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "nothing connected to the earlier owner"
+        );
+        assert_eq!(std::fs::read(&exit).unwrap(), theirs);
     }
 
     #[tokio::test]
