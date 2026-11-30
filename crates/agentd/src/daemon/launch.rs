@@ -350,9 +350,16 @@ impl Daemon {
                     },
                 );
                 self.cleanup_isolate(&record).await;
+                // An address that could not be had is not this launch's
+                // failing: the same request can succeed a moment later.
+                let code = if err.is::<supervisor::AddressHeld>() {
+                    ErrorCode::Unavailable
+                } else {
+                    ErrorCode::Internal
+                };
                 err.downcast_ref::<policies::LaunchDenied>()
                     .map(|denied| denied.0.clone())
-                    .unwrap_or_else(|| Response::error(ErrorCode::Internal, format!("{err:#}")))
+                    .unwrap_or_else(|| Response::error(code, format!("{err:#}")))
             }
         }
     }

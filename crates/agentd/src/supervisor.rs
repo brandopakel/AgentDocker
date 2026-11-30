@@ -37,7 +37,7 @@ use nix::unistd::Pid;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::daemon::{Daemon, Ended, Supervision};
+use crate::daemon::{Address, Daemon, Ended, Reconnect, Supervision};
 use crate::owner::Launch;
 
 /// How long an owner may take to bind its socket and report the prepared
@@ -383,8 +383,13 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
     let socket = endpoint(&daemon.home, &record.id);
     // The address is this launch's alone before an owner is started at
     // it: no earlier run's owner still serves there, and no stale exit
-    // file is left to be read as this launch's exit.
+    // file is left to be read as this launch's exit. Waited for before
+    // the claim is taken and not under it: an earlier owner leaves when
+    // it is acknowledged, and whoever acknowledges it needs the claim.
     vacated(&daemon.home, &record.id).await?;
+    // From here to the checked hello nothing else of this daemon opens
+    // the address or starts an owner at it.
+    let _address = claimed_for_launch(daemon, &record.id).await?;
     let link = match daemon.owner_mode() {
         OwnerMode::InProcess => OwnerLink::InProcess(tokio::spawn(crate::owner::serve(launch))),
         OwnerMode::Process(executable) => {
@@ -419,8 +424,14 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
             OwnerLink::Process(child)
         }
     };
+    let started = match &link {
+        OwnerLink::Process(owner) => owner.id(),
+        // An owner in this process answers with this process's pid.
+        OwnerLink::InProcess(_) | OwnerLink::Detached => std::process::id(),
+    };
     let mut controller = Controller::connect(&socket, OWNER_READY_WITHIN).await?;
     let hello = controller.hello().await?;
+    started_here(&hello, &record.id, started)?;
     let child = hello
         .child
         .clone()
@@ -500,12 +511,68 @@ async fn vacated(home: &Path, agent: &AgentId) -> anyhow::Result<()> {
             // owner is here, and a new one finds out for itself.
             Err(_) => return clear(),
         }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "another session owner holds this agent: the owner of an earlier run has not left"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AddressHeld(
+                "another session owner holds this agent: the owner of an earlier run has not left",
+            )
+            .into());
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// A launch could not have its agent id's address: an earlier run's
+/// owner is still there, or another part of the daemon is at work at it.
+/// Not a failure of the launch itself: the same request can succeed a
+/// moment later, and a caller that answers a client says so
+/// (`unavailable`).
+#[derive(Debug)]
+pub(crate) struct AddressHeld(pub &'static str);
+
+impl std::fmt::Display for AddressHeld {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AddressHeld {}
+
+/// The claim on `agent`'s address for a launch, waited for as long as
+/// the longest connect another holder can be in the middle of.
+async fn claimed_for_launch(daemon: &Daemon, agent: &AgentId) -> anyhow::Result<Address> {
+    let deadline = tokio::time::Instant::now() + OWNER_READY_WITHIN;
+    loop {
+        if let Some(address) = daemon.address_for_launch(agent) {
+            return Ok(address);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AddressHeld("this agent's session is being recovered").into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The owner that answered a launch's connect is the one the launch
+/// started: it serves this agent, it is the process that was started
+/// (`started`: that process's pid, or this process's for an owner run
+/// in-process), and it has let nothing run yet. An owner of an earlier
+/// run that is still at the address fails the last, whichever way owners
+/// are run: its child ran. Anyone else's answer starts nothing and is
+/// recorded as nothing.
+fn started_here(hello: &OwnerHello, agent: &AgentId, started: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        hello.agent == *agent,
+        "the session owner that answered serves a different agent"
+    );
+    anyhow::ensure!(
+        hello.owner_pid == started,
+        "the session owner that answered is not the one this launch started"
+    );
+    anyhow::ensure!(
+        !hello.activated,
+        "the session owner that answered has already let its command run: it is an earlier run's"
+    );
+    Ok(())
 }
 
 /// One newline-delimited frame from `reader`, accumulating into `partial`
@@ -592,7 +659,15 @@ fn validate_identity(
 /// back under supervision. The exit file answers for an owner that has
 /// already finished. Identities are checked against the record: a
 /// recycled owner pid or a different child is refused.
-pub async fn reattach(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Reattached> {
+///
+/// The caller holds the address's claim (`_address`), taken for this
+/// record's run, through this and through whatever it installs of the
+/// answer.
+pub async fn reattach(
+    daemon: &Daemon,
+    record: &AgentRecord,
+    _address: &Address,
+) -> anyhow::Result<Reattached> {
     let socket = endpoint(&daemon.home, &record.id);
     let exit = exit_path(&daemon.home, &record.id);
     let owner = record
@@ -663,19 +738,30 @@ pub enum Reattached {
 /// A recovered exit is already durable before this runs. An available owner
 /// can retire immediately; a slow owner must not delay recovery of other agents.
 /// Keep the report if acknowledgement or cleanup cannot be completed safely.
-pub(crate) async fn acknowledge_recovered_exit(home: std::path::PathBuf, report: ExitReport) {
-    if owner_alive(&report.owner)
-        && let Err(error) = acknowledge(&home, &report).await
-    {
-        tracing::warn!(agent = %report.agent, %error, "recovered exit is durable but owner acknowledgement failed; report kept");
-        return;
+pub(crate) async fn acknowledge_recovered_exit(
+    home: std::path::PathBuf,
+    report: ExitReport,
+    address: Option<Address>,
+) {
+    if owner_alive(&report.owner) {
+        let Some(address) = address else {
+            tracing::debug!(agent = %report.agent, "the address is not this acknowledgement's to open; report kept");
+            return;
+        };
+        if let Err(error) = acknowledge(&home, &report, address).await {
+            tracing::warn!(agent = %report.agent, %error, "recovered exit is durable but owner acknowledgement failed; report kept");
+            return;
+        }
     }
     retire_report(&home, &report).await;
 }
 
 /// Tell the owner that saved `report` it may go: connect to its address,
-/// and acknowledge only the owner and child the report names.
-async fn acknowledge(home: &Path, report: &ExitReport) -> anyhow::Result<()> {
+/// and acknowledge only the owner and child the report names. Under the
+/// address's claim, which ends with the send: what follows (the wait for
+/// the owner's lock, the report's removal) opens nothing, and a launch
+/// waiting for the address need not wait for it.
+async fn acknowledge(home: &Path, report: &ExitReport, _address: Address) -> anyhow::Result<()> {
     let socket = endpoint(home, &report.agent);
     let mut controller = Controller::connect(&socket, Duration::from_millis(500)).await?;
     let hello = controller.hello().await?;
@@ -705,28 +791,28 @@ fn saved_report(home: &Path, owed: &Unacknowledged) -> Option<ExitReport> {
 /// An owner that still lives is acknowledged for the report it saved,
 /// and only for that: one with no report has not finished, or lost it,
 /// and an acknowledgement ahead of the report would let it leave without
-/// writing one. Nor is its address opened unless it was free to open
-/// when this was decided (`address_free`: the agent id was not running
-/// again): the address of an id that runs is that run's, whose owner
-/// takes whoever connects for its controller. The caller decides it
-/// under the state lock, before anything it goes on to start can take
-/// the id; a launch that comes after waits for this owner to leave
-/// ([`vacated`]). Where the acknowledgement fails everything is kept as
-/// it was, for the next daemon that opens.
+/// writing one. Nor is its address opened without its claim (`address`,
+/// none where the agent id was running again, whose address is then that
+/// run's, or where another part of the daemon held it): an owner takes
+/// whoever connects for its controller. The caller takes the claim under
+/// the state lock, before anything it goes on to start can take the id;
+/// a launch that comes after waits for this owner to leave ([`vacated`]).
+/// Where the acknowledgement fails everything is kept as it was, for the
+/// next daemon that opens.
 pub(crate) async fn acknowledge_owner(
     daemon: Arc<Daemon>,
     owed: Unacknowledged,
-    address_free: bool,
+    address: Option<Address>,
 ) {
     let mut acknowledged = false;
     if owner_alive(&owed.owner) {
         let Some(report) = saved_report(&daemon.home, &owed) else {
             return;
         };
-        if !address_free {
+        let Some(address) = address else {
             return;
-        }
-        if let Err(error) = acknowledge(&daemon.home, &report).await {
+        };
+        if let Err(error) = acknowledge(&daemon.home, &report, address).await {
             tracing::warn!(agent = %owed.agent, %error, "an exit is durable but its owner's acknowledgement failed; report kept");
             return;
         }
@@ -955,7 +1041,15 @@ impl Spawned {
     /// Reconnect to the same owner after the transport dropped: the owner
     /// and child must be the ones this supervision started with, and the
     /// screen resumes from the last byte shown.
-    async fn reconnect(&mut self, home: &Path, id: &AgentId) -> anyhow::Result<()> {
+    ///
+    /// Under the address's claim (`_address`), which the relay is given
+    /// only while its own installation still holds the agent.
+    async fn reconnect(
+        &mut self,
+        home: &Path,
+        id: &AgentId,
+        _address: &Address,
+    ) -> anyhow::Result<()> {
         let socket = endpoint(home, id);
         let mut controller = Controller::connect(&socket, Duration::from_secs(10)).await?;
         let hello = controller.hello().await?;
@@ -989,18 +1083,28 @@ enum Outcome {
         ending: Option<agentdocker_core::RunEnd>,
         owner_waits: bool,
     },
+    /// Its link dropped and the agent was no longer this supervision's
+    /// to reconnect to: another receiver was installed for the run, or
+    /// the record has moved past it. Nothing is recorded by this one;
+    /// the exit is read by whoever holds the run, or was written by
+    /// whoever moved the record on.
+    Overtaken,
 }
 
 /// Relay until the owner reports the exit or is gone for good. A dropped
 /// transport is not an exit: while the owner process lives, reconnect and
 /// carry on, so a daemon hiccup never releases a running agent's leases.
+/// The reconnect opens the owner's address, so only under its claim, and
+/// only while this supervision still holds the agent: one that was
+/// overtaken opens nothing and ends ([`Outcome::Overtaken`]).
 async fn relay_until_exit(
     daemon: &Daemon,
-    id: &AgentId,
+    supervision: &Supervision,
     spawned: &mut Spawned,
     keystrokes: &mut Option<mpsc::Receiver<Vec<u8>>>,
     resizes: &mut Option<mpsc::Receiver<(u16, u16)>>,
 ) -> Outcome {
+    let id = &supervision.agent;
     let exit_file = exit_path(&daemon.home, id);
     let exit_report = |spawned: &Spawned| {
         read_exit_file(
@@ -1106,7 +1210,18 @@ async fn relay_until_exit(
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
-            match spawned.reconnect(&daemon.home, id).await {
+            let address = match daemon.address_for_reconnect(supervision) {
+                Reconnect::Open(address) => address,
+                Reconnect::Wait => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Reconnect::Overtaken => {
+                    tracing::info!(agent = %id, "the agent is no longer this supervision's; its owner is not reconnected to");
+                    return Outcome::Overtaken;
+                }
+            };
+            match spawned.reconnect(&daemon.home, id, &address).await {
                 Ok(()) => {
                     tracing::info!(agent = %id, "reconnected to the session owner");
                     break;
@@ -1153,7 +1268,14 @@ pub fn supervise(
         } else {
             let mut keystrokes = spawned.keystrokes.take();
             let mut resizes = spawned.resizes.take();
-            relay_until_exit(&daemon, &id, &mut spawned, &mut keystrokes, &mut resizes).await
+            relay_until_exit(
+                &daemon,
+                &supervision,
+                &mut spawned,
+                &mut keystrokes,
+                &mut resizes,
+            )
+            .await
         };
         // Everything from here names this supervision, not the agent id: a
         // relaunch, a restart or another receiver may hold the id by now,
@@ -1223,6 +1345,11 @@ pub fn supervise(
                 }
                 ended
             }
+            // Nothing to record and nobody acknowledged here: where
+            // another receiver has the run, the owner is that one's; where
+            // the record has moved on, the owner is reaped below and, if
+            // its run's exit is the one on the record, let go as any is.
+            Outcome::Overtaken => daemon.overtaken(&supervision),
         };
         // Another receiver serves this very run: its owner is that
         // receiver's now, to acknowledge in its own time. The owner is not

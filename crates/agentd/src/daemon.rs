@@ -240,6 +240,32 @@ impl RunKey {
     }
 }
 
+/// The claim on one agent id's address: its socket, where a session owner
+/// serves, and the right to start an owner there. Held by whoever is
+/// about to open that address or start an owner at it, for as long as it
+/// takes, and by one holder at a time: the owner gives control to every
+/// daemon connection it accepts and cuts off the controller it had,
+/// before the daemon has read who answered, so a connection made for one
+/// run that reaches another run's owner has already taken that run's
+/// controller away. The claim ends when it is dropped, on every path.
+///
+/// It keeps this daemon's own parts apart; whether an owner is there is
+/// what the id's lock file says.
+#[derive(Debug)]
+pub(crate) struct Address(#[allow(dead_code)] Arc<()>);
+
+/// What a relay whose link dropped may do about its owner's address.
+#[derive(Debug)]
+pub(crate) enum Reconnect {
+    /// Open it: the claim is this relay's.
+    Open(Address),
+    /// Somebody else has it for now; look again shortly.
+    Wait,
+    /// Nothing: the relay's installation was replaced, or the record has
+    /// moved past its run. The address is not this relay's to open.
+    Overtaken,
+}
+
 /// What the end of a run says of the owner that held it, and so whether
 /// the owner is kept as still to be let go ([`Unacknowledged`]).
 #[derive(Clone, Copy)]
@@ -697,6 +723,10 @@ struct State {
     /// nothing of that run is left at the address. As the store holds
     /// them, so that a daemon that reopens finds the ones the last left.
     unacknowledged: HashMap<AgentId, Unacknowledged>,
+    /// Whose each claimed address is ([`Address`]): the table holds the
+    /// weak end and the holder the strong one, so an entry whose holder
+    /// is gone is a free address.
+    addresses: HashMap<AgentId, std::sync::Weak<()>>,
     /// Each scheduled restart's phase, in memory only: what a reader's
     /// restart view takes beside the record (`agentdocker_core::restart`).
     pending_restarts: HashMap<AgentId, agentdocker_core::restart::Phase>,
@@ -1398,6 +1428,52 @@ impl Daemon {
         ending: Option<agentdocker_core::RunEnd>,
     ) -> Ended {
         lock(&self.state).end_supervised(supervision, status, ending)
+    }
+
+    /// The address of `agent`, for a launch that is about to start an owner
+    /// there, if nobody holds it. Whether this launch is the one to start
+    /// is its caller's admission, made before it got here.
+    pub(crate) fn address_for_launch(&self, agent: &AgentId) -> Option<Address> {
+        lock(&self.state).claim_address(agent)
+    }
+
+    /// The address of the run `record` carried when it was read, for a
+    /// reattachment: only while the registry's record is live and still
+    /// at that run, so that nothing connects for a run the id has moved
+    /// past.
+    pub(crate) fn address_for_reattachment(&self, record: &AgentRecord) -> Option<Address> {
+        let mut state = lock(&self.state);
+        let current = state.registry.get(&record.id)?;
+        let same = current.status.is_live()
+            && current.owner == record.owner
+            && current.pid == record.pid
+            && current.process_started_at == record.process_started_at;
+        same.then(|| state.claim_address(&record.id)).flatten()
+    }
+
+    /// What the relay of `supervision` may do about its owner's address
+    /// when its link has dropped ([`Reconnect`]).
+    pub(crate) fn address_for_reconnect(&self, supervision: &Supervision) -> Reconnect {
+        let mut state = lock(&self.state);
+        if !state.holds(supervision) {
+            return Reconnect::Overtaken;
+        }
+        match state.claim_address(&supervision.agent) {
+            Some(address) => Reconnect::Open(address),
+            None => Reconnect::Wait,
+        }
+    }
+
+    /// A supervision that found itself overtaken ends without a word of
+    /// its own: what it installed, if that is still there, goes, and the
+    /// answer says whether the run it was for is still the record's
+    /// (another receiver has it) or not.
+    pub(crate) fn overtaken(&self, supervision: &Supervision) -> Ended {
+        let mut state = lock(&self.state);
+        state.uninstall(supervision);
+        Ended::Superseded {
+            same_run: state.carries(supervision),
+        }
     }
 
     /// The owner of this supervision's run, where the run's exit is on the
@@ -2156,6 +2232,7 @@ impl Daemon {
                     keyed_sends: agentdocker_core::idempotency::IdempotencyLedger::default(),
                     supervised: HashMap::new(),
                     unacknowledged,
+                    addresses: HashMap::new(),
                     pending_restarts: HashMap::new(),
                     restart_endings: HashMap::new(),
                     container_busy: HashSet::new(),
@@ -5846,6 +5923,35 @@ impl State {
             // Nothing in place to vouch for it: the record says it all.
             None => record.is_some_and(|record| supervision.run.is(record)),
         }
+    }
+
+    /// The claim on `agent`'s address, if nobody holds it ([`Address`]).
+    pub(super) fn claim_address(&mut self, agent: &AgentId) -> Option<Address> {
+        if self
+            .addresses
+            .get(agent)
+            .is_some_and(|held| held.strong_count() > 0)
+        {
+            return None;
+        }
+        // The ones whose holders are gone go with every claim taken, so
+        // the table holds the standing claims and no more.
+        self.addresses.retain(|_, held| held.strong_count() > 0);
+        let claim = Arc::new(());
+        self.addresses.insert(agent.clone(), Arc::downgrade(&claim));
+        Some(Address(claim))
+    }
+
+    /// The claim on the address of an owner still to be let go, for the
+    /// acknowledgement that opens it: only where the agent id is not
+    /// running again, whose address is then that run's, and where nobody
+    /// holds it. A launch that holds it has waited for the earlier owner
+    /// to leave already.
+    pub(super) fn address_for_acknowledgement(&mut self, owed: &Unacknowledged) -> Option<Address> {
+        if self.is_live(&owed.agent) {
+            return None;
+        }
+        self.claim_address(&owed.agent)
     }
 
     /// An owner was acknowledged, or is gone, and nothing of its run is

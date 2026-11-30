@@ -71,7 +71,15 @@ impl Daemon {
             .collect();
         for record in candidates {
             let id = record.id.clone();
-            match supervisor::reattach(self, &record).await {
+            // The address is claimed for this record's run through the
+            // connect and whatever is installed of its answer. Not to be
+            // had only where the id has moved on since the look above, or
+            // where another part of the daemon is at the address.
+            let Some(address) = self.address_for_reattachment(&record) else {
+                tracing::debug!(agent = %id.short(), "the agent's address is not this reattachment's to open");
+                continue;
+            };
+            match supervisor::reattach(self, &record, &address).await {
                 Ok(supervisor::Reattached::Running(spawned)) => {
                     let supervising = self.supervision_of(&id, &spawned);
                     let owner_pid = spawned.owner.pid;
@@ -102,7 +110,7 @@ impl Daemon {
                         Some(report.child.pid),
                         Some(report.child.started_at),
                     );
-                    self.recover_owner_exit(report, &found);
+                    self.recover_owner_exit(report, &found, address);
                 }
                 Err(error) => {
                     let owner = record.owner.clone().expect("candidates have owners");
@@ -147,7 +155,19 @@ impl Daemon {
         let owner = record.owner.clone().expect("candidates have owners");
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            match supervisor::reattach(&self, &record).await {
+            // Each try under the address's claim, for as long as the
+            // record is still at this run. A try that cannot have it
+            // skips its turn: where the id has moved on, the placeholder
+            // is somebody else's to remove and this ends with it.
+            let Some(address) = self.address_for_reattachment(&record) else {
+                let state = lock(&self.state);
+                if !state.carries(&waiting) || !state.holds(&waiting) {
+                    tracing::debug!(agent = %id.short(), "a waiting reattachment was overtaken");
+                    return;
+                }
+                continue;
+            };
+            match supervisor::reattach(&self, &record, &address).await {
                 Ok(supervisor::Reattached::Running(spawned)) => {
                     self.reattached(&waiting, &stopped, *spawned);
                     return;
@@ -157,7 +177,7 @@ impl Daemon {
                     // As the placeholder's: where another installation
                     // holds the agent now, the exit is that one's to
                     // record and acknowledge.
-                    self.recover_owner_exit(report, &waiting);
+                    self.recover_owner_exit(report, &waiting, address);
                     return;
                 }
                 Err(error) if supervisor::owner_alive(&owner) => {
@@ -276,26 +296,28 @@ impl Daemon {
     /// owner holds up nobody else's, and nothing here waits for them.
     ///
     /// Called before anything is reattached, restored or restarted, and
-    /// which addresses may be opened is settled here, in one look at the
-    /// registry: an id that is live now runs again, and its address is
-    /// not opened. What is started afterwards under an id whose earlier
-    /// owner still waits does not get ahead of this: its launch waits for
-    /// that owner to leave (`supervisor::spawn`).
+    /// which addresses may be opened is settled here, in one hold of the
+    /// state: each task is handed the claim on its owner's address, or
+    /// none where the id runs again (the address is that run's) or
+    /// another part of the daemon holds it (a launch that holds it has
+    /// waited for the earlier owner to leave already). An owner whose
+    /// address is not to be had stays owed. What is started afterwards
+    /// under an id whose earlier owner still waits does not get ahead of
+    /// this: its launch waits for that owner to leave, and then for the
+    /// claim (`supervisor::spawn`).
     pub fn acknowledge_owners(self: &Arc<Self>) {
         let owed: Vec<_> = {
-            let state = lock(&self.state);
-            state
-                .unacknowledged
-                .values()
-                .map(|owed| (owed.clone(), !state.is_live(&owed.agent)))
+            let mut state = lock(&self.state);
+            let owed: Vec<_> = state.unacknowledged.values().cloned().collect();
+            owed.into_iter()
+                .map(|owed| {
+                    let address = state.address_for_acknowledgement(&owed);
+                    (owed, address)
+                })
                 .collect()
         };
-        for (owed, address_free) in owed {
-            tokio::spawn(supervisor::acknowledge_owner(
-                self.clone(),
-                owed,
-                address_free,
-            ));
+        for (owed, address) in owed {
+            tokio::spawn(supervisor::acknowledge_owner(self.clone(), owed, address));
         }
     }
 
@@ -305,10 +327,15 @@ impl Daemon {
     /// that was restarted while attachment was pending, and must not take
     /// the control, the leases or the acknowledgement from another
     /// receiver that holds the run by now.
+    ///
+    /// `address` is the claim the reattachment that found the report
+    /// holds: the acknowledgement that follows opens the address under
+    /// it, with no moment in between when another could.
     fn recover_owner_exit(
         self: &Arc<Self>,
         report: agentdocker_core::session::ExitReport,
         by: &Supervision,
+        address: crate::daemon::Address,
     ) {
         let (ended, owed) = {
             let mut state = lock(&self.state);
@@ -333,12 +360,17 @@ impl Daemon {
                 // The run this ended is the one the id carried: its
                 // address is that owner's still.
                 Some(owed) => {
-                    tokio::spawn(supervisor::acknowledge_owner(self.clone(), owed, true));
+                    tokio::spawn(supervisor::acknowledge_owner(
+                        self.clone(),
+                        owed,
+                        Some(address),
+                    ));
                 }
                 None => {
                     tokio::spawn(supervisor::acknowledge_recovered_exit(
                         self.home.clone(),
                         report,
+                        Some(address),
                     ));
                 }
             },
