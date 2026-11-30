@@ -211,8 +211,12 @@ impl Daemon {
                 // Stop requests use this same mutex. Read the pending stop
                 // and replace its target atomically so neither the
                 // placeholder nor the new controller can miss it.
+                // The installation above took the record's stop already;
+                // this can only raise it.
                 if let Some(force) = *stopped.borrow() {
-                    spawned.control.send_replace(Some(force));
+                    spawned.control.send_modify(|pending| {
+                        *pending = Some(force || pending.unwrap_or(false));
+                    });
                 }
                 state.emit(EventKind::AgentOwnerReattached {
                     agent: id.clone(),
@@ -2149,15 +2153,137 @@ mod tests {
     /// supervision resumes and its exit is recorded exactly.
     #[tokio::test]
     async fn a_slow_owner_at_startup_keeps_its_agent_owned_until_it_answers() {
-        slow_owner(false).await;
+        reattached_owner(1500, Asked::Nothing).await;
     }
 
     #[tokio::test]
     async fn a_stop_queued_while_the_owner_is_unavailable_reaches_the_new_controller() {
-        slow_owner(true).await;
+        reattached_owner(1500, Asked::WhileUnavailable).await;
     }
 
-    async fn slow_owner(pending_stop: bool) {
+    /// A kill was committed and the daemon went away before it reached
+    /// the owner. The daemon that reopens finds the owner answering, and
+    /// the first thing it sends is that kill.
+    #[tokio::test]
+    async fn a_kill_committed_before_a_restart_is_sent_to_the_owner_that_is_reattached() {
+        reattached_owner(0, Asked::Before(StopIntent::Kill)).await;
+    }
+
+    /// The same for the gentler stop, and for an owner that answers only
+    /// after the first attempt gave up: the late reattachment sends what
+    /// the record holds, at the strength it holds it.
+    #[tokio::test]
+    async fn a_stop_committed_before_a_restart_is_sent_at_its_own_strength() {
+        reattached_owner(0, Asked::Before(StopIntent::Graceful)).await;
+        reattached_owner(1500, Asked::Before(StopIntent::Graceful)).await;
+        reattached_owner(1500, Asked::Before(StopIntent::Kill)).await;
+    }
+
+    /// A daemon stops its agents as it shuts down, and that stop is its
+    /// own. An owner that outlived it is taken back by the next daemon
+    /// and sent nothing: the agent carries on, as it did before stops
+    /// were kept, and is not stopped by a shutdown that is over.
+    #[tokio::test]
+    async fn an_owner_that_outlived_a_shutdown_is_taken_back_and_sent_nothing() {
+        reattached_owner(0, Asked::ByShutdown).await;
+        reattached_owner(1500, Asked::ByShutdown).await;
+    }
+
+    /// A receiver installed for a run that is on the record takes that
+    /// run's stop from the record, at the strongest strength asked: a
+    /// gentler request after a kill is still sent as a kill, to the
+    /// receiver in place and to one installed afterwards. A launch's
+    /// installation, whose run is not on the record yet, and a
+    /// supervision of another run take nothing; neither does a run nobody
+    /// asked to stop, and neither does one whose stop is marked with no
+    /// strength: the daemon's own.
+    #[tokio::test]
+    async fn a_receiver_takes_its_runs_stop_from_the_record_when_it_is_installed() {
+        let dir = TempDir::new().unwrap();
+        let owner = an_owner(0);
+        let (daemon, id) = holding(&dir, &owner);
+        let receiver = |written: bool, owner: &SessionOwner| {
+            let (control, stop) = watch::channel(None);
+            daemon.install(&of(&daemon, &id, owner), control.clone(), None, written);
+            (control, stop)
+        };
+        let stop = |force: bool| {
+            let daemon = daemon.clone();
+            let agent = id.to_string();
+            async move {
+                let response = daemon.handle(Request::Stop { agent, force }).await;
+                assert!(!matches!(response, Response::Error { .. }), "{response:?}");
+            }
+        };
+        let intent = || lock(&daemon.state).registry.get(&id).unwrap().stop_intent;
+
+        let (_first, heard) = receiver(true, &owner);
+        assert_eq!(*heard.borrow(), None, "nobody asked this run to stop");
+        stop(false).await;
+        assert_eq!(*heard.borrow(), Some(false));
+        assert_eq!(intent(), Some(StopIntent::Graceful));
+        // A receiver that replaces it hears the stop it never saw asked.
+        let (_second, heard) = receiver(true, &owner);
+        assert_eq!(*heard.borrow(), Some(false));
+        stop(true).await;
+        assert_eq!(*heard.borrow(), Some(true));
+        // A gentler request after the kill: committed, and still a kill,
+        // on the record and to a receiver that only ever heard this one.
+        let (_third, heard) = receiver(true, &owner);
+        assert_eq!(*heard.borrow(), Some(true), "taken when it was installed");
+        let (control, heard) = watch::channel(None);
+        lock(&daemon.state).supervised.get_mut(&id).unwrap().sender = control;
+        stop(false).await;
+        assert_eq!(intent(), Some(StopIntent::Kill));
+        assert_eq!(*heard.borrow(), Some(true), "sent as the record holds it");
+
+        // A launch's installation is of a run that is not written yet,
+        // and another run's supervision is not this record's run.
+        let (_launch, heard) = receiver(false, &owner);
+        assert_eq!(*heard.borrow(), None);
+        let (_other, heard) = receiver(true, &an_owner(5));
+        assert_eq!(*heard.borrow(), None);
+
+        // A stop that is marked with no strength (the daemon's own, as it
+        // shut down, or one a daemon that kept none wrote) is not sent.
+        lock(&daemon.state)
+            .registry
+            .get_mut(&id)
+            .unwrap()
+            .stop_intent = None;
+        let (_older, heard) = receiver(true, &owner);
+        assert_eq!(*heard.borrow(), None);
+
+        // Once the run has ended there is nothing to send.
+        lock(&daemon.state).registry.get_mut(&id).unwrap().status =
+            AgentStatus::Exited { code: Some(0) };
+        let (_late, heard) = receiver(true, &owner);
+        assert_eq!(*heard.borrow(), None);
+    }
+
+    /// What was asked of the agent, and when, in [`reattached_owner`].
+    #[derive(Clone, Copy, PartialEq)]
+    enum Asked {
+        Nothing,
+        /// A kill, while the owner did not answer yet.
+        WhileUnavailable,
+        /// A stop on the record before this daemon opened: committed by
+        /// a daemon that went away before the owner heard it.
+        Before(StopIntent),
+        /// The daemon before this one stopped it as it shut down, and
+        /// the owner outlived that.
+        ByShutdown,
+    }
+
+    /// An owner that outlived a daemon is taken back by the next: at
+    /// once where it answers (`answers_after` of 0), or by the retry
+    /// where it binds only after the first attempt has given up.
+    async fn reattached_owner(answers_after: u64, asked: Asked) {
+        let pending_stop = match asked {
+            Asked::Nothing | Asked::ByShutdown => None,
+            Asked::WhileUnavailable => Some(true),
+            Asked::Before(intent) => Some(intent.force()),
+        };
         use agentdocker_core::session::{
             ChildIdentity, ExitReport, FORMAT, OwnerCommand, OwnerHello, OwnerReport, SessionOwner,
             socket_path,
@@ -2202,9 +2328,25 @@ mod tests {
             record.process_group = Some(child_pid);
             record.owner = Some(owner.clone());
             record.status = AgentStatus::Running;
+            match asked {
+                // As the daemon before this one committed it.
+                Asked::Before(intent) => {
+                    record.ask_stop(StopIntent::Graceful);
+                    record.ask_stop(intent);
+                }
+                // As that daemon's own shutdown left it.
+                Asked::ByShutdown => record.mark_stopping(),
+                Asked::Nothing | Asked::WhileUnavailable => {}
+            }
             let record = record.clone();
             state.store.upsert_agent(&record).unwrap();
         }
+        let was = lock(&daemon.state)
+            .registry
+            .get(&agent.id)
+            .unwrap()
+            .status
+            .clone();
         let socket = socket_path(&home, &agent.id);
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let identity = ChildIdentity {
@@ -2212,16 +2354,18 @@ mod tests {
             started_at: child_started_at,
             tty: false,
         };
-        // The fake owner binds only after the daemon's first attempt has
-        // given up, then answers like a real one.
+        // The fake owner binds at once, or only after the daemon's first
+        // attempt has given up, then answers like a real one.
+        let (bound, listening) = tokio::sync::oneshot::channel();
         let fake = {
             let socket = socket.clone();
             let owner = owner.clone();
             let identity = identity.clone();
             let agent_id = agent.id.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(answers_after)).await;
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let _ = bound.send(());
                 let (stream, _) = listener.accept().await.unwrap();
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
@@ -2249,12 +2393,17 @@ mod tests {
                 ] {
                     writer.write_all(&framed(text)).await.unwrap();
                 }
-                if pending_stop {
+                if let Some(force) = pending_stop {
                     let command = lines.next_line().await.unwrap().unwrap();
                     assert_eq!(
                         serde_json::from_str::<OwnerCommand>(&command).unwrap(),
-                        OwnerCommand::Stop { force: true }
+                        OwnerCommand::Stop { force },
+                        "the first thing it is sent"
                     );
+                } else {
+                    let quiet = std::time::Duration::from_millis(400);
+                    let sent = tokio::time::timeout(quiet, lines.next_line()).await;
+                    assert!(sent.is_err(), "it is sent nothing: {sent:?}");
                 }
                 // Report an exit and expect the acknowledgement.
                 let report = ExitReport {
@@ -2282,26 +2431,28 @@ mod tests {
                 }
             })
         };
+        if answers_after == 0 {
+            listening.await.unwrap();
+        }
         daemon.reattach_owners().await;
-        // First attempt gave up, but the agent stays owned and running.
-        {
-            let state = lock(&daemon.state);
-            assert!(
-                state.supervised.contains_key(&agent.id),
-                "kept owned while retrying"
-            );
+        if answers_after > 0 {
+            // First attempt gave up, but the agent stays owned, as it was.
+            {
+                let state = lock(&daemon.state);
+                assert!(
+                    state.supervised.contains_key(&agent.id),
+                    "kept owned while retrying"
+                );
+                assert_eq!(state.registry.get(&agent.id).unwrap().status, was);
+            }
+            daemon.check_liveness();
             assert_eq!(
-                state.registry.get(&agent.id).unwrap().status,
-                AgentStatus::Running
+                lock(&daemon.state).registry.get(&agent.id).unwrap().status,
+                was,
+                "the liveness sweep leaves an owned agent alone"
             );
         }
-        daemon.check_liveness();
-        assert_eq!(
-            lock(&daemon.state).registry.get(&agent.id).unwrap().status,
-            AgentStatus::Running,
-            "the liveness sweep leaves an owned agent alone"
-        );
-        if pending_stop {
+        if asked == Asked::WhileUnavailable {
             let response = daemon
                 .handle(Request::Stop {
                     agent: agent.id.to_string(),

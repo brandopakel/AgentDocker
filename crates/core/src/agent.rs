@@ -322,6 +322,29 @@ impl fmt::Display for AgentStatus {
     }
 }
 
+/// How hard a run was asked to stop. Ordered: a kill is the stronger,
+/// and a request never weakens one already made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopIntent {
+    /// Asked to end, and given its grace to do so.
+    Graceful,
+    /// Ended at once.
+    Kill,
+}
+
+impl StopIntent {
+    /// What a stop request with this `force` asks.
+    pub fn of(force: bool) -> Self {
+        if force { Self::Kill } else { Self::Graceful }
+    }
+
+    /// Whether it is sent as a forced stop.
+    pub fn force(self) -> bool {
+        self == Self::Kill
+    }
+}
+
 /// How a run ended, where the daemon held evidence of it at the moment
 /// it ended; kept beside [`AgentStatus`], which it never changes. A run
 /// ended without such evidence has none, which reads as unknown: never
@@ -410,6 +433,20 @@ pub struct AgentRecord {
     /// `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_requested: Option<bool>,
+    /// How hard its current run was asked to stop, by a person or an
+    /// agent: the strongest request made of it, raised and never lowered,
+    /// and no run's but this one's ([`AgentRecord::ask_stop`],
+    /// [`AgentRecord::begin_run`]). Committed before anything is
+    /// signalled, so that a daemon that reopens with the stop still
+    /// undelivered sends what was asked and not something weaker, or
+    /// nothing ([`AgentRecord::stop_owed`]). Absent where nobody asked: a
+    /// daemon stopping its agents as it shuts down marks the stop
+    /// (`stop_requested`) and leaves this alone, since that stop is its
+    /// own to deliver and not the next daemon's, under which the agent is
+    /// meant to carry on or be brought back. Absent too on a record a
+    /// daemon that does not keep it wrote last, where nothing is owed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_intent: Option<StopIntent>,
     /// How its current run ended, where the daemon held evidence at the
     /// moment it ended ([`RunEnd`]). Written with the ending status, in
     /// the same transition ([`AgentRecord::end_run`]), and cleared when a
@@ -900,10 +937,32 @@ impl AgentRecord {
 
     /// A stop is under way for its current run, as `agent_stopping` says:
     /// the record is `stopping`, and goes on saying a stop was asked once
-    /// the agent has exited, whatever it exited with.
+    /// the agent has exited, whatever it exited with. This alone is the
+    /// daemon's own stop (its shutdown, a leader it found gone): nothing
+    /// is owed to the run beyond the daemon that made it.
     pub fn mark_stopping(&mut self) {
         self.status = AgentStatus::Stopping;
         self.stop_requested = Some(true);
+    }
+
+    /// A person or an agent asked its current run to stop, this hard:
+    /// marked as [`AgentRecord::mark_stopping`] marks it, and the strength
+    /// kept, only ever raised. A gentler request after a kill leaves the
+    /// kill standing.
+    pub fn ask_stop(&mut self, intent: StopIntent) {
+        self.mark_stopping();
+        self.stop_intent = Some(self.stop_intent.map_or(intent, |asked| asked.max(intent)));
+    }
+
+    /// The stop its current run is owed while it has not ended: what was
+    /// asked of it, at the strength asked, to be sent to whatever holds
+    /// its process, again after a daemon restart or a lost connection.
+    /// Nothing is owed by a run nobody asked to stop, by one a daemon
+    /// stopped on its own account, or by one whose mark is unknown.
+    pub fn stop_owed(&self) -> Option<StopIntent> {
+        (self.status.is_live() && self.stopped_on_request())
+            .then_some(self.stop_intent)
+            .flatten()
     }
 
     /// A run begins under this id. Whatever stop was asked of the run
@@ -913,6 +972,7 @@ impl AgentRecord {
     /// ([`AgentRecord::state_model`]).
     pub fn begin_run(&mut self) {
         self.stop_requested = Some(false);
+        self.stop_intent = None;
         self.ending = None;
         self.model_of_run = true;
     }
@@ -981,6 +1041,7 @@ impl AgentRecord {
             terminal: None,
             restarts: 0,
             stop_requested: Some(false),
+            stop_intent: None,
             ending: None,
             model_of_run: true,
             restart_before_stop: None,
@@ -1138,6 +1199,74 @@ mod tests {
         older.take_model(&unsaid);
         assert_eq!((&older.spec.provider, &older.spec.model), (&None, &None));
         assert!(!older.model_of_run);
+    }
+
+    /// A stop that was asked for keeps the strength it was asked with. A
+    /// stronger request raises it and a gentler one after it changes
+    /// nothing; it is owed for as long as the run has not ended; a new
+    /// run under the same id owes none. A stop the daemon made on its own
+    /// account (its shutdown) is marked and owes nothing, and neither
+    /// does one marked by a daemon that kept no strength.
+    #[test]
+    fn a_stop_keeps_its_strength_and_is_only_ever_raised() {
+        let mut record = AgentRecord::new(AgentSpec::default(), true, chrono::Utc::now());
+        record.status = AgentStatus::Running;
+        assert_eq!(record.stop_owed(), None, "nobody asked");
+        assert!(
+            serde_json::to_value(&record)
+                .unwrap()
+                .get("stop_intent")
+                .is_none(),
+            "nothing is stored of a stop nobody asked for"
+        );
+        // The daemon's own stop: marked, and nothing owed after it.
+        record.mark_stopping();
+        assert!(record.stopped_on_request());
+        assert_eq!(record.stop_owed(), None);
+        record.ask_stop(StopIntent::Graceful);
+        assert_eq!(record.stop_owed(), Some(StopIntent::Graceful));
+        record.ask_stop(StopIntent::Kill);
+        assert_eq!(record.stop_owed(), Some(StopIntent::Kill));
+        // Neither a gentler request nor the daemon's own takes it back.
+        record.mark_stopping();
+        record.ask_stop(StopIntent::Graceful);
+        assert_eq!(
+            record.stop_owed(),
+            Some(StopIntent::Kill),
+            "a gentler request does not take a kill back"
+        );
+        assert!(StopIntent::of(true).force() && !StopIntent::of(false).force());
+
+        // Through storage, as a JSON blob.
+        let stored = serde_json::to_value(&record).unwrap();
+        assert_eq!(stored["stop_intent"], "kill");
+        let back: AgentRecord = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(back, record);
+
+        // A daemon that kept the mark and no strength wrote it last.
+        let mut older = stored;
+        older.as_object_mut().unwrap().remove("stop_intent");
+        let older: AgentRecord = serde_json::from_value(older).unwrap();
+        assert!(older.stopped_on_request());
+        assert_eq!(older.stop_owed(), None);
+
+        // Once the run has ended nothing is owed, and the record still
+        // says what was asked of it.
+        record.status = AgentStatus::Exited { code: None };
+        assert_eq!(record.stop_owed(), None);
+        assert_eq!(record.stop_intent, Some(StopIntent::Kill));
+
+        // The next run under this id owes nothing of the last one's.
+        record.begin_run();
+        record.status = AgentStatus::Running;
+        assert_eq!(record.stop_intent, None);
+        assert_eq!(record.stop_owed(), None);
+        record.ask_stop(StopIntent::Graceful);
+        assert_eq!(record.stop_owed(), Some(StopIntent::Graceful));
+
+        // A mark that is unknown owes nothing.
+        record.stop_requested = None;
+        assert_eq!(record.stop_owed(), None);
     }
 
     /// A stop is marked on the run it was asked of, outlives the exit,
