@@ -4339,7 +4339,8 @@ async fn a_restored_agent_does_not_inherit_the_shutdowns_stop() {
 /// A session that comes back as a new process takes up its ended record
 /// (`session_resumed`): a run of its own under that id. The stop asked of
 /// the record's last run, which it ended in, does not come with it, in
-/// memory or on disk.
+/// memory or on disk, and neither does how hard: the last run was killed,
+/// and a plain stop of the one that came back asks it to end.
 #[tokio::test]
 async fn a_session_that_comes_back_does_not_inherit_its_last_runs_stop() {
     let dir = TempDir::new().unwrap();
@@ -4369,16 +4370,18 @@ async fn a_session_that_comes_back_does_not_inherit_its_last_runs_stop() {
         }
     };
     let earlier = register(&daemon, first.id()).await;
+    // Killed: the strongest thing that can be asked of a run.
     let Response::Agent { agent: stopping } = daemon
         .handle(Request::Stop {
             agent: earlier.id.to_string(),
-            force: false,
+            force: true,
         })
         .await
     else {
         panic!("the session could not be stopped");
     };
     assert!(stopping.stopped_on_request());
+    assert_eq!(stopping.stop_intent, Some(StopIntent::Kill));
     let _ = first.kill();
     first.wait().unwrap();
     daemon.check_liveness();
@@ -4407,13 +4410,41 @@ async fn a_session_that_comes_back_does_not_inherit_its_last_runs_stop() {
                 .unwrap(),
         )
     };
-    let _ = second.kill();
-    let _ = second.wait();
     assert_eq!(back.id, earlier.id, "the ended record, taken up");
     assert!(memory.status.is_live());
     assert_eq!(memory.pid, Some(second.id()));
     assert_eq!(memory.stop_requested, Some(false), "not inherited");
     assert_eq!(stored.stop_requested, Some(false), "nor on disk");
+    assert_eq!(
+        (memory.stop_intent, stored.stop_intent),
+        (None, None),
+        "nor how hard the last run was asked"
+    );
+    // So a plain stop of the run that came back is a plain stop, on the
+    // record and in the signal its process gets: not the kill the last
+    // run was asked.
+    let Response::Agent { agent: asked } = daemon
+        .handle(Request::Stop {
+            agent: back.id.to_string(),
+            force: false,
+        })
+        .await
+    else {
+        panic!("the session that came back could not be stopped");
+    };
+    assert_eq!(asked.stop_intent, Some(StopIntent::Graceful));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let ended = second.wait().unwrap();
+        assert_eq!(
+            ended.signal(),
+            Some(nix::sys::signal::Signal::SIGTERM as i32),
+            "asked to end, not killed"
+        );
+    }
+    let _ = second.kill();
+    let _ = second.wait();
 }
 
 /// A refused claim says by whom: the holder's name, which is who the

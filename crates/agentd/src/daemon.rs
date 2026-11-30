@@ -21,7 +21,7 @@ use agentdocker_core::{
     AgentId, AgentRecord, AgentSpec, AgentStatus, Attribution, Change, ChangeKind, Claimed,
     Destination, DiscoveredProcess, Envelope, ErrorCode, Event, EventKind, JournalEntry,
     JournalKind, Lease, LeaseError, LeaseId, LeaseMode, LeaseTable, MessageId, ProjectId,
-    ProjectRef, ProjectSource, Registry, RegistryError, Request, ResourceKey, Response,
+    ProjectRef, ProjectSource, Registry, RegistryError, Request, ResourceKey, Response, StopIntent,
     SummarySource, VcsState,
     channel::{Channel, ChannelId},
     journal::{cap_paths, synthesise_summary},
@@ -1493,7 +1493,12 @@ impl Daemon {
                 }
                 continue;
             }
-            if let response @ Response::Error { .. } = self.stop(id.as_str(), false) {
+            // The daemon's own stop: delivered by this daemon or not at
+            // all. An owner that outlives the shutdown is taken back by
+            // the next daemon and is sent nothing on account of it.
+            if let response @ Response::Error { .. } =
+                self.stop_for(id.as_str(), false, Stopper::Shutdown)
+            {
                 warn!(agent = %id, ?response, "managed agent did not stop during shutdown");
             }
         }
@@ -1541,7 +1546,13 @@ impl Daemon {
         }
     }
 
+    /// Stop an agent because a person or an agent asked: the stop is
+    /// owed to its run until it is delivered, by this daemon or the next.
     fn stop(&self, reference: &str, force: bool) -> Response {
+        self.stop_for(reference, force, Stopper::Asked)
+    }
+
+    fn stop_for(&self, reference: &str, force: bool, by: Stopper) -> Response {
         let record = {
             let mut state = lock(&self.state);
             if let Some(error) = state.storage_failure().or_else(|| state.transferring()) {
@@ -1557,10 +1568,14 @@ impl Daemon {
             }
             if let Some(control) = state.control(&id) {
                 // Save the intent and event before the supervisor can signal the child.
-                let agent = match state.commit_stop(record, force) {
+                let agent = match state.commit_stop(record, force, by) {
                     Ok(agent) => agent,
                     Err(error) => return *error,
                 };
+                // What is sent is what the record now holds: the strongest
+                // request made of this run, whichever receiver heard the
+                // earlier ones.
+                let force = stop_force(&agent, force);
                 control.send_modify(|pending| *pending = Some(force || pending.unwrap_or(false)));
                 return Response::Agent { agent };
             }
@@ -1626,11 +1641,14 @@ impl Daemon {
                     };
                 }
                 let current = current.clone();
-                match state.commit_stop(current, force) {
+                match state.commit_stop(current, force, by) {
                     Ok(agent) => agent,
                     Err(error) => return *error,
                 }
             };
+            // A gentler request after a kill is still a kill: the record
+            // holds the strongest one made of this run.
+            let force = stop_force(&agent, force);
             // The identity checked above is the identity ended: on Unix a
             // signal to the pid (or the managed process group it leads);
             // on Windows the host crate terminates the process through a
@@ -4655,18 +4673,43 @@ impl Daemon {
     }
 }
 
+/// The strength to signal with after a stop was committed on `agent`: the
+/// strongest asked of its run, which is at least this request's.
+fn stop_force(agent: &AgentRecord, asked: bool) -> bool {
+    asked || agent.stop_intent.is_some_and(StopIntent::force)
+}
+
+/// On whose account an agent is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopper {
+    /// A person or an agent asked it of this run. The strength is kept
+    /// on the record ([`AgentRecord::ask_stop`]) and the stop is owed
+    /// until it is delivered, across daemons.
+    Asked,
+    /// The daemon, as it shuts down. Marked on the run and owed by this
+    /// daemon alone: the next one takes a surviving owner back and lets
+    /// it run, and brings back what was to be restored.
+    Shutdown,
+}
+
 impl State {
     /// Commit the stop record and event before publishing or signaling a process.
     fn commit_stop(
         &mut self,
         mut agent: AgentRecord,
         force: bool,
+        by: Stopper,
     ) -> Result<AgentRecord, Box<Response>> {
         let now = Utc::now();
         // `stopping`, and the stop marked on this run, in the record the
         // `agent_stopping` event is committed with: once it has exited,
         // whatever it exited with, its record still says a stop was asked.
-        agent.mark_stopping();
+        // One that was asked for is kept with its strength until then,
+        // for whatever has to send it again.
+        match by {
+            Stopper::Asked => agent.ask_stop(StopIntent::of(force)),
+            Stopper::Shutdown => agent.mark_stopping(),
+        }
         agent.last_seen = now;
         let event = Event::new(
             EventKind::AgentStopping {
@@ -5644,6 +5687,14 @@ impl State {
     /// reach the same installation. `written` says the run is on the
     /// record already (a reattachment); a launch says false, and
     /// [`State::written`] when its start is committed.
+    ///
+    /// A receiver installed for a run that is on the record takes that
+    /// run's stop from the record: a stop committed before the daemon
+    /// that committed it went away, or while no receiver was in place, is
+    /// owed still ([`AgentRecord::stop_owed`]), at the strength it was
+    /// asked with, and the new receiver's first act is to send it. A
+    /// stop asked from here on reaches the same channel, in this same
+    /// hold of the state.
     pub(super) fn install(
         &mut self,
         supervision: &Supervision,
@@ -5651,6 +5702,17 @@ impl State {
         session: Option<supervisor::Session>,
         written: bool,
     ) {
+        if written
+            && let Some(owed) = self
+                .registry
+                .get(&supervision.agent)
+                .filter(|record| supervision.run.is(record))
+                .and_then(AgentRecord::stop_owed)
+        {
+            sender.send_modify(|pending| {
+                *pending = Some(owed.force() || pending.unwrap_or(false));
+            });
+        }
         self.supervised.insert(
             supervision.agent.clone(),
             Control {
@@ -7847,7 +7909,7 @@ impl State {
         // The fresh process's run, under the record that stays, with its
         // own stop evidence: whatever stop the record's last run had is
         // not this one's.
-        canonical.stop_requested = fresh.stop_requested;
+        canonical.take_stop(&fresh);
         canonical.ending = fresh.ending;
         // And with what its own launch stated of its provider and model.
         canonical.take_model(&fresh);
