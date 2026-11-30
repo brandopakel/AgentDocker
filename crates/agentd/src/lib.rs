@@ -312,7 +312,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
     // Bind before any restored command can execute. Poll serving alongside
     // restoration so an agent's first hook/MCP request can receive a reply.
     #[cfg(unix)]
-    let (listener, predecessor, inherited_restricted, owners_reattached) = match takeover {
+    let (listener, predecessor, inherited_restricted) = match takeover {
         Some(handover) => {
             let listener = handover.tokio_listener()?;
             let restricted = handover.tokio_restricted()?;
@@ -327,9 +327,12 @@ async fn serve(args: Args) -> anyhow::Result<()> {
                 restricted_unavailable: None,
             });
             // Everything slow happens before the one write that makes this
-            // process the coordinator: owners are reattached while still
-            // fenced (their exit reports wait as deferred writes), so that
-            // acceptance and readiness are the same moment. A successor
+            // process the coordinator: the owners that answer are
+            // reattached while still fenced, so that acceptance and
+            // readiness are the same moment. An owner that finished or is
+            // gone ends its record, which is a write: it is left for the
+            // reattachment the maintenance task runs once this daemon
+            // may write. A successor
             // that fails before this point has written nothing and the
             // predecessor takes authority back; one that fails after it was
             // already serving, and a service manager restarts it.
@@ -363,7 +366,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
                 transfer = %handover.handover.transfer,
                 "took over from the predecessor; serving on its listener"
             );
-            (listener, Some(handover.socket), restricted, true)
+            (listener, Some(handover.socket), restricted)
         }
         None => {
             let listener = server::bind(&daemon).await?;
@@ -375,21 +378,20 @@ async fn serve(args: Args) -> anyhow::Result<()> {
                     restricted_unavailable: None,
                 });
             }
-            (listener, None, None, false)
+            (listener, None, None)
         }
     };
     #[cfg(windows)]
-    let (listener, predecessor, inherited_restricted, owners_reattached): (
+    let (listener, predecessor, inherited_restricted): (
         agentdocker_host::ipc::Listener,
         Option<std::convert::Infallible>,
         Option<agentdocker_host::ipc::Listener>,
-        bool,
     ) = {
         let listener = server::bind(&daemon).await?;
         if own_lock.is_some() {
             daemon.hold(daemon::reload::Held {});
         }
-        (listener, None, None, false)
+        (listener, None, None)
     };
     startup_checkpoint("listener_bound");
     daemon.expect_watcher();
@@ -411,9 +413,10 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         // Here and not with the reattachment, which a successor makes
         // while it may not write yet.
         daemon.acknowledge_owners();
-        if !owners_reattached {
-            daemon.reattach_owners().await;
-        }
+        // Again where a successor already ran it while fenced: it takes
+        // only the records nothing holds, which are then the ones whose
+        // end it could not write.
+        daemon.reattach_owners().await;
         daemon.restore_agents().await;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         // After a stall (a slow git sweep, a long store write) the missed

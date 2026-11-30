@@ -62,16 +62,41 @@ impl Daemon {
     /// Take back the managed agents whose session owners outlived the
     /// previous daemon. Runs before the liveness sweep, so an agent with a
     /// live owner is never retired for lacking a supervisor here.
+    ///
+    /// Run twice by a successor: once while it may not write yet, before
+    /// it accepts the transfer, and again once it has. The first takes
+    /// back what needs no write, the owners that answer and the ones that
+    /// live and are slow, so that it is ready the moment it accepts. An
+    /// owner that finished while nobody watched, or that is gone, ends its
+    /// record, which is a write: those are left as they are, with nothing
+    /// installed, and the second run, which looks only at records nothing
+    /// holds, records them. A daemon that is the writer from the start
+    /// runs it once and does both.
     pub async fn reattach_owners(self: &Arc<Self>) {
-        let candidates: Vec<AgentRecord> = lock(&self.state)
-            .registry
-            .live()
-            .filter(|a| a.managed && a.owner.is_some())
-            .cloned()
-            .collect();
+        let candidates: Vec<AgentRecord> = {
+            let state = lock(&self.state);
+            state
+                .registry
+                .live()
+                .filter(|a| a.managed && a.owner.is_some())
+                .filter(|a| !state.supervised.contains_key(&a.id))
+                .cloned()
+                .collect()
+        };
         for record in candidates {
             let id = record.id.clone();
-            match supervisor::reattach(self, &record).await {
+            let reattached = supervisor::reattach(self, &record).await;
+            // An end is a write. Tried while fenced it is skipped, its
+            // report unacknowledged, and nothing would try it again: it
+            // waits for the run after the transfer is accepted.
+            if !matches!(reattached, Ok(supervisor::Reattached::Running(_))) && self.fenced() {
+                let owner_alive = record.owner.as_ref().is_some_and(supervisor::owner_alive);
+                if matches!(reattached, Ok(supervisor::Reattached::Exited(_))) || !owner_alive {
+                    tracing::debug!(agent = %id.short(), "an ended or lost run is left for the writer to record");
+                    continue;
+                }
+            }
+            match reattached {
                 Ok(supervisor::Reattached::Running(spawned)) => {
                     let supervising = self.supervision_of(&id, &spawned);
                     let owner_pid = spawned.owner.pid;
@@ -147,7 +172,17 @@ impl Daemon {
         let owner = record.owner.clone().expect("candidates have owners");
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            match supervisor::reattach(&self, &record).await {
+            let reattached = supervisor::reattach(&self, &record).await;
+            // What ends the record waits until this daemon may write: the
+            // placeholder stays, the agent stays owned, and the next turn
+            // looks again.
+            if !matches!(reattached, Ok(supervisor::Reattached::Running(_)))
+                && self.fenced()
+                && (reattached.is_ok() || !supervisor::owner_alive(&owner))
+            {
+                continue;
+            }
+            match reattached {
                 Ok(supervisor::Reattached::Running(spawned)) => {
                     self.reattached(&waiting, &stopped, *spawned);
                     return;
@@ -2457,6 +2492,186 @@ mod tests {
                 "the record is as the daemon before left it"
             );
         }
+    }
+
+    /// A successor opened beside a daemon that offered it the transfer:
+    /// fenced until it accepts.
+    fn a_successor(dir: &TempDir, predecessor: &Daemon) -> (Arc<Daemon>, String) {
+        let transfer = predecessor.offer_transfer(std::process::id()).unwrap();
+        let successor = Arc::new(
+            Daemon::open(dir.path().join("state"), dir.path().join("successor.sock")).unwrap(),
+        );
+        assert!(successor.fenced(), "it may not write yet");
+        (successor, transfer.id)
+    }
+
+    fn status_of(daemon: &Daemon, id: &AgentId) -> AgentStatus {
+        lock(&daemon.state).registry.get(id).unwrap().status.clone()
+    }
+
+    /// A successor reattaches while it may not write yet. An owner that
+    /// finished while nobody watched ends its record, which is a write:
+    /// tried then, it was skipped, nothing tried it again, and the
+    /// liveness check ended the record as found gone, its code lost and
+    /// its owner never acknowledged. It is left for the reattachment the
+    /// successor runs once it has accepted, which records the exit as the
+    /// owner reported it and lets the owner go.
+    #[tokio::test]
+    async fn a_fenced_successor_records_the_exit_it_finds_once_it_may_write() {
+        use agentdocker_core::session::{FORMAT, OwnerHello};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (predecessor, id) = holding(&dir, &owner);
+        // The owner: finished, its report saved, waiting at its address.
+        let (socket, exit) = left_behind(&predecessor, &id, &owner);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = agentdocker_host::lock::try_exclusive(&socket.with_extension("lock"))
+            .unwrap()
+            .unwrap();
+        let (successor, transfer) = a_successor(&dir, &predecessor);
+
+        successor.reattach_owners().await;
+        assert_eq!(status_of(&successor, &id), AgentStatus::Running);
+        assert!(lock(&successor.state).supervised.is_empty());
+        assert!(exit.exists());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "nobody is acknowledged for an exit that is not written"
+        );
+
+        successor.accept_transfer(&transfer).unwrap();
+        // As the maintenance task goes on from here.
+        successor.acknowledge_owners();
+        successor.reattach_owners().await;
+        assert_eq!(
+            status_of(&successor, &id),
+            AgentStatus::Exited { code: Some(3) },
+            "recorded as the owner reported it"
+        );
+        assert_eq!(
+            successor.stored_agents_for_test()[0].status,
+            AgentStatus::Exited { code: Some(3) }
+        );
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the owner is connected to")
+                .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let hello = OwnerHello {
+            format: FORMAT,
+            agent: id.clone(),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at,
+            child: Some(ChildIdentity {
+                pid: owner.pid,
+                started_at: owner.started_at,
+                tty: false,
+            }),
+            activated: true,
+            output_offset: 0,
+        };
+        let mut line = serde_json::to_vec(&hello).unwrap();
+        line.push(b'\n');
+        writer.write_all(&line).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<OwnerCommand>(&received.unwrap()).unwrap(),
+            OwnerCommand::Acknowledge
+        );
+        drop(held);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while exit.exists() || !still_owed(&successor).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the owner was not let go"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        successor.check_liveness();
+        assert_eq!(
+            status_of(&successor, &id),
+            AgentStatus::Exited { code: Some(3) },
+            "and the liveness check has nothing left to find"
+        );
+    }
+
+    /// The same for an owner that is gone: a fenced successor leaves the
+    /// record as it is, and once it may write ends it as lost, with why,
+    /// where the liveness check would have ended it as found gone.
+    #[tokio::test]
+    async fn a_fenced_successor_records_a_lost_owner_once_it_may_write() {
+        let dir = TempDir::new().unwrap();
+        let owner = an_owner(5);
+        let (predecessor, id) = holding(&dir, &owner);
+        let (successor, transfer) = a_successor(&dir, &predecessor);
+
+        successor.reattach_owners().await;
+        assert_eq!(status_of(&successor, &id), AgentStatus::Running);
+        assert!(lock(&successor.state).supervised.is_empty());
+
+        successor.accept_transfer(&transfer).unwrap();
+        successor.reattach_owners().await;
+        let status = status_of(&successor, &id);
+        let AgentStatus::Failed { reason } = &status else {
+            panic!("ended as lost: {status:?}")
+        };
+        assert!(reason.contains("session owner lost"), "{reason}");
+        assert_eq!(successor.stored_agents_for_test()[0].status, status);
+    }
+
+    /// And for an owner that was slow to answer and finished while the
+    /// successor was still fenced: the retry keeps its placeholder, so
+    /// the agent stays owned and out of the liveness check's reach, and
+    /// records the exit once the successor may write.
+    #[tokio::test]
+    async fn a_fenced_retry_keeps_its_agent_owned_until_it_may_write() {
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (predecessor, id) = holding(&dir, &owner);
+        let (successor, transfer) = a_successor(&dir, &predecessor);
+
+        // Alive and not answering: nothing listens at its address.
+        successor.reattach_owners().await;
+        assert!(lock(&successor.state).supervised.contains_key(&id));
+        // It finishes: its report appears.
+        let (_, exit) = left_behind(&successor, &id, &owner);
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert_eq!(status_of(&successor, &id), AgentStatus::Running);
+        assert!(
+            lock(&successor.state).supervised.contains_key(&id),
+            "still owned while the exit cannot be written"
+        );
+        successor.check_liveness();
+        assert_eq!(status_of(&successor, &id), AgentStatus::Running);
+
+        successor.accept_transfer(&transfer).unwrap();
+        // The maintenance task's reattachment leaves an owned record to
+        // its retry.
+        successor.reattach_owners().await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_of(&successor, &id) == AgentStatus::Running {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the retry did not record the exit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            status_of(&successor, &id),
+            AgentStatus::Exited { code: Some(3) }
+        );
+        assert!(
+            exit.exists(),
+            "nobody answers at its address to be acknowledged"
+        );
     }
 
     /// The owner's proof that the program never began survives the exit
