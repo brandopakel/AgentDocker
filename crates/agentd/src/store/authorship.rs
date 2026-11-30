@@ -646,6 +646,7 @@ mod tests {
             name: "writer".into(),
             runtime: "codex".into(),
             configured: None,
+            configured_by: Default::default(),
             session: Some("s1".into()),
         });
         let (events, added) = store.record_authorship(&first, 1).unwrap();

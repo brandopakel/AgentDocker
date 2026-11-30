@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::*;
 use agentdocker_core::evidence::{
-    Collector, Configured, FindingsPresence, ModelEvidence, Observed, ObservedResult,
+    Collector, Configured, ConfiguredBy, FindingsPresence, ModelEvidence, Observed, ObservedResult,
 };
 use agentdocker_core::gate::{
     self, CodeVerdict, Findings, GATE_ROLE, Lifted, NOTE_CHARS, SupersedeReason, Supersession,
@@ -686,6 +686,7 @@ impl Daemon {
                             provider: r.spec.provider.clone(),
                             model: r.spec.model.clone(),
                         }),
+                    configured_by: now.map(ConfiguredBy::of).unwrap_or_default(),
                     session: session(now),
                     observed: Some(observed),
                 }
@@ -1911,6 +1912,79 @@ mod tests {
         assert!(observed.incomplete.contains(&Incomplete::CollectorPending));
         assert!(observed.incomplete.contains(&Incomplete::EnabledUnknown));
         assert!(!observed.incomplete.contains(&Incomplete::CollectorOff));
+    }
+
+    /// A reviewer whose session came back under its record: its evidence
+    /// names what that run's own registration stated, and says so; a record
+    /// no daemon that keeps it has written since its run began does not say
+    /// of which launch its model is, and neither does its evidence.
+    #[tokio::test]
+    async fn a_resumed_reviewer_s_evidence_names_its_own_launch_s_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = open(&tmp);
+        let repo = tmp.path().join("repo");
+        repository(&repo, "main");
+        register(&daemon, "author", &repo).await;
+        let mut kept: Option<AgentId> = None;
+        for model in ["model-a", "model-b"] {
+            let mut process = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let Response::Agent { agent } = daemon
+                .handle(Request::Register {
+                    spec: AgentSpec {
+                        name: "reviewer".into(),
+                        runtime: "codex".into(),
+                        provider: Some("openai".into()),
+                        model: Some(model.into()),
+                        workdir: Some(repo.clone()),
+                        labels: [("session_id".into(), "session-r".into())].into(),
+                        ..AgentSpec::default()
+                    },
+                    pid: Some(process.id()),
+                    session: None,
+                })
+                .await
+            else {
+                panic!("registered")
+            };
+            let id = kept.get_or_insert_with(|| agent.id.clone()).clone();
+            assert_eq!(agent.id, id, "the session's record, taken up");
+            give_role(&daemon, &id, "reviewer");
+            let said = given(
+                &daemon,
+                worded(&id, "none", Findings::default(), Some(false), None),
+            )
+            .await;
+            let evidence = said.evidence.unwrap();
+            assert_eq!(
+                evidence.configured,
+                Some(Configured {
+                    provider: Some("openai".into()),
+                    model: Some(model.into()),
+                })
+            );
+            assert_eq!(evidence.configured_by, ConfiguredBy::ThisRun);
+            // As an earlier daemon left the record.
+            lock(&daemon.state)
+                .registry
+                .get_mut(&id)
+                .unwrap()
+                .model_of_run = false;
+            let unsaid = given(
+                &daemon,
+                worded(&id, "none", Findings::default(), Some(false), None),
+            )
+            .await;
+            assert_eq!(
+                unsaid.evidence.unwrap().configured_by,
+                ConfiguredBy::Unknown
+            );
+            process.kill().unwrap();
+            process.wait().unwrap();
+            lock(&daemon.state).mark_exited(&id, AgentStatus::Exited { code: Some(0) });
+        }
     }
 
     /// A verdict set aside keeps whether its counts were stated and its

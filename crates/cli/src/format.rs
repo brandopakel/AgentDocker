@@ -1016,6 +1016,16 @@ pub fn event_line(event: &Event) -> String {
         EventKind::AgentSessionBound { agent, session } => {
             format!("agent bound      {} to session {session}", agent.short())
         }
+        EventKind::AgentModelStated {
+            agent,
+            provider,
+            model,
+        } => format!(
+            "agent model      {} states {}/{}",
+            agent.short(),
+            crate::out::text::shown(provider.as_deref().unwrap_or("?")),
+            crate::out::text::shown(model.as_deref().unwrap_or("?"))
+        ),
         EventKind::AgentThreadLearned {
             agent,
             role,

@@ -813,9 +813,10 @@ fn receipts_said(
             Some(author) => {
                 let configured = author.configured.as_ref().map_or_else(String::new, |c| {
                     format!(
-                        ", configured {}/{}",
+                        ", configured {}/{}{}",
                         shown(c.provider.as_deref().unwrap_or("?")),
-                        shown(c.model.as_deref().unwrap_or("?"))
+                        shown(c.model.as_deref().unwrap_or("?")),
+                        author.configured_by.said()
                     )
                 });
                 format!(
@@ -920,8 +921,9 @@ fn round(v: &CodeVerdict) -> String {
     };
     if let Some(configured) = &evidence.configured {
         said.push_str(&format!(
-            "; configured {}",
-            pair(configured.provider.as_deref(), configured.model.as_deref())
+            "; configured {}{}",
+            pair(configured.provider.as_deref(), configured.model.as_deref()),
+            evidence.configured_by.said()
         ));
     }
     if let Some(observed) = &evidence.observed {
@@ -1436,6 +1438,7 @@ mod tests {
                 provider: Some("openai".into()),
                 model: Some("model-a".into()),
             }),
+            configured_by: agentdocker_core::evidence::ConfiguredBy::ThisRun,
             session: None,
         };
         let coverage = AuthorshipCoverage {
@@ -1451,7 +1454,15 @@ mod tests {
             &ProjectId::from("p"),
             "refs/heads/feature/x",
             &[
-                receipt(5, Basis::HookSession, Some(author)),
+                receipt(5, Basis::HookSession, Some(author.clone())),
+                receipt(
+                    4,
+                    Basis::HookSession,
+                    Some(AuthorSnapshot {
+                        configured_by: Default::default(),
+                        ..author
+                    }),
+                ),
                 receipt(6, Basis::HookOwner, None),
             ],
             Some(6),
@@ -1460,6 +1471,7 @@ mod tests {
         for expected in [
             "refs/heads/feature/x in project p",
             "#5 aaaaaaaa by writ\\u{202e}er (codex, configured openai/model-a)",
+            "#4 aaaaaaaa by writ\\u{202e}er (codex, configured openai/model-a (of which launch is not known))",
             "reported from its own session",
             "reported unauthenticated; its worktree, not shown to be its commit",
             "agent agent-1-id (no snapshot kept)",
@@ -1583,6 +1595,7 @@ mod tests {
                 provider: Some("open\u{202e}ai".into()),
                 model: Some("model-b".into()),
             }),
+            configured_by: ConfiguredBy::ThisRun,
             session: Some("s1".into()),
             observed: Some(Observed {
                 window: Some(Window {
@@ -1610,6 +1623,7 @@ mod tests {
             line.contains("configured open\\u{202e}ai/model-b"),
             "{line}"
         );
+        assert!(!line.contains("of which launch"), "{line}");
         assert!(line.contains("since its verdict #4 (inferred)"), "{line}");
         assert!(
             line.contains("none of its own session in retained data; 3 samples attributed to it from other sessions"),
@@ -1619,6 +1633,13 @@ mod tests {
             line.contains(
                 "may be incomplete: the window starts before retention; collection was off"
             ),
+            "{line}"
+        );
+        // Evidence that does not say of which launch its model is, says so.
+        v.evidence.as_mut().unwrap().configured_by = ConfiguredBy::Unknown;
+        let line = round(&v);
+        assert!(
+            line.contains("/model-b (of which launch is not known)"),
             "{line}"
         );
     }

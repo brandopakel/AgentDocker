@@ -1165,12 +1165,14 @@ impl State {
         canonical.pid = Some(pid);
         canonical.process_started_at = Some(started_at);
         canonical.process_group = caller.process_group;
-        canonical.status = caller.status;
+        canonical.status = caller.status.clone();
         // The caller's run, now under the prior id, with its own stop
         // evidence and ending: a stop asked of the prior run, or how it
         // ended, is not this one's.
         canonical.stop_requested = caller.stop_requested;
         canonical.ending = caller.ending;
+        // Nor is what that run's launch stated of its model.
+        canonical.take_model(&caller);
         canonical.last_seen = now;
         canonical.vcs = caller.vcs.clone();
         for (key, value) in &caller.spec.labels {
@@ -2288,6 +2290,14 @@ mod tests {
 
         let fresh = register("codex-new", std::process::id()).await;
         assert_eq!(fresh.stop_requested, Some(false));
+        // What each run's own launch stated of its model.
+        {
+            let mut state = lock(&daemon.state);
+            for (id, model) in [(&prior.id, "model-a"), (&fresh.id, "model-b")] {
+                let record = state.registry.get_mut(id).unwrap();
+                record.state_model(Some("openai".into()), Some(model.into()));
+            }
+        }
         let Response::InputResumed { agent, .. } = daemon
             .handle(Request::ResumeInput {
                 agent: fresh.id.to_string(),
@@ -2321,6 +2331,14 @@ mod tests {
         assert_eq!(memory.pid, Some(std::process::id()), "the new run");
         assert_eq!(memory.stop_requested, Some(false), "not inherited");
         assert_eq!(stored.stop_requested, Some(false), "nor on disk");
+        for record in [&memory, &stored] {
+            assert_eq!(
+                record.spec.model.as_deref(),
+                Some("model-b"),
+                "the new run's"
+            );
+            assert!(record.model_of_run);
+        }
         drop(daemon);
         let (reopened, _) = marks(&open(&dir));
         assert_eq!(reopened.stop_requested, Some(false), "nor after a reopen");
