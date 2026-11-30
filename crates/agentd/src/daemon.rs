@@ -5951,12 +5951,14 @@ impl State {
     }
 
     /// The claim on the address of an owner still to be let go, for the
-    /// acknowledgement that opens it: only where the agent id is not
-    /// running again, whose address is then that run's, and where nobody
-    /// holds it. A launch that holds it has waited for the earlier owner
-    /// to leave already.
+    /// acknowledgement that opens it: only where no run is installed
+    /// under the agent id, whose address is then that run's owner's, and
+    /// where nobody holds the claim. A launch that holds it has waited
+    /// for the earlier owner to leave already and is starting its own; a
+    /// launch that has not got that far, still waiting for the earlier
+    /// owner to leave, holds nothing, and this is what lets it go on.
     pub(super) fn address_for_acknowledgement(&mut self, owed: &Unacknowledged) -> Option<Address> {
-        if self.is_live(&owed.agent) {
+        if self.supervised.contains_key(&owed.agent) {
             return None;
         }
         self.claim_address(&owed.agent)

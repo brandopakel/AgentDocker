@@ -187,6 +187,12 @@ pub struct Spawned {
     /// Bytes of output already relayed into the scrollback; an `Attach`
     /// after a reattach asks for what follows.
     relayed: u64,
+    /// The claim on the agent's address a launch took to start this
+    /// run's owner, kept until the run is handed to supervision, by which
+    /// time its control is installed: in between nothing else opens the
+    /// address, which is this run's owner's already. None for a run that
+    /// was reattached, whose caller holds the claim itself.
+    address: Option<Address>,
 }
 
 /// A managed agent's terminal, as the daemon presents it: what it prints,
@@ -286,6 +292,7 @@ pub(crate) async fn spawned_for_test(
         output: None,
         scrollback: None,
         relayed: 0,
+        address: None,
     };
     (spawned, peer)
 }
@@ -389,7 +396,7 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
     vacated(&daemon.home, &record.id).await?;
     // From here to the checked hello nothing else of this daemon opens
     // the address or starts an owner at it.
-    let _address = claimed_for_launch(daemon, &record.id).await?;
+    let address = claimed_for_launch(daemon, &record.id).await?;
     let link = match daemon.owner_mode() {
         OwnerMode::InProcess => OwnerLink::InProcess(tokio::spawn(crate::owner::serve(launch))),
         OwnerMode::Process(executable) => {
@@ -459,6 +466,7 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
         output: None,
         scrollback: None,
         relayed: 0,
+        address: Some(address),
     };
     if child.tty {
         spawned.open_session();
@@ -709,6 +717,7 @@ pub async fn reattach(
         output: None,
         scrollback: None,
         relayed: 0,
+        address: None,
     };
     if child.tty {
         spawned.open_session();
@@ -1244,6 +1253,9 @@ pub fn supervise(
     // Counted before the task exists, so a shutdown that looks between the
     // two finds it; and to the task's last line, its tidying included.
     let at_work = daemon.supervising();
+    // Handed to supervision: its control is installed, and the address
+    // is free for whoever has cause to open it next, this relay first.
+    drop(spawned.address.take());
     tokio::spawn(async move {
         let _at_work = at_work;
         let id = supervision.agent.clone();
@@ -1545,6 +1557,7 @@ mod tests {
             output: None,
             scrollback: None,
             relayed: 0,
+            address: None,
         };
         spawned.open_session();
         spawned
@@ -1682,6 +1695,7 @@ mod tests {
                 output: None,
                 scrollback: None,
                 relayed: 0,
+                address: None,
             };
             spawned.open_session();
             let session = spawned.session.as_ref().unwrap();
@@ -1919,6 +1933,7 @@ mod tests {
                 output: None,
                 scrollback: None,
                 relayed: 0,
+                address: None,
             };
             // Installed first, as every launch does before it supervises.
             let supervising = daemon.supervision_of(&id, &spawned);

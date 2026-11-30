@@ -977,6 +977,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    use crate::daemon::Reconnect;
     use agentdocker_core::session::{
         ChildIdentity, ExitReport, OwnerCommand, SessionOwner, Unacknowledged,
     };
@@ -2327,18 +2328,24 @@ mod tests {
         unopened().await;
         assert_eq!(still_owed(&daemon), vec![owed.clone()]);
 
-        // Its report, and the agent id running again: the pass of a
-        // daemon that opens decides it, and opens nothing.
+        // Its report, and a later run installed under the agent id:
+        // the pass of a daemon that opens decides it, and opens nothing.
         let (_, exit) = left_behind(&daemon, &id, &owner);
         relaunched(&daemon, &id);
+        let later = of(&daemon, &id, &an_owner(7));
+        let (control, _stop) = watch::channel(None);
+        daemon.install(&later, control, None, false);
         daemon.acknowledge_owners();
         unopened().await;
         assert!(exit.exists());
         assert_eq!(still_owed(&daemon), vec![owed.clone()]);
 
         // Ended again, and nobody answers at the address.
-        lock(&daemon.state).registry.get_mut(&id).unwrap().status =
-            AgentStatus::Exited { code: Some(3) };
+        {
+            let mut state = lock(&daemon.state);
+            state.supervised.remove(&id);
+            state.registry.get_mut(&id).unwrap().status = AgentStatus::Exited { code: Some(3) };
+        }
         drop(listener);
         std::fs::remove_file(&socket).unwrap();
         let_go(&daemon, &owed).await;
@@ -3264,6 +3271,338 @@ mod tests {
             "nothing connected to the earlier owner"
         );
         assert_eq!(std::fs::read(&exit).unwrap(), theirs);
+    }
+
+    /// One holder at a time has an agent id's address, and a claim ends
+    /// with its holder. A reattachment has it only for the run the record
+    /// is at, and a relay only while its own installation holds the
+    /// agent; an acknowledgement has it only where no run is installed
+    /// under the id.
+    #[tokio::test]
+    async fn an_address_has_one_holder_and_each_takes_it_on_its_own_terms() {
+        let dir = TempDir::new().unwrap();
+        let owner = an_owner(5);
+        let (daemon, id) = holding(&dir, &owner);
+        let record = lock(&daemon.state).registry.get(&id).unwrap().clone();
+
+        let first = claimed(&daemon, &id);
+        assert!(daemon.address_for_launch(&id).is_none(), "held");
+        assert!(daemon.address_for_reattachment(&record).is_none());
+        drop(first);
+        let again = daemon.address_for_reattachment(&record);
+        assert!(again.is_some(), "free once its holder is gone");
+        drop(again);
+        // Another agent's address is another address.
+        let other = AgentId::from("another-agent");
+        let _theirs = daemon.address_for_launch(&other).unwrap();
+        assert!(daemon.address_for_launch(&id).is_some());
+
+        // A relay: while its installation holds the agent.
+        let mine = of(&daemon, &id, &owner);
+        let (control, _stop) = watch::channel(None);
+        daemon.install(&mine, control, None, true);
+        let open = daemon.address_for_reconnect(&mine);
+        assert!(matches!(open, Reconnect::Open(_)), "{open:?}");
+        assert!(
+            matches!(daemon.address_for_reconnect(&mine), Reconnect::Wait),
+            "somebody has it: this relay, here"
+        );
+        drop(open);
+        let theirs = of(&daemon, &id, &owner);
+        let (control, _stop) = watch::channel(None);
+        daemon.install(&theirs, control, None, true);
+        assert!(
+            matches!(daemon.address_for_reconnect(&mine), Reconnect::Overtaken),
+            "another receiver was installed for the run"
+        );
+        assert!(matches!(
+            daemon.address_for_reconnect(&theirs),
+            Reconnect::Open(_)
+        ));
+
+        // A reattachment: only for the run the record is at, while it
+        // is live.
+        let mut earlier = record.clone();
+        earlier.owner = Some(an_owner(9));
+        assert!(daemon.address_for_reattachment(&earlier).is_none());
+        lock(&daemon.state).supervised.remove(&id);
+        let owed = ended(&daemon, &id, &owner);
+        assert!(
+            daemon.address_for_reattachment(&record).is_none(),
+            "an ended run is not reattached"
+        );
+
+        // An acknowledgement: where no run is installed under the id.
+        let free = lock(&daemon.state).address_for_acknowledgement(&owed);
+        assert!(free.is_some());
+        drop(free);
+        let later = of(&daemon, &id, &an_owner(7));
+        let (control, _stop) = watch::channel(None);
+        daemon.install(&later, control, None, false);
+        assert!(
+            lock(&daemon.state)
+                .address_for_acknowledgement(&owed)
+                .is_none(),
+            "the address is the installed run's"
+        );
+    }
+
+    /// A relay whose link drops after the agent stopped being its own
+    /// opens nothing: the address is the later run's, whose owner would
+    /// take the connection for its controller. It ends without a word of
+    /// its own, the later run's control stays as it is, and its own owner
+    /// is still reaped and let go.
+    #[tokio::test]
+    async fn an_overtaken_relay_opens_nothing_and_its_owner_is_still_let_go() {
+        use agentdocker_core::session::socket_path;
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (daemon, id) = holding(&dir, &owner);
+        lock(&daemon.state)
+            .registry
+            .get_mut(&id)
+            .unwrap()
+            .spec
+            .restart = agentdocker_core::RestartPolicy::No;
+        // The relay of the first run, its owner a process of its own.
+        let process = std::process::Command::new("sleep")
+            .arg("1")
+            .spawn()
+            .unwrap();
+        let (spawned, peer) =
+            supervisor::spawned_for_test(owner.clone(), owner.pid, owner.started_at, true).await;
+        let spawned = spawned.with_owner_process_for_test(process);
+        let first = daemon.supervision_of(&id, &spawned);
+        daemon.install(&first, spawned.control.clone(), None, true);
+        let relaying = supervisor::supervise(daemon.clone(), first, spawned);
+
+        // The record moves past that run: its end is written by another
+        // hand, and a later run is installed under the id, its owner
+        // serving at the address.
+        assert!(
+            daemon
+                .mark_exited(&id, AgentStatus::Exited { code: Some(0) })
+                .is_some()
+        );
+        assert_eq!(still_owed(&daemon).len(), 1, "the first run's owner");
+        relaunched(&daemon, &id);
+        let later = of(&daemon, &id, &an_owner(7));
+        let (control, _stop) = watch::channel(None);
+        daemon.install(&later, control.clone(), None, false);
+        let socket = socket_path(&daemon.home, &id);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        // The first relay's link goes.
+        drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(10), relaying)
+            .await
+            .expect("an overtaken relay ends")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "nothing connected to the later run's owner"
+        );
+        assert!(installed(&daemon, &id, &control), "the later run's control");
+        assert_eq!(
+            lock(&daemon.state).registry.get(&id).unwrap().status,
+            AgentStatus::Created,
+            "and its record, as it was"
+        );
+        assert!(
+            still_owed(&daemon).is_empty(),
+            "the first run's owner, reaped, is owed nothing more"
+        );
+    }
+
+    /// A launch waits for a claim another part of the daemon holds on its
+    /// address, and goes on once it is dropped: two things of one daemon
+    /// are never at one address together.
+    #[tokio::test]
+    async fn a_launch_waits_for_the_address_while_another_holds_it() {
+        let (_dir, daemon, record, marker) = saved().await;
+        let held = claimed(&daemon, &record.id);
+        let restoring = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { daemon.restore_agents().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(
+            !marker.exists() && !restoring.is_finished(),
+            "nothing is started at an address somebody holds"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(20), restoring)
+            .await
+            .expect("the launch goes on once the address is free")
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the restored command did not start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            daemon.address_for_launch(&record.id).is_some(),
+            "and the address is free again once the run is supervised"
+        );
+        daemon.stop_all().await;
+    }
+
+    /// The pass of a daemon that opens leaves alone an address somebody
+    /// holds: the owner stays owed and nothing connects. Where the
+    /// address is free the owner is connected to, once.
+    #[tokio::test]
+    async fn the_pass_opens_no_address_that_somebody_holds() {
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (daemon, id) = holding(&dir, &owner);
+        let owed = ended(&daemon, &id, &owner);
+        let (socket, exit) = left_behind(&daemon, &id, &owner);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let held = claimed(&daemon, &id);
+        daemon.acknowledge_owners();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "its address is somebody's"
+        );
+        assert!(exit.exists());
+        assert_eq!(still_owed(&daemon), vec![owed.clone()]);
+        drop(held);
+
+        daemon.acknowledge_owners();
+        // A second pass on its heels finds the first one's claim.
+        daemon.acknowledge_owners();
+        let connected =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await;
+        assert!(connected.is_ok(), "the owner is connected to");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "and by one of them only"
+        );
+        assert_eq!(still_owed(&daemon), vec![owed]);
+    }
+
+    /// A launch that comes before the pass, at an id whose earlier owner
+    /// still waits: it holds no claim while it waits for that owner to
+    /// leave, so the pass can have the address and acknowledge the owner,
+    /// and the launch then goes on. Were the claim taken first, each
+    /// would wait for the other until the launch gave up.
+    #[tokio::test]
+    async fn a_launch_ahead_of_the_pass_does_not_keep_the_earlier_owner_from_being_let_go() {
+        use agentdocker_core::session::{FORMAT, OwnerHello, exit_path, socket_path};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (_dir, daemon, record, marker) = saved().await;
+        let owner = a_living_owner();
+        let child = ChildIdentity {
+            pid: 1,
+            started_at: Utc::now() - Duration::seconds(60),
+            tty: false,
+        };
+        let owed = Unacknowledged {
+            agent: record.id.clone(),
+            owner: owner.clone(),
+            child_pid: Some(child.pid),
+            child_started_at: Some(child.started_at),
+            at: Utc::now(),
+        };
+        {
+            let mut state = lock(&daemon.state);
+            state
+                .store
+                .put_document(
+                    crate::store::UNACKNOWLEDGED_EXIT,
+                    owed.agent.as_str(),
+                    &owed,
+                )
+                .unwrap();
+            state
+                .unacknowledged
+                .insert(owed.agent.clone(), owed.clone());
+        }
+        let socket = socket_path(&daemon.home, &record.id);
+        let exit = exit_path(&daemon.home, &record.id);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let report = ExitReport {
+            agent: record.id.clone(),
+            owner: owner.clone(),
+            child: child.clone(),
+            code: Some(0),
+            signal: None,
+            log_flushed: true,
+            at: Utc::now(),
+            never_ran: None,
+        };
+        std::fs::write(&exit, serde_json::to_vec(&report).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = agentdocker_host::lock::try_exclusive(&socket.with_extension("lock"))
+            .unwrap()
+            .unwrap();
+
+        // The launch first: it waits for the earlier owner to leave.
+        let restoring = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { daemon.restore_agents().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!marker.exists() && !restoring.is_finished());
+        // Then the pass, which can still have the address.
+        daemon.acknowledge_owners();
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                .await
+                .expect("the pass reaches the earlier owner while the launch waits")
+                .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let hello = OwnerHello {
+            format: FORMAT,
+            agent: record.id.clone(),
+            owner_pid: owner.pid,
+            owner_started_at: owner.started_at,
+            child: Some(child),
+            activated: true,
+            output_offset: 0,
+        };
+        let mut line = serde_json::to_vec(&hello).unwrap();
+        line.push(b'\n');
+        writer.write_all(&line).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<OwnerCommand>(&received.unwrap()).unwrap(),
+            OwnerCommand::Acknowledge
+        );
+        drop(lines);
+        drop(writer);
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(20), restoring)
+            .await
+            .expect("the launch goes on once the earlier owner has left")
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the restored command did not start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        daemon.stop_all().await;
     }
 
     #[tokio::test]
