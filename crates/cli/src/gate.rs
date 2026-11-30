@@ -819,8 +819,11 @@ fn receipts_said(
                         author.configured_by.said()
                     )
                 });
+                let reported = author.reported.as_ref().map_or_else(String::new, |r| {
+                    reported_said(r, None).replacen("; ", ", ", 1)
+                });
                 format!(
-                    "{} ({}{configured})",
+                    "{} ({}{configured}{reported})",
                     shown(&author.name),
                     shown(&author.runtime)
                 )
@@ -886,6 +889,26 @@ fn receipts_said(
     out
 }
 
+/// What a provider's hook reported of a turn's model, with when: said to
+/// come before the window starting at `from`, when it did, so a turn long
+/// past is never read as the one under review.
+fn reported_said(
+    reported: &agentdocker_core::evidence::ReportedModel,
+    from: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    use crate::out::text::shown;
+    format!(
+        "; reported {} at {}{}",
+        shown(&reported.model),
+        reported.observed_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        if reported.before(from) {
+            " (before this window)"
+        } else {
+            ""
+        }
+    )
+}
+
 /// One round: its order, word, commit, reviewer, counts and model evidence.
 fn round(v: &CodeVerdict) -> String {
     use crate::out::text::shown;
@@ -925,6 +948,17 @@ fn round(v: &CodeVerdict) -> String {
             pair(configured.provider.as_deref(), configured.model.as_deref()),
             evidence.configured_by.said()
         ));
+    }
+    let window_from = evidence
+        .observed
+        .as_ref()
+        .and_then(|observed| observed.window.as_ref())
+        .map(|window| window.from);
+    match &evidence.reported {
+        Some(reported) => said.push_str(&reported_said(reported, window_from)),
+        // Codex reports its model at each root prompt; none kept is said.
+        None if v.runtime == "codex" => said.push_str("; no model reported"),
+        None => {}
     }
     if let Some(observed) = &evidence.observed {
         let window = match observed.window.as_ref() {
@@ -1440,6 +1474,7 @@ mod tests {
             }),
             configured_by: agentdocker_core::evidence::ConfiguredBy::ThisRun,
             session: None,
+            reported: None,
         };
         let coverage = AuthorshipCoverage {
             retained: 20_000,
@@ -1615,6 +1650,7 @@ mod tests {
                 result: ObservedResult::NoneFound { other_sessions: 3 },
                 incomplete: vec![Incomplete::BeforeRetention, Incomplete::CollectorOff],
             }),
+            reported: None,
         });
         v.by_name = "review\u{202e}er".into();
         let line = round(&v);
@@ -1635,6 +1671,43 @@ mod tests {
             ),
             "{line}"
         );
+        assert!(
+            line.contains("; no model reported"),
+            "a Codex reviewer's none: {line}"
+        );
+        // What its hook reported, with when, and said to come before the
+        // window when it did: a turn long past is not this review's.
+        let from = v
+            .evidence
+            .as_ref()
+            .unwrap()
+            .observed
+            .as_ref()
+            .unwrap()
+            .window
+            .as_ref()
+            .unwrap()
+            .from;
+        let reported = |at| agentdocker_core::evidence::ReportedModel {
+            model: "gpt\u{202e}6".into(),
+            session: "s1".into(),
+            turn: "t1".into(),
+            observed_at: at,
+            source: agentdocker_core::evidence::ReportSource::CodexHook,
+        };
+        v.evidence.as_mut().unwrap().reported = Some(reported(from - chrono::Duration::hours(1)));
+        let line = round(&v);
+        assert!(line.contains("; reported gpt\\u{202e}6 at "), "{line}");
+        assert!(line.contains("(before this window)"), "{line}");
+        assert!(!line.contains("no model reported"), "{line}");
+        v.evidence.as_mut().unwrap().reported = Some(reported(from));
+        let line = round(&v);
+        assert!(line.contains("; reported gpt\\u{202e}6 at "), "{line}");
+        assert!(
+            !line.contains("before this window"),
+            "in the window: {line}"
+        );
+        v.evidence.as_mut().unwrap().reported = None;
         // Evidence that does not say of which launch its model is, says so.
         v.evidence.as_mut().unwrap().configured_by = ConfiguredBy::Unknown;
         let line = round(&v);

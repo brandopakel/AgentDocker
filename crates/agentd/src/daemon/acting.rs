@@ -229,6 +229,9 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         // owners, which the daemon finds from the sender and names in it
         // (`authenticate_report`), speak for a reported commit.
         | R::ReportCommit { .. }
+        // The agent's own session, as a verdict's sender is found, speaks
+        // for a reported model (`authenticate_model_report`).
+        | R::ReportModel { .. }
         // The exact live owner process these name is checked by them.
         | R::OpenSecretReview { .. }
         | R::PollSecretReview { .. }
@@ -906,6 +909,9 @@ pub(crate) enum Authorized {
     /// session ([`Daemon::authenticate_report`]): the commit is named by
     /// that session. Nothing a client sends says so.
     ReportOwner(AgentId),
+    /// A model report the socket found sent from inside this agent's own
+    /// session ([`Daemon::authenticate_model_report`]).
+    ModelReporter(AgentId),
 }
 
 impl Authorized {

@@ -5723,23 +5723,31 @@ impl App {
             .ok_or("This tool has no launchable command-line executable")?;
         let args = shell_words(&self.shell.launch_arguments)
             .ok_or("The launch arguments have unbalanced quotes")?;
+        // What it runs with, said on its record: the person's own
+        // arguments, else the choice, else the provider's default. For
+        // Codex, whose launch is held to the model its command gives it,
+        // no default: the user-level one may give way to a trusted
+        // project's own, so with no model given the record names none,
+        // and its hook reports what ran.
+        let (given_model, given_effort) =
+            agentdocker_core::model_choice::given_choices(&runtime.name, &args);
+        let defaults = self.launch_choices();
+        let model = given_model
+            .or_else(|| self.shell.launch_model.clone())
+            .or_else(|| {
+                defaults
+                    .filter(|_| runtime.name != "codex")
+                    .and_then(|c| c.default_model.clone())
+            });
+        let effort = given_effort
+            .or_else(|| self.shell.launch_effort.clone())
+            .or_else(|| defaults.and_then(|c| c.default_effort.clone()));
         let chosen = agentdocker_core::model_choice::choice_args(
             &runtime.name,
             self.shell.launch_model.as_deref(),
             self.shell.launch_effort.as_deref(),
             &args,
         )?;
-        // What it runs with, said on its record: the person's own
-        // arguments, else the choice, else the provider's default.
-        let (given_model, given_effort) =
-            agentdocker_core::model_choice::given_choices(&runtime.name, &args);
-        let defaults = self.launch_choices();
-        let model = given_model
-            .or_else(|| self.shell.launch_model.clone())
-            .or_else(|| defaults.and_then(|c| c.default_model.clone()));
-        let effort = given_effort
-            .or_else(|| self.shell.launch_effort.clone())
-            .or_else(|| defaults.and_then(|c| c.default_effort.clone()));
         let mut command = vec![cli.to_string_lossy().into_owned()];
         command.extend(chosen);
         command.extend(args);
@@ -7601,9 +7609,12 @@ mod tests {
         assert_eq!(
             spec.command,
             ["/fixture/provider"],
-            "the provider's own default"
+            "the provider's own default, never given: a project's may be in force"
         );
-        assert_eq!(spec.model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(
+            spec.model, None,
+            "nor recorded for Codex, whose hook reports what ran"
+        );
         assert_eq!(
             spec.labels.get(EFFORT_LABEL).map(String::as_str),
             Some("xhigh")

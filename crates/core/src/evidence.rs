@@ -2,7 +2,8 @@
 //! in: what was asked for at launch (configured), and which providers and
 //! models answered the reviewer's own session in an observation window
 //! (observed), as the retained usage data showed when the verdict was
-//! given. Kept once, with the verdict, and never rewritten.
+//! given, and the model its provider's hook last named for one of its own
+//! turns (reported). Kept once, with the verdict, and never rewritten.
 //!
 //! Neither proves that every step of the review used that model. Observed
 //! evidence is what retained data showed at capture, not that collection
@@ -54,6 +55,68 @@ pub struct ModelEvidence {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<Observed>,
+    /// The model the reviewer's provider last reported for a turn of the
+    /// same session, as its record kept it; absent when none was reported
+    /// (and on a verdict kept before this was).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<ReportedModel>,
+}
+
+/// The model a provider's own hook named for one of a session's turns:
+/// what it reported, not what was observed to answer. Kept on the record
+/// for its current run, the latest root turn's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedModel {
+    pub model: String,
+    /// The provider's session the turn was of.
+    pub session: String,
+    /// The provider's id for the turn, as it gave it: opaque, never
+    /// compared for order.
+    pub turn: String,
+    /// When the hook that reported it began, by its own clock.
+    pub observed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub source: ReportSource,
+}
+
+/// What reported a model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportSource {
+    /// Codex's `UserPromptSubmit` hook, at a root turn.
+    CodexHook,
+    /// A word a newer build wrote.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ReportSource {
+    pub fn word(self) -> &'static str {
+        match self {
+            ReportSource::CodexHook => "codex_hook",
+            ReportSource::Unknown => "unknown",
+        }
+    }
+}
+
+impl ReportedModel {
+    /// The report `record` keeps of its current session, if any: one of
+    /// another session (or of none) is no word on this one.
+    pub fn of_session(record: &crate::AgentRecord) -> Option<ReportedModel> {
+        let session = record.spec.labels.get("session_id")?;
+        record
+            .reported_model
+            .as_ref()
+            .filter(|reported| &reported.session == session)
+            .cloned()
+    }
+
+    /// What a reader says of when it was reported, beside a window
+    /// starting at `from`: that it came before, when it did.
+    pub fn before(&self, from: Option<DateTime<Utc>>) -> bool {
+        from.is_some_and(|from| self.observed_at < from)
+    }
 }
 
 /// Of which launch a record's provider and model are.
@@ -407,6 +470,66 @@ mod tests {
         DateTime::from_timestamp(1_700_000_000 + minutes * 60, 0).unwrap()
     }
 
+    /// A report is evidence of the session it was of, and of no other:
+    /// one a later session's record still keeps is not copied.
+    #[test]
+    fn a_reported_model_is_evidence_of_its_own_session_alone() {
+        let at = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut record = crate::AgentRecord::new(
+            crate::AgentSpec {
+                runtime: "codex".into(),
+                labels: [("session_id".to_owned(), "s1".to_owned())].into(),
+                ..crate::AgentSpec::default()
+            },
+            false,
+            at,
+        );
+        let reported = ReportedModel {
+            model: "gpt-6".into(),
+            session: "s1".into(),
+            turn: "t1".into(),
+            observed_at: at,
+            source: ReportSource::CodexHook,
+        };
+        record.reported_model = Some(reported.clone());
+        assert_eq!(ReportedModel::of_session(&record), Some(reported.clone()));
+        assert_eq!(
+            crate::gate::AuthorSnapshot::of(&record).reported,
+            Some(reported.clone())
+        );
+        record.spec.labels.insert("session_id".into(), "s2".into());
+        assert_eq!(
+            ReportedModel::of_session(&record),
+            None,
+            "another session's"
+        );
+        assert_eq!(crate::gate::AuthorSnapshot::of(&record).reported, None);
+        record.spec.labels.remove("session_id");
+        assert_eq!(
+            ReportedModel::of_session(&record),
+            None,
+            "a record of no session"
+        );
+
+        assert!(reported.before(Some(at + chrono::Duration::seconds(1))));
+        assert!(!reported.before(Some(at)), "at the window's start is in it");
+        assert!(!reported.before(None), "no window, nothing to come before");
+
+        // Kept before this was, and a source a newer build names.
+        let old: ModelEvidence =
+            serde_json::from_value(serde_json::json!({"session": "s1"})).unwrap();
+        assert_eq!(old.reported, None);
+        let newer: ReportedModel = serde_json::from_value(serde_json::json!({
+            "model": "m", "session": "s1", "turn": "t", "observed_at": at, "source": "a_later_hook"
+        }))
+        .unwrap();
+        assert_eq!(newer.source, ReportSource::Unknown);
+        assert_eq!(
+            serde_json::to_value(&reported).unwrap()["source"],
+            serde_json::json!("codex_hook")
+        );
+    }
+
     #[test]
     fn a_window_is_stated_or_named_as_inferred() {
         let to = at(100);
@@ -601,6 +724,7 @@ mod tests {
                 },
                 incomplete: vec![Incomplete::CollectorOff],
             }),
+            reported: None,
         };
         let text = serde_json::to_string(&evidence).unwrap();
         assert_eq!(
