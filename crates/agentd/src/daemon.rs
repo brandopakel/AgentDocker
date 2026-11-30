@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use agentdocker_core::journal::{Reader, cursor_donor, digest as render_digest, initial_cursor};
 use agentdocker_core::paths;
-use agentdocker_core::session::{Transfer, TransferState};
+use agentdocker_core::session::{Transfer, TransferState, Unacknowledged};
 use agentdocker_core::{
     AgentId, AgentRecord, AgentSpec, AgentStatus, Attribution, Change, ChangeKind, Claimed,
     Destination, DiscoveredProcess, Envelope, ErrorCode, Event, EventKind, JournalEntry,
@@ -238,6 +238,22 @@ impl RunKey {
                 .process_started_at
                 .is_none_or(|started_at| Some(started_at) == self.started_at)
     }
+}
+
+/// What the end of a run says of the owner that held it, and so whether
+/// the owner is kept as still to be let go ([`Unacknowledged`]).
+#[derive(Clone, Copy)]
+enum Leaves<'a> {
+    /// The owner of this run, which the supervision that ends it names.
+    /// The record may not carry it yet (a launch that failed before its
+    /// start was written).
+    Owner(&'a RunKey),
+    /// The owner the record carries, where it is a managed agent's and
+    /// has one: an end nobody's supervision made.
+    Recorded,
+    /// Nobody: whoever ends the run found its owner gone, with nothing of
+    /// its own at the address. Nothing is kept of it.
+    Nobody,
 }
 
 /// What one supervision holds of its own, and names with everything it
@@ -675,6 +691,12 @@ struct State {
     /// repeated key as new.
     keyed_sends: agentdocker_core::idempotency::IdempotencyLedger<Response>,
     supervised: HashMap<AgentId, Control>,
+    /// The owners still to be let go, by the agent id their files are
+    /// named by ([`Unacknowledged`]): written with the exit of the run
+    /// they held, removed once they were acknowledged or are gone and
+    /// nothing of that run is left at the address. As the store holds
+    /// them, so that a daemon that reopens finds the ones the last left.
+    unacknowledged: HashMap<AgentId, Unacknowledged>,
     /// Each scheduled restart's phase, in memory only: what a reader's
     /// restart view takes beside the record (`agentdocker_core::restart`).
     pending_restarts: HashMap<AgentId, agentdocker_core::restart::Phase>,
@@ -1378,6 +1400,21 @@ impl Daemon {
         lock(&self.state).end_supervised(supervision, status, ending)
     }
 
+    /// The owner of this supervision's run, where the run's exit is on the
+    /// record and the owner has not been let go yet.
+    pub(crate) fn unacknowledged_by(&self, supervision: &Supervision) -> Option<Unacknowledged> {
+        lock(&self.state)
+            .unacknowledged
+            .get(&supervision.agent)
+            .filter(|owed| owed.owner == supervision.run.owner)
+            .cloned()
+    }
+
+    /// [`State::let_go`].
+    pub(crate) fn let_go(&self, owed: &Unacknowledged) -> bool {
+        lock(&self.state).let_go(owed)
+    }
+
     /// Put a supervision's control and terminal in place of whatever the
     /// agent had ([`State::install`]).
     pub(crate) fn install(
@@ -1420,6 +1457,12 @@ impl Daemon {
             let group_alive = candidate
                 .process_group
                 .is_some_and(supervisor::group_exists);
+            // Looked for before the lock, as the process was: an owner
+            // that is gone too leaves nobody to let go.
+            let owner_gone = candidate
+                .owner
+                .as_ref()
+                .is_none_or(|owner| !supervisor::owner_alive(owner));
             let mut state = lock(&self.state);
             if !state.supervised.contains_key(&candidate.id)
                 && state.registry.get(&candidate.id).is_some_and(|a| {
@@ -1459,11 +1502,7 @@ impl Daemon {
                 } else {
                     // Its process and group are gone, and nothing saw them
                     // end: found gone, cause unknown.
-                    state.mark_ended(
-                        &candidate.id,
-                        AgentStatus::Exited { code: None },
-                        Some(agentdocker_core::RunEnd::FoundGone),
-                    );
+                    state.found_gone(&candidate.id, owner_gone);
                 }
             }
         }
@@ -2005,6 +2044,11 @@ impl Daemon {
             "state restored"
         );
 
+        let unacknowledged: HashMap<AgentId, Unacknowledged> = store
+            .documents::<Unacknowledged>(crate::store::UNACKNOWLEDGED_EXIT, None)?
+            .into_iter()
+            .map(|owed| (owed.agent.clone(), owed))
+            .collect();
         let pauses: HashMap<ProjectId, agentdocker_core::Pause> = store
             .documents::<agentdocker_core::Pause>("pause", None)?
             .into_iter()
@@ -2111,6 +2155,7 @@ impl Daemon {
                     live_subscribers: HashMap::new(),
                     keyed_sends: agentdocker_core::idempotency::IdempotencyLedger::default(),
                     supervised: HashMap::new(),
+                    unacknowledged,
                     pending_restarts: HashMap::new(),
                     restart_endings: HashMap::new(),
                     container_busy: HashSet::new(),
@@ -5803,12 +5848,45 @@ impl State {
         }
     }
 
+    /// An owner was acknowledged, or is gone, and nothing of its run is
+    /// left at its address: it is no longer owed anything, and the store
+    /// stops saying so. Only for the very run `owed` names: a later run's
+    /// exit under the same id has put its own in that place, and is not
+    /// this one's to forget. False where it was not removed, a write the
+    /// store refused or skipped included; it is then found again when a
+    /// daemon next opens.
+    pub(super) fn let_go(&mut self, owed: &Unacknowledged) -> bool {
+        if self.unacknowledged.get(&owed.agent) != Some(owed) {
+            return false;
+        }
+        let removed = self.persist("owner let go", |store| {
+            store.delete_document(crate::store::UNACKNOWLEDGED_EXIT, owed.agent.as_str())
+        });
+        if removed != Persisted::Committed {
+            return false;
+        }
+        self.unacknowledged.remove(&owed.agent);
+        true
+    }
+
     /// [`Daemon::end_supervised`].
     pub(super) fn end_supervised(
         &mut self,
         supervision: &Supervision,
         status: AgentStatus,
         ending: Option<agentdocker_core::RunEnd>,
+    ) -> Ended {
+        self.end_supervised_leaving(supervision, status, ending, true)
+    }
+
+    /// [`State::end_supervised`], for a run whose owner was found gone
+    /// (`owner_there` false): it is not kept as one to let go.
+    pub(super) fn end_supervised_leaving(
+        &mut self,
+        supervision: &Supervision,
+        status: AgentStatus,
+        ending: Option<agentdocker_core::RunEnd>,
+        owner_there: bool,
     ) -> Ended {
         let holds = self.holds(supervision);
         self.uninstall(supervision);
@@ -5818,7 +5896,12 @@ impl State {
             };
         }
         let was_available = self.storage_error.is_none();
-        let recorded = match self.end_recorded(&supervision.agent, status, ending) {
+        let leaves = if owner_there {
+            Leaves::Owner(&supervision.run)
+        } else {
+            Leaves::Nobody
+        };
+        let recorded = match self.end_recorded(&supervision.agent, status, ending, leaves) {
             RunEnded::Committed(record) => Some(record),
             RunEnded::NotWritten => None,
             RunEnded::NotLive(record) => record,
@@ -5845,15 +5928,42 @@ impl State {
         // cancellation can have made the registry terminal already; still
         // retire its owner, and with it its terminal.
         self.supervised.remove(id);
-        self.end_recorded(id, status, ending)
+        self.end_recorded(id, status, ending, Leaves::Recorded)
     }
 
-    /// Write the end of the run the record carries.
+    /// A run nothing supervised was found gone, process and group: ended
+    /// as [`State::mark_ended`] ends it. `owner_gone` says its owner was
+    /// looked for and is gone as well, which leaves nobody to let go;
+    /// an owner that is still there has outlived its child unseen, and is
+    /// kept as owed.
+    fn found_gone(&mut self, id: &AgentId, owner_gone: bool) {
+        self.supervised.remove(id);
+        let leaves = if owner_gone {
+            Leaves::Nobody
+        } else {
+            Leaves::Recorded
+        };
+        // Written or not, the next look finds what is there.
+        let _ = self.end_recorded(
+            id,
+            AgentStatus::Exited { code: None },
+            Some(agentdocker_core::RunEnd::FoundGone),
+            leaves,
+        );
+    }
+
+    /// Write the end of the run the record carries. Where that run leaves
+    /// an owner (`leaves`), the same transaction says the owner is still
+    /// to be let go ([`Unacknowledged`]): the acknowledgement and the
+    /// removal of its report come after this commit, by a task a stopping
+    /// daemon may never run, and the record that names the owner now can
+    /// be relaunched or removed before they do.
     fn end_recorded(
         &mut self,
         id: &AgentId,
         status: AgentStatus,
         ending: Option<agentdocker_core::RunEnd>,
+        leaves: Leaves<'_>,
     ) -> RunEnded {
         if self.storage_error.is_some() {
             return RunEnded::NotWritten;
@@ -5866,6 +5976,26 @@ impl State {
             return RunEnded::NotLive(None);
         };
         let mut record = record.clone();
+        let owner = match leaves {
+            Leaves::Owner(run) => Some(run.clone()),
+            Leaves::Recorded => record
+                .owner
+                .clone()
+                .filter(|_| record.managed)
+                .map(|owner| RunKey {
+                    owner,
+                    pid: record.pid,
+                    started_at: record.process_started_at,
+                }),
+            Leaves::Nobody => None,
+        };
+        let owed = owner.map(|run| Unacknowledged {
+            agent: id.clone(),
+            owner: run.owner,
+            child_pid: run.pid,
+            child_started_at: run.started_at,
+            at: now,
+        });
         record.end_run(status.clone(), ending);
         record.finished_at.get_or_insert(now);
         record.last_seen = now;
@@ -5917,9 +6047,14 @@ impl State {
         let committed = self.commit(
             "agent exit",
             events,
-            |store, events| store.agent_exit(&record, &leases, &journal, &channels, events),
+            |store, events| {
+                store.agent_exit(&record, &leases, &journal, &channels, owed.as_ref(), events)
+            },
             |state, _, ()| {
                 *state.registry.get_mut(id).expect("exit identity retained") = record.clone();
+                if let Some(owed) = &owed {
+                    state.unacknowledged.insert(id.clone(), owed.clone());
+                }
                 state.leases.release_all(id);
                 for entry in &journal {
                     state.cache_journal(entry.clone());

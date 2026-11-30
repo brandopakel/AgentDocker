@@ -405,6 +405,12 @@ async fn serve(args: Args) -> anyhow::Result<()> {
     let maintenance = async {
         // Liveness and lease expiration must not retire restore candidates
         // while their identities and protection are being recovered.
+        // The owners a daemon before this one ended the runs of and did
+        // not let go, first: found by what the store kept of them, the
+        // records they belonged to being ended, relaunched or removed.
+        // Here and not with the reattachment, which a successor makes
+        // while it may not write yet.
+        daemon.acknowledge_owners();
         if !owners_reattached {
             daemon.reattach_owners().await;
         }

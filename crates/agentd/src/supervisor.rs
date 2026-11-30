@@ -23,7 +23,8 @@ use std::time::Duration;
 #[cfg(unix)]
 use agentdocker_core::session::socket_path;
 use agentdocker_core::session::{
-    ExitReport, FORMAT, OwnerCommand, OwnerHello, OwnerReport, SessionOwner, endpoint, exit_path,
+    ExitReport, FORMAT, OwnerCommand, OwnerHello, OwnerReport, SessionOwner, Unacknowledged,
+    endpoint, exit_path,
 };
 use agentdocker_core::{AgentId, AgentRecord, AgentStatus};
 use agentdocker_host::ipc::{OwnedReadHalf, OwnedWriteHalf, Stream};
@@ -380,13 +381,10 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
     daemon.validate_native_launch(record)?;
     let launch = launch_for(daemon, record);
     let socket = endpoint(&daemon.home, &record.id);
-    // A stale exit file from an earlier life of this id must not be read
-    // as this launch's exit; if it cannot be cleared, nothing launches.
-    match std::fs::remove_file(exit_path(&daemon.home, &record.id)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("cannot clear a stale exit report"),
-    }
+    // The address is this launch's alone before an owner is started at
+    // it: no earlier run's owner still serves there, and no stale exit
+    // file is left to be read as this launch's exit.
+    vacated(&daemon.home, &record.id).await?;
     let link = match daemon.owner_mode() {
         OwnerMode::InProcess => OwnerLink::InProcess(tokio::spawn(crate::owner::serve(launch))),
         OwnerMode::Process(executable) => {
@@ -455,6 +453,59 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
         spawned.open_session();
     }
     Ok(spawned)
+}
+
+/// How long a launch waits for the owner of an earlier run of its agent id
+/// to leave the id's address: as long as a new owner would wait for the
+/// id's lock itself.
+const VACATED_WITHIN: Duration = Duration::from_secs(5);
+
+/// Before an owner is started for `agent`: nobody serves at the id's
+/// address, and no exit report of an earlier run is left there.
+///
+/// An owner holds the id's lock for as long as it lives and is bound to
+/// the id's socket for as long. One whose run has ended and that waits to
+/// be acknowledged is still there: a launch that started its own owner
+/// meanwhile would connect to the earlier one, which answers as the owner
+/// of the run that ended and reports that run's exit again, while the new
+/// owner gives up on the lock. So the launch waits for the lock to be
+/// free, which is the earlier owner gone (the daemon that opens lets go
+/// the ones a daemon before it left waiting, [`acknowledge_owner`]), and
+/// is refused where it does not come free: nothing is started and nothing
+/// connected to. The stale report is removed while the lock is held here,
+/// so not under an owner that might be writing it; if it cannot be
+/// cleared, nothing launches. Where there is no lock there never was an
+/// owner at this id, or a stopping daemon's sweep found none.
+async fn vacated(home: &Path, agent: &AgentId) -> anyhow::Result<()> {
+    let lock_path = socket_path(home, agent).with_extension("lock");
+    let clear = || match std::fs::remove_file(exit_path(home, agent)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("cannot clear a stale exit report"),
+    };
+    let deadline = tokio::time::Instant::now() + VACATED_WITHIN;
+    loop {
+        match agentdocker_host::lock::try_exclusive_present(&lock_path) {
+            Ok(Some(held)) if holds_name(&held, &lock_path) => {
+                let cleared = clear();
+                drop(held);
+                return cleared;
+            }
+            // Won on a file the name no longer has: it excludes nobody,
+            // and is taken again.
+            Ok(Some(_)) => {}
+            // An owner holds it.
+            Ok(None) => {}
+            // No lock to hold, or one that cannot be read: nothing says an
+            // owner is here, and a new one finds out for itself.
+            Err(_) => return clear(),
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "another session owner holds this agent: the owner of an earlier run has not left"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// One newline-delimited frame from `reader`, accumulating into `partial`
@@ -613,27 +664,93 @@ pub enum Reattached {
 /// can retire immediately; a slow owner must not delay recovery of other agents.
 /// Keep the report if acknowledgement or cleanup cannot be completed safely.
 pub(crate) async fn acknowledge_recovered_exit(home: std::path::PathBuf, report: ExitReport) {
-    let socket = endpoint(&home, &report.agent);
-    if owner_alive(&report.owner) {
-        let acknowledged = async {
-            let mut controller = Controller::connect(&socket, Duration::from_millis(500)).await?;
-            let hello = controller.hello().await?;
-            validate_identity(
-                &hello,
-                &report.agent,
-                &report.owner,
-                report.child.pid,
-                report.child.started_at,
-            )?;
-            controller.send(&OwnerCommand::Acknowledge).await
-        }
-        .await;
-        if let Err(error) = acknowledged {
-            tracing::warn!(agent = %report.agent, %error, "recovered exit is durable but owner acknowledgement failed; report kept");
-            return;
-        }
+    if owner_alive(&report.owner)
+        && let Err(error) = acknowledge(&home, &report).await
+    {
+        tracing::warn!(agent = %report.agent, %error, "recovered exit is durable but owner acknowledgement failed; report kept");
+        return;
     }
     retire_report(&home, &report).await;
+}
+
+/// Tell the owner that saved `report` it may go: connect to its address,
+/// and acknowledge only the owner and child the report names.
+async fn acknowledge(home: &Path, report: &ExitReport) -> anyhow::Result<()> {
+    let socket = endpoint(home, &report.agent);
+    let mut controller = Controller::connect(&socket, Duration::from_millis(500)).await?;
+    let hello = controller.hello().await?;
+    validate_identity(
+        &hello,
+        &report.agent,
+        &report.owner,
+        report.child.pid,
+        report.child.started_at,
+    )?;
+    controller.send(&OwnerCommand::Acknowledge).await
+}
+
+/// The report the run `owed` names left at its address, if one is there.
+/// Another generation's is not read as it.
+fn saved_report(home: &Path, owed: &Unacknowledged) -> Option<ExitReport> {
+    let text = std::fs::read(exit_path(home, &owed.agent)).ok()?;
+    let report: ExitReport = serde_json::from_slice(&text).ok()?;
+    owed.reported_by(&report).then_some(report)
+}
+
+/// Let go an owner whose run's exit is on the record, found by what the
+/// store kept of it ([`Unacknowledged`]) and not by the agent's record,
+/// which may have been relaunched or removed since: the path of a daemon
+/// that reopens, and of an exit recovered from its report.
+///
+/// An owner that still lives is acknowledged for the report it saved,
+/// and only for that: one with no report has not finished, or lost it,
+/// and an acknowledgement ahead of the report would let it leave without
+/// writing one. Nor is its address opened unless it was free to open
+/// when this was decided (`address_free`: the agent id was not running
+/// again): the address of an id that runs is that run's, whose owner
+/// takes whoever connects for its controller. The caller decides it
+/// under the state lock, before anything it goes on to start can take
+/// the id; a launch that comes after waits for this owner to leave
+/// ([`vacated`]). Where the acknowledgement fails everything is kept as
+/// it was, for the next daemon that opens.
+pub(crate) async fn acknowledge_owner(
+    daemon: Arc<Daemon>,
+    owed: Unacknowledged,
+    address_free: bool,
+) {
+    let mut acknowledged = false;
+    if owner_alive(&owed.owner) {
+        let Some(report) = saved_report(&daemon.home, &owed) else {
+            return;
+        };
+        if !address_free {
+            return;
+        }
+        if let Err(error) = acknowledge(&daemon.home, &report).await {
+            tracing::warn!(agent = %owed.agent, %error, "an exit is durable but its owner's acknowledgement failed; report kept");
+            return;
+        }
+        acknowledged = true;
+    }
+    retire_owner(&daemon, &owed, acknowledged).await;
+}
+
+/// What is left to do for an owner once it was acknowledged or is known
+/// to be gone (`released`; one that is no longer alive is found gone here
+/// as well): remove the report of its run, if one is still at its
+/// address, and then stop keeping it as owed ([`Daemon::let_go`]). It
+/// stays owed while its report is still there (a lock that did not come
+/// free in time), and while it lives and was not acknowledged.
+pub(crate) async fn retire_owner(daemon: &Daemon, owed: &Unacknowledged, released: bool) {
+    let released = || released || !owner_alive(&owed.owner);
+    if released()
+        && let Some(report) = saved_report(&daemon.home, owed)
+    {
+        retire_report(&daemon.home, &report).await;
+    }
+    if released() && saved_report(&daemon.home, owed).is_none() {
+        daemon.let_go(owed);
+    }
 }
 
 /// Remove a run's exit report, and no other's. The owner holds the id's
@@ -1044,6 +1161,7 @@ pub fn supervise(
         // one's to end. (Its own terminal goes with its control, when the
         // end is recorded.)
         let mut retired = None;
+        let mut acknowledged = false;
         let ended = match outcome {
             Outcome::Exited(report) => {
                 // Durable first, then acknowledged: an exit the store did not
@@ -1055,7 +1173,11 @@ pub fn supervise(
                     // An exit of a run the record no longer carries has
                     // nowhere to be written: its owner is let go as well.
                     Ended::Recorded { .. } | Ended::Superseded { same_run: false } => {
-                        let _ = spawned.controller.send(&OwnerCommand::Acknowledge).await;
+                        acknowledged = spawned
+                            .controller
+                            .send(&OwnerCommand::Acknowledge)
+                            .await
+                            .is_ok();
                         retired = Some(report);
                     }
                     Ended::NotWritten => {
@@ -1087,7 +1209,11 @@ pub fn supervise(
                 match ended {
                     Ended::Recorded { .. } | Ended::Superseded { same_run: false } => {
                         if owner_waits {
-                            let _ = spawned.controller.send(&OwnerCommand::Acknowledge).await;
+                            acknowledged = spawned
+                                .controller
+                                .send(&OwnerCommand::Acknowledge)
+                                .await
+                                .is_ok();
                         }
                     }
                     Ended::NotWritten if owner_waits => {
@@ -1113,34 +1239,43 @@ pub fn supervise(
         }
         // The owner finishes on its own once acknowledged; reap it here so
         // no zombie outlives the supervision that started it.
-        match spawned.link {
-            OwnerLink::Process(mut child) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) | Err(_) => break,
-                            Ok(None) if std::time::Instant::now() >= deadline => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                break;
-                            }
-                            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+        let gone = match spawned.link {
+            OwnerLink::Process(mut child) => tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if std::time::Instant::now() >= deadline => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
                         }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                     }
-                })
-                .await;
-            }
-            OwnerLink::InProcess(task) => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
-            }
-            OwnerLink::Detached => {}
-        }
+                }
+            })
+            .await
+            .is_ok(),
+            OwnerLink::InProcess(task) => tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .is_ok(),
+            // Not this daemon's to wait for: gone when its process is.
+            OwnerLink::Detached => false,
+        };
         // The owner is gone, or going: its report is removed under the
         // id's lock, compared first, and its socket only where no owner
         // holds that lock.
         if let Some(report) = retired {
             retire_report(&daemon.home, &report).await;
+        }
+        // And the owner is no longer owed anything, where its run's exit
+        // is the one on the record: the report an owner saved for a
+        // launch that failed goes here, by whose it is, and what the
+        // store kept of the owner goes once nothing of the run is left.
+        // An owner that outlived all this is found by the next daemon
+        // that opens.
+        if let Some(owed) = daemon.unacknowledged_by(&supervision) {
+            retire_owner(&daemon, &owed, acknowledged || gone).await;
         }
         #[cfg(unix)]
         remove_unowned_socket(&daemon.home, &id);
