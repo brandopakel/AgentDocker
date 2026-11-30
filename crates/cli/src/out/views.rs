@@ -370,6 +370,25 @@ where
     };
     block("Done when", &task.acceptance);
     block("Description", &task.description);
+    if !task.pull_requests.is_empty() {
+        line(String::new());
+        line(paint("Pull requests", HEADING, caps));
+    }
+    for carried in &task.pull_requests {
+        line(format!(
+            "  {}  {}",
+            safe(&carried.url),
+            paint(
+                &format!(
+                    "added by {} {}",
+                    safe(&named(names, &carried.added_by)),
+                    moment(carried.added_at, zone)
+                ),
+                FAINT,
+                caps
+            )
+        ));
+    }
 
     if !card.blockers.is_empty() || !card.children.is_empty() {
         line(String::new());
@@ -899,6 +918,13 @@ bbbbbbbbbbbb   reviewer   app       main     fcfd61e   codex         -       exi
         );
         card_task.description = "Three error enums say the same thing.\nOne is unused.".into();
         card_task.links = serde_json::from_value(json!([{"kind": "pr", "target": "#12"}])).unwrap();
+        card_task.pull_requests = serde_json::from_value(json!([{
+            "url": "https://example.com/team/router/pull/12",
+            "number": 12,
+            "added_by": WRITER,
+            "added_at": now(),
+        }]))
+        .unwrap();
         let comments: Vec<Comment> = serde_json::from_value(json!([{
             "id": "comment-one",
             "task": "task-AD-1",
@@ -947,6 +973,9 @@ Done when
 Description
   Three error enums say the same thing.
   One is unused.
+
+Pull requests
+  https://example.com/team/router/pull/12  added by writer 2026-01-02 03:04 +00:00
 
   waits on  AD-7  Agree the error's wire form
 

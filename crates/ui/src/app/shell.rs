@@ -8473,6 +8473,7 @@ mod tests {
             plan: None,
             lane_since: None,
             fired: Vec::new(),
+            pull_requests: Vec::new(),
         };
         app.request_tasks();
         let (ask, _, _) = board_asks(&requests).pop().expect("asked");
@@ -8753,6 +8754,7 @@ mod tests {
                     plan: None,
                     lane_since: None,
                     fired: Vec::new(),
+                    pull_requests: Vec::new(),
                 })
                 .collect::<Vec<_>>()
         };

@@ -651,3 +651,103 @@ fn a_repository_stays_its_project_s_whatever_its_head_comes_to() {
         assert_eq!(requests[2]["branch"], branch.as_str(), "{name} named");
     }
 }
+
+/// A card of the other project, filed by the person.
+fn card(project: &str) -> agentdocker_core::Task {
+    let mut card = agentdocker_core::Task::new(
+        ProjectId::from(project),
+        "Carry it out",
+        "",
+        Some(agentdocker_core::Column::InProgress),
+        "user",
+        Vec::new(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    card.key = "AD-1".into();
+    card
+}
+
+/// `task pr` with a number reads the pull request's URL with `gh` in the
+/// repository of the card's own project, whatever the working directory,
+/// `GH_REPO` or Git's own variables say; a URL is sent as given, with no
+/// read; and when `gh` gives no URL, nothing is sent.
+#[test]
+fn a_card_s_pull_request_number_is_read_in_the_card_s_project() {
+    let setting = setting();
+    let url = "https://github.com/team/there/pull/7";
+    let answered =
+        |json: Value| std::fs::write(setting.there.join("pr.json"), json.to_string()).unwrap();
+    answered(json!({"headRefName": "feature/b", "url": url}));
+    let card = card(&setting.there_id);
+    let detail = answer(Response::TaskDetail {
+        task: card.clone(),
+        board: agentdocker_core::Board::main(
+            ProjectId::from(setting.there_id.as_str()),
+            "there",
+            chrono::Utc::now(),
+        ),
+        comments: Vec::new(),
+        history: Vec::new(),
+        blockers: Vec::new(),
+        children: Vec::new(),
+        lease: None,
+        plan: None,
+        files: Vec::new(),
+        times: None,
+        usage: None,
+    });
+    let listed = agents(vec![record(&setting.there, &setting.there_id)]);
+    let here = agents(vec![record(&setting.here, &setting.here_id)]);
+    let done = answer(Response::Task { task: card.clone() });
+    let (output, requests) = run(
+        &setting,
+        "card-number",
+        &setting.here,
+        &["task", "pr", "AD-1", "#7", "--as", "agent-b"],
+        vec![detail.clone(), listed.clone(), here.clone(), done.clone()],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let ops: Vec<&str> = requests.iter().map(|r| r["op"].as_str().unwrap()).collect();
+    assert_eq!(
+        ops,
+        ["task_get", "list", "list", "task_pull_request"],
+        "{requests:?}"
+    );
+    assert_eq!(requests[1]["project"], setting.there_id.as_str());
+    assert_eq!(requests[3]["url"], url, "read in the card's project");
+    assert_eq!(requests[3]["task"], "AD-1");
+    assert_eq!(requests[3]["remove"], false);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("AD-1 carries {url}")),
+        "{output:?}"
+    );
+
+    let given = "https://github.com/Team/There/pull/7";
+    let (output, requests) = run(
+        &setting,
+        "card-url",
+        &setting.here,
+        &["task", "pr", "AD-1", given, "--remove", "--as", "agent-b"],
+        vec![done.clone()],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(requests.len(), 1, "no read: {requests:?}");
+    assert_eq!(requests[0]["op"], "task_pull_request");
+    assert_eq!(requests[0]["url"], given, "as given");
+    assert_eq!(requests[0]["remove"], true);
+
+    answered(json!({"headRefName": "feature/b"}));
+    let (output, requests) = run(
+        &setting,
+        "card-no-url",
+        &setting.here,
+        &["task", "pr", "AD-1", "7", "--as", "agent-b"],
+        vec![detail, listed, here, done],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        requests.iter().all(|r| r["op"] != "task_pull_request"),
+        "nothing sent: {requests:?}"
+    );
+}

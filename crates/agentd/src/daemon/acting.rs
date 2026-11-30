@@ -148,6 +148,7 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         | R::TaskPull { agent, .. }
         | R::TaskMove { agent, .. }
         | R::TaskUpdate { agent, .. }
+        | R::TaskPullRequest { agent, .. }
         | R::TaskArchive { agent, .. }
         | R::TaskUnarchive { agent, .. }
         | R::ContestOpen { agent, .. }

@@ -993,6 +993,20 @@ pub enum Request {
         #[serde(default)]
         expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// Attach a pull request that carries the card out, by its bare URL
+    /// (`https://<host>/<owner>/<repo>/pull/<n>`), or (`remove`) take it
+    /// off: its holder's or the person's, as an edit is. Within a
+    /// project a pull request is on one card at most, archived ones
+    /// included; one another card carries is refused `conflict`, naming
+    /// it. Attaching one the card carries, in any spelling, changes
+    /// nothing; removing one it does not is `not_found`. Answers `task`.
+    TaskPullRequest {
+        agent: String,
+        task: String,
+        url: String,
+        #[serde(default)]
+        remove: bool,
+    },
     /// Off the board, kept for the record. Answers `ok`.
     TaskArchive {
         agent: String,
@@ -1429,6 +1443,10 @@ pub enum Request {
         query: Option<String>,
         #[serde(default)]
         tag: Option<String>,
+        /// The card that carries this pull request, by its URL in any
+        /// spelling, archived or not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_request: Option<String>,
     },
 
     /// Announce a task several agents will attempt, with the measure

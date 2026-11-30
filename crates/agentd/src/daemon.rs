@@ -2681,6 +2681,7 @@ impl Daemon {
             | Request::TaskPull { .. }
             | Request::TaskMove { .. }
             | Request::TaskUpdate { .. }
+            | Request::TaskPullRequest { .. }
             | Request::TaskArchive { .. }
             | Request::Rules { .. }) => routed(|| self.route_4(request)).await,
             request @ (Request::RuleCreate { .. }
@@ -3415,6 +3416,12 @@ impl Daemon {
                     plan,
                 },
             ),
+            Request::TaskPullRequest {
+                agent,
+                task,
+                url,
+                remove,
+            } => self.task_pull_request(&agent, &task, &url, remove),
             Request::TaskArchive { agent, task } => self.task_archive(&agent, &task),
             Request::Rules { project, board } => self.rules(project, board).await,
             // `handle_healthy` sends a request only to the route that names
@@ -3698,6 +3705,7 @@ impl Daemon {
                 open,
                 query,
                 tag,
+                pull_request,
             } => {
                 self.tasks(tasks::TaskQuery {
                     project,
@@ -3712,6 +3720,7 @@ impl Daemon {
                     open,
                     query,
                     tag,
+                    pull_request,
                 })
                 .await
             }

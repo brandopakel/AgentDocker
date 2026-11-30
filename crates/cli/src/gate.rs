@@ -420,6 +420,43 @@ fn pr_branch(gh: &str, dir: &Path, number: u64) -> Result<String> {
         .to_owned())
 }
 
+/// The URL of pull request `number`, as `gh` gives it in `dir`, the
+/// repository chosen for the read, whatever `GH_REPO` or Git's own
+/// variables name; one that is not a pull request's bare URL is refused.
+fn pr_url(gh: &str, dir: &Path, number: u64) -> Result<String> {
+    let found = tool_of(
+        dir,
+        &[gh, "pr", "view", &number.to_string(), "--json", "url"],
+    )?;
+    let found: serde_json::Value =
+        serde_json::from_str(&found).context("`gh pr view` gave no pull request")?;
+    let url = found["url"]
+        .as_str()
+        .context("the pull request names no URL")?;
+    agentdocker_core::task::PullRequestUrl::parse(url)
+        .map_err(|why| anyhow::anyhow!("gh named pull request {number} {url}: {why}"))?;
+    Ok(url.to_owned())
+}
+
+/// The URL of the pull request a card's change names: a URL as given
+/// (the daemon reads its shape), a number (`608`, `#608`) as `gh` names it
+/// in the repository of `project`, chosen as a read's is
+/// ([`pr_project`]).
+pub(crate) async fn card_pull_request(
+    client: &Client,
+    project: &str,
+    agent: &str,
+    given: &str,
+) -> Result<String> {
+    if given.starts_with("https://") {
+        return Ok(given.to_owned());
+    }
+    let number = pull_request(given)
+        .with_context(|| format!("{given} is neither a pull request's URL nor its number"))?;
+    let (dir, _) = pr_project(client, Some(project.to_owned()), agent).await?;
+    pr_url("gh", &dir, number)
+}
+
 /// The branch a read names, and its project: a pull request's branch in
 /// its project's repository, else the branch as given.
 async fn read_target(
@@ -1599,6 +1636,37 @@ mod tests {
             seen.push(pr_branch(gh, &repo, 7).unwrap());
         }
         assert_eq!(seen, vec!["feature/one", "feature/two"]);
+    }
+
+    /// A card's pull request by number is the URL `gh` gives in the
+    /// repository chosen; what is not a pull request's bare URL, or a
+    /// failing `gh`, is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_cards_pull_request_is_the_url_gh_gives_in_its_repository() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = tmp.path().join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\n[ \"$3\" = 7 ] || exit 8\ncat \"$PWD/pr.json\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = gh.to_str().unwrap();
+        let repo = tmp.path().join("one");
+        std::fs::create_dir_all(&repo).unwrap();
+        let answer = |json: &str| std::fs::write(repo.join("pr.json"), json).unwrap();
+        answer(r#"{"url": "https://github.com/team/one/pull/7"}"#);
+        assert_eq!(
+            pr_url(gh, &repo, 7).unwrap(),
+            "https://github.com/team/one/pull/7"
+        );
+        answer(r#"{"url": "https://github.com/team/one/pull/7/files"}"#);
+        assert!(pr_url(gh, &repo, 7).is_err(), "not a bare URL");
+        answer("{}");
+        assert!(pr_url(gh, &repo, 7).is_err(), "no URL");
+        assert!(pr_url(gh, &repo, 8).is_err(), "gh failing");
     }
 
     /// A start is a time or a duration ago; one too far back for a time

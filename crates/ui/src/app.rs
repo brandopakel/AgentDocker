@@ -2477,6 +2477,7 @@ impl App {
             | EventKind::TaskPulled { task, .. }
             | EventKind::TaskMoved { task, .. }
             | EventKind::TaskUpdated { task, .. }
+            | EventKind::TaskPullRequestChanged { task, .. }
             | EventKind::TaskArchived { task, .. }
             | EventKind::TaskUnarchived { task, .. }
             | EventKind::TaskCommented { task, .. }
@@ -3919,6 +3920,7 @@ fn run(client: &Client, cmd: Cmd, asked: link::Connection) -> anyhow::Result<Opt
                 open: false,
                 query: None,
                 tag: None,
+                pull_request: None,
             }) {
                 Ok(Response::Tasks { tasks, more, times }) => Ok((tasks, more, times)),
                 Ok(Response::Error { message, .. }) => Err(crate::client::explain(&message)),
@@ -4261,6 +4263,7 @@ fn run(client: &Client, cmd: Cmd, asked: link::Connection) -> anyhow::Result<Opt
                 open: true,
                 query: None,
                 tag: None,
+                pull_request: None,
             }) {
                 Ok(Response::Tasks { tasks, .. }) => Ok(tasks),
                 Ok(Response::Error { message, .. }) => Err(crate::client::explain(&message)),

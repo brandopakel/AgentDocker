@@ -657,6 +657,15 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         fields: Vec<String>,
     },
+    /// A pull request was attached to a card, or (`added: false`) taken
+    /// off it.
+    TaskPullRequestChanged {
+        task: crate::TaskId,
+        project: ProjectId,
+        by: String,
+        url: String,
+        added: bool,
+    },
     /// A card left the board.
     TaskArchived {
         task: crate::TaskId,
@@ -1296,6 +1305,7 @@ impl EventKind {
         "task_pulled",
         "task_moved",
         "task_updated",
+        "task_pull_request_changed",
         "task_archived",
         "task_unarchived",
         "task_commented",

@@ -1722,6 +1722,21 @@ enum TaskAction {
     Unarchive {
         task: String,
     },
+    /// Say which pull request carries a card out, or with --remove that
+    /// it no longer does. Within a project a pull request is on one card
+    /// at a time, archived ones included.
+    Pr {
+        task: String,
+        /// Its URL, or its number (`608`, `#608`), which `gh` reads in
+        /// the repository of the card's project.
+        #[arg(value_name = "N|URL")]
+        pull_request: String,
+        /// Take it off the card.
+        #[arg(long)]
+        remove: bool,
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        agent: Option<String>,
+    },
     /// Take every card in a lane off the board.
     ArchiveLane {
         lane: String,
@@ -1785,6 +1800,10 @@ enum TaskAction {
         query: Option<String>,
         #[arg(long)]
         tag: Option<String>,
+        /// The card that carries this pull request, archived or not: its
+        /// URL, or its number, read with `gh` in the project's repository.
+        #[arg(long = "pr", value_name = "N|URL")]
+        pull_request: Option<String>,
         /// Include archived cards.
         #[arg(long)]
         archived: bool,
@@ -3962,6 +3981,14 @@ async fn run() -> Result<()> {
                     if let Some(plan) = &plan {
                         println!("  plan {}  {}", plan.id, plan.title);
                     }
+                    for carried in &task.pull_requests {
+                        println!(
+                            "  pr {}  added by {} at {}",
+                            carried.url,
+                            carried.added_by,
+                            carried.added_at.to_rfc3339()
+                        );
+                    }
                     for file in &files {
                         println!("  file {}  {} ({} bytes)", file.id, file.name, file.size);
                     }
@@ -4525,6 +4552,47 @@ async fn run() -> Result<()> {
                         println!("archived");
                     }
                 }
+                TaskAction::Pr {
+                    task,
+                    pull_request,
+                    remove,
+                    agent,
+                } => {
+                    let agent = sender::resolve(&client, agent)
+                        .await?
+                        .unwrap_or_else(|| HUMAN.into());
+                    let url = if pull_request.starts_with("https://") {
+                        pull_request
+                    } else {
+                        let Response::TaskDetail { task: card, .. } = client
+                            .call(&Request::TaskGet { task: task.clone() })
+                            .await?
+                        else {
+                            bail!("the daemon did not give card {task}");
+                        };
+                        gate::card_pull_request(
+                            &client,
+                            card.project.as_str(),
+                            &agent,
+                            &pull_request,
+                        )
+                        .await?
+                    };
+                    let request = Request::TaskPullRequest {
+                        agent,
+                        task,
+                        url: url.clone(),
+                        remove,
+                    };
+                    if let Response::Task { task } = client.call(&request).await? {
+                        let said = if remove {
+                            "no longer carries"
+                        } else {
+                            "carries"
+                        };
+                        println!("{} {said} {url}", task.handle());
+                    }
+                }
                 TaskAction::Unarchive { task } => {
                     let request = Request::TaskUnarchive {
                         agent: HUMAN.into(),
@@ -4633,6 +4701,7 @@ async fn run() -> Result<()> {
                     open,
                     query,
                     tag,
+                    pull_request,
                     archived,
                     limit,
                     offset,
@@ -4640,8 +4709,21 @@ async fn run() -> Result<()> {
                 } => {
                     let caps = out::Caps::stdout(look);
                     let agent = sender::resolve(&client, agent).await?;
+                    let project = project.map_or_else(here, Ok)?;
+                    let pull_request = match pull_request {
+                        Some(given) => Some(
+                            gate::card_pull_request(
+                                &client,
+                                &project,
+                                agent.as_deref().unwrap_or(HUMAN),
+                                &given,
+                            )
+                            .await?,
+                        ),
+                        None => None,
+                    };
                     let request = Request::Tasks {
-                        project: Some(project.map_or_else(here, Ok)?),
+                        project: Some(project),
                         column: column_of(column)?,
                         archived,
                         offset,
@@ -4653,6 +4735,7 @@ async fn run() -> Result<()> {
                         open,
                         query,
                         tag,
+                        pull_request,
                     };
                     if let Response::Tasks { tasks, more, times } = client.call(&request).await? {
                         if tasks.is_empty() {

@@ -3504,6 +3504,7 @@ async fn an_ended_session_is_relaunched_under_its_own_record_with_its_queue() {
             open: false,
             query: None,
             tag: None,
+            pull_request: None,
         })
         .await
     else {

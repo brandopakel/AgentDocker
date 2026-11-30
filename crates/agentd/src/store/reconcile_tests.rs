@@ -713,6 +713,7 @@ fn repair_moves_typed_protection_and_membership_and_refuses_self_review() {
         plan: None,
         lane_since: None,
         fired: Vec::new(),
+        pull_requests: Vec::new(),
     };
     store.put_document("task", card.id.as_str(), &card).unwrap();
     let lease = Lease {
@@ -1303,6 +1304,7 @@ fn resumed_cards_keep_their_work_without_inventing_a_hold() {
         plan: None,
         lane_since: None,
         fired: Vec::new(),
+        pull_requests: Vec::new(),
     };
     store.put_document("task", task.id.as_str(), &task).unwrap();
     let lease = Lease {

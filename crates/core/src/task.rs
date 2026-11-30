@@ -286,6 +286,97 @@ pub struct Task {
     /// rule acts once a stay. Cleared when it changes lane.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fired: Vec<String>,
+    /// The pull requests that carry it out, in the order attached: the
+    /// record a receipt names its card by. Within a project each is on
+    /// one card at most, archived cards included (the daemon's to hold).
+    /// A [`Link`](crate::Link) of kind `pr` is a pointer for readers and
+    /// never this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<CardPullRequest>,
+}
+
+/// How many pull requests one card carries at most.
+pub const PULL_REQUESTS: usize = 32;
+
+/// A pull request that carries a card out, by its URL as given, which
+/// [`PullRequestUrl`] reads: a number names another change in each
+/// repository, and clones and forks share a project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPullRequest {
+    pub url: String,
+    pub number: u64,
+    /// An agent id, or `user`.
+    pub added_by: String,
+    pub added_at: DateTime<Utc>,
+}
+
+/// A pull request's URL, read: what names it whatever its spelling. Only
+/// the bare form is one, `https://<host>/<owner>/<repo>/pull/<number>`
+/// with nothing after (no slash, path, query or fragment), as `gh pr view
+/// --json url` gives it. Host, owner and repository compare without case
+/// and with a leading `www.` off the host, as GitHub takes them; the
+/// number compares as a number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestUrl {
+    host: String,
+    owner: String,
+    repo: String,
+    pub number: u64,
+}
+
+impl PullRequestUrl {
+    pub fn parse(url: &str) -> Result<Self, &'static str> {
+        const SHAPE: &str = "a pull request is named by its URL alone, https://<host>/<owner>/<repo>/pull/<number>, with nothing after it";
+        if url.len() > crate::link::TARGET_CHARS {
+            return Err("a pull request's URL is at most 2048 characters");
+        }
+        let rest = url.strip_prefix("https://").ok_or(SHAPE)?;
+        let [host, owner, repo, pull, number] = rest.split('/').collect::<Vec<_>>()[..] else {
+            return Err(SHAPE);
+        };
+        let (name, port) = match host.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        };
+        let host_ok = !name.is_empty()
+            && !name.starts_with(['.', '-'])
+            && !name.ends_with(['.', '-'])
+            && !name.contains("..")
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+        let port_ok = port.is_none_or(|port| {
+            (1..=5).contains(&port.len()) && port.chars().all(|c| c.is_ascii_digit())
+        });
+        let segment = |words: &str| {
+            !words.is_empty()
+                && words != "."
+                && words != ".."
+                && words
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        let number_ok = !number.is_empty()
+            && !number.starts_with('0')
+            && number.chars().all(|c| c.is_ascii_digit());
+        if !(host_ok && port_ok && segment(owner) && segment(repo) && pull == "pull" && number_ok) {
+            return Err(SHAPE);
+        }
+        let number = number
+            .parse()
+            .map_err(|_| "a pull request's number is out of range")?;
+        let name = name.to_ascii_lowercase();
+        let name = name.strip_prefix("www.").unwrap_or(&name);
+        Ok(Self {
+            host: match port {
+                Some(port) => format!("{name}:{port}"),
+                None => name.to_owned(),
+            },
+            owner: owner.to_ascii_lowercase(),
+            repo: repo.to_ascii_lowercase(),
+            number,
+        })
+    }
 }
 
 /// A card being filed: everything but who, when and where on the board,
@@ -352,6 +443,8 @@ pub enum TaskError {
     Archived,
     /// A parent or blocker that would make a card wait on itself.
     Cycle,
+    /// A pull request taken off a card that does not carry it.
+    NotCarried,
 }
 
 impl std::fmt::Display for TaskError {
@@ -377,6 +470,7 @@ impl std::fmt::Display for TaskError {
             ),
             TaskError::Archived => f.write_str("the card is archived"),
             TaskError::Cycle => f.write_str("that would make the card wait on itself"),
+            TaskError::NotCarried => f.write_str("the card does not carry that pull request"),
         }
     }
 }
@@ -429,6 +523,7 @@ impl Task {
             plan: new.plan,
             lane_since: Some(now),
             fired: Vec::new(),
+            pull_requests: Vec::new(),
         };
         task.check()?;
         Ok(task)
@@ -859,6 +954,60 @@ impl Task {
         Ok(changed)
     }
 
+    /// Whether it carries the pull request `named`, in any spelling.
+    pub fn carries(&self, named: &PullRequestUrl) -> bool {
+        self.pull_requests
+            .iter()
+            .any(|carried| PullRequestUrl::parse(&carried.url).is_ok_and(|it| it == *named))
+    }
+
+    /// Attach the pull request at `url`, or (`remove`) take it off: the
+    /// person's to do, or the assignee's, as for any edit. Answers whether
+    /// the card changed: attaching one it carries, in any spelling, does
+    /// not. That no other card carries it is the caller's to hold.
+    pub fn pull_request(
+        &mut self,
+        by: &str,
+        by_is_human: bool,
+        url: &str,
+        remove: bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool, TaskError> {
+        if self.archived_at.is_some() {
+            return Err(TaskError::Archived);
+        }
+        if !by_is_human && self.assignee.as_ref().is_none_or(|a| a.as_str() != by) {
+            return Err(TaskError::NotYours);
+        }
+        let named = PullRequestUrl::parse(url).map_err(TaskError::Invalid)?;
+        let carried = self
+            .pull_requests
+            .iter()
+            .position(|carried| PullRequestUrl::parse(&carried.url).is_ok_and(|it| it == named));
+        match (remove, carried) {
+            (false, Some(_)) => return Ok(false),
+            (false, None) => {
+                if self.pull_requests.len() >= PULL_REQUESTS {
+                    return Err(TaskError::Invalid(
+                        "a card carries at most 32 pull requests",
+                    ));
+                }
+                self.pull_requests.push(CardPullRequest {
+                    url: url.to_owned(),
+                    number: named.number,
+                    added_by: by.to_owned(),
+                    added_at: now,
+                });
+            }
+            (true, Some(at)) => {
+                self.pull_requests.remove(at);
+            }
+            (true, None) => return Err(TaskError::NotCarried),
+        }
+        self.updated_at = now;
+        Ok(true)
+    }
+
     /// Off the board. The person's to do, or the assignee's for a card
     /// that has ended (done or cancelled).
     pub fn archive(
@@ -1113,6 +1262,163 @@ mod tests {
 
     fn lane(slug: &str) -> Lane {
         board().lane(slug).unwrap().clone()
+    }
+
+    #[test]
+    fn a_pull_request_is_named_by_its_bare_url_in_any_case() {
+        let url = PullRequestUrl::parse;
+        let named = url("https://github.com/Owner/Repo/pull/608").unwrap();
+        assert_eq!(named.number, 608);
+        for same in [
+            "https://github.com/owner/repo/pull/608",
+            "https://www.GitHub.com/OWNER/repo/pull/608",
+        ] {
+            assert_eq!(url(same).unwrap(), named, "{same}");
+        }
+        assert_ne!(
+            url("https://github.com/owner/repo/pull/609").unwrap(),
+            named
+        );
+        assert_ne!(
+            url("https://github.com/owner/fork/pull/608").unwrap(),
+            named
+        );
+        assert_ne!(
+            url("https://ghe.example.com/owner/repo/pull/608").unwrap(),
+            named
+        );
+        assert!(url("https://ghe.example.com:8443/team/app.rs/pull/7").is_ok());
+        for bad in [
+            "http://github.com/o/r/pull/1",
+            "https://github.com/o/r/pull/1/",
+            "https://github.com/o/r/pull/1/files",
+            "https://github.com/o/r/pull/1?w=1",
+            "https://github.com/o/r/pull/1#discussion_r9",
+            "https://github.com/o/r/pull/01",
+            "https://github.com/o/r/pull/0",
+            "https://github.com/o/r/pulls/1",
+            "https://github.com/o/r/issues/1",
+            "https://github.com/o/pull/1",
+            "https://github.com/o/../pull/1",
+            "https://-github.com/o/r/pull/1",
+            "https://github.com:x/o/r/pull/1",
+            "https:///o/r/pull/1",
+            "#608",
+            "608",
+            "https://github.com/o/r/pull/99999999999999999999999",
+        ] {
+            assert!(url(bad).is_err(), "{bad}");
+        }
+        let long = format!("https://github.com/o/{}/pull/1", "r".repeat(2100));
+        assert!(url(&long).unwrap_err().contains("2048"));
+    }
+
+    #[test]
+    fn a_card_carries_each_pull_request_once_in_any_spelling() {
+        let mut card = ready_card();
+        let now = Utc::now();
+        let url = "https://github.com/Owner/Repo/pull/608";
+        assert_eq!(card.pull_request("user", true, url, false, now), Ok(true));
+        let [carried] = &card.pull_requests[..] else {
+            panic!("{:?}", card.pull_requests)
+        };
+        assert_eq!(
+            (
+                carried.url.as_str(),
+                carried.number,
+                carried.added_by.as_str()
+            ),
+            (url, 608, "user"),
+            "kept as given"
+        );
+        assert_eq!((carried.added_at, card.updated_at), (now, now));
+        let later = now + chrono::Duration::seconds(5);
+        assert_eq!(
+            card.pull_request(
+                "user",
+                true,
+                "https://github.com/owner/repo/pull/608",
+                false,
+                later
+            ),
+            Ok(false),
+            "another spelling of one it carries"
+        );
+        assert_eq!(card.updated_at, now, "nothing changed");
+        assert!(card.carries(
+            &PullRequestUrl::parse("https://www.github.com/owner/REPO/pull/608").unwrap()
+        ));
+        assert_eq!(
+            card.pull_request(
+                "user",
+                true,
+                "https://github.com/owner/repo/pull/7",
+                true,
+                later
+            ),
+            Err(TaskError::NotCarried)
+        );
+        assert!(matches!(
+            card.pull_request(
+                "user",
+                true,
+                "https://github.com/owner/repo/pull/608/",
+                true,
+                later
+            ),
+            Err(TaskError::Invalid(_))
+        ));
+        assert_eq!(
+            card.pull_request(
+                "user",
+                true,
+                "https://github.com/OWNER/repo/pull/608",
+                true,
+                later
+            ),
+            Ok(true)
+        );
+        assert!(card.pull_requests.is_empty());
+        assert_eq!(card.updated_at, later);
+        for n in 1..=PULL_REQUESTS {
+            let url = format!("https://github.com/o/r/pull/{n}");
+            assert_eq!(
+                card.pull_request("user", true, &url, false, later),
+                Ok(true)
+            );
+        }
+        assert!(matches!(
+            card.pull_request(
+                "user",
+                true,
+                "https://github.com/o/r/pull/999",
+                false,
+                later
+            ),
+            Err(TaskError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn only_the_holder_or_the_person_changes_a_live_cards_pull_requests() {
+        let mut card = ready_card();
+        card.assignee = Some(AgentId::from("agent-1".to_owned()));
+        let url = "https://github.com/o/r/pull/1";
+        let now = Utc::now();
+        assert_eq!(
+            card.pull_request("agent-2", false, url, false, now),
+            Err(TaskError::NotYours)
+        );
+        assert_eq!(
+            card.pull_request("agent-1", false, url, false, now),
+            Ok(true)
+        );
+        assert_eq!(card.pull_request("user", true, url, false, now), Ok(false));
+        card.archived_at = Some(now);
+        assert_eq!(
+            card.pull_request("user", true, url, true, now),
+            Err(TaskError::Archived)
+        );
     }
 
     fn ready_card() -> Task {

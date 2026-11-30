@@ -562,6 +562,16 @@ pub fn event_line(event: &Event) -> String {
             task, by, column, ..
         } => format!("card moved       {task} to {column} by {by}"),
         EventKind::TaskUpdated { task, by, .. } => format!("card edited      {task} by {by}"),
+        EventKind::TaskPullRequestChanged {
+            task,
+            by,
+            url,
+            added,
+            ..
+        } => format!(
+            "card pr {}  {task} {url} by {by}",
+            if *added { "added  " } else { "removed" }
+        ),
         EventKind::TaskArchived { task, by, .. } => format!("card archived    {task} by {by}"),
         EventKind::TaskUnarchived { task, by, .. } => format!("card restored    {task} by {by}"),
         EventKind::TaskCommented { task, by, .. } => format!("card comment     {task} by {by}"),

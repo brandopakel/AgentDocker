@@ -8,7 +8,7 @@ use agentdocker_core::board::{self, Board, Lane, rank};
 use agentdocker_core::hold::{Claim, Evidence, Hold, Presence, Step};
 use agentdocker_core::protocol::{BatchCard, TASKS_LIMIT, TASKS_LIMIT_MAX, TASKS_PAGE_BYTES};
 use agentdocker_core::task::{
-    Comment, NewTask, Task, TaskAction, TaskEdit, TaskEntry, TaskError, TaskId,
+    Comment, NewTask, PullRequestUrl, Task, TaskAction, TaskEdit, TaskEntry, TaskError, TaskId,
 };
 use agentdocker_core::{CardTimes, Column, HUMAN, LeaseMode, ResourceKey};
 use chrono::DateTime;
@@ -759,6 +759,7 @@ fn refused(error: TaskError) -> Response {
 fn refused_with(error: TaskError, hold: Option<(&Hold, Lapse)>) -> Response {
     let code = match &error {
         TaskError::Invalid(_) | TaskError::Cycle => ErrorCode::Invalid,
+        TaskError::NotCarried => ErrorCode::NotFound,
         TaskError::Taken { .. } => ErrorCode::Conflict,
         TaskError::NotYours => ErrorCode::Forbidden,
         TaskError::Archived => ErrorCode::Invalid,
@@ -810,6 +811,43 @@ fn refused_with(error: TaskError, hold: Option<(&Hold, Lapse)>) -> Response {
         code,
         message,
         details,
+    }
+}
+
+/// The refusal of a pull request `other` already carries: it names that
+/// card, and for an archived one the person's way to free it.
+fn pull_request_elsewhere(state: &State, url: &str, other: &Task) -> Response {
+    let card = format!("{} ({})", other.handle(), other.title);
+    let message = if other.archived_at.is_some() {
+        format!(
+            "{url} is on {card}, which is archived: a pull request is on one card at a time, so the person can free it by unarchiving that card (agentdocker task unarchive {handle}), removing it there (agentdocker task pr {handle} {url} --remove) and archiving the card again",
+            handle = other.handle()
+        )
+    } else {
+        let held = other
+            .assignee
+            .as_ref()
+            .map(|holder| {
+                let name = state
+                    .registry
+                    .get(state.registry.canonical_id(holder))
+                    .map_or_else(|| holder.to_string(), |record| record.spec.name.clone());
+                format!(", held by {name}")
+            })
+            .unwrap_or_default();
+        format!(
+            "{url} is on {card}{held}: a pull request is on one card at a time, so take it off there first (agentdocker task pr {} {url} --remove)",
+            other.handle()
+        )
+    };
+    Response::Error {
+        code: ErrorCode::Conflict,
+        message,
+        details: Some(serde_json::json!({
+            "task": other.id,
+            "key": other.key,
+            "archived": other.archived_at.is_some(),
+        })),
     }
 }
 
@@ -1872,6 +1910,74 @@ impl Daemon {
         Response::Task { task }
     }
 
+    /// Attach a pull request to a card, or take it off
+    /// ([`Task::pull_request`]), holding that no other card of the
+    /// project carries it, archived ones included.
+    pub(super) fn task_pull_request(
+        self: &Arc<Self>,
+        reference: &str,
+        task: &str,
+        url: &str,
+        remove: bool,
+    ) -> Response {
+        let mut state = lock(&self.state);
+        let actor = match state.actor(reference) {
+            Ok(actor) => actor,
+            Err(response) => return *response,
+        };
+        if let Some(error) = state.write_failure() {
+            return error;
+        }
+        let now = Utc::now();
+        state.expire_leases_at(now);
+        let mut task = match state.resolve_task(task) {
+            Ok(task) => task,
+            Err(response) => return *response,
+        };
+        if let Err(response) = Self::agent_hold(&state, &task, &actor, now) {
+            return *response;
+        }
+        // Whether the change is the caller's to make comes before what
+        // another card carries, which only then is said.
+        match task.pull_request(&actor.id, actor.human, url, remove, now) {
+            Ok(true) => {}
+            Ok(false) => return Response::Task { task },
+            Err(error) => return refused(error),
+        }
+        if !remove {
+            let named = PullRequestUrl::parse(url).expect("just read");
+            let cards = match state.project_cards(&task.project) {
+                Ok(cards) => cards,
+                Err(response) => return *response,
+            };
+            if let Some(other) = cards
+                .iter()
+                .find(|other| other.id != task.id && other.carries(&named))
+            {
+                return pull_request_elsewhere(&state, url, other);
+            }
+        }
+        let kinds = vec![EventKind::TaskPullRequestChanged {
+            task: task.id.clone(),
+            project: task.project.clone(),
+            by: actor.id.clone(),
+            url: url.to_owned(),
+            added: !remove,
+        }];
+        let documents = vec![entry_doc(&TaskEntry::new(
+            &task,
+            &actor.id,
+            TaskAction::Updated {
+                fields: vec!["pull_requests".to_owned()],
+            },
+            now,
+        ))];
+        if let Some(error) = state.commit_task(&task, None, None, Vec::new(), kinds, documents) {
+            return error;
+        }
+        Response::Task { task }
+    }
+
     pub(super) fn task_archive(self: &Arc<Self>, reference: &str, task: &str) -> Response {
         let mut state = lock(&self.state);
         let actor = match state.actor(reference) {
@@ -2333,7 +2439,8 @@ impl Daemon {
             || query.assignee.is_some()
             || query.open
             || query.query.is_some()
-            || query.tag.is_some();
+            || query.tag.is_some()
+            || query.pull_request.is_some();
         if !filtered {
             let page = state.store_read("tasks", |store| {
                 store.tasks_page(
@@ -2425,9 +2532,17 @@ impl Daemon {
         };
         let words = query.query.as_deref().map(str::to_lowercase);
         let tag = query.tag.as_deref().map(agentdocker_core::task::tag_of);
+        let pull_request = match query.pull_request.as_deref().map(PullRequestUrl::parse) {
+            None => None,
+            Some(Ok(named)) => Some(named),
+            Some(Err(why)) => return Response::error(ErrorCode::Invalid, why),
+        };
         let mut matching: Vec<Task> = cards
             .into_iter()
-            .filter(|t| query.archived || t.archived_at.is_none())
+            // The card that carries a pull request is its card, archived
+            // or not.
+            .filter(|t| pull_request.as_ref().is_none_or(|named| t.carries(named)))
+            .filter(|t| query.archived || pull_request.is_some() || t.archived_at.is_none())
             .filter(|t| !query.open || t.open())
             .filter(|t| query.column.is_none_or(|c| t.column == c))
             .filter(|t| {
@@ -2524,6 +2639,7 @@ pub(super) struct TaskQuery {
     pub open: bool,
     pub query: Option<String>,
     pub tag: Option<String>,
+    pub pull_request: Option<String>,
 }
 
 /// Whose cards a listing keeps.
@@ -2571,6 +2687,215 @@ mod tests {
             Response::Agent { agent } => agent,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A pull request is on one card of a project at a time, in any
+    /// spelling, archived cards included: another card's is refused naming
+    /// it, and for an archived one how the person frees it; removal frees
+    /// it; each change is one event and attaching one carried is none; a
+    /// listing by pull request finds its card, archived or not.
+    #[tokio::test]
+    async fn a_pull_request_is_on_one_card_of_a_project_at_a_time() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let create = |title: &str| {
+            let daemon = daemon.clone();
+            let request = Request::TaskCreate {
+                from: HUMAN.to_owned(),
+                project: Some(work.display().to_string()),
+                title: title.to_owned(),
+                acceptance: String::new(),
+                column: Some(Column::Ready),
+                links: Vec::new(),
+                board: None,
+                lane: None,
+                description: String::new(),
+                priority: None,
+                size: None,
+                due: None,
+                external_blocker: String::new(),
+                parent: None,
+                blocked_by: Vec::new(),
+                tags: Vec::new(),
+                plan: None,
+            };
+            async move {
+                match daemon.handle(request).await {
+                    Response::Task { task } => task,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let first = create("Carries it").await;
+        let second = create("Wants it").await;
+        let pr = |task: &Task, url: &str, remove: bool| {
+            daemon.handle(Request::TaskPullRequest {
+                agent: HUMAN.to_owned(),
+                task: task.id.to_string(),
+                url: url.to_owned(),
+                remove,
+            })
+        };
+        let carried = |response: Response| match response {
+            Response::Task { task } => task
+                .pull_requests
+                .iter()
+                .map(|carried| carried.url.clone())
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let refusal = |response: Response| match response {
+            Response::Error {
+                code,
+                message,
+                details,
+            } => (code, message, details.unwrap_or_default()),
+            other => panic!("{other:?}"),
+        };
+        let listed = |url: &str| {
+            let request = Request::Tasks {
+                project: Some(work.display().to_string()),
+                column: None,
+                archived: false,
+                offset: 0,
+                limit: 0,
+                board: None,
+                lane: None,
+                assignee: None,
+                agent: None,
+                open: false,
+                query: None,
+                tag: None,
+                pull_request: Some(url.to_owned()),
+            };
+            let daemon = daemon.clone();
+            async move {
+                match daemon.handle(request).await {
+                    Response::Tasks { tasks, .. } => {
+                        tasks.into_iter().map(|t| t.id).collect::<Vec<_>>()
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let url = "https://github.com/Owner/Repo/pull/608";
+        assert_eq!(carried(pr(&first, url, false).await), [url]);
+        assert_eq!(
+            carried(pr(&first, "https://github.com/owner/repo/pull/608", false).await),
+            [url],
+            "another spelling of one it carries changes nothing"
+        );
+        let (code, message, details) =
+            refusal(pr(&second, "https://www.github.com/OWNER/repo/pull/608", false).await);
+        assert_eq!(code, ErrorCode::Conflict);
+        assert!(message.contains(&first.handle()), "{message}");
+        assert!(message.contains("--remove"), "{message}");
+        assert_eq!(details["archived"], false);
+        assert_eq!(
+            listed("https://github.com/owner/REPO/pull/608").await,
+            std::slice::from_ref(&first.id)
+        );
+        assert!(
+            listed("https://github.com/owner/repo/pull/609")
+                .await
+                .is_empty()
+        );
+
+        // On an archived card it still is, and the refusal says how the
+        // person frees it.
+        assert!(matches!(
+            daemon
+                .handle(Request::TaskArchive {
+                    agent: HUMAN.to_owned(),
+                    task: first.id.to_string(),
+                })
+                .await,
+            Response::Ok
+        ));
+        let (code, message, details) = refusal(pr(&second, url, false).await);
+        assert_eq!(code, ErrorCode::Conflict);
+        assert!(message.contains("archived"), "{message}");
+        assert!(
+            message.contains(&format!("agentdocker task unarchive {}", first.handle())),
+            "{message}"
+        );
+        assert_eq!(details["archived"], true);
+        assert_eq!(
+            listed(url).await,
+            std::slice::from_ref(&first.id),
+            "archived or not"
+        );
+        let (code, _, _) = refusal(pr(&first, url, true).await);
+        assert_eq!(code, ErrorCode::Invalid, "an archived card is not changed");
+
+        assert!(!matches!(
+            daemon
+                .handle(Request::TaskUnarchive {
+                    agent: HUMAN.to_owned(),
+                    task: first.id.to_string(),
+                })
+                .await,
+            Response::Error { .. }
+        ));
+        assert!(
+            carried(pr(&first, "https://github.com/owner/repo/pull/608", true).await).is_empty()
+        );
+        assert_eq!(carried(pr(&second, url, false).await), [url], "freed");
+        let (code, _, _) = refusal(pr(&second, "https://github.com/o/r/pull/1", true).await);
+        assert_eq!(code, ErrorCode::NotFound, "never taken for a removal");
+        let (code, _, _) = refusal(pr(&second, "https://github.com/o/r/pull/1/files", false).await);
+        assert_eq!(code, ErrorCode::Invalid);
+        let (code, _, _) = refusal(
+            daemon
+                .handle(Request::Tasks {
+                    project: Some(work.display().to_string()),
+                    column: None,
+                    archived: false,
+                    offset: 0,
+                    limit: 0,
+                    board: None,
+                    lane: None,
+                    assignee: None,
+                    agent: None,
+                    open: false,
+                    query: None,
+                    tag: None,
+                    pull_request: Some("#608".to_owned()),
+                })
+                .await,
+        );
+        assert_eq!(
+            code,
+            ErrorCode::Invalid,
+            "a listing names it by its URL too"
+        );
+
+        let changes: Vec<(TaskId, bool)> = daemon
+            .recent_events(50)
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::TaskPullRequestChanged {
+                    task,
+                    url: said,
+                    added,
+                    ..
+                } => {
+                    assert!(said.ends_with("/pull/608"), "{said}");
+                    Some((task.clone(), *added))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (first.id.clone(), true),
+                (first.id.clone(), false),
+                (second.id.clone(), true)
+            ]
+        );
     }
 
     /// A card's timing is folded from its newest [`TIMING_LINES`] lines that
@@ -2655,6 +2980,7 @@ mod tests {
                 open: false,
                 query: None,
                 tag: None,
+                pull_request: None,
             })
         };
         let response = list().await;
@@ -3321,6 +3647,7 @@ mod tests {
                         open: false,
                         query: None,
                         tag: None,
+                        pull_request: None,
                     })
                     .await
                 {
@@ -4079,6 +4406,7 @@ mod tests {
                 open: false,
                 query: None,
                 tag: None,
+                pull_request: None,
             })
             .await
         else {
@@ -4347,6 +4675,7 @@ mod tests {
                         open: false,
                         query: None,
                         tag: None,
+                        pull_request: None,
                     })
                     .await
             }

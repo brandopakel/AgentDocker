@@ -2514,6 +2514,7 @@ async fn mine_is_the_persons_cards_and_their_agents() {
         open: false,
         query: None,
         tag: None,
+        pull_request: None,
     };
     let titles = |response: Response| match response {
         Response::Tasks { tasks, .. } => {
