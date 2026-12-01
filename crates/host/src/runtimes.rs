@@ -225,7 +225,7 @@ pub fn inspect(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> std::io::Resu
 /// those are `hooks_wiring_file`'s to describe — and every required
 /// event when the file does not exist.
 fn hooks_missing_file(spec: &RuntimeSpec, file: &Path, marker: &str) -> Vec<String> {
-    if !spec.hooks {
+    if !hooks_supported(spec) {
         return Vec::new();
     }
     let value = match health::read_configuration(file) {
@@ -512,6 +512,24 @@ pub fn hook_command(exe: &Path, runtime: &str) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
+/// Whether AgentDocker installs hooks for a runtime on this platform:
+/// where it has an adapter, except the Antigravity CLI's on Windows.
+pub fn hooks_supported(spec: &RuntimeSpec) -> bool {
+    hooks_supported_on(spec, cfg!(windows))
+}
+
+/// [`hooks_supported`], for a platform that is or is not Windows.
+///
+/// The Antigravity CLI runs a hook's command through `cmd` on Windows,
+/// where the words that make the installed command fail open mean
+/// nothing, and that CLI blocks a tool whose pre-tool hook fails: a
+/// command that cannot run there would stop every tool of every
+/// Antigravity surface on the machine. So none is installed on Windows,
+/// and a session there joins through its MCP server alone.
+pub fn hooks_supported_on(spec: &RuntimeSpec, windows: bool) -> bool {
+    spec.hooks && !(windows && spec.name == "antigravity")
+}
+
 /// The Antigravity CLI's hooks file beneath a home directory: the one
 /// every Antigravity surface on the machine reads.
 const ANTIGRAVITY_HOOKS_FILE: &str = ".gemini/config/hooks.json";
@@ -610,7 +628,7 @@ pub fn hooks_document(runtime: &str, document: serde_json::Value) -> serde_json:
 }
 
 fn hooks_wiring_file(spec: &RuntimeSpec, file: &Path, marker: &str) -> Wiring {
-    if !spec.hooks {
+    if !hooks_supported(spec) {
         return Wiring::Unsupported;
     }
     let raw = match health::read_configuration(file) {
@@ -1455,5 +1473,14 @@ mod tests {
         // And a runtime without an adapter has no events to install.
         assert!(hook_events("gemini-cli").is_empty() && hook_events("opencode").is_empty());
         assert_eq!(hook_events("antigravity").len(), 5);
+        // On Windows that CLI's hooks are not installed at all, and no
+        // other runtime's are affected.
+        let spec = |name| agentdocker_core::runtime::spec(name).unwrap();
+        assert!(hooks_supported_on(spec("antigravity"), false));
+        assert!(!hooks_supported_on(spec("antigravity"), true));
+        for name in ["claude-code", "codex"] {
+            assert!(hooks_supported_on(spec(name), true) && hooks_supported_on(spec(name), false));
+        }
+        assert!(!hooks_supported_on(spec("gemini-cli"), false));
     }
 }

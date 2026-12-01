@@ -369,7 +369,7 @@ pub fn runtime_of(argv: &[String]) -> Option<&'static str> {
         "claude" => claude_runtime(&argv[1..]),
         "codex" => codex_runtime(&argv[1..]),
         "gemini" => Some("gemini-cli"),
-        "antigravity" | "agy" => antigravity_runtime(&argv[1..]),
+        "antigravity" | "agy" => antigravity_runtime(argv),
         "cursor-agent" => Some("cursor"),
         "aider" => Some("aider"),
         "goose" => Some("goose"),
@@ -418,6 +418,8 @@ pub fn helper_of(argv: &[String]) -> Option<Helper> {
     let (runtime, arguments) = match executable(argv)?.as_ref() {
         "claude" => ("claude-code", &argv[1..]),
         "codex" => ("codex", &argv[1..]),
+        // The desktop app's processes are not the CLI's helpers either.
+        "antigravity" | "agy" if antigravity_app(argv) => return None,
         "antigravity" | "agy" => ("antigravity", &argv[1..]),
         "docker-agent" | "cagent" => {
             return docker_agent_helper(&argv[1..]).map(|role| Helper {
@@ -480,10 +482,43 @@ fn antigravity_helper(arguments: &[String]) -> Option<&'static str> {
     }
 }
 
-fn antigravity_runtime(arguments: &[String]) -> Option<&'static str> {
-    antigravity_helper(arguments)
-        .is_none()
-        .then_some("antigravity")
+fn antigravity_runtime(argv: &[String]) -> Option<&'static str> {
+    (!antigravity_app(argv) && antigravity_helper(&argv[1..]).is_none()).then_some("antigravity")
+}
+
+/// Whether a process named like the Antigravity CLI is in fact the
+/// desktop app or the editor of the same name. On macOS their executable
+/// is spelled with a capital and never gets here; on Linux and Windows it
+/// is `antigravity` like the CLI's, in every one of the app's processes:
+/// the main one, its renderers, and the host of its integrated terminal,
+/// whose children are the shells a person types in. Taking those for CLI
+/// sessions would list the app as agents and refuse the person's own
+/// commands as coming from inside one.
+///
+/// Told apart by what the app's processes have and the CLI lacks: every
+/// child of an Electron program carries `--type=`; its main process is
+/// started from the program's own folder, which holds its `resources`
+/// beside the executable (and on macOS sits inside an application
+/// bundle); the CLI is one file with nothing beside it.
+fn antigravity_app(argv: &[String]) -> bool {
+    if argv
+        .iter()
+        .skip(1)
+        .any(|argument| argument.starts_with("--type="))
+    {
+        return true;
+    }
+    let Some(executable) = argv.first() else {
+        return false;
+    };
+    let normalized = executable.replace('\\', "/");
+    if normalized.contains(".app/Contents/") {
+        return true;
+    }
+    Path::new(executable)
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .is_some_and(|folder| folder.join("resources").is_dir())
 }
 
 /// Docker Agent's global flags that take a value as the next word, as its
@@ -1683,6 +1718,60 @@ mod tests {
                 "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
             )),
             None
+        );
+    }
+
+    /// On Linux and Windows the desktop app runs under the CLI's own
+    /// name. Its processes are told from a CLI session by what an
+    /// Electron program's have: `--type=` on every child, and for the
+    /// main process the `resources` folder beside its executable (or an
+    /// application bundle around it). None of them is a session, a
+    /// helper of the CLI, or a session to whoever asks where a command
+    /// came from, so a command typed in the app's own terminal is the
+    /// person's.
+    #[test]
+    fn the_desktop_app_under_the_clis_name_is_not_a_session() {
+        let argv =
+            |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_owned).collect() };
+        for child in [
+            "/usr/share/antigravity/antigravity --type=renderer --enable-sandbox",
+            "/usr/share/antigravity/antigravity --type=utility --utility-sub-type=node.mojom.NodeService",
+            "/usr/share/antigravity/antigravity --type=zygote",
+            "antigravity --type=gpu-process",
+            "antigravity --no-sandbox --type=ptyHost",
+        ] {
+            assert_eq!(runtime_of(&argv(child)), None, "{child}");
+            assert_eq!(session_runtime_of(&argv(child)), None, "{child}");
+            assert_eq!(helper_of(&argv(child)), None, "{child}");
+        }
+        assert_eq!(
+            runtime_of(&argv("/opt/Antigravity.app/Contents/MacOS/antigravity")),
+            None,
+            "inside an application bundle"
+        );
+        // The main process: started from the program's own folder.
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(app.join("resources")).unwrap();
+        let main = app.join("antigravity").display().to_string();
+        assert_eq!(runtime_of(std::slice::from_ref(&main)), None);
+        assert_eq!(session_runtime_of(&[main.clone(), ".".into()]), None);
+        assert_eq!(helper_of(&[main, "acp".into()]), None);
+        // The CLI: one file with nothing of an app beside it.
+        let cli = dir.path().join("bin");
+        std::fs::create_dir_all(&cli).unwrap();
+        let cli = cli.join("antigravity").display().to_string();
+        assert_eq!(runtime_of(std::slice::from_ref(&cli)), Some("antigravity"));
+        assert_eq!(
+            helper_of(&[cli, "acp".into()]).map(|helper| helper.runtime),
+            Some("antigravity")
+        );
+        // A bare name, as a shell found it on the path, is the CLI.
+        assert_eq!(runtime_of(&argv("antigravity")), Some("antigravity"));
+        // A prompt that mentions the flag is not the flag.
+        assert_eq!(
+            runtime_of(&argv("antigravity -p explain--type=renderer")),
+            Some("antigravity")
         );
     }
 

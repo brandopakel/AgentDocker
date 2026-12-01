@@ -1111,10 +1111,15 @@ other hook in that file as it is. An `agy` session then registers itself as
 `agy-<8>`, is told what waits at its start, at each prompt, between tools and
 when a turn ends, has each file it is about to write leased and a held one
 refused, and reports its model. That CLI has no hook for a session ending:
-its record ends when its process does. The file is read by every Antigravity
+its record ends when its process does. A new conversation in the same
+process (`/clear`, or switching to another) is the same session: it keeps
+its record, its name, its roles and its queue. The file is read by every Antigravity
 surface on the machine; AgentDocker's hook does nothing under the desktop app
 or an editor, and nothing under the CLI's own servers (`agy acp`, its
-remote-control daemon). A session that sits idle is not woken by a message:
+remote-control daemon). On Windows the hook is not installed at all: that CLI runs hooks
+through `cmd` there and blocks a tool whose hook fails, so a session joins
+through its MCP server and reads its queue with the tools that gives it. A
+session that sits idle is not woken by a message:
 it takes it at its next prompt. Sessions already open load the hook when they
 start again. `agentdocker setup --remove antigravity` takes the entry out.
 

@@ -1177,7 +1177,11 @@ fn prepare_for(
             prepare_codex_activity(&mut plan, roots, executable)?;
         }
         if spec.name == "antigravity" {
-            prepare_antigravity_hooks(&mut plan, roots, executable)?;
+            if runtimes::hooks_supported(spec) {
+                prepare_antigravity_hooks(&mut plan, roots, executable)?;
+            } else {
+                plan.notes.push("Antigravity CLI: its hooks are not installed on Windows, where that CLI runs a hook through cmd and blocks a tool whose hook fails; a session here joins through its MCP server, and reads its queue with the tools that gives it.".into());
+            }
         }
         if spec.name == "claude-code" {
             plan.notes
@@ -3340,6 +3344,7 @@ path.write_text(json.dumps(value))
     /// the hooks file names. Written, the inventory reads both as wired
     /// and a second plan changes nothing; removal takes both out and
     /// leaves the rest as it was.
+    #[cfg(unix)]
     #[test]
     fn antigravity_setup_writes_its_mcp_entry_and_one_named_hook() {
         let tmp = tempfile::tempdir().unwrap();

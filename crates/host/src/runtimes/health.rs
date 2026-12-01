@@ -244,12 +244,16 @@ fn mcp(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> Vec<Check> {
 }
 
 fn hooks(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> Vec<Check> {
-    if !spec.hooks {
+    if !super::hooks_supported(spec) {
         return vec![Check::new(
             "hooks",
             None,
             Status::Unsupported,
-            "No supported hooks adapter",
+            if spec.hooks {
+                "Its hooks are not installed on this platform; it joins through MCP"
+            } else {
+                "No supported hooks adapter"
+            },
         )];
     }
     let path = super::hook_config_path(spec, roots);

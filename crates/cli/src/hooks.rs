@@ -489,10 +489,27 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 plain(&event);
                 return Ok(());
             };
-            let (input, observe_only_step) = match step {
+            let (mut input, observe_only_step) = match step {
                 antigravity::Step::Engine(input) => (input, false),
                 antigravity::Step::Observe(input) => (input, true),
             };
+            // The session is the process, not the conversation it is in:
+            // where the process already has a record, the event is that
+            // session's, under the conversation it began with. A lookup
+            // that fails leaves the conversation's own id, which starts
+            // a record where there is none.
+            if let Some(began) = tokio::time::timeout_at(deadline, async {
+                let pid = host_pid()?;
+                let born = agentdocker_host::procinfo::start_time(pid)?;
+                let agents = all_agents(&client).await.ok()?;
+                antigravity::session_of(&agents, pid, born)
+            })
+            .await
+            .ok()
+            .flatten()
+            {
+                input.session_id = began;
+            }
             if uncoordinated(&input) {
                 let cleanup = uncoordinated_cleanup(&client, &input);
                 if let Ok(Err(error)) =
@@ -568,7 +585,10 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                     if let Some((model, turn)) = event.reported_model() {
                         let report = Request::ReportModel {
                             agent: agent.id.to_string(),
-                            session: event.conversation_id.clone(),
+                            // The session's own id, which is what the
+                            // record carries: the conversation it began
+                            // with, whichever it is in now.
+                            session: input.session_id.clone(),
                             process_started_at: agent.process_started_at,
                             turn,
                             model,
@@ -3069,6 +3089,11 @@ pub(crate) fn install_hooks_with_guard(
     guard: &crate::setup::mutation::Guard,
 ) -> Result<()> {
     let (runtime, path) = hook_install_target(args);
+    anyhow::ensure!(
+        agentdocker_core::runtime::spec(runtime)
+            .is_some_and(agentdocker_host::runtimes::hooks_supported),
+        "AgentDocker's hooks for {runtime} are not installed on this platform"
+    );
     guard.covers(&path)?;
     let existing = crate::setup::guided::read_config(&path)?;
     // A file with nothing in it holds no hooks: some providers make

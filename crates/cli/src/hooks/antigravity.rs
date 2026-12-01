@@ -30,6 +30,12 @@
 //!   or one that hit a limit gives its leases back and is left alone.
 //! - There is no event for a session ending. Its process going is that,
 //!   which the daemon's liveness check finds.
+//! - A process holds one conversation at a time and can leave it for
+//!   another (`/clear`, a switch) with nothing saying the first ended. So
+//!   the session is the process: its record is made at the first
+//!   conversation and stays the record of whichever conversation the
+//!   process is in ([`session_of`]), with its name, its roles, its queue
+//!   and the MCP server that speaks for it.
 //! - The hooks file is read by every Antigravity surface on the machine,
 //!   not by the CLI alone. The adapter answers only where the process
 //!   it runs under is a session of this runtime as discovery knows one;
@@ -143,6 +149,27 @@ pub fn remove(document: &mut Value) -> bool {
     hooks.remove(ANTIGRAVITY_HOOK_NAME).is_some()
 }
 
+/// The session a process of this runtime is, whatever conversation it is
+/// in now: the one its live record was registered under, if it has one.
+/// `agents` is every agent the daemon knows; `pid` and `born` are the
+/// process the hook runs under. `None` where the process has no live
+/// record of this runtime yet, and the conversation in hand starts one.
+pub fn session_of(
+    agents: &[agentdocker_core::AgentRecord],
+    pid: u32,
+    born: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    agents
+        .iter()
+        .filter(|agent| {
+            agent.status.is_live()
+                && agent.spec.runtime == RUNTIME
+                && agent.pid == Some(pid)
+                && agent.process_started_at == Some(born)
+        })
+        .find_map(|agent| agent.spec.labels.get("session_id").cloned())
+}
+
 /// What an event asks of the adapter.
 #[derive(Debug)]
 pub enum Step {
@@ -175,6 +202,9 @@ pub struct Event {
     pub last_user_input: Option<String>,
     #[serde(default)]
     pub tool_call: Option<ToolCall>,
+    /// After a tool: why it failed, where it did.
+    #[serde(default)]
+    pub error: Option<String>,
     /// Which call to the model this is within its turn, from 0.
     #[serde(default)]
     pub invocation_num: Option<u64>,
@@ -275,9 +305,26 @@ impl ToolCall {
     /// verb: a tool that names a file and says neither is left alone.
     fn touch(&self) -> Option<Touch> {
         let name = self.name.to_ascii_lowercase();
-        let says = |verbs: &[&str]| verbs.iter().any(|verb| name.contains(verb));
+        // A verb is a word of the name, at its start: `sed_file` and not
+        // `used`, `view_file` and not `review` or `preview`.
+        let says = |verbs: &[&str]| {
+            name.split('_')
+                .any(|word| verbs.iter().any(|verb| word.starts_with(verb)))
+        };
         if says(&[
-            "write", "edit", "replace", "create", "delete", "rename", "move", "patch", "sed",
+            "write",
+            "overwrite",
+            "edit",
+            "replace",
+            "create",
+            "delete",
+            "remove",
+            "rename",
+            "move",
+            "copy",
+            "save",
+            "patch",
+            "sed",
         ]) {
             Some(Touch::Write)
         } else if says(&["read", "view"]) {
@@ -351,6 +398,10 @@ impl Event {
             }),
             "PreToolUse" => Step::Engine(tool("PreToolUse")?),
             "PostToolUse" => {
+                // A tool that failed wrote nothing to have seen.
+                if self.error.as_deref().is_some_and(|error| !error.is_empty()) {
+                    return None;
+                }
                 let observed = tool("PostToolUse")?;
                 // Only an edit is observed afterwards; a read was, before.
                 if observed.paths.is_empty() {
@@ -699,6 +750,114 @@ mod tests {
         );
         assert!(read.step().is_none());
         assert_eq!(read.answer(None), Some(json!({})));
+        // An edit that failed wrote nothing to have seen.
+        let mut failed = after.clone();
+        failed.error = Some("exit status 1".into());
+        assert!(failed.step().is_none());
+        assert_eq!(failed.answer(None), Some(json!({})));
+        failed.error = Some(String::new());
+        assert!(matches!(failed.step(), Some(Step::Observe(_))));
+    }
+
+    /// A verb is a word of a tool's name, at the word's start: a tool
+    /// whose name merely contains one is not taken to read or write.
+    #[test]
+    fn a_tools_verb_is_a_word_of_its_name() {
+        let touches = |name: &str| {
+            call("PreToolUse", name, json!({"Path": "/work/app/a.rs"}))
+                .step()
+                .map(|step| match step {
+                    Step::Engine(input) | Step::Observe(input) => input.tool_name.unwrap(),
+                })
+        };
+        for name in [
+            "write_file",
+            "edit_file",
+            "notebook_edit",
+            "multi_replace_file_content",
+            "create_file",
+            "delete_file",
+            "remove_file",
+            "rename_file",
+            "move_file",
+            "copy_file",
+            "save_file",
+            "apply_patch",
+            "sed_file",
+            "write_to_file",
+        ] {
+            assert_eq!(touches(name).as_deref(), Some("Edit"), "{name}");
+        }
+        for name in [
+            "read_file",
+            "view_file",
+            "read_notebook",
+            "view_file_outline",
+        ] {
+            assert_eq!(touches(name).as_deref(), Some("Read"), "{name}");
+        }
+        for name in [
+            "list_used_files",
+            "review_file",
+            "preview_file",
+            "thread_file",
+            "dispatch_file",
+            "unseded_file",
+            "proofread_file",
+            "underwrite_file",
+            "run_command",
+        ] {
+            assert_eq!(touches(name), None, "{name}");
+        }
+    }
+
+    /// The session is the process: a record made for its first
+    /// conversation is the record of whichever one it is in now. Another
+    /// process, another runtime's record under the same pid, an ended
+    /// record and a recycled pid are not this session.
+    #[test]
+    fn a_process_is_one_session_across_its_conversations() {
+        use agentdocker_core::{AgentRecord, AgentSpec, AgentStatus};
+        let born = chrono::Utc::now();
+        let record = |runtime: &str, pid: u32, born, session: Option<&str>| {
+            let mut record = AgentRecord::new(
+                AgentSpec {
+                    name: "agy-c0ffee00".into(),
+                    runtime: runtime.into(),
+                    ..AgentSpec::default()
+                },
+                false,
+                born,
+            );
+            record.status = AgentStatus::Running;
+            record.pid = Some(pid);
+            record.process_started_at = Some(born);
+            if let Some(session) = session {
+                record
+                    .spec
+                    .labels
+                    .insert("session_id".into(), session.into());
+            }
+            record
+        };
+        let mine = record(RUNTIME, 40, born, Some("first-conversation"));
+        assert_eq!(
+            session_of(std::slice::from_ref(&mine), 40, born).as_deref(),
+            Some("first-conversation")
+        );
+        assert_eq!(session_of(&[], 40, born), None);
+        let later = born + chrono::Duration::seconds(5);
+        for other in [
+            record(RUNTIME, 41, born, Some("x")),
+            record(RUNTIME, 40, later, Some("x")),
+            record("claude-code", 40, born, Some("x")),
+            record(RUNTIME, 40, born, None),
+        ] {
+            assert_eq!(session_of(&[other], 40, born), None);
+        }
+        let mut ended = mine.clone();
+        ended.status = AgentStatus::Exited { code: None };
+        assert_eq!(session_of(&[ended], 40, born), None);
     }
 
     /// A turn's end is put off at most once, and only where the model
