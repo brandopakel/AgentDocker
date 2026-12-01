@@ -43,6 +43,17 @@ struct Change {
     /// that sets them: what undo puts back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode: Option<u32>,
+    /// The permission bits a removal leaves the file with, where a receipt
+    /// recorded them: a hook that comes back as the person had it comes
+    /// back with the mode it had, not with the execute bit setup added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_mode: Option<u32>,
+    /// The folders AgentDocker made for this file, deepest first: one that
+    /// was not there when the plan first wrote the file, or one that is
+    /// AgentDocker's own by its name. Each goes, while it is empty,
+    /// whenever the plan leaves the file absent; nothing in one is touched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    made: Vec<PathBuf>,
 }
 
 /// A registration only the provider's own tool can safely make.
@@ -103,6 +114,12 @@ struct Plan {
     #[serde(default)]
     delegated: Vec<Delegated>,
     notes: Vec<String>,
+    /// What a removal found of AgentDocker's, or under its name, and did
+    /// not take: a file the person edited, an entry that runs something
+    /// else, one only the provider's own tool can take out. Each says
+    /// what to do about it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kept: Vec<String>,
 }
 
 impl Plan {
@@ -115,6 +132,7 @@ impl Plan {
                 json!({
                     "runtime":change.runtime, "channel":change.channel, "path":change.path,
                     "action": match (change.removal, change.before.is_some(), change.after.is_some()) {
+                        (true, _, false) if change.channel == "backup" => "delete the backup AgentDocker left",
                         (true, _, false) => "delete the file AgentDocker installed",
                         (true, _, true) => "remove AgentDocker's entries",
                         (false, true, _) => "add to existing configuration",
@@ -138,8 +156,9 @@ impl Plan {
                 })
             }))
             .collect::<Vec<_>>();
+        let notes: Vec<&String> = self.kept.iter().chain(&self.notes).collect();
         json!({"id": self.id, "phase": self.phase, "executable": self.executable,
-            "changes": changes, "notes": self.notes})
+            "changes": changes, "kept": self.kept, "notes": notes})
     }
 }
 
@@ -591,13 +610,18 @@ fn delegated_mcp_removal(
     }))
 }
 
-/// A change that takes our entries out of `path`'s JSON, when there are any.
+/// A change that takes our entries out of `path`'s JSON, when there are
+/// any. `container` names the object our entry sat in, where it has one
+/// of its own (`mcpServers`): emptied by the removal, it goes too when a
+/// receipt shows the file did not have it before AgentDocker.
 fn json_removal(
     plan: &mut Plan,
+    history: &History,
     runtime: &str,
     channel: &str,
     path: PathBuf,
-    take: impl FnOnce(&mut Value) -> Result<bool>,
+    container: Option<&str>,
+    take: impl Fn(&mut Value) -> Result<bool>,
 ) -> Result<()> {
     let Some(before) = read_config(&path)? else {
         return Ok(());
@@ -612,19 +636,94 @@ fn json_removal(
             path.display()
         )
     })?;
-    if take(&mut value)? {
-        plan.changes.push(Change {
-            runtime: runtime.into(),
-            channel: channel.into(),
-            target: project::try_canonical(&path)?,
-            path,
-            before: Some(before),
-            after: Some(format!("{}\n", serde_json::to_string_pretty(&value)?)),
-            removal: true,
-            executable: false,
-            mode: None,
-        });
+    if !take(&mut value)? {
+        return Ok(());
     }
+    let target = project::try_canonical(&path)?;
+    // The file without the container the removal emptied.
+    let mut bare = value.clone();
+    if let Some(key) = container
+        && bare
+            .get(key)
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        && let Some(root) = bare.as_object_mut()
+    {
+        root.remove(key);
+    }
+    let lacked = |recorded: &Option<String>| match (recorded, container) {
+        (_, None) => false,
+        (None, _) => true,
+        (Some(text), Some(key)) => {
+            text.trim().is_empty()
+                || serde_json::from_str::<Value>(text).is_ok_and(|was| was.get(key).is_none())
+        }
+    };
+    if history
+        .of(&target)
+        .any(|change| !change.removal && lacked(&change.before))
+    {
+        value = bare.clone();
+    }
+    let mut change = Change {
+        runtime: runtime.into(),
+        channel: channel.into(),
+        target,
+        path,
+        // Our entries are cut out of the file's own text, which keeps its
+        // key order and its formatting; text that cannot be cut (it is
+        // not plain JSON to the letter) is written out as the value.
+        after: Some(match super::json_text::reduced(&before, &value) {
+            Some(cut) => cut,
+            None => format!("{}\n", serde_json::to_string_pretty(&value)?),
+        }),
+        before: Some(before),
+        removal: true,
+        executable: false,
+        mode: None,
+        made: Vec::new(),
+        restored_mode: None,
+    };
+    // Nothing is left when the file holds no key at all, or holds only
+    // what setup itself put in a file it made (a schema line beside our
+    // entry): the file a receipt wrote where there was none, less ours.
+    let made_by_setup = |change: &Change| {
+        let blank = change
+            .before
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty());
+        let wrote = change
+            .after
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok());
+        match (blank && !change.removal, wrote) {
+            (true, Some(mut wrote)) => {
+                take(&mut wrote).is_ok() && {
+                    // Less the container the removal empties, as `bare` is.
+                    if let Some(key) = container
+                        && wrote
+                            .get(key)
+                            .and_then(Value::as_object)
+                            .is_some_and(serde_json::Map::is_empty)
+                        && let Some(root) = wrote.as_object_mut()
+                    {
+                        root.remove(key);
+                    }
+                    wrote == bare
+                }
+            }
+            _ => false,
+        }
+    };
+    let nothing = bare.as_object().is_some_and(serde_json::Map::is_empty)
+        || history.of(&change.target).any(made_by_setup);
+    settle(
+        &mut change,
+        history,
+        |text| serde_json::from_str::<Value>(text).is_ok_and(|was| was == value || was == bare),
+        nothing,
+    );
+    plan.changes.push(change);
     Ok(())
 }
 
@@ -632,6 +731,7 @@ fn json_removal(
 /// exactly as installed (its stamp verifies); one the person edited stays.
 fn file_removal(
     plan: &mut Plan,
+    history: &History,
     runtime: &str,
     channel: &str,
     path: PathBuf,
@@ -641,16 +741,19 @@ fn file_removal(
         return Ok(());
     };
     if !unmodified(&before) {
-        plan.notes.push(format!(
+        plan.kept.push(format!(
             "{runtime}: {} was edited after AgentDocker installed it; left in place",
             path.display()
         ));
         return Ok(());
     }
+    let target = project::try_canonical(&path)?;
     plan.changes.push(Change {
         runtime: runtime.into(),
         channel: channel.into(),
-        target: project::try_canonical(&path)?,
+        made: history.made(&target),
+        restored_mode: None,
+        target,
         path,
         before: Some(before),
         after: None,
@@ -661,6 +764,213 @@ fn file_removal(
     Ok(())
 }
 
+/// A change that takes `[mcp_servers.agentdocker]` out of a TOML file.
+fn toml_removal(plan: &mut Plan, history: &History, runtime: &str, path: PathBuf) -> Result<()> {
+    let Some(before) = read_config(&path)? else {
+        return Ok(());
+    };
+    match super::remove::without_toml_server(&before, runtime) {
+        Ok(Some(after)) => {
+            let mut change = Change {
+                runtime: runtime.into(),
+                channel: "mcp".into(),
+                target: project::try_canonical(&path)?,
+                path,
+                before: Some(before),
+                after: Some(after),
+                removal: true,
+                executable: false,
+                mode: None,
+                made: Vec::new(),
+                restored_mode: None,
+            };
+            settle_text(&mut change, history);
+            plan.changes.push(change);
+        }
+        Ok(None) => {}
+        Err(error) => plan.kept.push(format!("{runtime}: {error:#}")),
+    }
+    Ok(())
+}
+
+/// A change that takes the marked block out of a shell startup file.
+fn shell_removal(plan: &mut Plan, history: &History, rc: PathBuf) -> Result<()> {
+    if let Some(before) = read_config(&rc)?
+        && let Some(after) = runtimes::shell::without_block(&before)
+    {
+        let mut change = Change {
+            runtime: "claude-code".into(),
+            channel: "shell".into(),
+            target: project::try_canonical(&rc)?,
+            path: rc,
+            before: Some(before),
+            after: Some(after),
+            removal: true,
+            executable: false,
+            mode: None,
+            made: Vec::new(),
+            restored_mode: None,
+        };
+        settle_text(&mut change, history);
+        plan.changes.push(change);
+    }
+    Ok(())
+}
+
+/// A change that takes the marked block out of a `pre-commit` hook, or
+/// deletes a hook that held nothing else. `asked` is a removal that named
+/// this repository, which is told when its hook carries no block.
+fn git_hook_removal(plan: &mut Plan, history: &History, path: PathBuf, asked: bool) -> Result<()> {
+    let Some(before) = read_config(&path)? else {
+        return Ok(());
+    };
+    if !crate::git_hook::has_block(&before) {
+        if asked {
+            plan.notes.push(format!(
+                "git hook: {} carries no agentdocker block; left unchanged",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    let mut after = crate::git_hook::without(&before).flatten();
+    let target = project::try_canonical(&path)?;
+    // The hook as the person had it, when a receipt recorded it and its
+    // own lines are still those: its bytes, a one-line hook of theirs
+    // that would otherwise read as ours included, and the mode it had.
+    let rest = crate::git_hook::rest(&before);
+    let mut restored_mode = None;
+    if let Some(found) = history
+        .of(&target)
+        .find(|change| !change.removal && change.before.is_some() && change.before == rest)
+    {
+        after = found.before.clone();
+        restored_mode = found.mode;
+    }
+    // What undo puts back runs as it ran: the mode goes in the
+    // receipt with the bytes.
+    let mode = file_mode(&target)?;
+    plan.changes.push(Change {
+        runtime: "git".into(),
+        channel: "pre-commit hook".into(),
+        made: if after.is_none() {
+            history.made(&target)
+        } else {
+            Vec::new()
+        },
+        restored_mode,
+        target,
+        path,
+        before: Some(before),
+        after,
+        removal: true,
+        executable: true,
+        mode,
+    });
+    Ok(())
+}
+
+/// The removals of the backups an earlier AgentDocker left beside `path`.
+/// The receipt keeps each one's bytes, as it keeps every file's, so undo
+/// puts them back; one that cannot be read is said and stays.
+fn backup_removals(plan: &mut Plan, runtime: &str, path: &Path) -> Result<()> {
+    for backup in backups_of(path) {
+        let target = project::try_canonical(&backup)?;
+        if plan.changes.iter().any(|change| change.target == target) {
+            continue;
+        }
+        match read_config(&backup) {
+            Ok(Some(before)) => plan.changes.push(Change {
+                runtime: runtime.into(),
+                channel: "backup".into(),
+                target,
+                path: backup,
+                before: Some(before),
+                after: None,
+                removal: true,
+                executable: false,
+                mode: None,
+                made: Vec::new(),
+                restored_mode: None,
+            }),
+            Ok(None) => {}
+            Err(error) => plan.kept.push(format!(
+                "{runtime}: the backup {} was not read ({error:#}); remove it by hand",
+                backup.display()
+            )),
+        }
+    }
+    Ok(())
+}
+
+/// The removal of AgentDocker's part of one file, by the runtime and the
+/// channel it was wired for: how a removal reaches a file a receipt names
+/// and no inventory looks at, with the same care as one it does look at.
+fn removal_at(
+    plan: &mut Plan,
+    history: &History,
+    runtime: &str,
+    channel: &str,
+    path: PathBuf,
+) -> Result<()> {
+    match (runtime, channel) {
+        ("git", _) => git_hook_removal(plan, history, path, false),
+        (_, "shell") => shell_removal(plan, history, path),
+        (_, "plugin") => file_removal(
+            plan,
+            history,
+            runtime,
+            "plugin",
+            path,
+            crate::opencode_plugin::unmodified_install,
+        ),
+        (_, "coordination skill" | "skill") => file_removal(
+            plan,
+            history,
+            runtime,
+            "skill",
+            path,
+            crate::skill::unmodified_install,
+        ),
+        ("antigravity", "hooks") => {
+            json_removal(plan, history, runtime, "hooks", path, None, |value| {
+                Ok(crate::hooks::without_antigravity_hook(value))
+            })
+        }
+        ("claude-code" | "codex", "hooks" | "activity hooks") => {
+            json_removal(plan, history, runtime, "hooks", path, None, |value| {
+                Ok(super::remove::without_hooks(value, runtime)? > 0)
+            })
+        }
+        // Claude Code's own file, which only its own tool writes.
+        ("claude-code", "mcp") => Ok(()),
+        (_, "mcp") => match agentdocker_core::runtime::spec(runtime) {
+            Some(spec) => match spec.mcp {
+                McpWiring::AgentConfig => agent_file_removal(plan, history, &path, false),
+                McpWiring::TomlServers { .. } => toml_removal(plan, history, runtime, path),
+                McpWiring::OpencodeJson { .. } => json_removal(
+                    plan,
+                    history,
+                    runtime,
+                    "mcp",
+                    path,
+                    Some("mcp"),
+                    super::remove::without_opencode_server,
+                ),
+                McpWiring::JsonServers { .. } => {
+                    let key = runtimes::servers_key(spec);
+                    json_removal(plan, history, runtime, "mcp", path, Some(key), |value| {
+                        super::remove::without_json_server(value, key, runtime)
+                    })
+                }
+                McpWiring::None => Ok(()),
+            },
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 /// Plan taking AgentDocker's wiring out of the selected tools (every one
 /// it knows when none is named): MCP entries, hooks, skills, the OpenCode
 /// plugin and the shell block — only entries that run AgentDocker, and
@@ -668,17 +978,23 @@ fn file_removal(
 /// like any setup plan, without needing the receipt that wired them.
 #[cfg(test)]
 fn prepare_remove(roots: &Roots, names: &[String]) -> Result<Plan> {
-    prepare_remove_for(roots, names, None, None)
+    prepare_remove_for(roots, names, None, None, &History::default())
 }
 
 /// `prepare_remove`, with the Docker Agent YAML file `--agent` named (the
-/// one place its toolset can be taken out of) and the checkout whose
-/// `pre-commit` hook `--remove --git-hook` names.
+/// one place its toolset can be taken out of), the checkout whose
+/// `pre-commit` hook `--remove --git-hook` names, and what the receipts
+/// say: with them a file comes back in the bytes it had, a file setup
+/// made goes with the folders made for it, and a file wired where no
+/// inventory looks (a project's hooks file, another repository's hook, an
+/// agent file) is taken out with the rest. Old backups beside any of
+/// these files go too.
 fn prepare_remove_for(
     roots: &Roots,
     names: &[String],
     agent: Option<&Path>,
     git_hook: Option<&Path>,
+    history: &History,
 ) -> Result<Plan> {
     if agent.is_some() {
         super::ensure_agent_names_docker_agent(names)?;
@@ -691,6 +1007,7 @@ fn prepare_remove_for(
         changes: Vec::new(),
         delegated: Vec::new(),
         notes: Vec::new(),
+        kept: Vec::new(),
     };
     let inventory = selected_inventory(roots, names)?;
     for name in names {
@@ -708,146 +1025,89 @@ fn prepare_remove_for(
             .filter(|runtime| names.is_empty() || names.contains(&runtime.name))
             .collect()
     };
+    // Every file looked at, for the backups beside it.
+    let mut looked: Vec<(String, PathBuf)> = Vec::new();
     for runtime in tools {
         let Some(spec) = RUNTIMES.iter().find(|spec| spec.name == runtime.name) else {
             continue;
         };
         let name = runtime.name.as_str();
-        if let Some(step) = delegated_mcp_removal(spec, runtime, roots, &mut plan.notes)? {
+        if let Some(step) = delegated_mcp_removal(spec, runtime, roots, &mut plan.kept)? {
             plan.delegated.push(step);
         }
-        if matches!(name, "claude-code" | "codex") {
-            json_removal(
-                &mut plan,
-                name,
-                "hooks",
-                runtimes::hook_config_path(spec, roots),
-                |value| Ok(super::remove::without_hooks(value, name)? > 0),
-            )?;
-        }
-        if name == "antigravity" {
-            json_removal(
-                &mut plan,
-                name,
-                "hooks",
-                runtimes::hook_config_path(spec, roots),
-                |value| Ok(crate::hooks::without_antigravity_hook(value)),
-            )?;
+        if matches!(name, "claude-code" | "codex" | "antigravity") {
+            let path = runtimes::hook_config_path(spec, roots);
+            looked.push((name.to_owned(), path.clone()));
+            removal_at(&mut plan, history, name, "hooks", path)?;
         }
         match name {
             "claude-code" => {}
-            "opencode" => {
-                if let Some(path) = runtimes::mcp_config_path(spec, roots) {
-                    json_removal(
-                        &mut plan,
-                        name,
-                        "mcp",
-                        path,
-                        super::remove::without_opencode_server,
-                    )?;
-                }
-                file_removal(
-                    &mut plan,
-                    name,
-                    "plugin",
-                    crate::opencode_plugin::path(roots),
-                    crate::opencode_plugin::unmodified_install,
-                )?;
-            }
-            "codex" => {
-                if let Some(path) = runtimes::mcp_config_path(spec, roots)
-                    && let Some(before) = read_config(&path)?
-                {
-                    match super::remove::without_toml_server(&before, name) {
-                        Ok(Some(after)) => plan.changes.push(Change {
-                            runtime: name.into(),
-                            channel: "mcp".into(),
-                            target: project::try_canonical(&path)?,
-                            path,
-                            before: Some(before),
-                            after: Some(after),
-                            removal: true,
-                            executable: false,
-                            mode: None,
-                        }),
-                        Ok(None) => {}
-                        Err(error) => plan.notes.push(format!("codex: {error:#}")),
-                    }
-                }
-            }
             _ if spec.mcp == McpWiring::AgentConfig => match agent {
-                Some(path) => docker_agent_removal(&mut plan, path)?,
+                Some(path) => {
+                    looked.push((name.to_owned(), agent_file(path)?));
+                    agent_file_removal(&mut plan, history, path, true)?;
+                }
                 None => plan.notes.push(format!(
-                    "{}: its MCP toolset lives in each agent's YAML file; `agentdocker setup --remove {name} --agent <file>` takes it out of one",
+                    "{}: its MCP toolset lives in each agent's YAML file; `agentdocker setup --remove {name} --agent <file>` takes it out of one, and a removal of everything takes it out of each file a setup receipt names",
                     runtime.label
                 )),
             },
             _ => {
                 if let Some(path) = runtimes::mcp_config_path(spec, roots) {
-                    let key = runtimes::servers_key(spec);
-                    json_removal(&mut plan, name, "mcp", path, |value| {
-                        super::remove::without_json_server(value, key, name)
-                    })?;
+                    looked.push((name.to_owned(), path.clone()));
+                    removal_at(&mut plan, history, name, "mcp", path)?;
                 }
             }
         }
+        if name == "opencode" {
+            let path = crate::opencode_plugin::path(roots);
+            looked.push((name.to_owned(), path.clone()));
+            removal_at(&mut plan, history, name, "plugin", path)?;
+        }
         if let Some(path) = crate::skill::path(name, roots) {
-            file_removal(
-                &mut plan,
-                name,
-                "skill",
-                path,
-                crate::skill::unmodified_install,
-            )?;
+            looked.push((name.to_owned(), path.clone()));
+            removal_at(&mut plan, history, name, "skill", path)?;
         }
     }
     if git_hook.is_none()
         && (names.is_empty() || names.iter().any(|name| name == "claude-code"))
         && let Some(shell) = runtimes::shell::shell(roots)
-        && let Some(before) = read_config(&shell.rc)?
-        && let Some(after) = runtimes::shell::without_block(&before)
     {
-        plan.changes.push(Change {
-            runtime: "claude-code".into(),
-            channel: "shell".into(),
-            target: project::try_canonical(&shell.rc)?,
-            path: shell.rc,
-            before: Some(before),
-            after: Some(after),
-            removal: true,
-            executable: false,
-            mode: None,
-        });
+        looked.push(("claude-code".to_owned(), shell.rc.clone()));
+        shell_removal(&mut plan, history, shell.rc)?;
     }
     if let Some(repo) = git_hook
         && let Some(path) = crate::git_hook::hook_path(repo)
-        && let Some(before) = read_config(&path)?
     {
-        if crate::git_hook::has_block(&before) {
-            let after = crate::git_hook::without(&before).flatten();
-            let target = project::try_canonical(&path)?;
-            // What undo puts back runs as it ran: the mode goes in the
-            // receipt with the bytes.
-            let mode = file_mode(&target)?;
-            plan.changes.push(Change {
-                runtime: "git".into(),
-                channel: "pre-commit hook".into(),
-                target,
-                path,
-                before: Some(before),
-                after,
-                removal: true,
-                executable: true,
-                mode,
-            });
-        } else {
-            plan.notes.push(format!(
-                "git hook: {} carries no agentdocker block; left unchanged",
-                path.display()
-            ));
+        looked.push(("git".to_owned(), path.clone()));
+        git_hook_removal(&mut plan, history, path, true)?;
+    }
+    // What the receipts name and no inventory looks at. A removal that
+    // names one repository's hook or one agent file is about that alone.
+    if git_hook.is_none() && agent.is_none() {
+        for (runtime, channel, path) in history.wired() {
+            if !(names.is_empty() || names.iter().any(|name| name == runtime)) {
+                continue;
+            }
+            let Ok(target) = project::try_canonical(path) else {
+                continue;
+            };
+            looked.push((runtime.to_owned(), path.to_owned()));
+            if plan.changes.iter().any(|change| change.target == target) {
+                continue;
+            }
+            if let Err(error) = removal_at(&mut plan, history, runtime, channel, path.to_owned()) {
+                plan.kept.push(format!(
+                    "{runtime}: {} was not read ({error:#}); take AgentDocker's entries out of it by hand",
+                    path.display()
+                ));
+            }
         }
     }
-    plan.notes.push("Removal takes out only entries that run AgentDocker and files still as it installed them; everything else in those files stays. `agentdocker setup --undo <id>` puts back what it removed, while the files are unchanged since.".into());
+    for (runtime, path) in &looked {
+        backup_removals(&mut plan, runtime, path)?;
+    }
+    plan.notes.push("Removal takes out only entries that run AgentDocker and files still as it installed them; everything else in those files stays. A file comes back in the bytes a setup receipt recorded for it when it says what it said then, and a file setup made goes, with the folders made for it while they are empty. `agentdocker setup --undo <id>` puts back what this removed, while the files are unchanged since.".into());
     Ok(plan)
 }
 
@@ -924,6 +1184,8 @@ fn prepare_shell(plan: &mut Plan, roots: &Roots) -> Result<()> {
         removal: false,
         executable: false,
         mode: None,
+        made: Vec::new(),
+        restored_mode: None,
     });
     plan.notes.push(
         "shell: a `claude` function that runs the real claude with the channel flag; takes effect in new terminals, and `agentdocker setup --undo` takes it back"
@@ -1002,6 +1264,8 @@ fn prepare_git_hook(plan: &mut Plan, repo: &Path, executable: &Path) -> Result<(
         removal: false,
         executable: true,
         mode,
+        made: Vec::new(),
+        restored_mode: None,
     });
     plan.notes.push(
         "git hook: a commit touching a path another live agent holds exclusively is refused with the holder's name and note; your own leases pass. A daemon that cannot be reached lets the commit through and says so: the backstop never blocks you when the daemon is down. `git commit --no-verify` skips it; `agentdocker setup --undo` takes it back."
@@ -1055,6 +1319,7 @@ fn prepare_for(
             changes: Vec::new(),
             delegated: Vec::new(),
             notes: Vec::new(),
+            kept: Vec::new(),
         };
         if shell {
             prepare_shell(&mut plan, roots)?;
@@ -1089,6 +1354,7 @@ fn prepare_for(
         changes: Vec::new(),
         delegated: Vec::new(),
         notes: Vec::new(),
+        kept: Vec::new(),
     };
     for runtime in targets {
         let spec = RUNTIMES
@@ -1166,6 +1432,8 @@ fn prepare_for(
                 removal: false,
                 executable: false,
                 mode: None,
+                made: Vec::new(),
+                restored_mode: None,
             });
         } else {
             plan.notes.push(format!(
@@ -1226,6 +1494,8 @@ fn prepare_for(
             removal: false,
             executable: false,
             mode: None,
+            made: Vec::new(),
+            restored_mode: None,
         });
     }
     // OpenCode's hooks are a plugin module in its global plugin directory,
@@ -1264,6 +1534,8 @@ fn prepare_for(
             removal: false,
             executable: false,
             mode: None,
+            made: Vec::new(),
+            restored_mode: None,
         });
     }
     for step in &plan.delegated {
@@ -1328,6 +1600,8 @@ fn docker_agent_change(
             removal: false,
             executable: false,
             mode: None,
+            made: Vec::new(),
+            restored_mode: None,
         }),
         None => plan.notes.push(format!(
             "{}: agent `{}` in {} already lists the toolset; connection is not yet verified",
@@ -1340,29 +1614,39 @@ fn docker_agent_change(
 }
 
 /// The removal of our toolset from the default agent of a Docker Agent
-/// YAML file. A file that is not there is refused, as setup refuses it,
-/// and one that lists no toolset of ours says so, so that a mistyped path
-/// never reads as a removal done.
-fn docker_agent_removal(plan: &mut Plan, path: &Path) -> Result<()> {
+/// YAML file. `asked` is a removal that named the file: one that is not
+/// there is refused then, as setup refuses it, and one that lists no
+/// toolset of ours says so, so that a mistyped path never reads as a
+/// removal done. A file a receipt names is looked at quietly.
+fn agent_file_removal(plan: &mut Plan, history: &History, path: &Path, asked: bool) -> Result<()> {
     let path = &agent_file(path)?;
-    let before =
-        read_config(path)?.with_context(|| format!("no agent file at {}", path.display()))?;
+    let Some(before) = read_config(path)? else {
+        ensure!(!asked, "no agent file at {}", path.display());
+        return Ok(());
+    };
     match super::docker_agent_removal(path, &before)? {
-        Some(after) => plan.changes.push(Change {
-            runtime: agentdocker_core::docker_agent::RUNTIME.into(),
-            channel: "mcp".into(),
-            target: project::try_canonical(path)?,
-            path: path.to_owned(),
-            before: Some(before),
-            after: Some(after),
-            removal: true,
-            executable: false,
-            mode: None,
-        }),
-        None => plan.notes.push(format!(
+        Some(after) => {
+            let mut change = Change {
+                runtime: agentdocker_core::docker_agent::RUNTIME.into(),
+                channel: "mcp".into(),
+                target: project::try_canonical(path)?,
+                path: path.to_owned(),
+                before: Some(before),
+                after: Some(after),
+                removal: true,
+                executable: false,
+                mode: None,
+                made: Vec::new(),
+                restored_mode: None,
+            };
+            settle_text(&mut change, history);
+            plan.changes.push(change);
+        }
+        None if asked => plan.notes.push(format!(
             "Docker Agent: the default agent in {} lists no AgentDocker toolset; there is nothing to take out",
             path.display()
         )),
+        None => {}
     }
     Ok(())
 }
@@ -1423,6 +1707,8 @@ fn prepare_antigravity_hooks(plan: &mut Plan, roots: &Roots, executable: &Path) 
             removal: false,
             executable: false,
             mode: None,
+            made: Vec::new(),
+            restored_mode: None,
         });
     }
     plan.notes.push("Antigravity CLI: its hooks register each session, hand it waiting messages at its start, at each prompt, between tools and when a turn ends, and lease its edits. The hooks file is read by every Antigravity surface on this machine; the adapter answers only for the CLI and does nothing under the others. Sessions already open load it when they start again. An idle session is not woken: it reads its queue at its next prompt.".into());
@@ -1463,6 +1749,8 @@ fn prepare_codex_activity(plan: &mut Plan, roots: &Roots, executable: &Path) -> 
             removal: false,
             executable: false,
             mode: None,
+            made: Vec::new(),
+            restored_mode: None,
         });
     }
     plan.notes.push("Codex: SessionStart starts the native input receiver when supported. Other hooks report activity and deliver queued messages after prompts/tools, with one Stop continuation. They require lifecycle-hook support and review/trust in /hooks. MCP supplies explicit inbox reads and coordination tools. Setup does not grant hook trust or prove model receipt.".into());
@@ -1488,6 +1776,231 @@ fn ours(value: &Value, runtime: &str) -> Vec<Value> {
             }
         }
     }
+    found
+}
+
+/// What the receipts in AgentDocker's home say of the files it has
+/// written: every plan that still reads and was more than previewed,
+/// newest first. It is what lets a
+/// removal that has no receipt of its own put a file back as it was, find
+/// a file wired somewhere no inventory looks (a project's hooks file, a
+/// repository's `pre-commit` hook, an agent file) and take away a folder
+/// that was made for one. A receipt that does not read says nothing, and
+/// what a removal does without it is the careful thing: our entries out,
+/// the rest of the file left as it is.
+#[derive(Default)]
+struct History {
+    plans: Vec<Plan>,
+}
+
+impl History {
+    /// The receipts under `directory`, or none where there is no such
+    /// folder yet.
+    fn read(directory: &Path) -> Self {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return Self::default();
+        };
+        let mut found: Vec<(Option<std::time::SystemTime>, Plan)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().is_none_or(|extension| extension != "json") {
+                    return None;
+                }
+                let plan = load(directory, path.file_stem()?.to_str()?).ok()?;
+                // A plan only previewed wrote nothing: what it saw of a
+                // file is no part of the file's history.
+                if plan.phase == Phase::Prepared {
+                    return None;
+                }
+                let written = entry.metadata().and_then(|data| data.modified()).ok();
+                Some((written, plan))
+            })
+            .collect();
+        found.sort_by_key(|(written, _)| std::cmp::Reverse(*written));
+        Self {
+            plans: found.into_iter().map(|(_, plan)| plan).collect(),
+        }
+    }
+
+    /// Every change any receipt recorded for the file at `target`.
+    fn ever<'a>(&'a self, target: &'a Path) -> impl Iterator<Item = &'a Change> {
+        self.plans
+            .iter()
+            .flat_map(|plan| &plan.changes)
+            .filter(move |change| change.target == target)
+    }
+
+    /// The changes the file at `target` descends from: the setups since
+    /// it was last without AgentDocker, newest first. A removal ends what
+    /// came before it: a file wired again after one starts from what
+    /// that setup found, which the tool or the person may have made in
+    /// between, and an older setup's record of it says nothing of it.
+    fn of<'a>(&'a self, target: &'a Path) -> impl Iterator<Item = &'a Change> {
+        let mut wired = false;
+        self.ever(target).take_while(move |change| {
+            if change.removal {
+                !wired
+            } else {
+                wired = true;
+                true
+            }
+        })
+    }
+
+    /// The states `target` was in without AgentDocker's part in it, as
+    /// its receipts recorded them, `None` being no file: what each plan
+    /// that wired it found, then what each removal left.
+    fn without_us<'a>(&'a self, target: &'a Path) -> impl Iterator<Item = Option<&'a str>> {
+        self.of(target)
+            .filter(|change| !change.removal)
+            .map(|change| change.before.as_deref())
+            .chain(
+                self.of(target)
+                    .filter(|change| change.removal)
+                    .map(|change| change.after.as_deref()),
+            )
+    }
+
+    /// The folders made for `target`, deepest first, with the one that is
+    /// AgentDocker's by name whoever made it: a skill's own folder.
+    fn made(&self, target: &Path) -> Vec<PathBuf> {
+        // Whichever setup made a folder, it is one AgentDocker made.
+        let mut made: Vec<PathBuf> = self
+            .ever(target)
+            .flat_map(|change| change.made.iter().cloned())
+            .collect();
+        if let Some(folder) = target.parent()
+            && folder.file_name().is_some_and(|name| name == "agentdocker")
+            && folder
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "skills")
+        {
+            made.push(folder.to_owned());
+        }
+        deepest_first(&mut made);
+        made
+    }
+
+    /// Every file a plan wired, with the runtime and the channel it was
+    /// wired for: where a removal looks beyond the inventory's own paths.
+    fn wired(&self) -> Vec<(&str, &str, &Path)> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.plans
+            .iter()
+            .flat_map(|plan| &plan.changes)
+            .filter(|change| !change.removal && seen.insert(change.target.clone()))
+            .map(|change| {
+                (
+                    change.runtime.as_str(),
+                    change.channel.as_str(),
+                    change.path.as_path(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Order folders so that one inside another comes before it, each once.
+fn deepest_first(folders: &mut Vec<PathBuf>) {
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
+    folders.dedup();
+}
+
+/// The folders above `target` that are not there yet, deepest first: what
+/// writing it is about to make.
+fn missing_folders(target: &Path) -> Vec<PathBuf> {
+    target
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| !folder.as_os_str().is_empty() && !folder.exists())
+        .map(Path::to_owned)
+        .collect()
+}
+
+/// Take away the folders made for files that are gone, while each is
+/// empty. `remove_dir` removes nothing that holds anything, so a folder
+/// the tool or the person has used since stays, with everything in it.
+fn prune(changes: &[Change]) {
+    let mut folders: Vec<PathBuf> = changes
+        .iter()
+        .filter(|change| !change.target.exists())
+        .flat_map(|change| change.made.iter().cloned())
+        .collect();
+    deepest_first(&mut folders);
+    for folder in folders {
+        let _ = std::fs::remove_dir(folder);
+    }
+}
+
+/// Give a removal the bytes the file had when it last said what the
+/// removal leaves it saying: a receipt's own record of the file before
+/// AgentDocker was in it. `same` says whether a recorded text says that;
+/// `nothing` says the removal leaves no content at all, which matches a
+/// record of no file and has the removal delete the one setup made, and
+/// the folders made for it. With no such record the removal stands as
+/// planned.
+fn settle(change: &mut Change, history: &History, same: impl Fn(&str) -> bool, nothing: bool) {
+    for recorded in history.without_us(&change.target) {
+        match recorded {
+            // A file with nothing in it says what no content says.
+            Some(text) if same(text) || (nothing && text.trim().is_empty()) => {
+                change.after = Some(text.to_owned());
+                return;
+            }
+            None if nothing => {
+                change.after = None;
+                change.made = history.made(&change.target);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`settle`] for a file removal edits as text (TOML, a shell startup
+/// file, an agent file): the same bytes, or nothing but white space.
+fn settle_text(change: &mut Change, history: &History) {
+    let Some(after) = change.after.clone() else {
+        return;
+    };
+    settle(
+        change,
+        history,
+        |text| text == after,
+        after.trim().is_empty(),
+    );
+}
+
+/// The backups an earlier AgentDocker left beside `path` when it changed
+/// it (`<name>.agentdocker-backup`, then `.1`, `.2`, …). The receipts hold
+/// what each change replaced, so none is made any more; a removal takes
+/// the old ones away, into its own receipt.
+fn backups_of(path: &Path) -> Vec<PathBuf> {
+    let backup = path.with_extension("agentdocker-backup");
+    let (Some(folder), Some(name)) = (backup.parent(), backup.file_name().and_then(|n| n.to_str()))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|candidate| {
+                candidate.strip_prefix(name).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.strip_prefix('.').is_some_and(|index| {
+                            !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+            })
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
     found
 }
 
@@ -1599,8 +2112,12 @@ fn settle_mode(change: &Change, undo: bool) -> Result<()> {
     let wanted = match (undo, change.mode) {
         (true, Some(before)) => before & 0o7777,
         (true, None) => return Ok(()),
-        // Taking the block out keeps whatever mode the hook has.
-        (false, _) if change.removal => return Ok(()),
+        // Taking the block out keeps whatever mode the hook has, unless
+        // a receipt says what it had before the block.
+        (false, _) if change.removal => match change.restored_mode {
+            Some(recorded) => recorded & 0o7777,
+            None => return Ok(()),
+        },
         (false, _) if change.before.is_none() => 0o755,
         (false, _) => mode | 0o111,
     };
@@ -1680,35 +2197,47 @@ fn apply(directory: &Path, plan: &mut Plan, undo: bool) -> Result<()> {
     };
     plan.phase = through;
     save(directory, plan)?; // durable recovery/undo snapshots precede configuration writes
-    for change in &plan.changes {
-        mutation.covers(&change.path)?;
-        let current = check(change)?;
+    for index in 0..plan.changes.len() {
+        mutation.covers(&plan.changes[index].path)?;
+        let current = check(&plan.changes[index])?;
         let desired = if undo {
-            change.before.as_deref()
+            plan.changes[index].before.clone()
         } else {
-            change.after.as_deref()
+            plan.changes[index].after.clone()
         };
-        if current.as_deref() != desired {
-            if let Some(contents) = desired {
-                super::write_config(&change.path, current.as_deref(), contents)?;
+        if current != desired {
+            if let Some(contents) = &desired {
+                // The folders this write makes are recorded before it makes
+                // them, so that taking the file away again can take them too.
+                let missing = missing_folders(&plan.changes[index].target);
+                if missing
+                    .iter()
+                    .any(|folder| !plan.changes[index].made.contains(folder))
+                {
+                    plan.changes[index].made.extend(missing);
+                    deepest_first(&mut plan.changes[index].made);
+                    save(directory, plan)?;
+                }
+                super::write_config(&plan.changes[index].path, current.as_deref(), contents)?;
             } else {
                 // Remove only the file this receipt created, or the one a removal
-                // takes out; never its directory.
-                check(change)?;
-                std::fs::remove_file(&change.target)?;
+                // takes out. Its folders go after every file has, in `prune`.
+                check(&plan.changes[index])?;
+                std::fs::remove_file(&plan.changes[index].target)?;
             }
             #[cfg(unix)]
-            if let Some(parent) = change.target.parent() {
+            if let Some(parent) = plan.changes[index].target.parent() {
                 std::fs::File::open(parent)?.sync_all()?;
             }
         }
         // Settled even when the bytes already were, so an apply or undo
         // resumed after an interruption ends with the mode it should.
         #[cfg(unix)]
-        if change.executable && desired.is_some() {
-            settle_mode(change, undo)?;
+        if plan.changes[index].executable && desired.is_some() {
+            settle_mode(&plan.changes[index], undo)?;
         }
     }
+    prune(&plan.changes);
     // After the file changes, so a plan that cannot pass its own
     // preflight never reaches the provider's tool. Undo takes back only
     // what the apply recorded itself as having made: a registration that
@@ -1801,6 +2330,195 @@ fn list_plans(directory: &Path) -> Result<Value> {
     Ok(json!({"plans":plans, "limit":100, "skipped_receipts":skipped}))
 }
 
+/// What a removal of AgentDocker's wiring (from every tool, or those
+/// named) would still do, and what it would find and not take: the answer
+/// to whether anything of AgentDocker's is left in the tools' files. It
+/// is the removal's own plan, made and not saved, so the two cannot
+/// disagree about what there is.
+fn leftovers(roots: &Roots, names: &[String]) -> Result<Value> {
+    let history = History::read(&dirs::home().join("setup"));
+    let plan = prepare_remove_for(roots, names, None, None, &history)?;
+    let view = plan.view();
+    Ok(json!({"left": view["changes"], "kept": view["kept"]}))
+}
+
+/// Whether [`leftovers`] found nothing at all.
+fn clean(left: &Value) -> bool {
+    ["left", "kept"]
+        .iter()
+        .all(|part| left[part].as_array().is_none_or(Vec::is_empty))
+}
+
+/// [`leftovers`], in words.
+fn said(left: &Value) -> String {
+    if clean(left) {
+        return "Nothing of AgentDocker's is left in the tools' files.".to_owned();
+    }
+    let mut lines = Vec::new();
+    for change in left["left"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "left: {} {} in {}",
+            change["runtime"].as_str().unwrap_or_default(),
+            change["channel"].as_str().unwrap_or_default(),
+            change["path"].as_str().unwrap_or_default()
+        ));
+    }
+    for kept in left["kept"].as_array().into_iter().flatten() {
+        lines.push(format!("kept: {}", kept.as_str().unwrap_or_default()));
+    }
+    if left["left"].as_array().is_some_and(|left| !left.is_empty()) {
+        lines.push("`agentdocker setup --remove` takes out what is left.".to_owned());
+    }
+    lines.join("\n")
+}
+
+/// What an uninstall checks first: the wiring a removal would still
+/// take out of the tools. Uninstalling over it leaves each tool running
+/// hooks and an MCP server that are gone, with no AgentDocker left to
+/// take them out, so it is refused unless the person says to keep them;
+/// a preview says what it found and goes on. A check that cannot be made
+/// (a tool's file that does not read) refuses the same way.
+pub fn before_uninstall(preview: bool, keep: bool) -> Result<()> {
+    let mut roots = Roots::from_env();
+    roots.versions = false;
+    let left = match leftovers(&roots, &[]) {
+        Ok(left) => left,
+        // A check that could not be made is not a check passed.
+        Err(error) => {
+            eprintln!("the tools' files could not be checked for AgentDocker's wiring: {error:#}");
+            ensure!(
+                preview || keep,
+                "whether a tool is still wired to AgentDocker is not known: put right what the check stopped at and run `agentdocker setup --leftovers`, or pass `--keep-setup` to uninstall without the check"
+            );
+            return Ok(());
+        }
+    };
+    if clean(&left) {
+        return Ok(());
+    }
+    eprintln!("{}", said(&left));
+    ensure!(
+        preview || keep,
+        "tools are still wired to AgentDocker: run `agentdocker setup --remove` first, or pass `--keep-setup` to uninstall and leave them wired"
+    );
+    Ok(())
+}
+
+/// `agentdocker hook install` and `hook uninstall`: AgentDocker's hooks
+/// in one hooks file, a project's own or the provider's, added or taken
+/// out as a one-change plan with a receipt like any other, so that `setup
+/// --undo` reverses it and a removal of everything finds the file.
+pub fn hooks_file(runtime: &'static str, path: &Path, remove: bool) -> Result<()> {
+    let path =
+        std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
+    let directory = directory(&dirs::home())?;
+    let lock_path = directory.join("setup.lock");
+    dirs::private_file(&lock_path, true, false)?;
+    let _lock = agentdocker_host::lock::try_exclusive(&lock_path)?
+        .context("another setup operation is in progress")?;
+    let executable = crate::desktop::setup_executable()
+        .context("cannot locate the active agentdocker binary")?;
+    let Some(plan) = hooks_plan(&directory, &executable, runtime, &path, remove)? else {
+        if remove {
+            eprintln!("{}: no AgentDocker hooks in it", path.display());
+        } else {
+            // Nothing to add, so the file is left byte for byte alone.
+            eprintln!("{}: hooks already installed", path.display());
+        }
+        return Ok(());
+    };
+    if remove {
+        eprintln!(
+            "{}: AgentDocker's hooks taken out; `agentdocker setup --undo {}` puts them back",
+            path.display(),
+            plan.id
+        );
+    } else {
+        if runtime == "codex" {
+            eprintln!(
+                "Codex hooks deliver queued messages and require review/trust in /hooks. MCP supplies coordination tools. Existing sessions may need to be resumed to load configuration."
+            );
+        }
+        eprintln!(
+            "{}: {}; `agentdocker hook uninstall` here, `agentdocker setup --undo {}` or a `setup --remove` takes them out",
+            path.display(),
+            plan.notes[0],
+            plan.id
+        );
+    }
+    Ok(())
+}
+
+/// The one-change plan [`hooks_file`] makes, saved under `directory` and
+/// applied: `None` when the file already holds the hooks it would add, or
+/// none it would take.
+fn hooks_plan(
+    directory: &Path,
+    executable: &Path,
+    runtime: &str,
+    path: &Path,
+    remove: bool,
+) -> Result<Option<Plan>> {
+    let mut plan = Plan {
+        format: 2,
+        id: uuid::Uuid::new_v4().to_string(),
+        phase: Phase::Prepared,
+        executable: executable.to_owned(),
+        changes: Vec::new(),
+        delegated: Vec::new(),
+        notes: Vec::new(),
+        kept: Vec::new(),
+    };
+    if remove {
+        removal_at(
+            &mut plan,
+            &History::read(directory),
+            runtime,
+            "hooks",
+            path.to_owned(),
+        )?;
+        backup_removals(&mut plan, runtime, path)?;
+        if plan.changes.is_empty() {
+            return Ok(None);
+        }
+    } else {
+        ensure!(
+            agentdocker_core::runtime::spec(runtime).is_some_and(runtimes::hooks_supported),
+            "AgentDocker's hooks for {runtime} are not installed on this platform"
+        );
+        let before = read_config(path)?;
+        let Some((after, added, command)) =
+            crate::hooks::hooks_file_with(before.as_deref(), runtime, executable)
+                .with_context(|| format!("cannot plan {}", path.display()))?
+        else {
+            return Ok(None);
+        };
+        plan.changes.push(Change {
+            runtime: runtime.into(),
+            channel: "hooks".into(),
+            target: project::try_canonical(path)?,
+            path: path.to_owned(),
+            before,
+            after: Some(after),
+            removal: false,
+            executable: false,
+            mode: None,
+            made: Vec::new(),
+            restored_mode: None,
+        });
+        plan.notes
+            .push(format!("{added} hook entries running `{command}`"));
+    }
+    save(directory, &plan)?;
+    if let Err(error) = apply(directory, &mut plan, false) {
+        bail!(
+            "{error:#}; plan {} is retained for review/resume or undo",
+            plan.id
+        );
+    }
+    Ok(Some(plan))
+}
+
 /// One mutually exclusive guided setup operation.
 pub enum Action<'a> {
     Preview,
@@ -1812,6 +2530,9 @@ pub enum Action<'a> {
     Remove,
     /// The same removal, saved to review and `--apply` later.
     RemovePreview,
+    /// What a removal of everything would still find: nothing changed,
+    /// nothing saved.
+    Leftovers,
     Health,
     List,
     Show(&'a str),
@@ -1854,6 +2575,18 @@ pub async fn run(
     let list = matches!(action, Action::List);
     let mut roots = Roots::from_env();
     roots.versions = false;
+    if matches!(action, Action::Leftovers) {
+        let left = leftovers(&roots, names)?;
+        if json_output {
+            println!("{}", serde_json::to_string(&left)?);
+        } else {
+            eprintln!("{}", said(&left));
+        }
+        if !clean(&left) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let value = if list || show_id.is_some() {
         let home = dirs::home();
         let directory_path = home.join("setup");
@@ -1903,7 +2636,13 @@ pub async fn run(
         let mut plan = if let Some(id) = apply_id.or(undo_id) {
             load(&directory, id)?
         } else if remove {
-            prepare_remove_for(&roots, names, agent, repo.as_deref())?
+            prepare_remove_for(
+                &roots,
+                names,
+                agent,
+                repo.as_deref(),
+                &History::read(&directory),
+            )?
         } else if install {
             prepare_install_for(&roots, names, &crate::desktop::setup_executable()?, agent)?
         } else {
@@ -1949,6 +2688,10 @@ pub async fn run(
     } else if let Some(id) = value["id"].as_str() {
         eprintln!("{}", serde_json::to_string_pretty(&value)?);
         if remove && install {
+            // The removal is checked by what another one would still find.
+            if let Ok(left) = leftovers(&roots, names) {
+                eprintln!("{}", said(&left));
+            }
             eprintln!("Put back what this removed: agentdocker setup --undo {id}");
         } else if remove {
             eprintln!("Remove with: agentdocker setup --apply {id}");
@@ -2093,14 +2836,16 @@ mod tests {
         let mut plan = prepare_for(&roots, &[], &executable, false, None, Some(&repo)).unwrap();
         save(&directory, &plan).unwrap();
         apply(&directory, &mut plan, false).unwrap();
-        let mut removal = prepare_remove_for(&roots, &[], None, Some(&repo)).unwrap();
+        let mut removal =
+            prepare_remove_for(&roots, &[], None, Some(&repo), &History::default()).unwrap();
         assert_eq!(removal.changes.len(), 1, "only the hook, not the tools");
         assert!(removal.changes[0].removal);
         assert_eq!(removal.changes[0].after.as_deref(), Some(theirs));
         save(&directory, &removal).unwrap();
         apply(&directory, &mut removal, false).unwrap();
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), theirs);
-        let nothing = prepare_remove_for(&roots, &[], None, Some(&repo)).unwrap();
+        let nothing =
+            prepare_remove_for(&roots, &[], None, Some(&repo), &History::default()).unwrap();
         assert!(nothing.changes.is_empty());
         assert!(
             nothing
@@ -2126,7 +2871,8 @@ mod tests {
             std::fs::metadata(&hook).unwrap().permissions().mode() & 0o777,
             0o755
         );
-        let mut removal = prepare_remove_for(&roots, &[], None, Some(&repo)).unwrap();
+        let mut removal =
+            prepare_remove_for(&roots, &[], None, Some(&repo), &History::default()).unwrap();
         assert_eq!(removal.changes[0].after, None, "the file was ours");
         save(&directory, &removal).unwrap();
         apply(&directory, &mut removal, false).unwrap();
@@ -2353,7 +3099,8 @@ mod tests {
         save(&directory, &fresh).unwrap();
         apply(&directory, &mut fresh, false).unwrap();
         assert_eq!(std::fs::read_to_string(&yaml).unwrap(), after);
-        let mut removal = prepare_remove_for(&roots, &names, Some(&yaml), None).unwrap();
+        let mut removal =
+            prepare_remove_for(&roots, &names, Some(&yaml), None, &History::default()).unwrap();
         assert_eq!(removal.changes.len(), 1);
         assert!(removal.changes[0].removal);
         assert_eq!(removal.changes[0].after.as_deref(), Some(before));
@@ -2375,11 +3122,13 @@ mod tests {
         // removal too, and one that lists nothing of ours says so.
         let missing = tmp.path().join("none.yaml");
         assert!(prepare_for(&roots, &names, &executable, false, Some(&missing), None).is_err());
-        let error = prepare_remove_for(&roots, &names, Some(&missing), None).unwrap_err();
+        let error = prepare_remove_for(&roots, &names, Some(&missing), None, &History::default())
+            .unwrap_err();
         assert!(format!("{error:#}").contains("no agent file"), "{error:#}");
         let plain = tmp.path().join("plain.yaml");
         std::fs::write(&plain, before).unwrap();
-        let untouched = prepare_remove_for(&roots, &names, Some(&plain), None).unwrap();
+        let untouched =
+            prepare_remove_for(&roots, &names, Some(&plain), None, &History::default()).unwrap();
         assert!(untouched.changes.is_empty());
         assert!(
             untouched
@@ -2587,11 +3336,11 @@ mod tests {
             let plan = prepare_remove(&roots, &["claude-code".into()]).unwrap();
             assert!(plan.delegated.is_empty(), "{entry}");
             assert!(
-                plan.notes
+                plan.kept
                     .iter()
                     .any(|note| note.contains("claude mcp remove --scope user agentdocker")),
                 "{entry}: {:?}",
-                plan.notes
+                plan.kept
             );
         }
     }
@@ -2668,10 +3417,12 @@ mod tests {
         let plan = prepare_remove(&roots, &["claude-code".into(), "cursor".into()]).unwrap();
         assert!(plan.changes.is_empty(), "{:?}", plan.view());
         assert!(
-            plan.notes.iter().any(|note| note.contains("edited")),
+            plan.kept.iter().any(|note| note.contains("edited")),
             "{:?}",
-            plan.notes
+            plan.kept
         );
+        // What is kept is said with the notes too, where a plan is read.
+        assert!(plan.view()["notes"].to_string().contains("edited"));
     }
 
     #[test]
@@ -3407,7 +4158,7 @@ path.write_text(json.dumps(value))
         let again = prepare(&roots, &names, &executable, false).unwrap();
         assert!(again.changes.is_empty(), "{:?}", again.changes);
 
-        let removal = prepare_remove_for(&roots, &names, None, None).unwrap();
+        let removal = prepare_remove_for(&roots, &names, None, None, &History::default()).unwrap();
         assert_eq!(removal.changes.len(), 2, "{:?}", removal.changes);
         for change in &removal.changes {
             assert!(change.removal);
@@ -3421,7 +4172,7 @@ path.write_text(json.dumps(value))
             runtimes::hooks_wiring(spec, tmp.path(), "agentdocker"),
             Wiring::Missing
         );
-        let nothing = prepare_remove_for(&roots, &names, None, None).unwrap();
+        let nothing = prepare_remove_for(&roots, &names, None, None, &History::default()).unwrap();
         assert!(nothing.changes.is_empty());
     }
 
@@ -3670,7 +4421,10 @@ path.write_text(json.dumps(value))
         assert!(config.is_symlink());
         assert!(!tmp.path().join(".claude/settings.json").exists());
         assert!(!tmp.path().join(".codex/hooks.json").exists());
-        assert!(tmp.path().join(".claude").is_dir());
+        assert!(
+            !tmp.path().join(".claude").exists(),
+            "the folder the plan made for its file goes with the file"
+        );
         assert!(
             apply(&directory, &mut loaded, false).is_err(),
             "undone receipts cannot reapply stale snapshots"
@@ -3910,5 +4664,355 @@ path.write_text(json.dumps(value))
             save(&directory, &loaded).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
         }
+    }
+
+    /// Every file and folder under `root`, with its kind, its mode and
+    /// its bytes: what "as it was" is measured against.
+    fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
+        fn walk(
+            folder: &Path,
+            root: &Path,
+            found: &mut std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>,
+        ) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let data = std::fs::symlink_metadata(&path).unwrap();
+                let mode = data.permissions().mode() & 0o7777;
+                let name = path.strip_prefix(root).unwrap().to_owned();
+                if data.is_dir() {
+                    found.insert(name, (mode, None));
+                    walk(&path, root, found);
+                } else {
+                    found.insert(name, (mode, Some(std::fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut found = std::collections::BTreeMap::new();
+        walk(root, root, &mut found);
+        found
+    }
+
+    /// The names of what differs between two trees, for a failure to say.
+    fn differing(
+        before: &std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>,
+        after: &std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>,
+    ) -> Vec<String> {
+        let names: std::collections::BTreeSet<&PathBuf> =
+            before.keys().chain(after.keys()).collect();
+        names
+            .into_iter()
+            .filter(|name| before.get(*name) != after.get(*name))
+            .map(|name| match (before.get(name), after.get(name)) {
+                (None, _) => format!("left behind: {}", name.display()),
+                (_, None) => format!("gone: {}", name.display()),
+                (Some(was), Some(is)) if was.0 != is.0 => {
+                    format!("mode {:o} is {:o}: {}", was.0, is.0, name.display())
+                }
+                _ => format!("bytes differ: {}", name.display()),
+            })
+            .collect()
+    }
+
+    /// A home whose tools the person has already configured, each file in
+    /// a formatting of its own that no serializer of ours would write, a
+    /// repository with a one-line hook git skips, and a project with
+    /// settings of its own.
+    fn the_persons_own(home: &Path, repo: &Path, project: &Path) {
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        write(
+            home.join(".claude/settings.json"),
+            "{\n    \"permissions\": {\"allow\": [\"Bash(ls:*)\"]},\n    \"hooks\": {\n        \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"say done\"}]}]\n    },\n    \"model\": \"opus\"\n}",
+        );
+        write(home.join(".claude/skills/mine/SKILL.md"), "mine\n");
+        write(
+            home.join(".codex/config.toml"),
+            "# my settings\nmodel = \"m\"   # chosen by me\n\n[mcp_servers.notes]\ncommand = \"notes-mcp\"\n",
+        );
+        write(
+            home.join(".codex/hooks.json"),
+            "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"say done\"}]}]}}",
+        );
+        write(
+            home.join(".gemini/settings.json"),
+            "{\"security\":{\"auth\":{\"selectedType\":\"oauth\"}},\"mcpServers\":{\"notes\":{\"command\":\"notes-mcp\"}}}\n",
+        );
+        // As that CLI makes it: a file with nothing in it.
+        write(home.join(".gemini/config/mcp_config.json"), "");
+        write(
+            home.join(".gemini/config/hooks.json"),
+            "{\n  \"mine\": {\"enabled\": true, \"Stop\": [{\"command\": \"say done\"}]}\n}\n",
+        );
+        write(
+            home.join(".cursor/mcp.json"),
+            "{\n\t\"mcpServers\": {\n\t\t\"notes\": {\"command\": \"notes-mcp\"}\n\t},\n\t\"z\": 1,\n\t\"a\": 2\n}\n",
+        );
+        write(home.join(".zshrc"), "# mine\nexport EDITOR=vi\n");
+        write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\n");
+        write(
+            project.join(".claude/settings.json"),
+            "{ \"model\": \"sonnet\" }\n",
+        );
+    }
+
+    /// The contract: whatever setup writes into the tools' files, a
+    /// repository's hook, the shell's startup file and a project's own
+    /// hooks files, taking it out again leaves every file, every folder
+    /// and every mode as it was, to the byte, and nothing of AgentDocker's
+    /// beside them. In a home that had none of these files, where setup
+    /// makes each one and its folders; in one where the person has their
+    /// own settings in each. By undoing each plan, and by one removal of
+    /// everything that has no plan to go by but the receipts.
+    #[test]
+    fn everything_setup_writes_is_taken_back_to_the_byte() {
+        for populated in [false, true] {
+            for by_undo in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let (home, repo, project) =
+                    (root.join("home"), root.join("repo"), root.join("work"));
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+                std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+                if populated {
+                    the_persons_own(&home, &repo, &project);
+                }
+                let mut roots = roots(&home);
+                roots.shell = Some("/bin/zsh".into());
+                // Outside what is measured: AgentDocker's own home and binary.
+                let executable = root.join("bin/agentdocker");
+                std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+                std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let directory = directory(&root.join("state")).unwrap();
+                let measured = [&home, &repo, &project];
+                let start: Vec<_> = measured.iter().map(|folder| tree(folder)).collect();
+                let case = format!("populated {populated}, by undo {by_undo}");
+
+                let names: Vec<String> = [
+                    "claude-code",
+                    "codex",
+                    "gemini-cli",
+                    "antigravity",
+                    "cursor",
+                    "windsurf",
+                    "opencode",
+                    "claude-desktop",
+                ]
+                .map(str::to_owned)
+                .to_vec();
+                let mut applied = Vec::new();
+                for mut plan in [
+                    prepare(&roots, &names, &executable, false).unwrap(),
+                    prepare(&roots, &[], &executable, true).unwrap(),
+                    prepare_for(&roots, &[], &executable, false, None, Some(&repo)).unwrap(),
+                ] {
+                    assert!(!plan.changes.is_empty(), "{case}");
+                    save(&directory, &plan).unwrap();
+                    apply(&directory, &mut plan, false).unwrap();
+                    applied.push(plan.id);
+                }
+                for (runtime, file) in [
+                    ("claude-code", ".claude/settings.json"),
+                    ("codex", ".codex/hooks.json"),
+                    ("antigravity", ".agents/hooks.json"),
+                ] {
+                    let plan =
+                        hooks_plan(&directory, &executable, runtime, &project.join(file), false)
+                            .unwrap()
+                            .expect("hooks to add");
+                    applied.push(plan.id);
+                }
+                let wired: Vec<_> = measured.iter().map(|folder| tree(folder)).collect();
+                assert_ne!(start, wired, "{case}: setup wrote something");
+                assert!(
+                    wired
+                        .iter()
+                        .flat_map(|tree| tree.keys())
+                        .all(|name| !name.to_string_lossy().contains("agentdocker-backup")),
+                    "{case}: no backup is left beside a file"
+                );
+
+                if by_undo {
+                    for id in applied.iter().rev() {
+                        let mut plan = load(&directory, id).unwrap();
+                        apply(&directory, &mut plan, true).unwrap();
+                    }
+                } else {
+                    // A second setup of the same files, as after an upgrade
+                    // whose hooks have an event the installed ones lack: its
+                    // receipt found each file with AgentDocker already in
+                    // it, so what the file was before is two receipts back.
+                    let edit = |file: &str, change: &dyn Fn(&mut Value)| {
+                        let path = home.join(file);
+                        let mut older: Value =
+                            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                        change(&mut older);
+                        std::fs::write(&path, serde_json::to_string_pretty(&older).unwrap())
+                            .unwrap();
+                    };
+                    edit(".claude/settings.json", &|older| {
+                        older["hooks"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("SessionStart")
+                            .unwrap();
+                    });
+                    // An earlier version's turn-end hook, with the short
+                    // timeout it was installed with.
+                    edit(".gemini/config/hooks.json", &|older| {
+                        older["agentdocker"]["Stop"][0]["timeout"] = json!(10);
+                    });
+                    let mut again = prepare(&roots, &names, &executable, false).unwrap();
+                    assert_eq!(
+                        again
+                            .changes
+                            .iter()
+                            .map(|change| change.runtime.as_str())
+                            .collect::<Vec<_>>(),
+                        ["claude-code", "antigravity"],
+                        "{case}: the second setup adds what was missing"
+                    );
+                    save(&directory, &again).unwrap();
+                    apply(&directory, &mut again, false).unwrap();
+                    // What an earlier version left beside a file it changed.
+                    let stale = home.join(".codex/config.agentdocker-backup");
+                    std::fs::write(&stale, "an older copy").unwrap();
+                    let history = History::read(&directory);
+                    let mut removal =
+                        prepare_remove_for(&roots, &[], None, None, &history).unwrap();
+                    assert!(removal.kept.is_empty(), "{case}: {:?}", removal.kept);
+                    save(&directory, &removal).unwrap();
+                    apply(&directory, &mut removal, false).unwrap();
+                    let again =
+                        prepare_remove_for(&roots, &[], None, None, &History::read(&directory))
+                            .unwrap();
+                    assert!(
+                        again.changes.is_empty()
+                            && again.delegated.is_empty()
+                            && again.kept.is_empty(),
+                        "{case}: a second removal finds nothing: {}",
+                        again.view()
+                    );
+                }
+                let end: Vec<_> = measured.iter().map(|folder| tree(folder)).collect();
+                let differences: Vec<String> = start
+                    .iter()
+                    .zip(&end)
+                    .flat_map(|(before, after)| differing(before, after))
+                    .collect();
+                assert!(differences.is_empty(), "{case}: {differences:#?}");
+            }
+        }
+    }
+
+    /// A file the tool or the person has changed since setup has no
+    /// record to go back to: a removal takes our entries out of what it
+    /// holds now, keeps what was added, and drops the container setup
+    /// itself put there once it is empty.
+    #[test]
+    fn a_file_changed_since_setup_keeps_the_change_and_loses_only_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let roots = roots(&home);
+        let executable = home.join("bin/agentdocker");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let directory = directory(&home.join("state")).unwrap();
+        let config = home.join(".cursor/mcp.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "{\"theme\": \"dark\"}\n").unwrap();
+        let mut plan = prepare(&roots, &["cursor".to_owned()], &executable, false).unwrap();
+        save(&directory, &plan).unwrap();
+        apply(&directory, &mut plan, false).unwrap();
+        // The tool rewrites its file with a setting of its own.
+        let mut now: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        now["telemetry"] = json!(false);
+        std::fs::write(&config, now.to_string()).unwrap();
+
+        let mut removal = prepare_remove_for(
+            &roots,
+            &["cursor".to_owned()],
+            None,
+            None,
+            &History::read(&directory),
+        )
+        .unwrap();
+        save(&directory, &removal).unwrap();
+        apply(&directory, &mut removal, false).unwrap();
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(left, json!({"theme": "dark", "telemetry": false}));
+
+        // With no receipt there is nothing to say who made what: ours goes
+        // and the rest stays, an emptied container included.
+        std::fs::write(
+            &config,
+            "{\"mcpServers\": {\"agentdocker\": {\"command\": \"/x/agentdocker\", \"args\": [\"mcp\", \"--runtime\", \"cursor\"]}}}",
+        )
+        .unwrap();
+        let mut bare = prepare_remove(&roots, &["cursor".to_owned()]).unwrap();
+        save(&directory, &bare).unwrap();
+        apply(&directory, &mut bare, false).unwrap();
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(left, json!({"mcpServers": {}}));
+    }
+
+    /// A removal goes by the setup the file descends from. An earlier
+    /// setup that made the file, long since taken out, and a plan that
+    /// was only previewed while there was no file, say nothing of the
+    /// file the tool has made for itself since: it comes back as the
+    /// tool made it, and is not deleted as one of setup's own.
+    #[test]
+    fn a_removal_goes_by_the_setup_the_file_descends_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let roots = roots(&home);
+        let executable = home.join("bin/agentdocker");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let directory = directory(&home.join("state")).unwrap();
+        let names = ["cursor".to_owned()];
+        let config = home.join(".cursor/mcp.json");
+        // Receipts are ordered by when they were written.
+        let pause = || std::thread::sleep(Duration::from_millis(30));
+        let remove = || {
+            let mut removal =
+                prepare_remove_for(&roots, &names, None, None, &History::read(&directory)).unwrap();
+            save(&directory, &removal).unwrap();
+            apply(&directory, &mut removal, false).unwrap();
+        };
+
+        let mut first = prepare(&roots, &names, &executable, false).unwrap();
+        save(&directory, &first).unwrap();
+        apply(&directory, &mut first, false).unwrap();
+        pause();
+        remove();
+        assert!(!config.exists(), "the file setup made goes");
+        pause();
+        // Previewed with no file there, and never applied.
+        save(
+            &directory,
+            &prepare(&roots, &names, &executable, false).unwrap(),
+        )
+        .unwrap();
+        pause();
+        // The tool makes its own file, in its own way.
+        let theirs = "{\"mcpServers\": {}}";
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, theirs).unwrap();
+        let mut second = prepare(&roots, &names, &executable, false).unwrap();
+        save(&directory, &second).unwrap();
+        apply(&directory, &mut second, false).unwrap();
+        pause();
+        remove();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), theirs);
     }
 }

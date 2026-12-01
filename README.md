@@ -268,6 +268,7 @@ The MCP server gives the model tools it *may* call. Hooks make coordination happ
 
 ```sh
 agentdocker hook install claude-code          # writes ./.claude/settings.json (or --user for ~/.claude)
+agentdocker hook uninstall claude-code        # takes them out again; a file it made is deleted
 ```
 
 | Claude Code event | what the hook does |

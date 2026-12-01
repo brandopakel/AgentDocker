@@ -455,8 +455,10 @@ pub(super) fn run(args: DesktopArgs, socket: Option<PathBuf>) -> Result<()> {
             }
             DesktopCommand::Uninstall {
                 preview,
+                keep_setup,
                 expect_plan,
             } => {
+                crate::setup::guided::before_uninstall(preview, keep_setup)?;
                 return maintenance::run(&layout, None, preview, expect_plan.as_deref());
             }
         };

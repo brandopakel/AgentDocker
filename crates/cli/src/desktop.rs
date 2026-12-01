@@ -174,11 +174,14 @@ enum DesktopCommand {
         #[arg(long)]
         expect_current: Option<String>,
     },
-    /// Remove owned launchers and deactivate this installation; preserve running sessions and settings.
+    /// Remove owned launchers and deactivate this installation; preserve running sessions and settings. Refused while a tool is still wired to AgentDocker: `agentdocker setup --remove` takes the wiring out first, while there is still an AgentDocker to take it out.
     Uninstall {
         /// Print the removal plan without changing the installation.
         #[arg(long)]
         preview: bool,
+        /// Uninstall with the tools still wired: their hooks and MCP entries then name a program that is gone, until this is installed again or they are taken out by hand.
+        #[arg(long)]
+        keep_setup: bool,
         /// Refuse changes since the reviewed maintenance plan.
         #[arg(long)]
         expect_plan: Option<String>,
@@ -1377,8 +1380,10 @@ fn run_unix(args: DesktopArgs, socket: Option<PathBuf>) -> Result<()> {
     {
         DesktopCommand::Uninstall {
             preview,
+            keep_setup,
             expect_plan,
         } => {
+            crate::setup::guided::before_uninstall(preview, keep_setup)?;
             return maintenance::run(&layout, None, preview, expect_plan.as_deref());
         }
         DesktopCommand::Prune {
