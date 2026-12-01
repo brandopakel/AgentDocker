@@ -58,8 +58,11 @@ pub(super) fn without_hooks(document: &mut Value, runtime: &str) -> Result<usize
     Ok(taken)
 }
 
-/// Take `<key>.agentdocker` out of a JSON MCP document when it runs us. An
-/// entry under our name that runs something else is not ours to remove.
+/// Take out of a JSON MCP document every entry under `<key>` that starts
+/// our MCP server for this runtime: the one setup wrote, one the person
+/// switched off, and one they gave another name, since setup counts an
+/// entry that runs us as its own wherever it sits. An entry under our
+/// name that runs something else is not ours to remove.
 pub(super) fn without_json_server(document: &mut Value, key: &str, runtime: &str) -> Result<bool> {
     let Some(root) = document.as_object_mut() else {
         bail!("configuration must be a JSON object");
@@ -70,13 +73,9 @@ pub(super) fn without_json_server(document: &mut Value, key: &str, runtime: &str
     let servers = servers
         .as_object_mut()
         .with_context(|| format!("`{key}` must be a JSON object"))?;
-    let ours = servers
-        .get("agentdocker")
-        .is_some_and(|server| super::runs_agentdocker(server, runtime));
-    if ours {
-        servers.remove("agentdocker");
-    }
-    Ok(ours)
+    let before = servers.len();
+    servers.retain(|_, server| !super::launches_agentdocker(server, runtime));
+    Ok(servers.len() != before)
 }
 
 /// Take OpenCode's `mcp.agentdocker` out when it runs us.
@@ -275,6 +274,22 @@ mod tests {
         assert!(
             squatted["mcpServers"]["agentdocker"].is_object(),
             "not ours, left"
+        );
+        // Ours switched off, and ours under a name the person gave it,
+        // are still ours: setup counts an entry that runs us wherever it
+        // sits, so a removal that left one would leave it for good.
+        let mut renamed = json!({"mcpServers": {
+            "agentdocker": {"command": "/opt/agentdocker", "args": ["mcp", "--runtime", "cursor"], "disabled": true},
+            "coordination": {"command": "/opt/agentdocker", "args": ["mcp", "--runtime", "cursor"]},
+            "windsurf-s": {"command": "/opt/agentdocker", "args": ["mcp", "--runtime", "windsurf"]}
+        }});
+        assert!(without_json_server(&mut renamed, "mcpServers", "cursor").unwrap());
+        assert_eq!(
+            renamed,
+            json!({"mcpServers": {
+                "windsurf-s": {"command": "/opt/agentdocker", "args": ["mcp", "--runtime", "windsurf"]}
+            }}),
+            "another runtime's entry is not this runtime's to take"
         );
     }
 

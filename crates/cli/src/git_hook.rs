@@ -133,6 +133,13 @@ pub fn with_block(before: Option<&str>, executable: &Path) -> Result<String, Str
     )
 }
 
+/// The hook's own lines, with our block taken out whatever is left of
+/// them; `None` when it carries no block. What a receipt's record of the
+/// hook before the block is compared with.
+pub fn rest(text: &str) -> Option<String> {
+    without_block(text)
+}
+
 /// The hook with our block taken out; `None` when the file would be only
 /// the shebang we wrote, which means the whole file was ours and goes.
 pub fn without(text: &str) -> Option<Option<String>> {

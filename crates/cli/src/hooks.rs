@@ -81,8 +81,15 @@ pub enum HookCommand {
     /// Handle one Antigravity CLI hook event, read as JSON from stdin in
     /// that CLI's own shape and answered in it.
     Antigravity(ClaudeCodeArgs),
-    /// Write the hook configuration into a host's settings file.
+    /// Add AgentDocker's hooks to a host's hooks file: this project's own,
+    /// or the provider's with `--user`. Recorded with a receipt, as setup
+    /// records its changes: `hook uninstall`, `setup --undo <id>` or a
+    /// `setup --remove` takes them out again.
     Install(InstallArgs),
+    /// Take AgentDocker's hooks out of a host's hooks file, this
+    /// project's own or the provider's with `--user`, leaving every other
+    /// hook in it; a file `hook install` made is deleted.
+    Uninstall(InstallArgs),
     /// The git pre-commit backstop: staged paths NUL-separated on stdin;
     /// refuses the commit (exit 1) when another live agent holds one
     /// exclusively, lets it through when the daemon cannot be reached.
@@ -348,7 +355,8 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             }
             Ok(())
         }
-        HookCommand::Install(install) => install_hooks(&install),
+        HookCommand::Install(install) => install_hooks(&install, false),
+        HookCommand::Uninstall(install) => install_hooks(&install, true),
         HookCommand::Opencode(mut opts) => {
             // The plugin runs this for each event and acts on its answer;
             // failing open, as the Claude Code hook does, never blocks it.
@@ -3055,10 +3063,9 @@ fn orientation(me: &AgentRecord, agents: &[AgentRecord]) -> String {
 
 // ----- install --------------------------------------------------------------
 
-pub(crate) fn install_hooks(args: &InstallArgs) -> Result<()> {
-    let (_, path) = hook_install_target(args);
-    let guard = crate::setup::mutation::Guard::acquire([path])?;
-    install_hooks_with_guard(args, &guard)
+pub(crate) fn install_hooks(args: &InstallArgs, remove: bool) -> Result<()> {
+    let (runtime, path) = hook_install_target(args);
+    crate::setup::guided::hooks_file(runtime, &path, remove)
 }
 
 fn hook_install_target(args: &InstallArgs) -> (&'static str, PathBuf) {
@@ -3084,55 +3091,36 @@ fn hook_install_target(args: &InstallArgs) -> (&'static str, PathBuf) {
     (runtime, path)
 }
 
-pub(crate) fn install_hooks_with_guard(
-    args: &InstallArgs,
-    guard: &crate::setup::mutation::Guard,
-) -> Result<()> {
-    let (runtime, path) = hook_install_target(args);
-    anyhow::ensure!(
-        agentdocker_core::runtime::spec(runtime)
-            .is_some_and(agentdocker_host::runtimes::hooks_supported),
-        "AgentDocker's hooks for {runtime} are not installed on this platform"
-    );
-    guard.covers(&path)?;
-    let existing = crate::setup::guided::read_config(&path)?;
+/// A hooks file with AgentDocker's hooks for `runtime` added to what it
+/// holds: the new text, how many entries were added and the command they
+/// run. `None` when there is nothing to add, so that the file is left
+/// byte for byte alone: a rewrite would re-sort and re-indent the
+/// person's whole settings document.
+pub(crate) fn hooks_file_with(
+    existing: Option<&str>,
+    runtime: &str,
+    exe: &Path,
+) -> Result<Option<(String, usize, String)>> {
     // A file with nothing in it holds no hooks: some providers make
     // theirs that way.
-    let mut settings: Value = match existing.as_deref().filter(|raw| !raw.trim().is_empty()) {
-        Some(raw) => serde_json::from_str(raw)
-            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+    let mut settings: Value = match existing.filter(|raw| !raw.trim().is_empty()) {
+        Some(raw) => serde_json::from_str(raw).context("not valid JSON")?,
         None => json!({}),
     };
-    let exe = crate::desktop::setup_executable()
-        .context("cannot locate the active agentdocker binary")?;
-    let command = installed_command(&exe, runtime)?;
+    let command = installed_command(exe, runtime)?;
     let added = if runtime == antigravity::RUNTIME {
         antigravity::merge(&mut settings, &command)?
     } else {
         merge_hooks(&mut settings, &command, runtime)?
     };
     if added == 0 {
-        // Nothing to add, so leave the file byte-for-byte alone: a rewrite
-        // would re-sort and re-indent the user's whole settings document.
-        eprintln!("{}: hooks already installed", path.display());
-        return Ok(());
+        return Ok(None);
     }
-    crate::setup::write_config(
-        &path,
-        existing.as_deref(),
-        &format!("{}\n", serde_json::to_string_pretty(&settings)?),
-    )
-    .with_context(|| format!("cannot write {}", path.display()))?;
-    if runtime == "codex" {
-        eprintln!(
-            "Codex hooks deliver queued messages and require review/trust in /hooks. MCP supplies coordination tools. Existing sessions may need to be resumed to load configuration."
-        );
-    }
-    eprintln!(
-        "{}: added {added} hook entries running `{command}`",
-        path.display()
-    );
-    Ok(())
+    Ok(Some((
+        format!("{}\n", serde_json::to_string_pretty(&settings)?),
+        added,
+        command,
+    )))
 }
 
 /// The command a runtime's hooks file runs for AgentDocker's adapter: the

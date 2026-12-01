@@ -127,9 +127,10 @@ One that fails part-way says where it stopped and prints the command that
 finishes it; one that is stopped any other way leaves the same thing, nothing
 active and some of its pieces, which `desktop status` reports as `interrupted`
 and running the uninstall again removes.
-Uninstall leaves the tools' configuration alone: run `agentdocker setup --remove`
-first, or Claude Code, Codex and the rest keep MCP entries and hooks that point
-at the removed binary. Loaded
+Uninstall leaves the tools' configuration alone, and is refused while any tool
+is still wired: run `agentdocker setup --remove` first, or Claude Code, Codex
+and the rest would keep MCP entries and hooks that point at the removed binary
+with nothing left to take them out. `--keep-setup` uninstalls and leaves them. Loaded
 launchers move into a private retirement directory until they close; a later
 activation, prune or uninstall removes their verified files. Retirement is capped
 at eight directories and 256 MiB. Uninstall
@@ -368,7 +369,14 @@ AgentDocker's wiring out of every tool (or the ones named) without a receipt:
 MCP entries and hooks that run AgentDocker, its skills and OpenCode plugin while
 still as installed, and the shell block; everything else in those files stays,
 and it saves a receipt `setup --undo` puts back. `--remove --preview` saves the
-plan to review and `--apply` first. **Check connections** provides bounded diagnostics;
+plan to review and `--apply` first. A removal also reaches every file a setup
+receipt names (a project's hooks file, a repository's `pre-commit` hook, an
+agent file), puts each file back in the bytes it had when it says what it said
+then, deletes a file setup made and the folders made for it, and leaves no
+backup beside any of them. `setup --leftovers` lists anything of AgentDocker's
+still in the tools' files and exits 1 when there is any;
+[Taking everything back](GUIDED-SETUP.md#taking-everything-back) is the
+contract. **Check connections** provides bounded diagnostics;
 actual provider delivery requires a real round trip.
 
 ### Usage

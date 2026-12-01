@@ -609,6 +609,9 @@ enum Command {
         /// Take AgentDocker's wiring out of the tools (all, or those named): MCP entries, hooks, skills, the OpenCode plugin and the shell block; with `--git-hook`, this repository's pre-commit block. Only entries that run AgentDocker go; `--preview` saves the plan first, `--undo` puts it back.
         #[arg(long, conflicts_with_all = ["dry_run", "apply", "undo", "health", "list", "show", "shell"])]
         remove: bool,
+        /// Say what of AgentDocker's is still in the tools' files (all, or those named): what `--remove` would take out, and what it would find and leave, with why. Changes nothing, saves nothing, and exits 1 when anything is left.
+        #[arg(long, conflicts_with_all = ["dry_run", "preview", "apply", "undo", "health", "list", "show", "shell", "git_hook", "remove", "agent"])]
+        leftovers: bool,
         /// Docker Agent only: the agent YAML file to add AgentDocker's MCP toolset to (its default agent, the one `docker agent run` runs: `root`, else the first), or to take it out of with `--remove`. Docker Agent reads MCP servers from each agent's file, so `setup docker-agent` needs one.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["apply", "undo", "health", "list", "show", "shell"])]
         agent: Option<PathBuf>,
@@ -4888,9 +4891,11 @@ async fn run() -> Result<()> {
             shell,
             git_hook,
             remove,
+            leftovers,
             agent,
         } => {
             if remove
+                || leftovers
                 || preview
                 || !dry_run
                 || shell
@@ -4910,6 +4915,8 @@ async fn run() -> Result<()> {
                     Action::Show(id)
                 } else if health {
                     Action::Health
+                } else if leftovers {
+                    Action::Leftovers
                 } else if list {
                     Action::List
                 } else if remove && preview {
@@ -4932,7 +4939,7 @@ async fn run() -> Result<()> {
                 )
                 .await?;
             } else {
-                setup::run(&client, &runtimes, dry_run, agent.as_deref()).await?;
+                setup::run(&client, &runtimes, agent.as_deref()).await?;
             }
         }
         Command::Run(args) => {

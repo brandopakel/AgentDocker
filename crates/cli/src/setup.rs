@@ -1,15 +1,16 @@
 //! `agentdocker setup`: wire AgentDocker into the agent tools installed on
 //! this machine — the MCP server registered with each runtime that takes
-//! one, hooks installed for Claude Code — idempotently, with a backup of
-//! every file it changes.
+//! one, hooks installed for those that run them — idempotently. Every
+//! change is made through a saved plan ([`guided`]) whose receipt, in
+//! AgentDocker's own home, holds what each file was before: that is what
+//! undoes it, and nothing of AgentDocker's is left beside a tool's file.
 
 pub mod guided;
+mod json_text;
 pub(crate) mod mutation;
 mod remove;
 
 use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use agentdocker_core::runtime::{McpWiring, RuntimeInfo, Wiring, spec};
@@ -18,7 +19,6 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::client::Client;
-use crate::hooks::{Host, InstallArgs, install_hooks_with_guard};
 
 /// What one step of setup did, or would do.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,12 +28,10 @@ pub enum Outcome {
     Planned,
 }
 
-pub async fn run(
-    client: &Client,
-    names: &[String],
-    dry_run: bool,
-    agent: Option<&Path>,
-) -> Result<()> {
+/// `setup --dry-run`: say what setup would change, and change nothing.
+/// What changes anything is a plan ([`guided`]).
+pub async fn run(client: &Client, names: &[String], agent: Option<&Path>) -> Result<()> {
+    let dry_run = true;
     if agent.is_some() {
         ensure_agent_names_docker_agent(names)?;
     }
@@ -59,33 +57,6 @@ pub async fn run(
     }
     let exe = crate::desktop::setup_executable().context("cannot locate the agentdocker binary")?;
     let roots = agentdocker_host::runtimes::Roots::from_env();
-    let mutation = if dry_run {
-        None
-    } else {
-        let mut paths = Vec::new();
-        for runtime in &targets {
-            if let Some(spec) = spec(&runtime.name) {
-                if let Some(path) = agentdocker_host::runtimes::mcp_config_path(spec, &roots) {
-                    paths.push(path);
-                }
-                if agentdocker_host::runtimes::hooks_supported(spec) {
-                    paths.push(agentdocker_host::runtimes::hook_config_path(spec, &roots));
-                }
-                if let Some(path) = crate::skill::path(spec.name, &roots) {
-                    paths.push(path);
-                }
-                if spec.name == "opencode" {
-                    paths.push(crate::opencode_plugin::path(&roots));
-                }
-                if spec.mcp == McpWiring::AgentConfig
-                    && let Some(agent) = agent
-                {
-                    paths.push(agent.to_owned());
-                }
-            }
-        }
-        Some(mutation::Guard::acquire(paths)?)
-    };
     for runtime in targets {
         let Some(spec) = spec(&runtime.name) else {
             continue;
@@ -107,9 +78,6 @@ pub async fn run(
             // for them to add.
             (McpWiring::AgentConfig, _) => match agent {
                 Some(path) => {
-                    if let Some(mutation) = &mutation {
-                        mutation.covers(path)?;
-                    }
                     let (outcome, target) = register_docker_agent(path, &exe, dry_run)?;
                     report(&runtime.name, "MCP toolset", path, outcome);
                     if target.harness {
@@ -137,9 +105,6 @@ pub async fn run(
             (McpWiring::JsonServers { .. }, _) => {
                 let path =
                     agentdocker_host::runtimes::mcp_config_path(spec, &roots).expect("JSON path");
-                if let Some(mutation) = &mutation {
-                    mutation.covers(&path)?;
-                }
                 let outcome = if runtime.name == "claude-code" && runtime.cli.is_some() {
                     // Claude Code keeps its own state in that file; let it
                     // write the entry itself rather than rewrite the file.
@@ -152,18 +117,12 @@ pub async fn run(
             (McpWiring::OpencodeJson { .. }, _) => {
                 let path =
                     agentdocker_host::runtimes::mcp_config_path(spec, &roots).expect("JSON path");
-                if let Some(mutation) = &mutation {
-                    mutation.covers(&path)?;
-                }
                 let outcome = register_opencode(&path, &exe, dry_run)?;
                 report(&runtime.name, "MCP server", &path, outcome);
             }
             (McpWiring::TomlServers { .. }, _) => {
                 let path =
                     agentdocker_host::runtimes::mcp_config_path(spec, &roots).expect("TOML path");
-                if let Some(mutation) = &mutation {
-                    mutation.covers(&path)?;
-                }
                 let outcome = register_toml(&path, &exe, &runtime.name, dry_run)?;
                 report(&runtime.name, "MCP server", &path, outcome);
             }
@@ -177,32 +136,14 @@ pub async fn run(
                     runtime.hooks_missing.join(", "),
                     agentdocker_host::runtimes::hook_config_path(spec, &roots).display()
                 ),
-                _ if dry_run => eprintln!(
+                _ => eprintln!(
                     "{}: would install hooks in {}",
                     runtime.name,
                     agentdocker_host::runtimes::hook_config_path(spec, &roots).display()
                 ),
-                _ => {
-                    install_hooks_with_guard(
-                        &InstallArgs {
-                            host: match spec.name {
-                                "codex" => Host::Codex,
-                                "antigravity" => Host::Antigravity,
-                                _ => Host::ClaudeCode,
-                            },
-                            user: true,
-                        },
-                        mutation
-                            .as_ref()
-                            .expect("non-preview setup owns mutation locks"),
-                    )?;
-                }
             }
         }
         if let Some(path) = crate::skill::path(spec.name, &roots) {
-            if let Some(mutation) = &mutation {
-                mutation.covers(&path)?;
-            }
             install_document(
                 spec.name,
                 "coordination skill",
@@ -217,9 +158,6 @@ pub async fn run(
         // is not refused and messages never reach the session.
         if spec.name == "opencode" {
             let path = crate::opencode_plugin::path(&roots);
-            if let Some(mutation) = &mutation {
-                mutation.covers(&path)?;
-            }
             install_document(
                 spec.name,
                 "AgentDocker plugin",
@@ -353,9 +291,18 @@ fn mcp_args(runtime: &str) -> Vec<&str> {
     args
 }
 
-/// Whether a JSON MCP server entry runs this binary: by the command it
-/// runs or an argument it passes, never by text that merely names us.
+/// Whether a JSON MCP server entry runs this binary and is in use: what
+/// setup counts as its registration being there.
 fn runs_agentdocker(server: &Value, runtime: &str) -> bool {
+    launches_agentdocker(server, runtime)
+        && server.get("disabled").and_then(Value::as_bool) != Some(true)
+        && server.get("enabled").and_then(Value::as_bool) != Some(false)
+}
+
+/// Whether a JSON MCP server entry is one that starts this binary's MCP
+/// server, switched on or off: by the command it runs and the arguments
+/// it passes, never by text that merely names us. What a removal takes.
+fn launches_agentdocker(server: &Value, runtime: &str) -> bool {
     let command = server.get("command").and_then(Value::as_str);
     let args: Vec<_> = server
         .get("args")
@@ -369,50 +316,12 @@ fn runs_agentdocker(server: &Value, runtime: &str) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|args| args.iter().all(Value::is_string))
         && agentdocker_host::runtimes::mcp_command_matches(command, &args, "agentdocker", runtime)
-        && server.get("disabled").and_then(Value::as_bool) != Some(true)
-        && server.get("enabled").and_then(Value::as_bool) != Some(false)
-}
-
-/// Keep the previous version of a file we are about to rewrite.
-fn back_up(path: &Path) -> Result<()> {
-    let contents = match std::fs::read(path) {
-        Ok(contents) => contents,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(e).with_context(|| format!("cannot read {} for backup", path.display()));
-        }
-    };
-    for index in 0..1000 {
-        let extension = if index == 0 {
-            "agentdocker-backup".into()
-        } else {
-            format!("agentdocker-backup.{index}")
-        };
-        let backup = path.with_extension(extension);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        // Private to this user: a mode on Unix; the profile directory's
-        // own ACL on Windows, where the file inherits it.
-        #[cfg(unix)]
-        options.mode(0o600);
-        match options.open(&backup) {
-            Ok(mut file) => {
-                file.write_all(&contents)?;
-                file.sync_all()?;
-                return Ok(());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("cannot create backup {}", backup.display()));
-            }
-        }
-    }
-    bail!("too many setup backups for {}", path.display())
 }
 
 /// Replace a complete configuration atomically, retaining symlink targets and
-/// refusing a file changed since it was read for this setup operation.
+/// refusing a file changed since it was read for this setup operation. No
+/// copy of the file is left beside it: what it held is in the receipt of
+/// the plan that makes the change, in AgentDocker's own home.
 pub(crate) fn write_config(path: &Path, expected: Option<&str>, contents: &str) -> Result<()> {
     let unchanged = || -> Result<()> {
         let current = match std::fs::read_to_string(path) {
@@ -440,7 +349,6 @@ pub(crate) fn write_config(path: &Path, expected: Option<&str>, contents: &str) 
     }
     temporary.write_all(contents.as_bytes())?;
     temporary.as_file().sync_all()?;
-    back_up(path)?;
     unchanged()?;
     if agentdocker_host::project::try_canonical(path)? != target {
         bail!("configuration symlink changed during setup");
@@ -734,8 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn configuration_edits_detect_changes_preserve_links_and_keep_private_backups() {
-        use std::os::unix::fs::PermissionsExt;
+    fn configuration_edits_detect_changes_preserve_links_and_leave_nothing_beside_the_file() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
         let real = tmp.path().join("real.json");
@@ -744,24 +651,18 @@ mod tests {
         write_config(&path, Some("original"), "updated").unwrap();
         assert!(path.is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "updated");
-        let backup = path.with_extension("agentdocker-backup");
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original");
-        assert_eq!(
-            std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
         assert!(write_config(&path, Some("original"), "stale update").is_err());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "updated");
         write_config(&path, Some("updated"), "second").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&backup).unwrap(),
-            "original",
-            "first backup is never overwritten"
-        );
-        assert_eq!(
-            std::fs::read_to_string(path.with_extension("agentdocker-backup.1")).unwrap(),
-            "updated"
-        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "second");
+        // What the file held is the receipt's to keep, in AgentDocker's
+        // own home: nothing is left beside the person's file.
+        let mut beside: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        beside.sort();
+        assert_eq!(beside, ["config.json", "real.json"]);
     }
 
     #[test]
@@ -960,7 +861,7 @@ mod tests {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(&other).unwrap()).unwrap();
         assert_eq!(doc["theme"], "dark", "the rest of the file survives");
         assert_eq!(doc["mcpServers"]["x"]["command"], "y");
-        assert!(other.with_extension("agentdocker-backup").exists());
+        assert!(!other.with_extension("agentdocker-backup").exists());
         // An entry under our key that runs something else is still the
         // user's: leave it, rather than overwrite it.
         let keyed = tmp.path().join("keyed.json");
@@ -1019,7 +920,6 @@ mod tests {
             after,
             "agents:\n  root:\n    model: openai/gpt-5-mini\n    toolsets:\n      - type: filesystem\n      - type: mcp\n        command: \"/opt/agentdocker\"\n        args: [\"mcp\", \"--runtime\", \"docker-agent\"]\n  helper:\n    model: openai/gpt-5-mini\n"
         );
-        assert!(path.with_extension("agentdocker-backup").exists());
         let (outcome, target) = register_docker_agent(&path, exe, false).unwrap();
         assert_eq!(outcome, Outcome::Present);
         assert!(target.lists_toolset);
@@ -1084,7 +984,6 @@ mod tests {
             register_toml(&path, exe, "codex", false).unwrap(),
             Outcome::Present
         );
-        assert!(path.with_extension("agentdocker-backup").exists());
         // A table under our key is never appended twice: that is not even
         // valid TOML.
         let keyed = tmp.path().join("keyed.toml");
