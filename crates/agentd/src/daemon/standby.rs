@@ -269,6 +269,73 @@ impl State {
         );
     }
 
+    /// A standby the daemon's own launch armed (a card's start), set on the
+    /// record as launched.
+    pub(super) fn arm_own_launch(&mut self, agent: &AgentId, bound_secs: u64) {
+        let Some(record) = self.registry.get(agent).cloned() else {
+            return;
+        };
+        let mut updated = record;
+        updated.standby = Some(Standby {
+            bound_secs,
+            set_by: agentdocker_core::conversation::DAEMON.to_owned(),
+            launched: true,
+            standing_by: None,
+        });
+        let _ = self.standby_written(
+            "standby armed at launch",
+            updated,
+            EventKind::AgentStandbySet {
+                agent: agent.clone(),
+                bound_secs,
+                by: agentdocker_core::conversation::DAEMON.to_owned(),
+                launched: true,
+            },
+        );
+    }
+
+    /// The conversation `reference`'s provider is in now
+    /// ([`AgentRecord::conversation`]), kept when it moved from the one
+    /// the record knew.
+    pub(super) fn report_conversation(&mut self, reference: &str, conversation: &str) -> Response {
+        if !agentdocker_core::identity::plain_session_id(conversation) {
+            return Response::error(ErrorCode::Invalid, "a conversation is a plain session id");
+        }
+        if let Some(error) = self.write_failure() {
+            return error;
+        }
+        let id = match self.resolve(reference) {
+            Ok(id) => id,
+            Err(error) => return *error,
+        };
+        let Some(record) = self.registry.get(&id).cloned() else {
+            return Response::error(ErrorCode::NotFound, "agent vanished");
+        };
+        if !record.status.is_live() {
+            return Response::error(
+                ErrorCode::Conflict,
+                "a conversation is reported for a live session",
+            );
+        }
+        let known = record
+            .conversation
+            .clone()
+            .or_else(|| record.spec.labels.get("session_id").cloned());
+        if known.as_deref() == Some(conversation) {
+            return Response::Ok;
+        }
+        let mut updated = record;
+        updated.conversation = Some(conversation.to_owned());
+        self.standby_written(
+            "conversation moved",
+            updated,
+            EventKind::AgentConversationMoved {
+                agent: id,
+                conversation: conversation.to_owned(),
+            },
+        )
+    }
+
     /// What a woken standby told `agent`, kept until its next call to the
     /// model.
     pub(super) fn standby_told(&mut self, reference: &str, messages: Vec<MessageId>) -> Response {
@@ -871,6 +938,192 @@ mod tests {
                 ended: StandbyEnd::Woke
             }
         ));
+    }
+
+    /// A card's session is armed by the daemon when it launches it, before
+    /// the session's first hook binds the record: that binding learns the
+    /// session and keeps the one record, still armed as launched.
+    #[tokio::test]
+    async fn a_launch_armed_by_the_daemon_stays_armed_once_its_session_binds() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let spec = AgentSpec {
+            name: "card-1".into(),
+            runtime: "antigravity".into(),
+            workdir: Some(std::env::temp_dir()),
+            ..AgentSpec::default()
+        };
+        let launched = match daemon
+            .handle(Request::Register {
+                spec: spec.clone(),
+                pid: Some(std::process::id()),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("{other:?}"),
+        };
+        lock(&daemon.state).arm_own_launch(&launched.id, agentdocker_core::agent::STANDBY_MAX_SECS);
+        let mut bound = spec;
+        bound
+            .labels
+            .insert("session_id".into(), "conversation-1".into());
+        let Response::Agent { agent } = daemon
+            .handle(Request::Register {
+                spec: bound,
+                pid: Some(std::process::id()),
+                session: None,
+            })
+            .await
+        else {
+            panic!("not bound")
+        };
+        assert_eq!(agent.id, launched.id, "one record");
+        let record = record(&daemon, &launched.id);
+        assert_eq!(record.spec.labels["session_id"], "conversation-1");
+        let standby = record.standby.expect("still armed");
+        assert_eq!(
+            (
+                standby.bound_secs,
+                standby.launched,
+                standby.set_by.as_str()
+            ),
+            (
+                agentdocker_core::agent::STANDBY_MAX_SECS,
+                true,
+                agentdocker_core::conversation::DAEMON
+            )
+        );
+        assert_eq!(lock(&daemon.state).registry.live().count(), 1);
+    }
+
+    /// A session's provider moving to another conversation is kept on the
+    /// record, once, for a relaunch to resume; its first stays its session.
+    #[tokio::test]
+    async fn a_moved_conversation_is_kept_once() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let lead = lead(&daemon).await;
+        let report = |conversation: &str| Request::ReportConversation {
+            agent: lead.id.to_string(),
+            conversation: conversation.into(),
+        };
+        let moved = || {
+            daemon
+                .recent_events(100)
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::AgentConversationMoved { .. }))
+                .count()
+        };
+        assert!(matches!(
+            daemon.handle(report("conversation-1")).await,
+            Response::Ok
+        ));
+        assert_eq!(moved(), 0, "the one it began with");
+        assert!(matches!(
+            daemon.handle(report("conversation-2")).await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            daemon.handle(report("conversation-2")).await,
+            Response::Ok
+        ));
+        assert_eq!(moved(), 1);
+        let record = record(&daemon, &lead.id);
+        assert_eq!(record.conversation.as_deref(), Some("conversation-2"));
+        assert_eq!(record.spec.labels["session_id"], "conversation-1");
+        assert_eq!(
+            code(daemon.handle(report("not a conversation")).await),
+            ErrorCode::Invalid
+        );
+    }
+
+    /// An Antigravity launch's session-only settings: the worktree it was
+    /// given trusted, by its canonical path, beside the person's own; the
+    /// person's opt-in only on their own launch; never over a launch's own
+    /// `--settings`, nor without agy's settings to build on.
+    #[tokio::test]
+    async fn an_antigravity_sessions_settings_are_built_on_the_persons_own() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let home = daemon.runtime_roots().home;
+        let settings = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&settings).unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            settings.join("settings.json"),
+            json!({"trustedWorkspaces": ["/work/app"], "permissions": {"deny": ["mcp(other/*)"]}})
+                .to_string(),
+        )
+        .unwrap();
+        let spec = |allow: bool, persons: bool| {
+            let mut spec = AgentSpec {
+                name: "card-1".into(),
+                runtime: "antigravity".into(),
+                command: vec!["/bin/agy".into(), "-i".into(), "Work on card AD-1".into()],
+                allow_agentdocker_tools: allow,
+                ..AgentSpec::default()
+            };
+            if persons {
+                spec.labels.insert(
+                    agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+                    HUMAN.into(),
+                );
+            }
+            spec
+        };
+        let settings_of = |spec: &AgentSpec| -> serde_json::Value {
+            assert_eq!(spec.command[1], "--settings", "{:?}", spec.command);
+            serde_json::from_str(&spec.command[2]).unwrap()
+        };
+        let mut trusted = spec(false, false);
+        daemon
+            .antigravity_session(&mut trusted, Some(&worktree))
+            .unwrap();
+        let canonical = std::fs::canonicalize(&worktree)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            settings_of(&trusted),
+            json!({"trustedWorkspaces": ["/work/app", canonical]}),
+            "the worktree beside the person's own, and nothing more"
+        );
+        assert_eq!(trusted.command[3..], ["-i", "Work on card AD-1"]);
+        let mut allowed = spec(true, true);
+        daemon.antigravity_session(&mut allowed, None).unwrap();
+        assert_eq!(
+            settings_of(&allowed),
+            json!({"permissions": {"deny": ["mcp(other/*)"], "allow": ["mcp(agentdocker/*)"]}})
+        );
+        let mut plain = spec(false, false);
+        daemon.antigravity_session(&mut plain, None).unwrap();
+        assert_eq!(plain, spec(false, false), "nothing asked, nothing added");
+        let refused = |result: Result<(), Box<Response>>| match result {
+            Err(response) => match *response {
+                Response::Error { code, .. } => code,
+                other => panic!("{other:?}"),
+            },
+            Ok(()) => panic!("not refused"),
+        };
+        assert_eq!(
+            refused(daemon.antigravity_session(&mut spec(true, false), None)),
+            ErrorCode::Forbidden,
+            "not the person's launch"
+        );
+        let mut own = spec(false, false);
+        own.command.insert(1, "--settings={}".into());
+        assert_eq!(
+            refused(daemon.antigravity_session(&mut own, Some(&worktree))),
+            ErrorCode::Invalid
+        );
+        std::fs::write(settings.join("settings.json"), "not json").unwrap();
+        assert_eq!(
+            refused(daemon.antigravity_session(&mut spec(false, false), Some(&worktree))),
+            ErrorCode::Unavailable
+        );
     }
 
     /// What a woken standby told is acknowledged by the turn's

@@ -2696,6 +2696,7 @@ impl App {
                         runtime,
                         args: Vec::new(),
                         workdir,
+                        allow_agentdocker_tools: false,
                     });
                 }
             }
@@ -5788,6 +5789,7 @@ impl App {
             in_pane: false,
             restart: Default::default(),
             depends_on: Vec::new(),
+            allow_agentdocker_tools: false,
         })
     }
 }

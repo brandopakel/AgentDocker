@@ -530,6 +530,48 @@ pub fn hooks_supported_on(spec: &RuntimeSpec, windows: bool) -> bool {
     spec.hooks && !(windows && spec.name == "antigravity")
 }
 
+/// The Antigravity CLI's own settings beneath `home` (`settings.json`),
+/// read only: what a session's `--settings` is built on and what says
+/// which folders agy trusts. A missing or empty file is no settings.
+pub fn antigravity_person_settings(home: &Path) -> Result<serde_json::Value, String> {
+    let path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    match health::read_configuration(&path) {
+        Ok(raw) if raw.trim().is_empty() => Ok(serde_json::json!({})),
+        Ok(raw) => {
+            let value: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|error| format!("{} is not JSON: {error}", path.display()))?;
+            if value.is_object() {
+                Ok(value)
+            } else {
+                Err(format!("{} is not a JSON object", path.display()))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// Whether the person's agy trusts `folder`: on its `trustedWorkspaces`,
+/// each compared by canonical path (on macOS `/tmp` is `/private/tmp`).
+/// agy trusts exact folders, not what is beneath them.
+pub fn antigravity_trusts(settings: &serde_json::Value, folder: &Path) -> bool {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let folder = canonical(folder);
+    settings
+        .get("trustedWorkspaces")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|trusted| {
+            trusted
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|path| canonical(Path::new(path)) == folder)
+        })
+}
+
 /// The Antigravity CLI's hooks file beneath a home directory: the one
 /// every Antigravity surface on the machine reads.
 const ANTIGRAVITY_HOOKS_FILE: &str = ".gemini/config/hooks.json";
@@ -1365,6 +1407,55 @@ mod tests {
             .find(|r| r.name == "claude-code")
             .unwrap();
         assert_eq!(claude.version.as_deref(), Some("9.9.9"));
+    }
+
+    /// agy's own settings are read, never written: none is no settings,
+    /// and anything not a JSON object is said, not guessed at.
+    #[test]
+    fn the_persons_antigravity_settings_are_read_as_they_are() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(antigravity_person_settings(home.path()).unwrap(), json!({}));
+        let folder = home.path().join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("settings.json");
+        std::fs::write(&file, "  \n").unwrap();
+        assert_eq!(antigravity_person_settings(home.path()).unwrap(), json!({}));
+        std::fs::write(&file, r#"{"model":"m"}"#).unwrap();
+        assert_eq!(
+            antigravity_person_settings(home.path()).unwrap(),
+            json!({"model": "m"})
+        );
+        for bad in ["not json", "[1]", "\"text\""] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(antigravity_person_settings(home.path()).is_err(), "{bad}");
+        }
+    }
+
+    /// agy trusts exact folders: one listed, by whatever path reaches it,
+    /// and not one inside it.
+    #[cfg(unix)]
+    #[test]
+    fn agy_trusts_a_listed_folder_by_any_path_to_it() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let inside = project.join("worktree");
+        std::fs::create_dir_all(&inside).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let settings = json!({"trustedWorkspaces": [link.to_string_lossy()]});
+        assert!(antigravity_trusts(&settings, &project));
+        assert!(antigravity_trusts(&settings, &link));
+        assert!(
+            !antigravity_trusts(&settings, &inside),
+            "exact folders only"
+        );
+        assert!(!antigravity_trusts(&json!({}), &project));
+        assert!(!antigravity_trusts(
+            &json!({"trustedWorkspaces": "x"}),
+            &project
+        ));
     }
 
     /// The Antigravity CLI keeps a file of named hooks. Only the one

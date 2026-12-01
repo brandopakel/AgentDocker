@@ -17098,3 +17098,90 @@ async fn a_model_report_is_held_to_the_agent_s_own_session() {
     assert_eq!(code, ErrorCode::Forbidden);
     assert!(message.contains("inside the session"), "{message}");
 }
+
+/// A card's worktree is trusted for its Antigravity CLI session alone:
+/// that session's settings name it, by its canonical path, beside the
+/// person's own folders; a launch that is not a card's adds nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_antigravity_cards_worktree_is_trusted_for_its_session_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_git() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    assert!(git(dir.path(), &repo, &["init", "-q"]));
+    assert!(git(dir.path(), &repo, &["add", "."]));
+    assert!(git(dir.path(), &repo, &["commit", "-q", "-m", "root"]));
+    let agy = dir.path().join("agy");
+    std::fs::write(&agy, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let daemon = Arc::new(Daemon::open(dir.path().join("home"), dir.path().join("sock")).unwrap());
+    let settings = daemon
+        .runtime_roots()
+        .home
+        .join(".gemini")
+        .join("antigravity-cli");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        r#"{"trustedWorkspaces":["/work/app"],"model":"m"}"#,
+    )
+    .unwrap();
+    let launch = |name: &str| AgentSpec {
+        name: name.into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        isolate: true,
+        command: vec![
+            agy.to_string_lossy().into_owned(),
+            "-i".into(),
+            "Work on it".into(),
+        ],
+        ..AgentSpec::default()
+    };
+    let Response::Agent { agent } = daemon.run_trusting(launch("card-1"), true).await else {
+        panic!("not launched")
+    };
+    let worktree = std::fs::canonicalize(agent.spec.workdir.clone().unwrap()).unwrap();
+    assert_ne!(
+        worktree,
+        std::fs::canonicalize(&repo).unwrap(),
+        "its own worktree"
+    );
+    assert_eq!(
+        agent.spec.command[1], "--settings",
+        "{:?}",
+        agent.spec.command
+    );
+    let session: serde_json::Value = serde_json::from_str(&agent.spec.command[2]).unwrap();
+    assert_eq!(
+        session,
+        serde_json::json!({"trustedWorkspaces": ["/work/app", worktree.to_string_lossy()]})
+    );
+    assert_eq!(agent.spec.command[3..], ["-i", "Work on it"]);
+    let Response::Agent { agent: plain } = daemon
+        .handle(Request::Run {
+            spec: launch("plain"),
+        })
+        .await
+    else {
+        panic!("not launched")
+    };
+    assert_eq!(
+        plain.spec.command,
+        launch("plain").command,
+        "nothing trusted"
+    );
+    for agent in [agent, plain] {
+        daemon
+            .handle(Request::Stop {
+                agent: agent.id.to_string(),
+                force: true,
+            })
+            .await;
+    }
+}

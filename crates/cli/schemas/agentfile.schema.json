@@ -129,6 +129,11 @@
           "type": "boolean",
           "default": false
         },
+        "allow_agentdocker_tools": {
+          "description": "Version 2. For an Antigravity CLI agent: let AgentDocker's own MCP tools run without agy asking each time, for its session alone (agy's session-only rule mcp(agentdocker/*); never shell commands or another server). Honoured only on the person's own launch, which says it is in force.",
+          "type": "boolean",
+          "default": false
+        },
         "coordinate": {
           "description": "Version 2. Wire AgentDocker into a built command: the MCP server (and, for Claude Code, the hooks) unless the runtime's own configuration already has them.",
           "type": "boolean",

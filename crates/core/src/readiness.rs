@@ -394,7 +394,7 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
                 "This {name} session takes messages at its next prompt; nothing wakes it while it is idle."
             ),
             "antigravity" => format!(
-                "This {name} session takes messages at its next prompt; nothing wakes it while it is idle unless it stands by (`agentdocker standby`)."
+                "This {name} session takes messages at its next prompt; nothing wakes it while it is idle unless it stands by (`agentdocker standby`, for at most 59m30s after a turn)."
             ),
             "opencode" => "An OpenCode session with AgentDocker's plugin takes this at its next turn, and is woken for it when idle.".into(),
             other => format!("A {other} session cannot be woken by a message."),
@@ -811,5 +811,19 @@ mod tests {
             serde_json::to_value(Fix::WaitForCheckIn).unwrap(),
             serde_json::json!({"kind": "wait_for_check_in"})
         );
+    }
+
+    /// An Antigravity session past its standby bound waits for its next
+    /// prompt, and both readiness and a sender's warning say the standby
+    /// lasts at most 59m30s after a turn.
+    #[test]
+    fn antigravity_waits_for_prompt_names_the_standby_bound() {
+        let (agent, now, _) = session("antigravity", "waits_for_prompt", true);
+        let decision = decide(&agent, now, None);
+        assert_eq!(decision.state, State::WaitsForPrompt);
+        let guidance = decision.guidance("antigravity", &agent.id);
+        assert!(guidance.contains("59m30s"), "{guidance}");
+        let readiness = RecipientReadiness::for_agent(&agent, now, None).unwrap();
+        assert_eq!(readiness.guidance(), guidance);
     }
 }

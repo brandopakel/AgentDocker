@@ -189,6 +189,27 @@ pub fn installed_stop_timeout(home: &Path) -> Option<u64> {
     stop_timeout_in(&home.join(".gemini").join("config"))
 }
 
+/// The report a session's record needs when the CLI's event names a
+/// conversation other than the one the record knows (after a `/clear`, or
+/// a switch to another conversation in the same process): what a relaunch
+/// resumes. None when it is the one known, when the record knows none yet
+/// (its session binding learns the first), or when the event names none.
+pub fn moved_conversation(
+    record: &agentdocker_core::AgentRecord,
+    conversation: &str,
+) -> Option<agentdocker_core::Request> {
+    let known = record
+        .conversation
+        .as_deref()
+        .or_else(|| record.spec.labels.get("session_id").map(String::as_str));
+    (!conversation.is_empty() && known.is_some_and(|known| known != conversation)).then(|| {
+        agentdocker_core::Request::ReportConversation {
+            agent: record.id.to_string(),
+            conversation: conversation.to_owned(),
+        }
+    })
+}
+
 /// The timeout of AgentDocker's turn-end hook in the hooks file of
 /// `folder`, in seconds. The CLI runs a hook in the folder of the file
 /// that names it (the machine's, or a trusted workspace's `.agents`), so
@@ -664,6 +685,48 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session's record learns the conversation it moved to, from the
+    /// one it knew: not the one it knows, nor one before its binding.
+    #[test]
+    fn a_moved_conversation_is_reported_from_the_one_known() {
+        let mut record = agentdocker_core::AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "card-1".into(),
+                runtime: RUNTIME.into(),
+                ..Default::default()
+            },
+            true,
+            chrono::Utc::now(),
+        );
+        assert!(
+            moved_conversation(&record, "first").is_none(),
+            "before its binding"
+        );
+        record
+            .spec
+            .labels
+            .insert("session_id".into(), "first".into());
+        assert!(moved_conversation(&record, "first").is_none());
+        assert!(moved_conversation(&record, "").is_none());
+        let Some(agentdocker_core::Request::ReportConversation {
+            agent,
+            conversation,
+        }) = moved_conversation(&record, "second")
+        else {
+            panic!("not reported")
+        };
+        assert_eq!(
+            (agent, conversation.as_str()),
+            (record.id.to_string(), "second")
+        );
+        record.conversation = Some("second".into());
+        assert!(moved_conversation(&record, "second").is_none());
+        assert!(
+            moved_conversation(&record, "first").is_some(),
+            "back to the first"
+        );
+    }
 
     fn event(json: Value) -> Event {
         serde_json::from_value(json).unwrap()

@@ -326,6 +326,18 @@ pub fn apply(
             other => anyhow::bail!(idle_unsupported(&spec.name, other)),
         }
     }
+    if entry.allow_agentdocker_tools {
+        anyhow::ensure!(
+            entry.runtime == "antigravity",
+            "`allow_agentdocker_tools` is for an Antigravity CLI agent, and `{}` runs on `{}`",
+            spec.name,
+            entry.runtime
+        );
+        notes.push(format!(
+            "`{}`: AgentDocker's own tools run without agy asking in its session, as this file allows (on your own launch only; agy's own settings are not changed)",
+            spec.name
+        ));
+    }
     Ok(notes)
 }
 
@@ -566,6 +578,42 @@ pub(crate) mod tests {
             .unwrap()
             .remove(0);
         (built.spec, built.notes)
+    }
+
+    /// The opt-in for AgentDocker's own tools is an Antigravity CLI
+    /// entry's: carried to its launch and said there. Another runtime's is
+    /// refused, and a version-1 file does not have it.
+    #[test]
+    fn an_antigravity_entry_can_allow_agentdockers_tools() {
+        let entry = |runtime: &str, allow: bool| {
+            format!(
+                "version = 2\n[agents.a]\nruntime = \"{runtime}\"\ncommand = [\"x\"]\n{}",
+                if allow {
+                    "allow_agentdocker_tools = true\n"
+                } else {
+                    ""
+                }
+            )
+        };
+        let (spec, notes) = built(&entry("antigravity", true), &Fake::default());
+        assert!(spec.allow_agentdocker_tools);
+        assert!(
+            notes.iter().any(|note| note.contains("without agy asking")),
+            "{notes:?}"
+        );
+        let (spec, notes) = built(&entry("antigravity", false), &Fake::default());
+        assert!(!spec.allow_agentdocker_tools);
+        assert!(notes.is_empty(), "{notes:?}");
+        let file = Agentfile::parse(&entry("claude-code", true)).unwrap();
+        let error = file
+            .specs(Path::new("/repo/Agentfile.toml"), &[], &Fake::default())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("for an Antigravity CLI agent"),
+            "{error:#}"
+        );
+        let first = entry("antigravity", true).replace("version = 2", "version = 1");
+        assert!(Agentfile::parse(&first).is_err(), "a version-2 field");
     }
 
     /// A Claude Code entry that says what it wants gets the flags, and the

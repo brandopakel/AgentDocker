@@ -541,6 +541,12 @@ pub enum EventKind {
         turn: String,
         observed_at: DateTime<Utc>,
     },
+    /// The conversation an agent's provider is in moved from the one the
+    /// record knew (`AgentRecord::conversation`).
+    AgentConversationMoved {
+        agent: AgentId,
+        conversation: String,
+    },
     /// An agent's standby was armed, changed or ended (`bound_secs` 0), by
     /// `by`.
     AgentStandbySet {
@@ -1301,6 +1307,7 @@ impl EventKind {
         "agent_session_bound",
         "agent_model_stated",
         "agent_model_reported",
+        "agent_conversation_moved",
         "agent_standby_set",
         "agent_standing_by",
         "agent_standby_ended",

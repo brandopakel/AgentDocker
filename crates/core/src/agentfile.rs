@@ -566,7 +566,8 @@ pub fn own_run(record: &AgentRecord, launched: &AgentSpec) -> bool {
 /// would send it) disagree, by its field name; `None` when they agree.
 ///
 /// Compared, because they decide what the process is: `runtime`,
-/// `provider`, `model`, `command`, `workdir`, `env`, `tty` and `in_pane`.
+/// `provider`, `model`, `command`, `workdir`, `env`, `tty`, `in_pane` and
+/// `allow_agentdocker_tools`.
 /// Each is stored as `run` was given it, so an unchanged entry matches
 /// as it is: the working directory is the physical path on both sides
 /// (`up` resolves it, and the daemon resolves it again to the same), and
@@ -597,6 +598,10 @@ pub fn launch_change(ran: &AgentSpec, launched: &AgentSpec) -> Option<&'static s
         ("env", ran.env == launched.env),
         ("tty", ran.tty == launched.tty),
         ("in_pane", ran.in_pane == launched.in_pane),
+        (
+            "allow_agentdocker_tools",
+            ran.allow_agentdocker_tools == launched.allow_agentdocker_tools,
+        ),
     ]
     .into_iter()
     .find_map(|(field, same)| (!same).then_some(field))
@@ -1268,7 +1273,7 @@ mod tests {
         let done = ran_with_a_launch();
         let unproven = Some(Ending::Unproven(Unseen::BeforeThisRun));
         type Edit = fn(&mut AgentSpec);
-        let edits: [(&str, Edit); 12] = [
+        let edits: [(&str, Edit); 13] = [
             // The environment alone: a value, a variable more, none left.
             ("env", |s| {
                 s.env.insert("MODE".into(), "bad".into());
@@ -1286,6 +1291,9 @@ mod tests {
             ("model", |s| s.model = Some("m2".into())),
             ("tty", |s| s.tty = true),
             ("in_pane", |s| s.in_pane = true),
+            ("allow_agentdocker_tools", |s| {
+                s.allow_agentdocker_tools = true
+            }),
             ("isolate", |s| s.isolate = true),
         ];
         for (field, edit) in edits {

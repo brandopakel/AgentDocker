@@ -32,7 +32,27 @@ pub const WORDS_CHARS: usize = 2000;
 /// The runtimes a member can run on: the ones a session of which can be
 /// told what to do while it sits idle. A member that could not be told its
 /// first words would start and wait.
-pub const SUPPORTED: [&str; 2] = ["claude-code", "codex"];
+pub const SUPPORTED: [&str; 3] = ["claude-code", "codex", "antigravity"];
+
+/// Whether a member may run on `runtime` on this platform: one of
+/// [`SUPPORTED`], the Antigravity CLI only where its hooks are installed
+/// (not Windows), since its standby is what tells it its first words.
+pub fn supported(runtime: &str) -> bool {
+    supported_on(runtime, cfg!(windows))
+}
+
+/// [`supported`], for a platform that is or is not Windows.
+pub fn supported_on(runtime: &str, windows: bool) -> bool {
+    SUPPORTED.contains(&runtime) && !(windows && runtime == "antigravity")
+}
+
+/// The runtimes a member may run on here, in [`SUPPORTED`]'s order.
+pub fn supported_here() -> Vec<&'static str> {
+    SUPPORTED
+        .into_iter()
+        .filter(|runtime| supported(runtime))
+        .collect()
+}
 
 /// A member's identity within its project's crew.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -187,10 +207,7 @@ pub const NOTHING_TO_PROPOSE: &str =
 /// is one of [`SUPPORTED`], in the inventory's order; a runtime that is
 /// neither is not the caller's to pass, and never vetoes these.
 pub fn propose(installed: &[Installed]) -> Result<Proposal, &'static str> {
-    let usable: Vec<&Installed> = installed
-        .iter()
-        .filter(|i| SUPPORTED.contains(&i.runtime.as_str()))
-        .collect();
+    let usable: Vec<&Installed> = installed.iter().filter(|i| supported(&i.runtime)).collect();
     let writer = usable
         .iter()
         .find(|i| i.runtime == "claude-code")
@@ -353,12 +370,12 @@ pub fn save(
         if !names.insert(input.name.clone()) {
             return Err(invalid(format!("two members are called `{}`", input.name)));
         }
-        if !SUPPORTED.contains(&input.runtime.as_str()) {
+        if !supported(&input.runtime) {
             return Err(invalid(format!(
-                "`{}` runs on `{}`, which cannot be told what to do while idle; a member runs on {}",
+                "`{}` runs on `{}`, which cannot be told what to do while idle here; a member runs on {}",
                 input.name,
                 input.runtime,
-                SUPPORTED.join(" or ")
+                supported_here().join(" or ")
             )));
         }
         let mut roles = BTreeSet::new();
@@ -651,6 +668,18 @@ pub fn same_vendor<'a>(vendors: impl IntoIterator<Item = Option<&'a str>>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member runs on Claude Code, Codex, or the Antigravity CLI where
+    /// its hooks are installed: not on Windows.
+    #[test]
+    fn a_member_runs_on_antigravity_where_its_hooks_are_installed() {
+        for runtime in ["claude-code", "codex", "antigravity"] {
+            assert!(supported_on(runtime, false), "{runtime}");
+        }
+        assert!(!supported_on("antigravity", true));
+        assert!(supported_on("codex", true));
+        assert!(!supported_on("gemini-cli", false));
+    }
 
     fn installed(pairs: &[(&str, &str)]) -> Vec<Installed> {
         pairs

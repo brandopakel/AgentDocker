@@ -41,7 +41,8 @@ enum Action {
 struct AddArgs {
     /// What the member is called: lower-case letters, digits and hyphens.
     name: String,
-    /// claude-code or codex.
+    /// claude-code, codex, or antigravity where its hooks are installed
+    /// (not Windows).
     #[arg(long)]
     runtime: String,
     /// A role of the project's palette its session is given (repeatable).

@@ -1637,6 +1637,11 @@ enum TaskAction {
         /// The command-line agent, as `agentdocker runtimes` names it.
         #[arg(long)]
         runtime: String,
+        /// For an Antigravity CLI session: let AgentDocker's own MCP tools
+        /// run without agy asking each time, for this session alone. Off
+        /// unless you give it; never shell commands or another server.
+        #[arg(long)]
+        allow_agentdocker_tools: bool,
         /// Its arguments, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
@@ -4357,6 +4362,7 @@ async fn run() -> Result<()> {
                 TaskAction::Start {
                     task,
                     runtime,
+                    allow_agentdocker_tools,
                     args,
                 } => {
                     let request = Request::TaskStart {
@@ -4365,9 +4371,15 @@ async fn run() -> Result<()> {
                         runtime,
                         args,
                         workdir: Some(std::env::current_dir()?),
+                        allow_agentdocker_tools,
                     };
                     if let Response::Agent { agent } = client.call(&request).await? {
                         println!("{}  {}", agent.id, agent.spec.name);
+                        if agent.spec.runtime == "antigravity" {
+                            for line in agy::card_session_notes(&agent) {
+                                println!("{line}");
+                            }
+                        }
                     }
                 }
                 TaskAction::Rules { project, board } => {
@@ -5017,6 +5029,7 @@ async fn run() -> Result<()> {
                 in_pane: args.in_pane,
                 restart,
                 depends_on: Vec::new(),
+                allow_agentdocker_tools: false,
             };
             if args.claude_channel {
                 agentdocker_host::provider_input::enable_claude_channel(
@@ -5076,6 +5089,7 @@ async fn run() -> Result<()> {
                 in_pane: false,
                 restart: Default::default(),
                 depends_on: Vec::new(),
+                allow_agentdocker_tools: false,
             };
             let request = Request::Register {
                 spec,

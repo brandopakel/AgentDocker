@@ -338,12 +338,29 @@ impl Session {
     }
 }
 
+/// The command a record runs: its launch command, except that an
+/// Antigravity CLI session that has learned its conversation resumes it
+/// (`--conversation`) rather than starting another with its first prompt
+/// again. One that never learned one was never told its first prompt.
+fn command_of(record: &AgentRecord) -> Vec<String> {
+    let conversation = record
+        .conversation
+        .clone()
+        .or_else(|| record.spec.labels.get("session_id").cloned());
+    match conversation {
+        Some(conversation) if record.spec.runtime == "antigravity" => {
+            agentdocker_core::runtime::antigravity_relaunch(&record.spec.command, &conversation)
+        }
+        _ => record.spec.command.clone(),
+    }
+}
+
 fn launch_for(daemon: &Daemon, record: &AgentRecord) -> Launch {
     Launch {
         format: FORMAT,
         agent: record.id.clone(),
         name: record.spec.name.clone(),
-        command: record.spec.command.clone(),
+        command: command_of(record),
         env: record.spec.env.clone(),
         workdir: record.spec.workdir.clone(),
         tty: record.spec.tty,
@@ -1365,6 +1382,79 @@ pub(crate) fn group_exists(group: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Antigravity CLI session that learned its conversation is
+    /// relaunched resuming the latest it was in (after a /clear, that one),
+    /// never told its first prompt again; one that never learned one is
+    /// relaunched as it was first, since its first prompt was never taken.
+    #[test]
+    fn an_antigravity_relaunch_resumes_its_latest_conversation() {
+        let words = |words: &[&str]| {
+            words
+                .iter()
+                .map(|w| (*w).to_owned())
+                .collect::<Vec<String>>()
+        };
+        let settings = r#"{"permissions":{"allow":["mcp(agentdocker/*)"]}}"#;
+        let mut record = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "card-1".into(),
+                runtime: "antigravity".into(),
+                command: words(&[
+                    "/bin/agy",
+                    "--settings",
+                    settings,
+                    "-i",
+                    "Work on card AD-1",
+                ]),
+                allow_agentdocker_tools: true,
+                ..Default::default()
+            },
+            true,
+            chrono::Utc::now(),
+        );
+        assert_eq!(
+            command_of(&record),
+            words(&[
+                "/bin/agy",
+                "--settings",
+                settings,
+                "-i",
+                "Work on card AD-1"
+            ])
+        );
+        record
+            .spec
+            .labels
+            .insert("session_id".into(), "first".into());
+        assert_eq!(
+            command_of(&record),
+            words(&[
+                "/bin/agy",
+                "--settings",
+                settings,
+                "--conversation",
+                "first"
+            ])
+        );
+        record.conversation = Some("after-clear".into());
+        assert_eq!(
+            command_of(&record),
+            words(&[
+                "/bin/agy",
+                "--settings",
+                settings,
+                "--conversation",
+                "after-clear"
+            ])
+        );
+        record.spec.runtime = "claude-code".into();
+        assert_eq!(
+            command_of(&record),
+            record.spec.command,
+            "another runtime as it was"
+        );
+    }
     use agentdocker_core::session::ChildIdentity;
 
     #[cfg(unix)]
