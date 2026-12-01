@@ -611,9 +611,7 @@ async fn establish_identity(
     // participant on the way out. Only the spec that was actually stored
     // carries this nonce, so finding it back is proof.
     let registrar = uuid::Uuid::new_v4().to_string();
-    let workdir = std::env::current_dir()
-        .ok()
-        .map(|dir| dir.canonicalize().unwrap_or(dir));
+    let workdir = registration_workdir(&args.runtime, host_pid);
     let spec = registration_spec(args, name, &registrar, session, workdir);
     match client
         .call(&Request::Register {
@@ -642,6 +640,24 @@ async fn establish_identity(
         }),
         other => bail!("unexpected reply to register: {other:?}"),
     }
+}
+
+/// Where the session an MCP server speaks for works: this server's own
+/// working directory, which a host gives its servers as its own, except
+/// for the Antigravity CLI. That CLI starts a server in the folder of
+/// the configuration that names it (its shared configuration folder, or
+/// a plugin's), so there the session's directory is its process's own,
+/// which is also what its hooks register with: the two are then one
+/// record whichever of them gets there first, where two directories made
+/// two agents of one session.
+fn registration_workdir(runtime: &str, host_pid: u32) -> Option<std::path::PathBuf> {
+    let own = || std::env::current_dir().ok();
+    let dir = if runtime == "antigravity" {
+        agentdocker_host::procinfo::cwd(host_pid).or_else(own)
+    } else {
+        own()
+    }?;
+    Some(dir.canonicalize().unwrap_or(dir))
 }
 
 /// The record an MCP server registers for the host that started it: the

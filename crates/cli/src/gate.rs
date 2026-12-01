@@ -956,8 +956,11 @@ fn round(v: &CodeVerdict) -> String {
         .map(|window| window.from);
     match &evidence.reported {
         Some(reported) => said.push_str(&reported_said(reported, window_from)),
-        // Codex reports its model at each root prompt; none kept is said.
-        None if v.runtime == "codex" => said.push_str("; no model reported"),
+        // A runtime whose adapter reports its model does so at each turn;
+        // none kept is said.
+        None if agentdocker_core::evidence::ReportSource::reports(&v.runtime) => {
+            said.push_str("; no model reported")
+        }
         None => {}
     }
     if let Some(observed) = &evidence.observed {

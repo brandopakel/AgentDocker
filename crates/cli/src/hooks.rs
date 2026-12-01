@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use crate::client::{Backend, Client};
 use crate::format;
 
+mod antigravity;
 mod channel_receipt;
 mod codex;
 mod input;
@@ -77,6 +78,9 @@ pub enum HookCommand {
     /// Handle one event from the OpenCode plugin, read as JSON from stdin in
     /// Claude Code's hook shape: leases on edits, messages, the journal.
     Opencode(ClaudeCodeArgs),
+    /// Handle one Antigravity CLI hook event, read as JSON from stdin in
+    /// that CLI's own shape and answered in it.
+    Antigravity(ClaudeCodeArgs),
     /// Write the hook configuration into a host's settings file.
     Install(InstallArgs),
     /// The git pre-commit backstop: staged paths NUL-separated on stdin;
@@ -133,6 +137,7 @@ pub struct InstallArgs {
 pub enum Host {
     ClaudeCode,
     Codex,
+    Antigravity,
 }
 
 /// What a Claude Code `Notification` says the session stopped for the
@@ -227,9 +232,22 @@ pub struct HookInput {
     #[serde(default)]
     pub background_tasks: Option<Vec<BackgroundTask>>,
     /// The runtime the event comes from, set by the subcommand that read
-    /// it: Claude Code unless the OpenCode plugin sent it.
+    /// it: Claude Code unless another adapter translated it.
     #[serde(skip)]
     pub runtime: Option<&'static str>,
+    /// Every file a tool call writes, where the adapter that translated
+    /// the event worked them out itself (a runtime whose tools name
+    /// their files their own way): what [`edited_paths`] answers then.
+    /// Never read from a provider's input.
+    #[serde(skip)]
+    pub paths: Vec<PathBuf>,
+    /// A turn's end that was not the model's own: the person cancelled
+    /// it, it failed, or it hit a limit. Its leases go back as at any
+    /// end; nothing is taken as the provider having recovered, and no
+    /// message is handed over. Set by an adapter whose runtime says why a
+    /// turn ended.
+    #[serde(skip)]
+    pub unfinished: bool,
     /// OpenCode's `Delivered` event: the messages whose context reached a
     /// turn the model completed, handed back as the hook listed them.
     #[serde(default)]
@@ -265,11 +283,13 @@ pub fn session_config_dir() -> Option<String> {
     .map(|dir| dir.display().to_string())
 }
 
-/// The name a hook session registers under: `claude-<8>` or `opencode-<8>`.
+/// The name a hook session registers under: `claude-<8>`, `opencode-<8>`
+/// or `agy-<8>`.
 pub fn session_name_for(input: &HookInput) -> String {
     let name = session_name(&input.session_id);
     match input.runtime() {
         "opencode" => name.replacen("claude-", "opencode-", 1),
+        antigravity::RUNTIME => name.replacen("claude-", "agy-", 1),
         _ => name,
     }
 }
@@ -426,6 +446,162 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                     .await;
                 }
             }
+            Ok(())
+        }
+        HookCommand::Antigravity(mut opts) => {
+            opts.memory_home = Some(agentdocker_host::dirs::home());
+            let observed_at = chrono::Utc::now();
+            // Fail open all the way down, and silently on stdout: for this
+            // CLI's pre-tool event nothing printed is what passes the
+            // tool, and a non-zero exit would block it, so every path
+            // from here returns `Ok` and prints only an answer it means.
+            let event: antigravity::Event = match input::read(0, std::time::Duration::from_secs(1))
+            {
+                Ok(event) => event,
+                Err(err) => {
+                    eprintln!("agentdocker hook antigravity: {err:#}");
+                    return Ok(());
+                }
+            };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            // What the CLI is answered where there is nothing to carry.
+            let plain = |event: &antigravity::Event| {
+                if let Some(answer) = event.answer(None) {
+                    let _ = write_output_before(1, format!("{answer}\n").as_bytes(), deadline);
+                }
+            };
+            // The hooks file is every Antigravity surface's, not the
+            // CLI's alone: under anything but the CLI's own process this
+            // does nothing, and says so to nobody.
+            // What discovery calls a session of this runtime is what the
+            // adapter answers for: the CLI itself, none of its servers.
+            let hosted = host_pid()
+                .and_then(agentdocker_host::procinfo::arguments)
+                .is_some_and(|argv| {
+                    agentdocker_host::procinfo::runtime_of(&argv) == Some(antigravity::RUNTIME)
+                });
+            if !hosted {
+                plain(&event);
+                return Ok(());
+            }
+            agentdocker_host::runtimes::hook_ran(antigravity::RUNTIME);
+            let Some(step) = event.step() else {
+                plain(&event);
+                return Ok(());
+            };
+            let (mut input, observe_only_step) = match step {
+                antigravity::Step::Engine(input) => (input, false),
+                antigravity::Step::Observe(input) => (input, true),
+            };
+            // The session is the process, not the conversation it is in:
+            // where the process already has a record, the event is that
+            // session's, under the conversation it began with. A lookup
+            // that fails leaves the conversation's own id, which starts
+            // a record where there is none.
+            if let Some(began) = tokio::time::timeout_at(deadline, async {
+                let pid = host_pid()?;
+                let born = agentdocker_host::procinfo::start_time(pid)?;
+                let agents = all_agents(&client).await.ok()?;
+                antigravity::session_of(&agents, pid, born)
+            })
+            .await
+            .ok()
+            .flatten()
+            {
+                input.session_id = began;
+            }
+            if uncoordinated(&input) {
+                let cleanup = uncoordinated_cleanup(&client, &input);
+                if let Ok(Err(error)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), cleanup).await
+                {
+                    eprintln!("agentdocker hook antigravity: {error:#}");
+                }
+                plain(&event);
+                return Ok(());
+            }
+            let delivery = HookDelivery {
+                backend: &client,
+                pending: RefCell::new(Vec::new()),
+                ownership: OwnershipSource::NoChannel,
+                deadline,
+                probe: RefCell::new(None),
+                undecided: RefCell::new(None),
+            };
+            let ran = if observe_only_step {
+                tokio::time::timeout_at(deadline, observe_only(&delivery, &input))
+                    .await
+                    .context("coordination exceeded the one-second hook budget")
+                    .and_then(|observed| observed)
+                    .map(|()| None::<Value>)
+            } else {
+                bounded_claude_code_at(&delivery, &input, &opts, deadline).await
+            };
+            let mut output = match ran {
+                Ok(output) => output,
+                Err(err) => {
+                    eprintln!(
+                        "agentdocker hook antigravity ({}): {err:#}",
+                        event.hook_event_name
+                    );
+                    None
+                }
+            };
+            let telling = output.as_mut().and_then(take_telling);
+            // Read from the engine's own answer, before it is put into
+            // the CLI's words: a turn kept going is still working.
+            let observed = if observe_only_step {
+                Some(Observed::from(agentdocker_core::ReportedActivity::Working))
+            } else {
+                observation(&input, output.as_ref())
+            };
+            let mut emitted_bytes = 0;
+            if let Some(answer) = event.answer(output.as_ref()) {
+                let bytes = format!("{answer}\n");
+                if let Err(error) = write_output_before(1, bytes.as_bytes(), deadline) {
+                    eprintln!("agentdocker hook antigravity: output delivery failed: {error}");
+                    return Ok(());
+                }
+                emitted_bytes = bytes.len();
+                // Only what the answer carried is the session's now: the
+                // memories told and the messages acknowledged. Lost
+                // acknowledgements repeat a message, never lose one.
+                let carried = answer.get("injectSteps").is_some()
+                    || answer.get("decision").and_then(Value::as_str) == Some("continue");
+                if carried {
+                    if let (Some(telling), Some(home)) = (&telling, &opts.memory_home) {
+                        telling.delivered(home);
+                    }
+                    for request in delivery.pending.take() {
+                        let _ = tokio::time::timeout_at(deadline, client.call_raw(&request)).await;
+                    }
+                }
+            }
+            let _ = tokio::time::timeout_at(deadline, async {
+                if let Some(agent) = session_agent(&client, &input).await? {
+                    // The model this turn runs on, at the turn's first
+                    // call to it. A refusal (an older daemon's included)
+                    // leaves it unsaid and changes nothing else.
+                    if let Some((model, turn)) = event.reported_model() {
+                        let report = Request::ReportModel {
+                            agent: agent.id.to_string(),
+                            // The session's own id, which is what the
+                            // record carries: the conversation it began
+                            // with, whichever it is in now.
+                            session: input.session_id.clone(),
+                            process_started_at: agent.process_started_at,
+                            turn,
+                            model,
+                            observed_at,
+                        };
+                        let _ = Backend::call(&client, report).await;
+                    }
+                    report_hook_completion(&client, &agent, observed, observed_at, emitted_bytes)
+                        .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
             Ok(())
         }
         HookCommand::ClaudeCode(mut opts) => {
@@ -1175,18 +1351,7 @@ pub async fn claude_code<B: Backend>(
         "UserPromptSubmit" | "PostToolUse" => {
             let me = ensure_registered(backend, input).await?;
             if input.hook_event_name == "PostToolUse" {
-                let paths = edited_paths(input);
-                if !paths.is_empty() {
-                    backend
-                        .call(Request::Observe {
-                            agent: me.id.to_string(),
-                            paths: paths
-                                .iter()
-                                .map(|path| path.to_string_lossy().into_owned())
-                                .collect(),
-                        })
-                        .await?;
-                }
+                observe_edits(backend, &me, input).await?;
             }
             let inbox = drain_inbox(backend, &me, input).await?;
             report_vcs(backend, &me, input).await;
@@ -1379,6 +1544,12 @@ pub async fn claude_code<B: Backend>(
             // Whose turn ended: a teammate inside the session gives back
             // only its own; the session's own end gives back every one.
             release_held(backend, &me, summary, true, input.agent_id.clone()).await?;
+            // A turn that did not end by the model's own word says nothing
+            // of the provider being well, and is no moment to hand over
+            // messages: the queue and any block stay as they are.
+            if input.unfinished {
+                return Ok(None);
+            }
             // A newer limit may supersede this snapshot while Stop is running.
             // Keep that block, but do not let a rejected recovery retain leases
             // or produce another wake attempt.
@@ -1433,6 +1604,35 @@ pub async fn claude_code<B: Backend>(
     }
 }
 
+/// What a tool just edited is observed as its session's: the session has
+/// seen the content it wrote.
+async fn observe_edits<B: Backend>(backend: &B, me: &AgentRecord, input: &HookInput) -> Result<()> {
+    let paths = edited_paths(input);
+    if !paths.is_empty() {
+        backend
+            .call(Request::Observe {
+                agent: me.id.to_string(),
+                paths: paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// A finished tool's edits, observed for a session whose runtime's own
+/// after-tool answer takes no context back: nothing else is done, and
+/// the queue is left for an event that can deliver it.
+async fn observe_only<B: Backend>(backend: &B, input: &HookInput) -> Result<()> {
+    if edited_paths(input).is_empty() {
+        return Ok(());
+    }
+    let me = ensure_registered(backend, input).await?;
+    observe_edits(backend, &me, input).await
+}
+
 /// `claude-<first 8 chars of the session id>`: stable across hook
 /// invocations of one session, and what `agentdocker ps` shows.
 pub fn session_name(session_id: &str) -> String {
@@ -1472,6 +1672,7 @@ fn runtime_word(runtime: &str) -> &str {
     match runtime {
         "claude-code" => "Claude Code",
         "codex" => "Codex",
+        antigravity::RUNTIME => "Antigravity",
         other => other,
     }
 }
@@ -1481,6 +1682,10 @@ fn runtime_word(runtime: &str) -> &str {
 /// structural header line. Nested calls arrive independently; the outer
 /// code-mode script and arbitrary shell writes are not parsed here.
 pub fn edited_paths(input: &HookInput) -> Vec<PathBuf> {
+    // An adapter that worked the files out itself has said them all.
+    if !input.paths.is_empty() {
+        return input.paths.clone();
+    }
     if let Some(path) = edited_path(input) {
         return vec![path];
     }
@@ -1644,14 +1849,16 @@ impl HookProcess {
     /// grow with the fleet. Unverifiable ancestry authorises nothing, so no
     /// pid, no readable birth or no directory at all is `None`.
     ///
-    /// Only Claude Code's process is one session launched in one place. An
-    /// opencode server serves several directories at once and its plugin
-    /// reports each session's own as `cwd`, so there the hook's directory is
-    /// where the session works and the server's says nothing about it.
+    /// Only a process that is one session launched in one place says
+    /// where that session works: Claude Code's, and the Antigravity
+    /// CLI's. An opencode server serves several directories at once and
+    /// its plugin reports each session's own as `cwd`, so there the hook's
+    /// directory is where the session works and the server's says nothing
+    /// about it.
     fn of(input: &HookInput, pid: Option<u32>) -> Option<Self> {
         let pid = pid?;
         let started = agentdocker_host::procinfo::start_time(pid)?;
-        let checkout = (input.runtime() == RUNTIME)
+        let checkout = matches!(input.runtime(), RUNTIME | antigravity::RUNTIME)
             .then(|| agentdocker_host::procinfo::cwd(pid))
             .flatten()
             .and_then(|dir| dir.canonicalize().ok());
@@ -2858,16 +3065,21 @@ fn hook_install_target(args: &InstallArgs) -> (&'static str, PathBuf) {
     let runtime = match args.host {
         Host::ClaudeCode => "claude-code",
         Host::Codex => "codex",
+        Host::Antigravity => antigravity::RUNTIME,
     };
     let path = if args.user {
         agentdocker_host::runtimes::hook_config_path(
             agentdocker_core::runtime::spec(runtime).expect("supported hook runtime"),
             &agentdocker_host::runtimes::Roots::from_env(),
         )
-    } else if runtime == "codex" {
-        PathBuf::from(".codex/hooks.json")
     } else {
-        PathBuf::from(".claude").join("settings.json")
+        match args.host {
+            Host::Codex => PathBuf::from(".codex/hooks.json"),
+            // A workspace's own customizations, which the CLI reads once
+            // the workspace is trusted.
+            Host::Antigravity => PathBuf::from(".agents").join("hooks.json"),
+            Host::ClaudeCode => PathBuf::from(".claude").join("settings.json"),
+        }
     };
     (runtime, path)
 }
@@ -2877,17 +3089,28 @@ pub(crate) fn install_hooks_with_guard(
     guard: &crate::setup::mutation::Guard,
 ) -> Result<()> {
     let (runtime, path) = hook_install_target(args);
+    anyhow::ensure!(
+        agentdocker_core::runtime::spec(runtime)
+            .is_some_and(agentdocker_host::runtimes::hooks_supported),
+        "AgentDocker's hooks for {runtime} are not installed on this platform"
+    );
     guard.covers(&path)?;
     let existing = crate::setup::guided::read_config(&path)?;
-    let mut settings: Value = match existing.as_deref() {
+    // A file with nothing in it holds no hooks: some providers make
+    // theirs that way.
+    let mut settings: Value = match existing.as_deref().filter(|raw| !raw.trim().is_empty()) {
         Some(raw) => serde_json::from_str(raw)
             .with_context(|| format!("{} is not valid JSON", path.display()))?,
         None => json!({}),
     };
     let exe = crate::desktop::setup_executable()
         .context("cannot locate the active agentdocker binary")?;
-    let command = agentdocker_host::runtimes::hook_command(&exe, runtime)?;
-    let added = merge_hooks(&mut settings, &command, runtime)?;
+    let command = installed_command(&exe, runtime)?;
+    let added = if runtime == antigravity::RUNTIME {
+        antigravity::merge(&mut settings, &command)?
+    } else {
+        merge_hooks(&mut settings, &command, runtime)?
+    };
     if added == 0 {
         // Nothing to add, so leave the file byte-for-byte alone: a rewrite
         // would re-sort and re-indent the user's whole settings document.
@@ -2910,6 +3133,31 @@ pub(crate) fn install_hooks_with_guard(
         path.display()
     );
     Ok(())
+}
+
+/// The command a runtime's hooks file runs for AgentDocker's adapter: the
+/// adapter's own, and for the Antigravity CLI the same made to succeed
+/// whatever becomes of it, since that CLI blocks a tool whose pre-tool
+/// hook fails.
+pub(crate) fn installed_command(exe: &Path, runtime: &str) -> std::io::Result<String> {
+    let command = agentdocker_host::runtimes::hook_command(exe, runtime)?;
+    Ok(if runtime == antigravity::RUNTIME {
+        agentdocker_host::runtimes::fail_open(&command)
+    } else {
+        command
+    })
+}
+
+/// Take AgentDocker's hook out of an Antigravity CLI hooks document
+/// ([`antigravity::remove`]), for setup's removal.
+pub(crate) fn without_antigravity_hook(document: &mut Value) -> bool {
+    antigravity::remove(document)
+}
+
+/// Put AgentDocker's hook into an Antigravity CLI hooks document
+/// ([`antigravity::merge`]), for setup's plan.
+pub(crate) fn merge_antigravity_hook(document: &mut Value, command: &str) -> Result<usize> {
+    antigravity::merge(document, command)
 }
 
 /// Add our hook entries to a Claude Code settings document. Entries whose
@@ -3503,6 +3751,68 @@ mod tests {
         assert!(matches!(&requests[2], Request::ReportProvider {
             report: agentdocker_core::ProviderReport::Recovered { blocked_at: observed }, ..
         } if *observed == blocked_at));
+    }
+
+    /// A turn that did not end by the model's own word (the person
+    /// cancelled it, it failed, it hit a limit) gives its edit leases
+    /// back and nothing more: a provider block is not reported recovered,
+    /// and the queue is neither read nor woken for.
+    #[tokio::test]
+    async fn an_unfinished_turns_end_releases_and_reports_no_recovery() {
+        if host_pid().is_none() {
+            return;
+        }
+        let mut me = agent("claude-01234567", true);
+        me.provider_availability = Some(agentdocker_core::ProviderAvailability::blocked(
+            me.process_started_at.unwrap(),
+            Utc::now(),
+            agentdocker_core::ProviderIssue::local(agentdocker_core::ProviderIssueKind::Usage),
+            0,
+        ));
+        let backend = Mock::with(vec![
+            Response::Agent { agent: me },
+            Response::Leases { leases: vec![] },
+        ]);
+        let mut ended = input("Stop");
+        ended.unfinished = true;
+        assert!(
+            claude_code(&backend, &ended, &opts())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 2, "no recovery, no queue: {requests:?}");
+        assert!(matches!(
+            requests[1],
+            Request::ReleaseAll {
+                only_automatic: true,
+                ..
+            }
+        ));
+    }
+
+    /// An adapter that worked out a tool call's files itself has said
+    /// them all: they are what is edited, whatever the tool is called.
+    #[test]
+    fn the_files_an_adapter_names_are_the_edit() {
+        let mut call = input("PreToolUse");
+        call.tool_name = Some("Edit".into());
+        call.tool_input = Some(json!({"file_path": "/work/app/a.rs"}));
+        assert_eq!(edited_paths(&call), vec![PathBuf::from("/work/app/a.rs")]);
+        call.paths = vec![
+            PathBuf::from("/work/app/a.rs"),
+            PathBuf::from("/work/app/b.rs"),
+        ];
+        assert_eq!(edited_paths(&call), call.paths);
+        // Never taken from a provider's own input.
+        let sent: HookInput = serde_json::from_value(json!({
+            "hook_event_name": "PreToolUse",
+            "paths": ["/etc/passwd"],
+            "unfinished": true,
+        }))
+        .unwrap();
+        assert!(sent.paths.is_empty() && !sent.unfinished);
     }
 
     #[tokio::test]

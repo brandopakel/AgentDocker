@@ -68,7 +68,7 @@ pub async fn run(
                 if let Some(path) = agentdocker_host::runtimes::mcp_config_path(spec, &roots) {
                     paths.push(path);
                 }
-                if spec.hooks {
+                if agentdocker_host::runtimes::hooks_supported(spec) {
                     paths.push(agentdocker_host::runtimes::hook_config_path(spec, &roots));
                 }
                 if let Some(path) = crate::skill::path(spec.name, &roots) {
@@ -168,7 +168,7 @@ pub async fn run(
                 report(&runtime.name, "MCP server", &path, outcome);
             }
         }
-        if spec.hooks {
+        if agentdocker_host::runtimes::hooks_supported(spec) {
             match runtime.hooks {
                 Wiring::Wired => eprintln!("{}: hooks already installed", runtime.name),
                 _ if dry_run && runtime.hooks_outdated() => eprintln!(
@@ -185,10 +185,10 @@ pub async fn run(
                 _ => {
                     install_hooks_with_guard(
                         &InstallArgs {
-                            host: if spec.name == "codex" {
-                                Host::Codex
-                            } else {
-                                Host::ClaudeCode
+                            host: match spec.name {
+                                "codex" => Host::Codex,
+                                "antigravity" => Host::Antigravity,
+                                _ => Host::ClaudeCode,
                             },
                             user: true,
                         },

@@ -85,6 +85,9 @@ pub struct ReportedModel {
 pub enum ReportSource {
     /// Codex's `UserPromptSubmit` hook, at a root turn.
     CodexHook,
+    /// The Antigravity CLI's `PreInvocation` hook, at a turn's first call
+    /// to the model.
+    AntigravityHook,
     /// A word a newer build wrote.
     #[default]
     #[serde(other)]
@@ -95,8 +98,27 @@ impl ReportSource {
     pub fn word(self) -> &'static str {
         match self {
             ReportSource::CodexHook => "codex_hook",
+            ReportSource::AntigravityHook => "antigravity_hook",
             ReportSource::Unknown => "unknown",
         }
+    }
+
+    /// What reports the model of a session of `runtime`: its hooks
+    /// adapter, where that adapter is told the model. Unknown for a
+    /// runtime whose adapter is not, which is also how a report from one
+    /// is kept should it ever send any.
+    pub fn of_runtime(runtime: &str) -> Self {
+        match runtime {
+            "codex" => ReportSource::CodexHook,
+            "antigravity" => ReportSource::AntigravityHook,
+            _ => ReportSource::Unknown,
+        }
+    }
+
+    /// Whether sessions of `runtime` report their model at all: where
+    /// they do, a session with none on its record is worth saying.
+    pub fn reports(runtime: &str) -> bool {
+        Self::of_runtime(runtime) != ReportSource::Unknown
     }
 }
 

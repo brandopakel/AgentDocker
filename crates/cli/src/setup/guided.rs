@@ -602,6 +602,10 @@ fn json_removal(
     let Some(before) = read_config(&path)? else {
         return Ok(());
     };
+    // A file with nothing in it has nothing of ours in it.
+    if before.trim().is_empty() {
+        return Ok(());
+    }
     let mut value: Value = serde_json::from_str(&before).with_context(|| {
         format!(
             "{} is not plain JSON; remove the agentdocker entries by hand",
@@ -719,6 +723,15 @@ fn prepare_remove_for(
                 "hooks",
                 runtimes::hook_config_path(spec, roots),
                 |value| Ok(super::remove::without_hooks(value, name)? > 0),
+            )?;
+        }
+        if name == "antigravity" {
+            json_removal(
+                &mut plan,
+                name,
+                "hooks",
+                runtimes::hook_config_path(spec, roots),
+                |value| Ok(crate::hooks::without_antigravity_hook(value)),
             )?;
         }
         match name {
@@ -1163,6 +1176,13 @@ fn prepare_for(
         if spec.name == "codex" {
             prepare_codex_activity(&mut plan, roots, executable)?;
         }
+        if spec.name == "antigravity" {
+            if runtimes::hooks_supported(spec) {
+                prepare_antigravity_hooks(&mut plan, roots, executable)?;
+            } else {
+                plan.notes.push("Antigravity CLI: its hooks are not installed on Windows, where that CLI runs a hook through cmd and blocks a tool whose hook fails; a session here joins through its MCP server, and reads its queue with the tools that gives it.".into());
+            }
+        }
         if spec.name == "claude-code" {
             plan.notes
                 .push(telemetry_note(daemon_usage_config().as_ref()));
@@ -1378,6 +1398,35 @@ fn prepare_install_for(
         );
     }
     prepare_for(roots, names, executable, false, agent, None)
+}
+
+/// The Antigravity CLI's hooks: AgentDocker's named entry in the hooks
+/// file every Antigravity surface on the machine reads, beside whatever
+/// else that file names.
+fn prepare_antigravity_hooks(plan: &mut Plan, roots: &Roots, executable: &Path) -> Result<()> {
+    let spec = agentdocker_core::runtime::spec("antigravity").expect("Antigravity runtime");
+    let path = runtimes::hook_config_path(spec, roots);
+    let before = read_config(&path)?;
+    let mut value = match before.as_deref().filter(|raw| !raw.trim().is_empty()) {
+        Some(raw) => serde_json::from_str(raw).context("invalid Antigravity hooks JSON")?,
+        None => json!({}),
+    };
+    let command = crate::hooks::installed_command(executable, "antigravity")?;
+    if crate::hooks::merge_antigravity_hook(&mut value, &command)? > 0 {
+        plan.changes.push(Change {
+            runtime: "antigravity".into(),
+            channel: "hooks".into(),
+            target: project::try_canonical(&path)?,
+            path,
+            before,
+            after: Some(format!("{}\n", serde_json::to_string_pretty(&value)?)),
+            removal: false,
+            executable: false,
+            mode: None,
+        });
+    }
+    plan.notes.push("Antigravity CLI: its hooks register each session, hand it waiting messages at its start, at each prompt, between tools and when a turn ends, and lease its edits. The hooks file is read by every Antigravity surface on this machine; the adapter answers only for the CLI and does nothing under the others. Sessions already open load it when they start again. An idle session is not woken: it reads its queue at its next prompt.".into());
+    Ok(())
 }
 
 fn prepare_codex_activity(plan: &mut Plan, roots: &Roots, executable: &Path) -> Result<()> {
@@ -3287,6 +3336,93 @@ path.write_text(json.dumps(value))
         )
         .unwrap();
         path
+    }
+
+    /// Setting up the Antigravity CLI is two changes under its shared
+    /// configuration folder: its MCP entry, in a file the CLI may have
+    /// left empty, and AgentDocker's one named hook, beside whatever else
+    /// the hooks file names. Written, the inventory reads both as wired
+    /// and a second plan changes nothing; removal takes both out and
+    /// leaves the rest as it was.
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_setup_writes_its_mcp_entry_and_one_named_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = roots(tmp.path());
+        let executable = tmp.path().join("bin/agentdocker");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = tmp.path().join(".gemini/config");
+        std::fs::create_dir_all(&config).unwrap();
+        let (mcp, hooks) = (config.join("mcp_config.json"), config.join("hooks.json"));
+        std::fs::write(&mcp, "").unwrap();
+        let theirs = json!({"lint": {"Stop": [{"type": "command", "command": "./lint.sh"}]}});
+        std::fs::write(&hooks, theirs.to_string()).unwrap();
+        let names = vec!["antigravity".to_owned()];
+        let spec = agentdocker_core::runtime::spec("antigravity").unwrap();
+
+        let plan = prepare(&roots, &names, &executable, false).unwrap();
+        let mut channels: Vec<_> = plan
+            .changes
+            .iter()
+            .map(|change| (change.channel.as_str(), change.path.clone()))
+            .collect();
+        channels.sort();
+        assert_eq!(
+            channels,
+            vec![("hooks", hooks.clone()), ("mcp", mcp.clone())]
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("every Antigravity surface")),
+            "{:?}",
+            plan.notes
+        );
+        for change in &plan.changes {
+            std::fs::write(&change.path, change.after.as_deref().unwrap()).unwrap();
+        }
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+        assert_eq!(
+            written["mcpServers"]["agentdocker"]["args"],
+            json!(["mcp", "--runtime", "antigravity"])
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert_eq!(written["lint"], theirs["lint"], "left as it was");
+        let command = written["agentdocker"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(command.ends_with(" hook antigravity || true"), "{command}");
+        assert_eq!(
+            runtimes::hooks_wiring(spec, tmp.path(), "agentdocker"),
+            Wiring::Wired
+        );
+        assert_eq!(
+            runtimes::mcp_wiring(spec, &roots, "agentdocker"),
+            Wiring::Wired
+        );
+
+        let again = prepare(&roots, &names, &executable, false).unwrap();
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
+
+        let removal = prepare_remove_for(&roots, &names, None, None).unwrap();
+        assert_eq!(removal.changes.len(), 2, "{:?}", removal.changes);
+        for change in &removal.changes {
+            assert!(change.removal);
+            std::fs::write(&change.path, change.after.as_deref().unwrap()).unwrap();
+        }
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert_eq!(left, theirs);
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+        assert!(left["mcpServers"].get("agentdocker").is_none());
+        assert_eq!(
+            runtimes::hooks_wiring(spec, tmp.path(), "agentdocker"),
+            Wiring::Missing
+        );
+        let nothing = prepare_remove_for(&roots, &names, None, None).unwrap();
+        assert!(nothing.changes.is_empty());
     }
 
     /// Setup leaves Codex's hooks byte for byte as they are once they are

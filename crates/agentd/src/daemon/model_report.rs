@@ -131,7 +131,9 @@ impl Daemon {
             session,
             turn,
             observed_at,
-            source: ReportSource::CodexHook,
+            // Each runtime's adapter is its own source: the record's
+            // runtime says which one could have sent this.
+            source: ReportSource::of_runtime(&updated.spec.runtime),
         };
         match updated.take_report(report.clone(), process_started_at, Utc::now()) {
             Ok(false) => Response::Ok,
