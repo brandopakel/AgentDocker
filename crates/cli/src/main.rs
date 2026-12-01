@@ -2209,10 +2209,8 @@ async fn card_links(
     Ok(links)
 }
 
-/// A moment from the command line: an RFC 3339 time, or a span from now
-/// in minutes, hours, days or weeks (`90m`, `12h`, `7d`, `2w`).
-/// A standby's bound in seconds, from `30m`, `90s` or `1h` (at most
-/// 59m30s), or `off` for none.
+/// A standby's bound in seconds, from `30m` or `90s` (at most 59m30s),
+/// or `off` for none.
 fn parse_standby(text: &str) -> Result<u64, String> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("off") {
@@ -2238,6 +2236,8 @@ fn parse_standby(text: &str) -> Result<u64, String> {
     Ok(seconds)
 }
 
+/// A moment from the command line: an RFC 3339 time, or a span from now
+/// in minutes, hours, days or weeks (`90m`, `12h`, `7d`, `2w`).
 fn parse_when(text: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
     if let Ok(when) = chrono::DateTime::parse_from_rfc3339(text) {
         return Ok(when.with_timezone(&chrono::Utc));

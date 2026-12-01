@@ -515,8 +515,11 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 }
                 None => None,
             };
-            // A session armed to stand by at the end of its turns.
-            let armed = found.filter(|record| {
+            // A session armed to stand by at the end of its turns. What a
+            // woken standby told is settled for any session of this runtime:
+            // one turned off since its wake keeps a told set all the same.
+            let record = found;
+            let armed = record.clone().filter(|record| {
                 record
                     .standby
                     .as_ref()
@@ -527,7 +530,7 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // its own delivery, so nothing is told twice; the person's
             // prompt drops it, to be told again there.
             if event.hook_event_name == "PreInvocation"
-                && let Some(record) = &armed
+                && let Some(record) = &record
             {
                 let _ = tokio::time::timeout_at(
                     deadline,
@@ -1783,8 +1786,8 @@ async fn stand_by(
             messages: messages.iter().map(|message| message.id.clone()).collect(),
         },
     );
-    // Unkept, the messages would be told again at the next prompt rather
-    // than acknowledged: never lost, so the wake goes ahead either way.
+    // Unkept, the messages are told again by the continuation's own
+    // delivery: told twice, never lost, so the wake goes ahead either way.
     let _ = tokio::time::timeout_at(deadline, told).await;
     Some(json!({
         "decision": "continue",

@@ -403,6 +403,11 @@ impl Daemon {
             }
             (id, generation)
         };
+        // Standing by is written; from here this request only waits, and
+        // a reload's offer must not wait with it. What it writes after this
+        // (its end) is fenced as a tick writer's is, and a successor clears
+        // a standby in progress when it loads: the hook asks it again.
+        self.done_writing();
         let mut waiting = Waiting {
             daemon: self,
             agent: id.clone(),
@@ -834,6 +839,38 @@ mod tests {
                 StandbyEnd::Typed
             ]
         );
+    }
+
+    /// A standby in progress gives its in-flight place up once it stands
+    /// by, so a reload's offer is not held up by a session waiting for
+    /// a message; the standby still wakes when one comes.
+    #[tokio::test]
+    async fn a_standby_does_not_hold_up_a_reload_offer() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let lead = lead(&daemon).await;
+        let other = other(&daemon).await;
+        daemon.handle(set(HUMAN, &lead, 600)).await;
+        let waiting = hold(&daemon, &lead, 60);
+        assert!(standing(&daemon, &lead.id).await);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while lock(&daemon.state).in_flight > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the standby kept its place"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let offered = daemon.offer_transfer(1);
+        assert!(offered.is_ok(), "{offered:?}");
+        assert!(daemon.abort_transfer("cleanup"));
+        send(&daemon, &other, &lead, "after the offer").await;
+        assert!(matches!(
+            answered(waiting).await,
+            Response::Standby {
+                ended: StandbyEnd::Woke
+            }
+        ));
     }
 
     /// What a woken standby told is acknowledged by the turn's

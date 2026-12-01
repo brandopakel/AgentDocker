@@ -308,17 +308,61 @@ pub fn history_path(home: &Path) -> PathBuf {
 /// gave the conversation (`USER_INPUT`) in its transcript, which the CLI
 /// dates to the second. `None` when the transcript cannot be read.
 pub fn turn_began(transcript: &Path) -> Option<i64> {
-    tail(transcript)?
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|step| step.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
-        .and_then(|step| {
-            let at = step.get("created_at")?.as_str()?;
-            chrono::DateTime::parse_from_rfc3339(at)
-                .ok()
-                .map(|at| at.timestamp_millis())
-        })
+    let step = last_line(transcript, |step| {
+        step.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+    })?;
+    let at = step.get("created_at")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|at| at.timestamp_millis())
+}
+
+/// How far back from its end a transcript is read for the turn's prompt.
+const TRANSCRIPT_BACK: u64 = 64 * 1024 * 1024;
+
+/// The last line of `path` that is JSON `wanted` takes, read backward
+/// from the end a chunk at a time: the full transcript keeps every step
+/// whole, so one large tool output can put the turn's prompt far from the
+/// end. At most [`TRANSCRIPT_BACK`] is read.
+fn last_line(path: &Path, wanted: impl Fn(&Value) -> bool) -> Option<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut end = length;
+    // The start of the line the last chunk began inside, read already.
+    let mut pending: Vec<u8> = Vec::new();
+    while end > 0 && length - end < TRANSCRIPT_BACK {
+        let start = end.saturating_sub(TAIL_BYTES);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut chunk = vec![0; usize::try_from(end - start).ok()?];
+        file.read_exact(&mut chunk).ok()?;
+        chunk.extend_from_slice(&pending);
+        // Before the first newline is the end of an earlier line, unless
+        // the chunk is the file's start.
+        let first = if start == 0 {
+            0
+        } else {
+            match chunk.iter().position(|byte| *byte == b'\n') {
+                Some(at) => at + 1,
+                None => {
+                    pending = chunk;
+                    end = start;
+                    continue;
+                }
+            }
+        };
+        let found = String::from_utf8_lossy(&chunk[first..])
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| wanted(value));
+        if found.is_some() {
+            return found;
+        }
+        pending = chunk[..first].to_vec();
+        end = start;
+    }
+    None
 }
 
 /// Whether the history holds a line of `conversation` entered after
@@ -1312,6 +1356,38 @@ mod standby_tests {
             .unwrap()
             .timestamp_millis();
         assert_eq!(turn_began(&transcript), Some(began));
+        // A long turn: one step after its prompt larger than a tail, and
+        // steps whose lines cross a chunk's edge.
+        let big = json!({"type": "TOOL_RESULT", "created_at": "2026-01-02T03:06:00Z", "content": "x".repeat(700_000)}).to_string();
+        let mut lines = vec![step("USER_INPUT", "2026-01-02T03:05:00Z")];
+        lines.extend((0..3000).map(|_| step("PLANNER_RESPONSE", "2026-01-02T03:05:30Z")));
+        lines.push(big);
+        lines.push(step("PLANNER_RESPONSE", "2026-01-02T03:07:00Z"));
+        std::fs::write(&transcript, lines.join("\n")).unwrap();
+        assert!(std::fs::metadata(&transcript).unwrap().len() > 3 * TAIL_BYTES);
+        assert_eq!(turn_began(&transcript), Some(began), "found past the tail");
+        // The prompt's own line across a chunk's edge: read whole.
+        let input = json!({"type": "USER_INPUT", "created_at": "2026-01-02T03:05:00Z", "content": "y".repeat(4000)}).to_string();
+        let earlier =
+            json!({"type": "PLANNER_RESPONSE", "content": "z".repeat(300_000)}).to_string();
+        let after = usize::try_from(TAIL_BYTES).unwrap() - 1000;
+        let bare = json!({"type": "PLANNER_RESPONSE", "content": ""}).to_string();
+        let last = json!({"type": "PLANNER_RESPONSE", "content": "w".repeat(after - bare.len())})
+            .to_string();
+        assert_eq!(last.len(), after);
+        std::fs::write(&transcript, [earlier, input, last].join("\n")).unwrap();
+        assert_eq!(
+            turn_began(&transcript),
+            Some(began),
+            "a line across an edge"
+        );
+        // No input at all: none, after the whole file.
+        std::fs::write(
+            &transcript,
+            step("PLANNER_RESPONSE", "2026-01-02T03:07:00Z"),
+        )
+        .unwrap();
+        assert_eq!(turn_began(&transcript), None);
     }
 
     /// The installed turn-end hook's timeout is read from the hooks file
