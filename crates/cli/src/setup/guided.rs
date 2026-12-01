@@ -1779,9 +1779,9 @@ fn ours(value: &Value, runtime: &str) -> Vec<Value> {
     found
 }
 
-/// Prepare private receipt storage beneath the selected AgentDocker home.
 /// What the receipts in AgentDocker's home say of the files it has
-/// written: every plan that still reads, newest first. It is what lets a
+/// written: every plan that still reads and was more than previewed,
+/// newest first. It is what lets a
 /// removal that has no receipt of its own put a file back as it was, find
 /// a file wired somewhere no inventory looks (a project's hooks file, a
 /// repository's `pre-commit` hook, an agent file) and take away a folder
@@ -1808,6 +1808,11 @@ impl History {
                     return None;
                 }
                 let plan = load(directory, path.file_stem()?.to_str()?).ok()?;
+                // A plan only previewed wrote nothing: what it saw of a
+                // file is no part of the file's history.
+                if plan.phase == Phase::Prepared {
+                    return None;
+                }
                 let written = entry.metadata().and_then(|data| data.modified()).ok();
                 Some((written, plan))
             })
@@ -1818,12 +1823,29 @@ impl History {
         }
     }
 
-    /// Every change a receipt recorded for the file at `target`.
-    fn of<'a>(&'a self, target: &'a Path) -> impl Iterator<Item = &'a Change> {
+    /// Every change any receipt recorded for the file at `target`.
+    fn ever<'a>(&'a self, target: &'a Path) -> impl Iterator<Item = &'a Change> {
         self.plans
             .iter()
             .flat_map(|plan| &plan.changes)
             .filter(move |change| change.target == target)
+    }
+
+    /// The changes the file at `target` descends from: the setups since
+    /// it was last without AgentDocker, newest first. A removal ends what
+    /// came before it: a file wired again after one starts from what
+    /// that setup found, which the tool or the person may have made in
+    /// between, and an older setup's record of it says nothing of it.
+    fn of<'a>(&'a self, target: &'a Path) -> impl Iterator<Item = &'a Change> {
+        let mut wired = false;
+        self.ever(target).take_while(move |change| {
+            if change.removal {
+                !wired
+            } else {
+                wired = true;
+                true
+            }
+        })
     }
 
     /// The states `target` was in without AgentDocker's part in it, as
@@ -1843,8 +1865,9 @@ impl History {
     /// The folders made for `target`, deepest first, with the one that is
     /// AgentDocker's by name whoever made it: a skill's own folder.
     fn made(&self, target: &Path) -> Vec<PathBuf> {
+        // Whichever setup made a folder, it is one AgentDocker made.
         let mut made: Vec<PathBuf> = self
-            .of(target)
+            .ever(target)
             .flat_map(|change| change.made.iter().cloned())
             .collect();
         if let Some(folder) = target.parent()
@@ -1981,6 +2004,7 @@ fn backups_of(path: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Prepare private receipt storage beneath the selected AgentDocker home.
 fn directory(home: &Path) -> Result<PathBuf> {
     dirs::secure_state_dir(home)?;
     let directory = home.join("setup");
@@ -2352,12 +2376,22 @@ fn said(left: &Value) -> String {
 /// take out of the tools. Uninstalling over it leaves each tool running
 /// hooks and an MCP server that are gone, with no AgentDocker left to
 /// take them out, so it is refused unless the person says to keep them;
-/// a preview says what it found and goes on.
+/// a preview says what it found and goes on. A check that cannot be made
+/// (a tool's file that does not read) refuses the same way.
 pub fn before_uninstall(preview: bool, keep: bool) -> Result<()> {
     let mut roots = Roots::from_env();
     roots.versions = false;
-    let Ok(left) = leftovers(&roots, &[]) else {
-        return Ok(());
+    let left = match leftovers(&roots, &[]) {
+        Ok(left) => left,
+        // A check that could not be made is not a check passed.
+        Err(error) => {
+            eprintln!("the tools' files could not be checked for AgentDocker's wiring: {error:#}");
+            ensure!(
+                preview || keep,
+                "whether a tool is still wired to AgentDocker is not known: put right what the check stopped at and run `agentdocker setup --leftovers`, or pass `--keep-setup` to uninstall without the check"
+            );
+            return Ok(());
+        }
     };
     if clean(&left) {
         return Ok(());
@@ -4928,5 +4962,57 @@ path.write_text(json.dumps(value))
         apply(&directory, &mut bare, false).unwrap();
         let left: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(left, json!({"mcpServers": {}}));
+    }
+
+    /// A removal goes by the setup the file descends from. An earlier
+    /// setup that made the file, long since taken out, and a plan that
+    /// was only previewed while there was no file, say nothing of the
+    /// file the tool has made for itself since: it comes back as the
+    /// tool made it, and is not deleted as one of setup's own.
+    #[test]
+    fn a_removal_goes_by_the_setup_the_file_descends_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let roots = roots(&home);
+        let executable = home.join("bin/agentdocker");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let directory = directory(&home.join("state")).unwrap();
+        let names = ["cursor".to_owned()];
+        let config = home.join(".cursor/mcp.json");
+        // Receipts are ordered by when they were written.
+        let pause = || std::thread::sleep(Duration::from_millis(30));
+        let remove = || {
+            let mut removal =
+                prepare_remove_for(&roots, &names, None, None, &History::read(&directory)).unwrap();
+            save(&directory, &removal).unwrap();
+            apply(&directory, &mut removal, false).unwrap();
+        };
+
+        let mut first = prepare(&roots, &names, &executable, false).unwrap();
+        save(&directory, &first).unwrap();
+        apply(&directory, &mut first, false).unwrap();
+        pause();
+        remove();
+        assert!(!config.exists(), "the file setup made goes");
+        pause();
+        // Previewed with no file there, and never applied.
+        save(
+            &directory,
+            &prepare(&roots, &names, &executable, false).unwrap(),
+        )
+        .unwrap();
+        pause();
+        // The tool makes its own file, in its own way.
+        let theirs = "{\"mcpServers\": {}}";
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, theirs).unwrap();
+        let mut second = prepare(&roots, &names, &executable, false).unwrap();
+        save(&directory, &second).unwrap();
+        apply(&directory, &mut second, false).unwrap();
+        pause();
+        remove();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), theirs);
     }
 }
