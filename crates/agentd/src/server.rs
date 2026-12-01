@@ -272,7 +272,11 @@ async fn handle(daemon: Arc<Daemon>, stream: Stream) -> io::Result<()> {
                 // A wait owns its connection: a claim's, or an ask's, whose
                 // end must be known before its answer arrives, so the answer
                 // goes to the queue rather than to nobody.
-                let response = if matches!(&unary, Request::Claim { .. } | Request::Ask { .. }) {
+                // A standby's too: its connection closing ends it.
+                let response = if matches!(
+                    &unary,
+                    Request::Claim { .. } | Request::Ask { .. } | Request::Standby { .. }
+                ) {
                     tokio::select! {
                         biased;
                         () = claim_eof(&mut reader) => return Ok(()),

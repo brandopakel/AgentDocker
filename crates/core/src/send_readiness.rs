@@ -142,7 +142,7 @@ impl RecipientReadiness {
             State::AwaitsCheckIn | State::WaitsForPrompt => SendIssue::NoReceiver,
             // Nothing for the sender to do: it goes in once the person
             // stops typing.
-            State::Ready { .. } | State::HeldForTyping => return None,
+            State::Ready { .. } | State::HeldForTyping | State::StandingBy => return None,
         };
         Some(Self {
             agent: agent.id.clone(),

@@ -493,6 +493,59 @@ pub enum Request {
         model: String,
         observed_at: chrono::DateTime<chrono::Utc>,
     },
+    /// Arm, change or end `target`'s standby at the end of its turns, for
+    /// `bound_secs` (0 ends it; at most `agent::STANDBY_MAX_SECS`), asked
+    /// by `agent`. The person arms any session's; an agent may shorten or
+    /// end its own, and arm itself only in a session launched to stand by
+    /// (`agent::standby_change`). Answers `agent`.
+    StandbySet {
+        agent: String,
+        target: String,
+        bound_secs: u64,
+    },
+    /// The person's launch of a session to stand by (`agentdocker agy
+    /// --standby`), before the CLI starts in its process: the session that
+    /// registers from process `pid`, born at `born`, is armed for
+    /// `bound_secs`, as launched. Answers `ok`.
+    StandbyLaunch {
+        agent: String,
+        pid: u32,
+        born: chrono::DateTime<chrono::Utc>,
+        bound_secs: u64,
+    },
+    /// A turn-end hook stands by for `agent`, as process `pid` (born at
+    /// `born`), until `until`. Held: answered `standby {ended}` when a
+    /// message waits for the agent (`woke`), at `until` (`bound`), when the
+    /// standby is turned off or the record ends (`off`), or when a newer
+    /// standby of the session begins (`superseded`); the connection
+    /// closing ends it as well (`closed`).
+    Standby {
+        agent: String,
+        until: chrono::DateTime<chrono::Utc>,
+        pid: u32,
+        born: chrono::DateTime<chrono::Utc>,
+    },
+    /// The hook ends its standby itself: the person typed a line, or the
+    /// session's CLI is gone. Answers `ok`.
+    StandbyEnd {
+        agent: String,
+        reason: crate::agent::StandbyEnd,
+    },
+    /// The messages a woken standby is about to tell the session: kept,
+    /// unacknowledged, until its next call to the model says whether it
+    /// read them (`standby_turn`). Answers `ok`.
+    StandbyTold {
+        agent: String,
+        messages: Vec<MessageId>,
+    },
+    /// A call to the model of `agent` began: a `continuation` of a turn a
+    /// standby kept going acknowledges the messages it told; the person's
+    /// next prompt drops them unacknowledged, to be told again there.
+    /// Answers `ok`.
+    StandbyTurn {
+        agent: String,
+        continuation: bool,
+    },
     /// Actual adapter contact, bound to a live provider process generation.
     /// It does not establish idle wake or provider message consumption.
     ReportAdapter {
@@ -2346,6 +2399,10 @@ pub enum Response {
     },
     Agent {
         agent: AgentRecord,
+    },
+    /// How a standby ended (`standby`).
+    Standby {
+        ended: crate::agent::StandbyEnd,
     },
     /// The answer to `restarts`: for every agent asked about, live ones
     /// too, its restart view and the run it was read against, from one

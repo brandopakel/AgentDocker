@@ -21,12 +21,23 @@ pub enum InputReadiness {
     Stale,
     AwaitingFirstReceipt,
     Verified,
+    /// Its turn-end hook stands by: a message wakes it
+    /// ([`crate::agent::Standby`]).
+    StandingBy,
 }
 
 impl InputReadiness {
     pub fn for_agent(agent: &crate::AgentRecord, now: DateTime<Utc>) -> Self {
         if !agent.status.is_live() {
             return Self::SessionEnded;
+        }
+        if agent
+            .standby
+            .as_ref()
+            .and_then(|standby| standby.standing_by.as_ref())
+            .is_some_and(|standing| standing.until > now)
+        {
+            return Self::StandingBy;
         }
         let Some(delivery) = agent.input_delivery.as_ref() else {
             return if unreachable(agent, now) {
@@ -57,6 +68,7 @@ impl InputReadiness {
             Self::Stale => "Not heard from recently",
             Self::AwaitingFirstReceipt => "Ready for messages",
             Self::Verified => "Receiving messages",
+            Self::StandingBy => "Standing by for messages",
         }
     }
 }

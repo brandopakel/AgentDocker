@@ -782,6 +782,8 @@ An agent that has ended shows the exit code that was recorded for it: `exited (0
 | `role <name>…` | Give an agent (`--as`) roles from its project's palette (`roles`) — `role --as codex-1 reviewer tester` — in place of what it held; `--add reviewer` and `--remove tester` change one at a time, `--clear` takes them all away. Roles are yours to give: run from an agent's own shell it is refused. A command that names no sender speaks as you only from a terminal outside every agent: where a provider's own variables are set (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`) it asks for `--as` instead, even when the provider's process cannot be found. An agent's `send --to role:reviewer` reaches every reviewer in the project, in the role's room (one thread, where the sender hears the answers); `handoff role:reviewer` needs the role's one holder |
 | `roles` | A project's roles, each with its colour: the five every project offers (lead, implementer, reviewer, explorer, tester) and your own. `roles add "Security reviewer" --color red --description "…"` makes one, `roles set reviewer --name "Code review" --color pink` changes one (its address stays), `roles rm tester` takes one out. `roles set reviewer --tools review_verdict,review_gate,get_task` offers its holders only those MCP tools and the few every agent keeps (`--tools` works on `roles add` too), `roles set reviewer --all-tools` offers every tool again; the list shows a limited role's tools. Only you change them, and nothing holds a role until you give it; run from an agent's shell, including a Codex conversation's shared server, they are refused. `--project` names another project |
 | `team` | A project's team: its members, each with its runtime, its roles and where its session stands. With none saved it shows the team proposed from what is installed here (a writer on one vendor and a reviewer on another, where two are installed), and says so when every member runs on one vendor's runtime. `team accept <key> --project <project>` saves the proposed team as the project's, by the key it was shown under: the command is printed whole, with the key and the project that was asked about, so it means the same run from any folder. The key is that project's alone, so a team proposed since from other runtimes, or the key of another project's proposal, is refused and nothing is saved unseen; `team add <name> --runtime claude-code\|codex [--role <role>]… [--model …] [--effort …] [--own-worktree] [--plan <plan>] [--first-words "…"]` adds a member and `team rm <name>` takes one out. Saving and changing a team is yours; an agent can read it. `--project <id\|path>` names another project, `--json` prints the answer as the daemon gave it. Nothing here starts a session. |
+| `standby <agent> <duration\|off>` | Arm an Antigravity CLI session to stand by for messages at the end of each turn, for up to the duration (`30m`, `90s`; at most 59m30s), or end its standby with `off`. You arm any session; an agent (`--as`) may shorten or end its own, and arm itself only in a session started with `agentdocker agy`. Esc in that session gives the prompt back at once |
+| `agy [--standby <duration\|off>] [-- <agy options>]` | Start the Antigravity CLI in this terminal, armed to stand by for messages at the end of each turn (30 minutes unless said); it says first that Esc gives the prompt back. Needs the hook set up (`setup antigravity`). Not on Windows |
 | `rename <agent> <name>` | Give a live agent a name of your choosing (up to 64 characters, unique among live agents); its id and everything addressed by id are unchanged |
 | `deregister --as <agent>` / `rm <agent>` | Mark an external agent finished, without signalling its process / forget a finished one. `rm` on a live agent says which of the two applies: `stop` for one AgentDocker started, `deregister` for one it did not. A finished record that holds nothing is forgotten by itself thirty days on, or after `[agents] retention` in `~/.agentdocker/agentd.toml` (`"off"` keeps every record) |
 | `up` / `down` | Start or stop the agents in an `Agentfile.toml`. An entry with `after = "build exits 0"` starts once `build` has exited 0; `up` stays while it waits (`waiting: build exits 0`), and if `build` exits otherwise, is stopped or fails to start, it and everything waiting on it are not started (`not started: build exited 1`) and `up` exits unsuccessfully. `up test` alone takes an earlier exit 0 of `build`, from another `up`, as success when it was `build`'s own: its record says no stop was asked of that run, and it is still the run of the entry as this file gives it now (the same command, runtime, working directory, environment and the rest of how it runs; not renamed). Edit `build` in any of those ways, or give it `isolate = true`, and bring it up again before `test`. An earlier `build` that was stopped does not count, whatever it exited with (`not started: build was stopped`), and neither does one whose record cannot show this (`not started: build ended before this run; …`); the record is kept, and the answer with it, across a daemon restart and until retention forgets it. For an agent `up` is watching, only an exit 0 whose event it received counts, so an exit 0 seen after `up` has said its event stream ended does not |
@@ -1127,9 +1129,24 @@ or an editor, and nothing under the CLI's own servers (`agy acp`, its
 remote-control daemon). On Windows the hook is not installed at all: that CLI runs hooks
 through `cmd` there and blocks a tool whose hook fails, so a session joins
 through its MCP server and reads its queue with the tools that gives it. A
-session that sits idle is not woken by a message:
-it takes it at its next prompt. Sessions already open load the hook when they
-start again. `agentdocker setup --remove antigravity` takes the entry out.
+session that sits idle takes a message at its next prompt, unless it stands
+by. Sessions already open load the hook when they start again.
+`agentdocker setup --remove antigravity` takes the entry out.
+
+A session can stand by for messages at the end of each turn: its turn-end hook
+waits for one, up to the time you give it, and keeps the session going with
+it when it comes, so a lead on standby runs a team without you prompting it.
+Start one that way with `agentdocker agy` (30 minutes unless you say
+`--standby 10m`; the CLI's own options after `--`), or arm a running one with
+`agentdocker standby <agent> 30m` (`off` ends it; at most 59m30s). While it
+waits the CLI shows its spinner and `ps` says *Standing by for messages*.
+**Esc gives you the prompt back at once.** A line you type while it stands by
+ends the standby too, and runs. Only you arm a standby: an agent can shorten
+or end its own, and arm itself only in a session started with `agentdocker
+agy`. It needs the hook set up with room for it (`agentdocker setup
+antigravity` writes an hour for the turn's end; run it again after upgrading)
+and is not available on Windows. A session started on a card or by a crew
+does not stand by.
 
 Those refusals exist only where an adapter runs: Claude Code's hooks, the
 OpenCode plugin, Codex's hooks, the Antigravity CLI's hooks. An agent with none (Gemini CLI, a shell

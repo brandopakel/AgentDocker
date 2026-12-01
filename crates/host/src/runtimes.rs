@@ -751,6 +751,16 @@ pub fn missing_hook_events<'a>(
                                     .get("command")
                                     .and_then(|v| v.as_str())
                                     .is_some_and(|c| hook_command_matches_for(c, marker, runtime))
+                                // An event that must give the hook room
+                                // (the Antigravity CLI's turn end, where a
+                                // standby waits) is set up only with it: an
+                                // older, shorter entry is put right.
+                                && agentdocker_core::runtime::hook_timeout_floor(runtime, event)
+                                    .is_none_or(|floor| {
+                                        hook.get("timeout")
+                                            .and_then(|v| v.as_u64())
+                                            .is_some_and(|timeout| timeout >= floor)
+                                    })
                         })
                     })
         })
@@ -1366,12 +1376,14 @@ mod tests {
         use serde_json::json;
         let command = "/opt/agentdocker/bin/agentdocker hook antigravity || true";
         let handler = json!({"type": "command", "command": command, "timeout": 10});
+        // The turn's end has room for a standby.
+        let stop = json!({"type": "command", "command": command, "timeout": 3600});
         let ours = json!({
             "SessionStart": [handler],
             "PreInvocation": [handler],
             "PreToolUse": [{"matcher": "*", "hooks": [handler]}],
             "PostToolUse": [{"matcher": "*", "hooks": [handler]}],
-            "Stop": [handler],
+            "Stop": [stop],
         });
         let file = json!({
             "lint-checker": {"PostToolUse": [{"matcher": "run_command", "hooks": [
@@ -1380,7 +1392,20 @@ mod tests {
         });
         assert!(hooks_run("antigravity", &file, "agentdocker"));
         let common = hooks_document("antigravity", file.clone());
-        assert_eq!(common["hooks"]["Stop"], json!([{"hooks": [handler]}]));
+        assert_eq!(common["hooks"]["Stop"], json!([{"hooks": [stop]}]));
+        // An entry from before standbys, its turn end at ten seconds, is
+        // not set up: the standby would be killed at ten.
+        let mut older = file.clone();
+        older["agentdocker"]["Stop"] = json!([handler]);
+        assert!(!hooks_run("antigravity", &older, "agentdocker"));
+        assert_eq!(
+            missing_hook_events(
+                &hooks_document("antigravity", older),
+                "agentdocker",
+                "antigravity"
+            ),
+            ["Stop"]
+        );
         assert_eq!(
             common["hooks"]["PreToolUse"],
             json!([{"matcher": "*", "hooks": [handler]}])
