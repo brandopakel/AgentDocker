@@ -64,6 +64,30 @@ pub const CODEX_ACTIVITY_HOOKS: &[(&str, Option<&str>)] = &[
     ("SubagentStop", None),
 ];
 
+/// The name AgentDocker's hooks carry in the Antigravity CLI's
+/// `hooks.json`, where every hook is a named entry: the one key setup
+/// writes and removal deletes, with whatever else the file names left as
+/// it is.
+pub const ANTIGRAVITY_HOOK_NAME: &str = "agentdocker";
+
+/// Every tool, in the Antigravity CLI's matcher syntax. Its tools are
+/// named by the CLI and the list is not published, so the adapter is
+/// asked about each and looks at what the call names: a file it reads, a
+/// file it writes, or neither.
+pub const ANTIGRAVITY_TOOL_MATCHER: &str = "*";
+
+/// The Antigravity CLI's events: its session's start, each call to the
+/// model (the first of a turn is the person's prompt, the later ones are
+/// between tools), each tool before and after, and the turn's end. It
+/// has no event for a session ending; its process going is that.
+pub const ANTIGRAVITY_HOOKS: &[(&str, Option<&str>)] = &[
+    ("SessionStart", None),
+    ("PreInvocation", None),
+    ("PreToolUse", Some(ANTIGRAVITY_TOOL_MATCHER)),
+    ("PostToolUse", Some(ANTIGRAVITY_TOOL_MATCHER)),
+    ("Stop", None),
+];
+
 /// The hook events AgentDocker's adapter expects a runtime to have
 /// installed, with the matcher each needs; empty for a runtime without
 /// one.
@@ -71,6 +95,7 @@ pub fn hook_events(runtime: &str) -> &'static [(&'static str, Option<&'static st
     match runtime {
         "codex" => CODEX_ACTIVITY_HOOKS,
         "claude-code" => CLAUDE_CODE_HOOKS,
+        "antigravity" => ANTIGRAVITY_HOOKS,
         _ => &[],
     }
 }
@@ -250,6 +275,24 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/settings.json",
         },
         hooks: false,
+    },
+    // Google's terminal agent beside the Gemini CLI: its own binary
+    // (`agy`, running as `antigravity`), its own session state under
+    // `.gemini/antigravity-cli`, and the MCP servers and hooks it shares
+    // with the other Antigravity surfaces under `.gemini/config`.
+    RuntimeSpec {
+        name: "antigravity",
+        vendor: "Google",
+        label: "Antigravity CLI",
+        clis: &["agy"],
+        apps: &[],
+        linux_apps: &[],
+        extensions: &[],
+        config_dir: Some(".gemini/antigravity-cli"),
+        mcp: McpWiring::JsonServers {
+            file: ".gemini/config/mcp_config.json",
+        },
+        hooks: true,
     },
     RuntimeSpec {
         name: "cursor",
@@ -559,7 +602,14 @@ mod tests {
             }
             assert!(!r.vendor.is_empty() && !r.label.is_empty());
             if r.hooks {
-                assert!(matches!(r.name, "claude-code" | "codex"));
+                assert!(matches!(r.name, "claude-code" | "codex" | "antigravity"));
+                assert!(
+                    !hook_events(r.name).is_empty(),
+                    "{} has an adapter, so events to install",
+                    r.name
+                );
+            } else {
+                assert!(hook_events(r.name).is_empty(), "{}", r.name);
             }
         }
         assert_eq!(spec("codex").map(|r| r.vendor), Some("OpenAI"));
@@ -634,5 +684,18 @@ mod tests {
             assert!(CLAUDE_CODE_HOOKS.iter().any(|(e, _)| e == event), "{event}");
         }
         assert!(hook_events("opencode").is_empty());
+        // The Antigravity CLI: its two tool events are asked about every
+        // tool, and it has no event for a session ending.
+        let antigravity = hook_events("antigravity");
+        for (event, matcher) in antigravity {
+            assert_eq!(
+                matcher.is_some(),
+                matches!(*event, "PreToolUse" | "PostToolUse"),
+                "{event}"
+            );
+        }
+        assert!(antigravity.iter().all(|(event, _)| *event != "SessionEnd"));
+        let spec = spec("antigravity").unwrap();
+        assert_eq!((spec.vendor, spec.clis), ("Google", &["agy"][..]));
     }
 }

@@ -185,10 +185,10 @@ pub async fn run(
                 _ => {
                     install_hooks_with_guard(
                         &InstallArgs {
-                            host: if spec.name == "codex" {
-                                Host::Codex
-                            } else {
-                                Host::ClaudeCode
+                            host: match spec.name {
+                                "codex" => Host::Codex,
+                                "antigravity" => Host::Antigravity,
+                                _ => Host::ClaudeCode,
                             },
                             user: true,
                         },

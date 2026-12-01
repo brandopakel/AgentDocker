@@ -149,6 +149,10 @@ pub(super) fn configuration(
         raw.parse::<toml::Table>()
             .ok()
             .and_then(|table| serde_json::to_value(table).ok())
+    } else if raw.trim().is_empty() {
+        // A file with nothing in it configures nothing, as an empty TOML
+        // file does: some providers make theirs that way.
+        Some(Value::Object(Default::default()))
     } else {
         serde_json::from_str(&raw).ok()
     }
@@ -250,7 +254,7 @@ fn hooks(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> Vec<Check> {
     }
     let path = super::hook_config_path(spec, roots);
     let value = match configuration("hooks", &path, false) {
-        Ok(value) => value,
+        Ok(value) => super::hooks_document(spec.name, value),
         Err(check) => return vec![check],
     };
     if value["disableAllHooks"] == true {
@@ -258,7 +262,11 @@ fn hooks(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> Vec<Check> {
             "hooks",
             Some(&path),
             Status::Disabled,
-            "User settings disable hooks; project or managed settings may differ",
+            if spec.name == "antigravity" {
+                "The agentdocker hook is disabled in the hooks file"
+            } else {
+                "User settings disable hooks; project or managed settings may differ"
+            },
         )];
     }
     let mut checks = Vec::new();

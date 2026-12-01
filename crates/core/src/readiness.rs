@@ -258,7 +258,7 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         // Nothing of it reached AgentDocker. For Claude the resume command
         // alone fails: without setup there is no MCP entry to load.
         State::Unreachable => match runtime {
-            "claude-code" | "opencode" => Fix::SetupThenReconnect,
+            "claude-code" | "opencode" | "antigravity" => Fix::SetupThenReconnect,
             "codex" => codex_resume().unwrap_or(Fix::LaunchLive),
             _ => Fix::ReadInbox,
         },
@@ -269,6 +269,9 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
             "codex" => Fix::LaunchLive,
             // Its plugin wakes it and reports no receiver to wait for.
             "opencode" => Fix::None,
+            // Its hooks hand it what waits at its next prompt, and it has
+            // no receiver that could be started for it meanwhile.
+            "antigravity" => Fix::None,
             _ => Fix::ReadInbox,
         },
     }
@@ -280,6 +283,7 @@ fn runtime_name(runtime: &str) -> &str {
         "claude-code" => "Claude",
         "codex" => "Codex",
         "opencode" => "OpenCode",
+        "antigravity" => "Antigravity",
         other => other,
     }
 }
@@ -340,6 +344,7 @@ impl Decision {
             ),
             Fix::SetupThenReconnect if runtime == "claude-code" => "Run agentdocker setup claude-code, then exit it and resume it from its project folder with the AgentDocker channel, completing Claude's channel consent.".into(),
             Fix::SetupThenReconnect if runtime == "opencode" => "Run agentdocker setup opencode, then restart OpenCode so it loads AgentDocker's plugin.".into(),
+            Fix::SetupThenReconnect if runtime == "antigravity" => "Run agentdocker setup antigravity, then start the Antigravity CLI session again so it loads AgentDocker's hooks.".into(),
             Fix::SetupThenReconnect => format!("Run agentdocker setup {runtime}, then restart it."),
             Fix::CodexResume { session } => {
                 format!("Resume it from its project folder with: codex resume {session}.")
@@ -379,7 +384,7 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
             "It reads messages only when it checks in; they are kept until then.".into()
         }
         State::WaitsForPrompt => match runtime {
-            "claude-code" | "codex" => format!(
+            "claude-code" | "codex" | "antigravity" => format!(
                 "This {name} session takes messages at its next prompt; nothing wakes it while it is idle."
             ),
             "opencode" => "An OpenCode session with AgentDocker's plugin takes this at its next turn, and is woken for it when idle.".into(),
@@ -398,7 +403,14 @@ mod tests {
         SendIssue,
     };
 
-    const RUNTIMES: [&str; 5] = ["claude-code", "codex", "opencode", "custom", "gemini-cli"];
+    const RUNTIMES: [&str; 6] = [
+        "claude-code",
+        "codex",
+        "opencode",
+        "antigravity",
+        "custom",
+        "gemini-cli",
+    ];
     const STATES: [&str; 9] = [
         "ended",
         "provider_blocked",
@@ -544,7 +556,7 @@ mod tests {
                         (State::Ended, "claude-code", true) => command(&agent),
                         (State::Ended, "codex", true) => resume(),
                         (State::Ended, ..) => Fix::None,
-                        (State::Unreachable, "claude-code" | "opencode", _) => {
+                        (State::Unreachable, "claude-code" | "opencode" | "antigravity", _) => {
                             Fix::SetupThenReconnect
                         }
                         (State::Unreachable, "codex", true) => resume(),
@@ -553,7 +565,7 @@ mod tests {
                         (_, "claude-code", true) => command(&agent),
                         (_, "claude-code", false) => Fix::SetupThenReconnect,
                         (_, "codex", _) => Fix::LaunchLive,
-                        (_, "opencode", _) => Fix::None,
+                        (_, "opencode" | "antigravity", _) => Fix::None,
                         _ => Fix::ReadInbox,
                     };
                     assert_eq!(decision.fix, expected, "{runtime} {name} known={known}");

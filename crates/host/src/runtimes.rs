@@ -229,8 +229,8 @@ fn hooks_missing_file(spec: &RuntimeSpec, file: &Path, marker: &str) -> Vec<Stri
         return Vec::new();
     }
     let value = match health::read_configuration(file) {
-        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) if value.is_object() => value,
+        Ok(raw) => match parsed_hooks(spec.name, &raw) {
+            Some(value) if value.is_object() => value,
             _ => return Vec::new(),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -245,6 +245,26 @@ fn hooks_missing_file(spec: &RuntimeSpec, file: &Path, marker: &str) -> Vec<Stri
         .into_iter()
         .map(str::to_owned)
         .collect()
+}
+
+/// Whether a runtime's hooks document, in the runtime's own shape, runs
+/// AgentDocker's adapter for every event it answers: well formed, not
+/// switched off, each event covered with its matcher.
+pub fn hooks_run(runtime: &str, document: &serde_json::Value, marker: &str) -> bool {
+    hooks_configuration_matches_for(&hooks_document(runtime, document.clone()), marker, runtime)
+}
+
+/// A runtime's hooks file, parsed and put into the common shape
+/// ([`hooks_document`]). A file with nothing in it holds no hooks: a
+/// provider that makes its configuration files empty has not broken them.
+/// `None` for text that is not JSON.
+fn parsed_hooks(runtime: &str, raw: &str) -> Option<serde_json::Value> {
+    let document = if raw.trim().is_empty() {
+        serde_json::Value::Object(Default::default())
+    } else {
+        serde_json::from_str(raw).ok()?
+    };
+    Some(hooks_document(runtime, document))
 }
 
 /// The runtime's command-line tool as the inventory finds it: the first of
@@ -460,10 +480,23 @@ pub fn hook_command_matches_for(command: &str, marker: &str, runtime: &str) -> b
     let Some(words) = shlex::split(command) else {
         return false;
     };
-    words.len() == 3
+    // The command alone, or followed by the shell's `|| true` where a
+    // runtime takes a failing hook for a refusal ([`fail_open`]).
+    let plain = words.len() == 3;
+    let failing_open = words.len() == 5 && words[3] == "||" && words[4] == "true";
+    (plain || failing_open)
         && adapter_executable_matches(&words[0], marker)
         && words[1] == "hook"
         && words[2] == runtime
+}
+
+/// The hook command for a runtime that blocks a tool when its pre-tool
+/// hook exits non-zero (the Antigravity CLI): the same command, made to
+/// succeed whatever becomes of it, so that an AgentDocker that was
+/// moved or removed after setup stops no session's tools. The adapter
+/// itself always exits zero; this covers its not being there to run.
+pub fn fail_open(command: &str) -> String {
+    format!("{command} || true")
 }
 
 /// Render the executable as one shell argument, including spaces and quotes.
@@ -479,38 +512,101 @@ pub fn hook_command(exe: &Path, runtime: &str) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
+/// The Antigravity CLI's hooks file beneath a home directory: the one
+/// every Antigravity surface on the machine reads.
+const ANTIGRAVITY_HOOKS_FILE: &str = ".gemini/config/hooks.json";
+
 /// Whether the runtime's user-level hooks run AgentDocker's adapter.
 pub fn hooks_wiring(spec: &RuntimeSpec, home: &Path, marker: &str) -> Wiring {
-    let file = home.join(if spec.name == "codex" {
-        ".codex/hooks.json"
-    } else {
-        ".claude/settings.json"
+    let file = home.join(match spec.name {
+        "codex" => ".codex/hooks.json",
+        "antigravity" => ANTIGRAVITY_HOOKS_FILE,
+        _ => ".claude/settings.json",
     });
     hooks_wiring_file(spec, &file, marker)
 }
 
+/// Where a runtime's user-level hooks are configured. Only asked of a
+/// runtime with a hooks adapter; the last arm is Claude Code's.
 pub fn hook_config_path(spec: &RuntimeSpec, roots: &Roots) -> PathBuf {
-    if spec.name == "codex" {
-        roots
+    match spec.name {
+        "codex" => roots
             .codex_home
             .clone()
             .unwrap_or_else(|| roots.home.join(".codex"))
-            .join("hooks.json")
-    } else {
-        roots
+            .join("hooks.json"),
+        "antigravity" => roots.home.join(ANTIGRAVITY_HOOKS_FILE),
+        _ => roots
             .claude_config_dir
             .clone()
             .unwrap_or_else(|| roots.home.join(".claude"))
-            .join("settings.json")
+            .join("settings.json"),
     }
 }
 
+/// The events a runtime's adapter is installed for: the table's, and none
+/// for a runtime without an adapter.
 pub fn hook_events(runtime: &str) -> &'static [(&'static str, Option<&'static str>)] {
-    if runtime == "codex" {
-        agentdocker_core::runtime::CODEX_ACTIVITY_HOOKS
-    } else {
-        agentdocker_core::runtime::CLAUDE_CODE_HOOKS
+    agentdocker_core::runtime::hook_events(runtime)
+}
+
+/// A runtime's hooks document in the one shape the checks below read:
+/// Claude Code's, `{disableAllHooks?, hooks: {Event: [{matcher?, hooks:
+/// [handler…]}]}}`, which Codex's file has as well.
+///
+/// The Antigravity CLI's file is another shape: an object of named
+/// hooks, each `{enabled?, Event: […]}`, where a tool event's entries
+/// are groups (`{matcher, hooks: [handler…]}`) and every other event's
+/// are the handlers themselves. Only the hook AgentDocker names
+/// ([`agentdocker_core::runtime::ANTIGRAVITY_HOOK_NAME`]) is its own to
+/// judge: that entry is put into the common shape, a handler becoming a
+/// group of one and `enabled: false` the whole set disabled. A file
+/// without the entry reads as hooks never set up; an entry that is not
+/// an object stays malformed, which is unknown rather than missing.
+pub fn hooks_document(runtime: &str, document: serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+    if runtime != "antigravity" {
+        return document;
     }
+    let Some(named) = document
+        .as_object()
+        .map(|hooks| hooks.get(agentdocker_core::runtime::ANTIGRAVITY_HOOK_NAME))
+    else {
+        return document;
+    };
+    let Some(named) = named else {
+        return json!({ "hooks": {} });
+    };
+    let Some(named) = named.as_object() else {
+        return json!({ "hooks": null });
+    };
+    let mut events = serde_json::Map::new();
+    for (event, entries) in named.iter().filter(|(key, _)| key.as_str() != "enabled") {
+        let grouped = match entries.as_array() {
+            Some(entries) => Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| {
+                        if entry.get("hooks").is_some() || !entry.is_object() {
+                            entry.clone()
+                        } else {
+                            json!({ "hooks": [entry] })
+                        }
+                    })
+                    .collect(),
+            ),
+            None => entries.clone(),
+        };
+        events.insert(event.clone(), grouped);
+    }
+    let mut common = json!({ "hooks": events });
+    match named.get("enabled") {
+        None | Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => common["disableAllHooks"] = json!(true),
+        // Not a yes or a no: malformed, as a non-boolean is for the rest.
+        Some(other) => common["disableAllHooks"] = other.clone(),
+    }
+    common
 }
 
 fn hooks_wiring_file(spec: &RuntimeSpec, file: &Path, marker: &str) -> Wiring {
@@ -522,7 +618,7 @@ fn hooks_wiring_file(spec: &RuntimeSpec, file: &Path, marker: &str) -> Wiring {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Wiring::Missing,
         Err(_) => return Wiring::Unverified,
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Some(value) = parsed_hooks(spec.name, &raw) else {
         return Wiring::Unverified;
     };
     if !hook_configuration_shape_valid(&value) {
@@ -1241,5 +1337,123 @@ mod tests {
             .find(|r| r.name == "claude-code")
             .unwrap();
         assert_eq!(claude.version.as_deref(), Some("9.9.9"));
+    }
+
+    /// The Antigravity CLI keeps a file of named hooks. Only the one
+    /// AgentDocker names is its own to judge, put into the shape the
+    /// other runtimes' files have: a plain handler as a group of one, a
+    /// tool event's group as it is, the entry's switch as the whole set's.
+    #[test]
+    fn the_antigravity_hooks_file_is_judged_by_its_one_named_hook() {
+        use serde_json::json;
+        let command = "/opt/agentdocker/bin/agentdocker hook antigravity || true";
+        let handler = json!({"type": "command", "command": command, "timeout": 10});
+        let ours = json!({
+            "SessionStart": [handler],
+            "PreInvocation": [handler],
+            "PreToolUse": [{"matcher": "*", "hooks": [handler]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [handler]}],
+            "Stop": [handler],
+        });
+        let file = json!({
+            "lint-checker": {"PostToolUse": [{"matcher": "run_command", "hooks": [
+                {"type": "command", "command": "./scripts/lint.sh"}]}]},
+            "agentdocker": ours,
+        });
+        assert!(hooks_run("antigravity", &file, "agentdocker"));
+        let common = hooks_document("antigravity", file.clone());
+        assert_eq!(common["hooks"]["Stop"], json!([{"hooks": [handler]}]));
+        assert_eq!(
+            common["hooks"]["PreToolUse"],
+            json!([{"matcher": "*", "hooks": [handler]}])
+        );
+        assert!(common.get("lint-checker").is_none(), "nobody else's hooks");
+        assert!(missing_hook_events(&common, "agentdocker", "antigravity").is_empty());
+        // The bare command, without the shell's fail-open, is the same adapter.
+        assert!(hook_command_matches_for(
+            "/opt/agentdocker/bin/agentdocker hook antigravity",
+            "agentdocker",
+            "antigravity"
+        ));
+        assert!(hook_command_matches_for(
+            command,
+            "agentdocker",
+            "antigravity"
+        ));
+        assert_eq!(
+            fail_open("agentdocker hook antigravity"),
+            "agentdocker hook antigravity || true"
+        );
+        for other in [
+            "/opt/agentdocker/bin/agentdocker hook antigravity || false",
+            "/opt/agentdocker/bin/agentdocker hook antigravity ; rm -rf x",
+            "/opt/agentdocker/bin/agentdocker hook codex || true",
+            "/opt/other/bin/tool hook antigravity || true",
+        ] {
+            assert!(
+                !hook_command_matches_for(other, "agentdocker", "antigravity"),
+                "{other}"
+            );
+        }
+
+        // No entry of ours: never set up, every event missing.
+        let without = json!({"lint-checker": file["lint-checker"]});
+        assert!(!hooks_run("antigravity", &without, "agentdocker"));
+        assert_eq!(
+            missing_hook_events(
+                &hooks_document("antigravity", without),
+                "agentdocker",
+                "antigravity"
+            )
+            .len(),
+            5
+        );
+        assert!(!hooks_run("antigravity", &json!({}), "agentdocker"));
+        // One event short, or a tool event that is not asked about every tool.
+        let mut short = file.clone();
+        short["agentdocker"].as_object_mut().unwrap().remove("Stop");
+        assert_eq!(
+            missing_hook_events(
+                &hooks_document("antigravity", short),
+                "agentdocker",
+                "antigravity"
+            ),
+            vec!["Stop"]
+        );
+        let mut narrow = file.clone();
+        narrow["agentdocker"]["PreToolUse"][0]["matcher"] = json!("edit_file");
+        assert_eq!(
+            missing_hook_events(
+                &hooks_document("antigravity", narrow),
+                "agentdocker",
+                "antigravity"
+            ),
+            vec!["PreToolUse"]
+        );
+        // Switched off: it runs nothing.
+        let mut off = file.clone();
+        off["agentdocker"]["enabled"] = json!(false);
+        assert!(!hooks_run("antigravity", &off, "agentdocker"));
+        assert_eq!(
+            hooks_document("antigravity", off)["disableAllHooks"],
+            json!(true)
+        );
+        // Malformed is unknown, not missing: no event is named.
+        for malformed in [
+            json!({"agentdocker": "x"}),
+            json!({"agentdocker": {"Stop": "x"}}),
+            json!({"agentdocker": {"enabled": "no", "Stop": [handler]}}),
+        ] {
+            let common = hooks_document("antigravity", malformed.clone());
+            assert!(!hook_configuration_shape_valid(&common), "{malformed}");
+            assert!(missing_hook_events(&common, "agentdocker", "antigravity").is_empty());
+            assert!(!hooks_run("antigravity", &malformed, "agentdocker"));
+        }
+        // Another runtime's document is its own shape already.
+        let claude = json!({"hooks": {"Stop": [{"hooks": [handler]}]}});
+        assert_eq!(hooks_document("claude-code", claude.clone()), claude);
+        // And a runtime without an adapter has no events to install.
+        assert!(hook_events("gemini-cli").is_empty() && hook_events("opencode").is_empty());
+        assert_eq!(hook_events("antigravity").len(), 5);
     }
 }

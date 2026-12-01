@@ -241,7 +241,7 @@ claude mcp add agentdocker -- agentdocker mcp --runtime claude-code --name revie
 command = "agentdocker"
 args = ["mcp", "--runtime", "codex"]
 
-# Cursor (.cursor/mcp.json) / Gemini CLI (~/.gemini/settings.json) / anything else
+# Cursor (.cursor/mcp.json) / Gemini CLI (~/.gemini/settings.json) / Antigravity CLI (~/.gemini/config/mcp_config.json) / anything else
 { "mcpServers": { "agentdocker": { "command": "agentdocker", "args": ["mcp", "--runtime", "cursor"] } } }
 
 # OpenCode (~/.config/opencode/opencode.json): its own shape
@@ -257,6 +257,8 @@ agents:
 ```
 
 `agentdocker setup opencode` writes that entry (a file with comments is left for you to edit) and installs the AgentDocker plugin at `~/.config/opencode/plugins/agentdocker.js`, OpenCode's counterpart of the Claude Code hooks below: an edit, write or patch to a file another agent holds is refused with the holder and its note, reads are recorded, messages and the journal reach the model, the turn's end gives back automatic leases, and a message that arrives while the session is idle wakes it (through OpenCode's own `session.promptAsync`, no consent flag needed). A message leaves the queue only after the turn that carried it completes, so an interrupted turn loses nothing. An edited plugin is never overwritten; restart OpenCode after setup so it loads the plugin.
+
+`agentdocker setup antigravity` writes the Antigravity CLI's entry (`--runtime antigravity`) and adds one named hook, `agentdocker`, to `~/.gemini/config/hooks.json`: a session of `agy` then registers itself, is told what waits at its start, at each prompt, between tools and when a turn ends, has its edits leased and a held file refused, and reports its model. The hooks file is shared by every Antigravity surface on the machine; the adapter answers only for the CLI.
 
 MCP exposes voluntary coordination tools. Automatic denial requires the Claude Code hooks below and applies to their covered edit tools; shell/script writes are not guarded by that matcher. Hooks fail open if coordination is unavailable.
 

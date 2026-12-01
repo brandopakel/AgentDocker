@@ -369,6 +369,7 @@ pub fn runtime_of(argv: &[String]) -> Option<&'static str> {
         "claude" => claude_runtime(&argv[1..]),
         "codex" => codex_runtime(&argv[1..]),
         "gemini" => Some("gemini-cli"),
+        "antigravity" | "agy" => antigravity_runtime(&argv[1..]),
         "cursor-agent" => Some("cursor"),
         "aider" => Some("aider"),
         "goose" => Some("goose"),
@@ -417,6 +418,7 @@ pub fn helper_of(argv: &[String]) -> Option<Helper> {
     let (runtime, arguments) = match executable(argv)?.as_ref() {
         "claude" => ("claude-code", &argv[1..]),
         "codex" => ("codex", &argv[1..]),
+        "antigravity" | "agy" => ("antigravity", &argv[1..]),
         "docker-agent" | "cagent" => {
             return docker_agent_helper(&argv[1..]).map(|role| Helper {
                 runtime: "docker-agent",
@@ -439,6 +441,7 @@ pub fn helper_of(argv: &[String]) -> Option<Helper> {
     };
     let role = match runtime {
         "claude-code" => claude_helper(arguments),
+        "antigravity" => antigravity_helper(arguments),
         _ => codex_helper(arguments),
     }?;
     Some(Helper { runtime, role })
@@ -455,6 +458,32 @@ fn codex_helper(arguments: &[String]) -> Option<&'static str> {
 
 fn codex_runtime(arguments: &[String]) -> Option<&'static str> {
     codex_helper(arguments).is_none().then_some("codex")
+}
+
+/// The Antigravity CLI (`agy`, which runs as `antigravity`) is one
+/// executable for its sessions, its servers and its housekeeping. Only
+/// the first argument is read, as for Codex: a prompt can say any of
+/// these words. Its Agent Client Protocol server hosts sessions for the
+/// client that drives it, its remote-control daemon and its microphone
+/// server serve other sessions, and the rest list or change something
+/// and exit: none is a session anybody could message.
+fn antigravity_helper(arguments: &[String]) -> Option<&'static str> {
+    match arguments.first()?.as_str() {
+        "acp" => Some("the Antigravity CLI's Agent Client Protocol server"),
+        "remote-control" => Some("the Antigravity CLI's remote-control daemon"),
+        "mic-serve" => Some("the Antigravity CLI's microphone server"),
+        "mcp" | "plugin" | "plugins" | "models" | "agent" | "agents" | "conversations"
+        | "changelog" | "update" | "install" | "help" => {
+            Some("one of the Antigravity CLI's own management commands")
+        }
+        _ => None,
+    }
+}
+
+fn antigravity_runtime(arguments: &[String]) -> Option<&'static str> {
+    antigravity_helper(arguments)
+        .is_none()
+        .then_some("antigravity")
 }
 
 /// Docker Agent's global flags that take a value as the next word, as its
@@ -1597,6 +1626,64 @@ mod tests {
             assert_eq!(runtime_of(&args("app-server")), None);
             assert_eq!(runtime_of(&args("resume")), Some("codex"));
         }
+    }
+
+    /// The Antigravity CLI runs as `antigravity` whatever started it
+    /// (`agy` execs it): a session with no subcommand, with flags or with
+    /// a prompt, and a helper when its first argument is one of its
+    /// servers or management commands. A helper is neither listed as a
+    /// session nor taken for one by whoever asks which session a command
+    /// comes from; a prompt that says one of those words later is still a
+    /// session.
+    #[test]
+    fn an_antigravity_session_is_told_from_the_clis_servers_and_commands() {
+        let argv =
+            |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_owned).collect() };
+        for session in [
+            "/opt/tools/antigravity-cli/1.0/antigravity",
+            "antigravity",
+            "agy",
+            "antigravity --model gemini-example-high",
+            "antigravity -c",
+            "antigravity -p acp",
+            "antigravity --print mcp",
+            "antigravity -i help",
+        ] {
+            assert_eq!(runtime_of(&argv(session)), Some("antigravity"), "{session}");
+            assert_eq!(session_runtime_of(&argv(session)), Some("antigravity"));
+            assert_eq!(helper_of(&argv(session)), None, "{session}");
+        }
+        for helper in [
+            "antigravity acp",
+            "antigravity acp --login",
+            "antigravity remote-control start",
+            "antigravity mic-serve",
+            "antigravity mcp list",
+            "antigravity plugin install x",
+            "antigravity plugins",
+            "antigravity models",
+            "antigravity agents",
+            "antigravity agent",
+            "antigravity conversations list",
+            "antigravity changelog",
+            "antigravity update",
+            "antigravity install",
+            "antigravity help mcp",
+            "agy acp",
+        ] {
+            assert_eq!(runtime_of(&argv(helper)), None, "{helper}");
+            assert_eq!(session_runtime_of(&argv(helper)), None, "{helper}");
+            let found = helper_of(&argv(helper)).unwrap_or_else(|| panic!("{helper}"));
+            assert_eq!(found.runtime, "antigravity", "{helper}");
+            assert!(found.role.contains("Antigravity CLI"), "{helper}");
+        }
+        // The desktop app's own executable is another program.
+        assert_eq!(
+            runtime_of(&argv(
+                "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+            )),
+            None
+        );
     }
 
     #[test]

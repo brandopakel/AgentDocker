@@ -53,11 +53,16 @@ pub async fn resolve(client: &Client, explicit: Option<String>) -> Result<Option
 
 /// The variable a provider sets in every command it runs, if one is set:
 /// Claude Code's `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID`, Codex's
-/// `CODEX_THREAD_ID`.
+/// `CODEX_THREAD_ID`, the Antigravity CLI's `ANTIGRAVITY_CONVERSATION_ID`.
 fn provider_environment(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&'static str> {
-    ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]
-        .into_iter()
-        .find(|name| get(name).is_some_and(|value| !value.is_empty()))
+    [
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ]
+    .into_iter()
+    .find(|name| get(name).is_some_and(|value| !value.is_empty()))
 }
 
 fn provider_ancestor(mut pid: u32, table: &[Process]) -> Result<Option<(&Process, &'static str)>> {
