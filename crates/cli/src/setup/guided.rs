@@ -4814,23 +4814,26 @@ path.write_text(json.dumps(value))
                     // whose hooks have an event the installed ones lack: its
                     // receipt found each file with AgentDocker already in
                     // it, so what the file was before is two receipts back.
-                    for (file, event) in [
-                        (".claude/settings.json", "/hooks/SessionStart"),
-                        (".gemini/config/hooks.json", "/agentdocker/Stop"),
-                    ] {
+                    let edit = |file: &str, change: &dyn Fn(&mut Value)| {
                         let path = home.join(file);
                         let mut older: Value =
                             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-                        let (parent, key) = event.rsplit_once('/').unwrap();
-                        older
-                            .pointer_mut(parent)
-                            .and_then(Value::as_object_mut)
-                            .unwrap()
-                            .remove(key)
-                            .unwrap_or_else(|| panic!("{case}: {event} in {file}"));
+                        change(&mut older);
                         std::fs::write(&path, serde_json::to_string_pretty(&older).unwrap())
                             .unwrap();
-                    }
+                    };
+                    edit(".claude/settings.json", &|older| {
+                        older["hooks"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("SessionStart")
+                            .unwrap();
+                    });
+                    // An earlier version's turn-end hook, with the short
+                    // timeout it was installed with.
+                    edit(".gemini/config/hooks.json", &|older| {
+                        older["agentdocker"]["Stop"][0]["timeout"] = json!(10);
+                    });
                     let mut again = prepare(&roots, &names, &executable, false).unwrap();
                     assert_eq!(
                         again
