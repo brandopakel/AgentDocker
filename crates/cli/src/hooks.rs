@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use crate::client::{Backend, Client};
 use crate::format;
 
-mod antigravity;
+pub mod antigravity;
 mod channel_receipt;
 mod codex;
 mod input;
@@ -498,17 +498,51 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // session's, under the conversation it began with. A lookup
             // that fails leaves the conversation's own id, which starts
             // a record where there is none.
-            if let Some(began) = tokio::time::timeout_at(deadline, async {
+            let found = tokio::time::timeout_at(deadline, async {
                 let pid = host_pid()?;
                 let born = agentdocker_host::procinfo::start_time(pid)?;
                 let agents = all_agents(&client).await.ok()?;
-                antigravity::session_of(&agents, pid, born)
+                let began = antigravity::session_of(&agents, pid, born)?;
+                Some((began, antigravity::record_of(&agents, pid, born).cloned()))
             })
             .await
             .ok()
-            .flatten()
+            .flatten();
+            let found = match found {
+                Some((began, record)) => {
+                    input.session_id = began;
+                    record
+                }
+                None => None,
+            };
+            // A session armed to stand by at the end of its turns. What a
+            // woken standby told is settled for any session of this runtime:
+            // one turned off since its wake keeps a told set all the same.
+            let record = found;
+            let armed = record.clone().filter(|record| {
+                record
+                    .standby
+                    .as_ref()
+                    .is_some_and(|standby| standby.bound_secs > 0)
+            });
+            // A call to the model says whether what a woken standby told
+            // was read: a continuation of the turn acknowledges it before
+            // its own delivery, so nothing is told twice; the person's
+            // prompt drops it, to be told again there.
+            if event.hook_event_name == "PreInvocation"
+                && let Some(record) = &record
             {
-                input.session_id = began;
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    Backend::call(
+                        &client,
+                        Request::StandbyTurn {
+                            agent: record.id.to_string(),
+                            continuation: event.invocation_num.unwrap_or(0) > 0,
+                        },
+                    ),
+                )
+                .await;
             }
             if uncoordinated(&input) {
                 let cleanup = uncoordinated_cleanup(&client, &input);
@@ -550,13 +584,37 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             let telling = output.as_mut().and_then(take_telling);
             // Read from the engine's own answer, before it is put into
             // the CLI's words: a turn kept going is still working.
-            let observed = if observe_only_step {
+            let mut observed = if observe_only_step {
                 Some(Observed::from(agentdocker_core::ReportedActivity::Working))
             } else {
                 observation(&input, output.as_ref())
             };
+            // A turn the model finished with nothing to tell, in a session
+            // armed to stand by: wait for a message, and keep the session
+            // going with it. What it tells is kept unacknowledged by the
+            // daemon until the next call to the model says it was read.
+            let mut deadline = deadline;
+            let mut answer = event.answer(output.as_ref());
+            if event.hook_event_name == "Stop"
+                && output.is_none()
+                && !input.unfinished
+                && let Some(record) = &armed
+            {
+                if let Some(agent) = session_agent(&client, &input).await.ok().flatten() {
+                    let _ =
+                        report_hook_completion(&client, &agent, observed.take(), observed_at, 0)
+                            .await;
+                }
+                if let Some(woken) = stand_by(&client, &event, record).await {
+                    observed = Some(Observed::from(agentdocker_core::ReportedActivity::Working));
+                    answer = Some(woken);
+                }
+                // The wait took its time: the answer and the reports after
+                // it get a second of their own.
+                deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            }
             let mut emitted_bytes = 0;
-            if let Some(answer) = event.answer(output.as_ref()) {
+            if let Some(answer) = answer {
                 let bytes = format!("{answer}\n");
                 if let Err(error) = write_output_before(1, bytes.as_bytes(), deadline) {
                     eprintln!("agentdocker hook antigravity: output delivery failed: {error}");
@@ -1602,6 +1660,139 @@ pub async fn claude_code<B: Backend>(
         }
         _ => Ok(None),
     }
+}
+
+/// Stand by at the end of a finished turn of `record`'s, a session armed
+/// to: wait, up to its bound, for a message to it, and answer the CLI with
+/// one that keeps the session going with what came. `None`, and the turn
+/// ends as it would have, when the standby ends with nothing to tell: its
+/// bound, a line the person typed at the session's prompt (in the CLI's
+/// history under the conversation the event is in), the CLI gone, the
+/// standby turned off or taken over, or this turn woken
+/// [`agentdocker_core::agent::STANDBY_WAKES`] times already. What it tells
+/// is kept by the daemon, unacknowledged, until the next call to the model
+/// says it was read (`standby_turn`). Its wait is the daemon's held
+/// `standby`, asked again after a daemon restart until the bound.
+async fn stand_by(
+    client: &Client,
+    event: &antigravity::Event,
+    record: &AgentRecord,
+) -> Option<Value> {
+    use agentdocker_core::agent::{STANDBY_WAKES, StandbyEnd};
+    let standby = record.standby.as_ref()?;
+    if event.execution_num.unwrap_or(0) >= STANDBY_WAKES {
+        return None;
+    }
+    // The person's own home, where the CLI keeps its history and hooks
+    // (not AgentDocker's home).
+    let home = std::env::home_dir()?;
+    // The CLI kills the hook at its timeout, and its answer with it: the
+    // room the file that ran this hook gave it, which is the file of the
+    // folder the CLI runs it in.
+    let cap = std::env::current_dir()
+        .ok()
+        .and_then(|folder| antigravity::stop_timeout_in(&folder))
+        .or_else(|| antigravity::installed_stop_timeout(&home))?
+        .saturating_sub(30);
+    let bound = standby.bound_secs.min(cap);
+    if bound == 0 {
+        return None;
+    }
+    let history = antigravity::history_path(&home);
+    let conversation = event.conversation_id.as_str();
+    // A line the person typed while the turn ran waits for the session:
+    // no standby over it. The turn's own prompt is dated to its second.
+    let began = event
+        .transcript_path
+        .as_deref()
+        .and_then(antigravity::turn_began);
+    let started = chrono::Utc::now();
+    let after = began.map_or_else(|| started.timestamp_millis(), |began| began + 999);
+    if antigravity::typed_after(&history, conversation, after) {
+        return None;
+    }
+    let host = host_pid()?;
+    let host_born = agentdocker_host::procinfo::start_time(host)?;
+    let me = std::process::id();
+    let me_born = agentdocker_host::procinfo::start_time(me)?;
+    let until = started + chrono::Duration::seconds(i64::try_from(bound).ok()?);
+    let agent = record.id.to_string();
+    let ended = 'asked: loop {
+        let held = Backend::call(
+            client,
+            Request::Standby {
+                agent: agent.clone(),
+                until,
+                pid: me,
+                born: me_born,
+            },
+        );
+        tokio::pin!(held);
+        let answer = loop {
+            tokio::select! {
+                answer = &mut held => break answer,
+                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                    let typed = antigravity::typed_after(&history, conversation, after);
+                    let gone = agentdocker_host::procinfo::start_time(host) != Some(host_born);
+                    if typed || gone {
+                        let reason = if typed { StandbyEnd::Typed } else { StandbyEnd::ParentGone };
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            Backend::call(client, Request::StandbyEnd { agent: agent.clone(), reason }),
+                        )
+                        .await;
+                        return None;
+                    }
+                }
+            }
+        };
+        match answer {
+            Ok(Response::Standby { ended }) => break 'asked ended,
+            // The daemon went away mid-standby (an install): ask again once
+            // it is back, while the bound lasts.
+            _ if chrono::Utc::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            _ => return None,
+        }
+    };
+    if ended != StandbyEnd::Woke {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    let (messages, agents) = tokio::time::timeout_at(deadline, async {
+        let messages = match Backend::call(
+            client,
+            Request::DeliveryQueue {
+                agent: agent.clone(),
+            },
+        )
+        .await
+        {
+            Ok(Response::Messages { messages }) => messages,
+            _ => Vec::new(),
+        };
+        (messages, all_agents(client).await.unwrap_or_default())
+    })
+    .await
+    .ok()?;
+    if messages.is_empty() {
+        return None;
+    }
+    let told = Backend::call(
+        client,
+        Request::StandbyTold {
+            agent: agent.clone(),
+            messages: messages.iter().map(|message| message.id.clone()).collect(),
+        },
+    );
+    // Unkept, the messages are told again by the continuation's own
+    // delivery: told twice, never lost, so the wake goes ahead either way.
+    let _ = tokio::time::timeout_at(deadline, told).await;
+    Some(json!({
+        "decision": "continue",
+        "reason": antigravity::standby_wake(messages.len(), &messages_text(&messages, &agents)),
+    }))
 }
 
 /// What a tool just edited is observed as its session's: the session has

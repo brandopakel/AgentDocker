@@ -571,6 +571,127 @@ pub struct AgentRecord {
     /// for runtimes that say nothing of the kind. See [`ProviderThread`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ProviderThread>,
+    /// Its standby at the end of a turn, where one was ever set: see
+    /// [`Standby`]. `None` for a record that never had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<Standby>,
+}
+
+/// A session's standby at the end of each turn the model finished: its
+/// turn-end hook waits up to `bound_secs` for a message to the agent and,
+/// when one comes, keeps the session going with it, at most
+/// [`STANDBY_WAKES`] times in one turn. Only a runtime whose turn-end hook
+/// may wait has one (the Antigravity CLI). The person arms it; the agent
+/// itself may shorten or end its own, and arm itself again only in a
+/// session launched to stand by ([`standby_change`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Standby {
+    /// How long one standby waits; 0 is off.
+    pub bound_secs: u64,
+    /// Who set it last: `user`, or the agent itself.
+    pub set_by: String,
+    /// The session was launched to stand by (`agentdocker agy --standby`,
+    /// a card's start, a crew).
+    #[serde(default)]
+    pub launched: bool,
+    /// The standby in progress, while its hook waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_by: Option<StandingBy>,
+}
+
+/// A standby in progress: its hook process, which waits, and until when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandingBy {
+    pub since: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    pub pid: u32,
+    pub born: DateTime<Utc>,
+}
+
+/// How long a session launched to stand by waits, unless told.
+pub const STANDBY_LAUNCH_SECS: u64 = 30 * 60;
+/// The longest a standby may be armed for: under the turn-end hook's
+/// timeout setup writes ([`crate::runtime::ANTIGRAVITY_STOP_TIMEOUT_SECONDS`]),
+/// less a margin for the hook's own ending.
+pub const STANDBY_MAX_SECS: u64 = crate::runtime::ANTIGRAVITY_STOP_TIMEOUT_SECONDS - 30;
+/// How many times one turn is kept going by messages a standby waited for.
+pub const STANDBY_WAKES: u64 = 20;
+
+/// Why a standby ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandbyEnd {
+    /// A message came: the session goes on with it.
+    Woke,
+    /// Its time ran out with nothing to tell.
+    Bound,
+    /// The person typed a line at the session's own prompt.
+    Typed,
+    /// The session's CLI is gone.
+    ParentGone,
+    /// The standby was turned off, or its record ended.
+    Off,
+    /// A newer standby of the same session began.
+    Superseded,
+    /// The hook went without a word: the person pressed Esc, or the hook
+    /// was killed.
+    Closed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl StandbyEnd {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Woke => "woke",
+            Self::Bound => "bound",
+            Self::Typed => "typed",
+            Self::ParentGone => "parent_gone",
+            Self::Off => "off",
+            Self::Superseded => "superseded",
+            Self::Closed => "closed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What a request to arm, change or end a standby makes of `record`'s
+/// (`bound_secs` 0 ends it), asked by `by`: the person arms any session's;
+/// an agent may shorten or end its own, and arm itself (or lengthen its
+/// own) only in a session launched to stand by; never another's. A message
+/// from another agent can therefore never put a session into standby.
+pub fn standby_change(
+    record: &AgentRecord,
+    by: &str,
+    by_is_human: bool,
+    bound_secs: u64,
+) -> Result<Standby, &'static str> {
+    if bound_secs > STANDBY_MAX_SECS {
+        return Err("a standby is at most 59 minutes and 30 seconds");
+    }
+    let current = record.standby.as_ref();
+    let launched = current.is_some_and(|standby| standby.launched);
+    if !by_is_human {
+        if by != record.id.as_str() {
+            return Err("only the person, or the agent itself, sets an agent's standby");
+        }
+        let shorter = bound_secs <= current.map_or(0, |standby| standby.bound_secs);
+        if !shorter && !launched {
+            return Err(
+                "only the person arms a standby; an agent may shorten or end its own, and arm itself only in a session launched to stand by",
+            );
+        }
+    }
+    Ok(Standby {
+        bound_secs,
+        set_by: by.to_owned(),
+        launched,
+        standing_by: if bound_secs == 0 {
+            None
+        } else {
+            current.and_then(|standby| standby.standing_by.clone())
+        },
+    })
 }
 
 /// The label an agent's roles are kept in (`role=reviewer`, or
@@ -1147,6 +1268,7 @@ impl AgentRecord {
             judged: None,
             team: None,
             thread: None,
+            standby: None,
         }
     }
 }
@@ -1974,5 +2096,96 @@ mod restart_tests {
         }
         assert!(check_name(&"x".repeat(NAME_CHARS)).is_ok());
         assert!(check_name(&"x".repeat(NAME_CHARS + 1)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+
+    fn session(runtime: &str) -> AgentRecord {
+        AgentRecord::new(
+            AgentSpec {
+                name: "lead".into(),
+                runtime: runtime.into(),
+                ..AgentSpec::default()
+            },
+            false,
+            Utc::now(),
+        )
+    }
+
+    /// The person arms a standby; an agent may shorten or end its own, and
+    /// arm itself only where it was launched to stand by; another agent
+    /// sets none; and none is longer than the turn-end hook has room for.
+    #[test]
+    fn the_person_arms_and_an_agent_only_shortens_or_ends_its_own() {
+        let mut record = session("antigravity");
+        let me = record.id.to_string();
+        let armed = standby_change(&record, crate::HUMAN, true, 600).unwrap();
+        assert_eq!((armed.bound_secs, armed.launched), (600, false));
+        record.standby = Some(armed);
+        assert!(standby_change(&record, &me, false, 300).is_ok(), "shorter");
+        assert!(standby_change(&record, &me, false, 0).is_ok(), "off");
+        assert!(standby_change(&record, &me, false, 900).is_err(), "longer");
+        assert!(
+            standby_change(&record, "another", false, 0).is_err(),
+            "another's"
+        );
+        assert!(standby_change(&record, crate::HUMAN, true, STANDBY_MAX_SECS + 1).is_err());
+        record.standby.as_mut().unwrap().launched = true;
+        record.standby.as_mut().unwrap().bound_secs = 0;
+        let again = standby_change(&record, &me, false, STANDBY_MAX_SECS).unwrap();
+        assert!(again.launched, "launched stays launched");
+        const { assert!(STANDBY_MAX_SECS < crate::runtime::ANTIGRAVITY_STOP_TIMEOUT_SECONDS) };
+    }
+
+    /// A standby in progress reads as standing by for messages, and only
+    /// until its time is up; turning one off leaves none in progress.
+    #[test]
+    fn a_standby_in_progress_reads_as_standing_by_until_its_time() {
+        let now = Utc::now();
+        let mut record = session("antigravity");
+        record.status = AgentStatus::Running;
+        let standing = |until| StandingBy {
+            since: now,
+            until,
+            pid: 40,
+            born: now,
+        };
+        record.standby = Some(Standby {
+            bound_secs: 600,
+            set_by: crate::HUMAN.into(),
+            launched: false,
+            standing_by: Some(standing(now + chrono::Duration::minutes(5))),
+        });
+        assert_eq!(
+            crate::InputReadiness::for_agent(&record, now),
+            crate::InputReadiness::StandingBy
+        );
+        assert_eq!(
+            crate::InputReadiness::StandingBy.label(),
+            "Standing by for messages"
+        );
+        record.standby.as_mut().unwrap().standing_by = Some(standing(now));
+        assert_ne!(
+            crate::InputReadiness::for_agent(&record, now),
+            crate::InputReadiness::StandingBy,
+            "its time is up"
+        );
+        let off = standby_change(&record, crate::HUMAN, true, 0).unwrap();
+        assert!(off.standing_by.is_none());
+        assert_eq!(
+            crate::runtime::hook_timeout_floor("antigravity", "Stop"),
+            Some(crate::runtime::ANTIGRAVITY_STOP_TIMEOUT_SECONDS)
+        );
+        assert_eq!(
+            crate::runtime::hook_timeout_floor("antigravity", "PreToolUse"),
+            None
+        );
+        assert_eq!(
+            crate::runtime::hook_timeout_floor("claude-code", "Stop"),
+            None
+        );
     }
 }

@@ -7,6 +7,7 @@
 #![recursion_limit = "256"]
 
 mod agentfile;
+mod agy;
 mod attach;
 mod client;
 mod codex_input;
@@ -636,6 +637,25 @@ enum Command {
         #[arg(long, value_name = "ID|PATH", global = true)]
         project: Option<String>,
     },
+    /// Arm an Antigravity CLI session to stand by at the end of each turn
+    /// its model finishes: its turn-end hook waits up to DURATION (`30m`,
+    /// `90s`; at most 59m30s) for a message, and keeps the session going
+    /// with one when it comes. `off` ends it. The person arms any session;
+    /// an agent may shorten or end its own, and arm itself only in a
+    /// session launched to stand by (`agentdocker agy`).
+    Standby {
+        /// Agent id, name or unique prefix.
+        agent: String,
+        #[arg(value_name = "DURATION|off", value_parser = parse_standby)]
+        bound: u64,
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        from: Option<String>,
+    },
+    /// Start the Antigravity CLI in this terminal, armed to stand by for
+    /// messages at the end of each turn (`--standby`, 30 minutes unless
+    /// said): its own options after `--`. Esc gives the prompt back at
+    /// once. Not on Windows.
+    Agy(agy::Args),
     /// Give a live agent a name of your choosing (its id stays the same).
     Rename {
         /// Agent id, name or unique prefix.
@@ -2187,6 +2207,33 @@ async fn card_links(
         }
     }
     Ok(links)
+}
+
+/// A standby's bound in seconds, from `30m` or `90s` (at most 59m30s),
+/// or `off` for none.
+fn parse_standby(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("off") {
+        return Ok(0);
+    }
+    let split = text.char_indices().last().map_or(0, |(at, _)| at);
+    let (count, unit) = text.split_at(split);
+    let count: u64 = count
+        .parse()
+        .ok()
+        .filter(|count| *count > 0)
+        .ok_or_else(|| format!("{text:?} is neither `off` nor a span like 30m or 90s"))?;
+    let seconds = match unit {
+        "s" => Some(count),
+        "m" => count.checked_mul(60),
+        "h" => count.checked_mul(3600),
+        _ => None,
+    }
+    .ok_or_else(|| format!("{text:?}: a standby is a number of s, m or h"))?;
+    if seconds > agentdocker_core::agent::STANDBY_MAX_SECS {
+        return Err(format!("{text:?}: a standby is at most 59m30s"));
+    }
+    Ok(seconds)
 }
 
 /// A moment from the command line: an RFC 3339 time, or a span from now
@@ -5255,6 +5302,31 @@ async fn run() -> Result<()> {
                 }
             }
         }
+        Command::Standby { agent, bound, from } => {
+            let asker = sender::resolve(&client, from)
+                .await?
+                .unwrap_or_else(|| HUMAN.into());
+            let request = Request::StandbySet {
+                agent: asker,
+                target: agent,
+                bound_secs: bound,
+            };
+            if let Response::Agent { agent } = client.call(&request).await? {
+                match agent
+                    .standby
+                    .as_ref()
+                    .filter(|standby| standby.bound_secs > 0)
+                {
+                    Some(standby) => println!(
+                        "{} stands by for messages for up to {} at the end of each turn",
+                        agent.spec.name,
+                        format::span_secs(standby.bound_secs)
+                    ),
+                    None => println!("{} no longer stands by", agent.spec.name),
+                }
+            }
+        }
+        Command::Agy(args) => agy::run(client, args).await?,
         Command::Rename { agent, name } => {
             if let Response::Agent { agent } = client.call(&Request::Rename { agent, name }).await?
             {
@@ -8107,6 +8179,19 @@ mod tests {
             "3hé",
         ] {
             assert!(parse_when(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    /// A standby's bound is a span of seconds, minutes or hours, at most
+    /// 59m30s, or `off`.
+    #[test]
+    fn a_standby_is_a_short_span_or_off() {
+        assert_eq!(parse_standby("30m"), Ok(1800));
+        assert_eq!(parse_standby("90s"), Ok(90));
+        assert_eq!(parse_standby("OFF"), Ok(0));
+        assert_eq!(parse_standby("59m"), Ok(3540));
+        for bad in ["1h", "0m", "5d", "m", "", "-5m", "3571s"] {
+            assert!(parse_standby(bad).is_err(), "{bad:?}");
         }
     }
 

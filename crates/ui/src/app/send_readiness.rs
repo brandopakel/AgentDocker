@@ -46,7 +46,7 @@ impl Readiness {
     /// quiet when it has ended or nothing is known.
     pub(super) fn tone(self) -> Tone {
         match self {
-            Self::Decided(State::Ready { .. }) => Tone::Positive,
+            Self::Decided(State::Ready { .. } | State::StandingBy) => Tone::Positive,
             Self::Sending
             | Self::Decided(State::HeldForTyping | State::WaitsForPrompt | State::AwaitsCheckIn) => {
                 Tone::Info
@@ -60,7 +60,7 @@ impl Readiness {
 
     fn glyph(self) -> Option<Icon> {
         match self {
-            Self::Decided(State::Ready { .. }) => Some(Icon::Check),
+            Self::Decided(State::Ready { .. } | State::StandingBy) => Some(Icon::Check),
             Self::Sending => Some(Icon::ArrowUp),
             Self::Decided(State::HeldForTyping | State::WaitsForPrompt | State::AwaitsCheckIn) => {
                 Some(Icon::Clock)
