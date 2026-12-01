@@ -88,6 +88,18 @@ pub const ANTIGRAVITY_HOOKS: &[(&str, Option<&str>)] = &[
     ("Stop", None),
 ];
 
+/// Seconds the Antigravity CLI gives AgentDocker's turn-end hook: room
+/// for a standby ([`crate::agent::Standby`]). An unarmed turn's end
+/// answers in a second whatever this says.
+pub const ANTIGRAVITY_STOP_TIMEOUT_SECONDS: u64 = 3600;
+
+/// The least timeout an installed hook of `runtime` must have for `event`
+/// to count as set up: the Antigravity CLI's turn end, which a standby
+/// waits in. Every other event has none.
+pub fn hook_timeout_floor(runtime: &str, event: &str) -> Option<u64> {
+    (runtime == "antigravity" && event == "Stop").then_some(ANTIGRAVITY_STOP_TIMEOUT_SECONDS)
+}
+
 /// The hook events AgentDocker's adapter expects a runtime to have
 /// installed, with the matcher each needs; empty for a runtime without
 /// one.

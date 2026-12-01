@@ -1064,7 +1064,9 @@ and it offers no Set up of its own, since the app does not name an agent file. *
 the inventory. Delivery, a session's readiness chip, says the same words as `ps`
 and a send's warning: **Ready for messages** (nothing taken
 yet), **Receiving messages**, **Not receiving messages**, **Not heard from
-recently**, **Messages may wait for its next prompt**, **Waits until it checks
+recently**, **Messages may wait for its next prompt**, **Standing by for
+messages** (an Antigravity CLI session whose turn-end hook waits for one),
+**Waits until it checks
 in** (a browser agent, or a session away for hours), **Waiting for the person
 to stop typing** (a live Codex whose terminal you are typing a line in holds
 another sender's message until you have stopped for three seconds or pressed

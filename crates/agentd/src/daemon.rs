@@ -88,6 +88,7 @@ mod retention;
 mod review;
 mod roles;
 mod secret_reviews;
+mod standby;
 mod tasks;
 mod teams;
 mod topics;
@@ -687,6 +688,8 @@ struct State {
     inboxes: HashMap<AgentId, VecDeque<Envelope>>,
     inbox_bytes: HashMap<AgentId, usize>,
     live_subscribers: HashMap<AgentId, usize>,
+    /// Standbys at the end of a turn, in memory only (`standby`).
+    standbys: standby::Standbys,
     /// Answers to keyed sends, in memory only: a restarted daemon takes a
     /// repeated key as new.
     keyed_sends: agentdocker_core::idempotency::IdempotencyLedger<Response>,
@@ -1871,6 +1874,14 @@ impl Daemon {
             }
         }
         let mut registry = Registry::new();
+        // No hook's held `standby` survives a restart: a standby a record
+        // says is in progress is not, and a hook still waiting asks again.
+        let mut records = records;
+        for record in &mut records {
+            if let Some(standby) = record.standby.as_mut() {
+                standby.standing_by = None;
+            }
+        }
         // Validate every durable route before recovery can write any events,
         // statuses, leases or questions. A malformed alias is never ignored.
         for record in &records {
@@ -2153,6 +2164,7 @@ impl Daemon {
                     inboxes,
                     inbox_bytes,
                     live_subscribers: HashMap::new(),
+                    standbys: Default::default(),
                     keyed_sends: agentdocker_core::idempotency::IdempotencyLedger::default(),
                     supervised: HashMap::new(),
                     unacknowledged,
@@ -2687,6 +2699,12 @@ impl Daemon {
             | Request::Report { .. }
             | Request::ReportActivity { .. }
             | Request::ReportModel { .. }
+            | Request::StandbySet { .. }
+            | Request::StandbyLaunch { .. }
+            | Request::Standby { .. }
+            | Request::StandbyEnd { .. }
+            | Request::StandbyTold { .. }
+            | Request::StandbyTurn { .. }
             | Request::Role { .. }
             | Request::RoleAssign { .. }
             | Request::Rename { .. }
@@ -3020,6 +3038,9 @@ impl Daemon {
             Request::RestartContainer { agent } => self.restart_container(&agent).await,
             Request::Register { spec, pid, session } => {
                 let registered = self.register(spec, pid, session, authorized.take()).await;
+                if let Response::Agent { agent } = &registered {
+                    lock(&self.state).arm_launched(agent);
+                }
                 self.trace_starter(&registered);
                 self.note_team(&registered).await;
                 registered
@@ -3091,6 +3112,40 @@ impl Daemon {
                     reporter,
                 )
             }
+            Request::StandbySet {
+                agent,
+                target,
+                bound_secs,
+            } => lock(&self.state).standby_set(&agent, &target, bound_secs),
+            Request::StandbyLaunch {
+                agent,
+                pid,
+                born,
+                bound_secs,
+            } => lock(&self.state).standby_launch(&agent, pid, born, bound_secs),
+            Request::Standby {
+                agent,
+                until,
+                pid,
+                born,
+            } => self.standby(&agent, until, pid, born).await,
+            Request::StandbyEnd { agent, reason } => {
+                let mut state = lock(&self.state);
+                match state.resolve(&agent) {
+                    Ok(id) => {
+                        state.end_standby(&id, None, reason);
+                        state.write_failure().unwrap_or(Response::Ok)
+                    }
+                    Err(error) => *error,
+                }
+            }
+            Request::StandbyTold { agent, messages } => {
+                lock(&self.state).standby_told(&agent, messages)
+            }
+            Request::StandbyTurn {
+                agent,
+                continuation,
+            } => lock(&self.state).standby_turn(&agent, continuation),
             Request::Role { agent, role } => lock(&self.state).set_role(&agent, role, Utc::now()),
             Request::RoleAssign {
                 from,

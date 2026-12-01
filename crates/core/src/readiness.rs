@@ -37,6 +37,9 @@ pub enum State {
     /// A current receiver holding its next input while the person types in
     /// its terminal ([`crate::typing`]); it takes it once they stop.
     HeldForTyping,
+    /// Its turn-end hook waits for a message, which wakes it
+    /// ([`crate::agent::Standby`]).
+    StandingBy,
 }
 
 impl State {
@@ -53,6 +56,7 @@ impl State {
             Self::Ready { receiving: false } => "Ready for messages",
             Self::Ready { receiving: true } => "Receiving messages",
             Self::HeldForTyping => "Waiting for the person to stop typing",
+            Self::StandingBy => "Standing by for messages",
         }
     }
 
@@ -211,6 +215,8 @@ fn state(
         }
         InputReadiness::AwaitingFirstReceipt => State::Ready { receiving: false },
         InputReadiness::Verified => State::Ready { receiving: true },
+        // A message wakes it where it waits.
+        InputReadiness::StandingBy => State::StandingBy,
     }
 }
 
@@ -244,7 +250,7 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
     };
     let runtime = agent.spec.runtime.as_str();
     match state {
-        State::Ready { .. } | State::HeldForTyping => Fix::None,
+        State::Ready { .. } | State::HeldForTyping | State::StandingBy => Fix::None,
         State::ProviderBlocked(_) => Fix::WaitForProvider,
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
@@ -384,13 +390,19 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
             "It reads messages only when it checks in; they are kept until then.".into()
         }
         State::WaitsForPrompt => match runtime {
-            "claude-code" | "codex" | "antigravity" => format!(
+            "claude-code" | "codex" => format!(
                 "This {name} session takes messages at its next prompt; nothing wakes it while it is idle."
+            ),
+            "antigravity" => format!(
+                "This {name} session takes messages at its next prompt; nothing wakes it while it is idle unless it stands by (`agentdocker standby`)."
             ),
             "opencode" => "An OpenCode session with AgentDocker's plugin takes this at its next turn, and is woken for it when idle.".into(),
             other => format!("A {other} session cannot be woken by a message."),
         },
         State::Ready { .. } => "It takes messages now.".into(),
+        State::StandingBy => {
+            "It stands by at the end of its turn: a message wakes it now.".into()
+        }
         State::HeldForTyping => "The person is typing in its terminal; what was sent waits until they stop, then goes in.".into(),
     }
 }

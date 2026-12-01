@@ -61,13 +61,17 @@ const HOOK_TIMEOUT_SECONDS: u64 = 10;
 /// event's entries are groups under a matcher; the others are the
 /// handlers themselves.
 pub fn named_hook(command: &str) -> Value {
-    let handler = json!({
-        "type": "command",
-        "command": command,
-        "timeout": HOOK_TIMEOUT_SECONDS,
-    });
     let mut hook = serde_json::Map::new();
     for (event, matcher) in agentdocker_core::runtime::ANTIGRAVITY_HOOKS {
+        // The turn's end is where a standby waits: room for its bound. Its
+        // hook answers in a second when the session is not armed.
+        let timeout = agentdocker_core::runtime::hook_timeout_floor(RUNTIME, event)
+            .unwrap_or(HOOK_TIMEOUT_SECONDS);
+        let handler = json!({
+            "type": "command",
+            "command": command,
+            "timeout": timeout,
+        });
         let entries = match matcher {
             Some(matcher) => json!([{ "matcher": matcher, "hooks": [handler] }]),
             None => json!([handler]),
@@ -159,15 +163,54 @@ pub fn session_of(
     pid: u32,
     born: chrono::DateTime<chrono::Utc>,
 ) -> Option<String> {
-    agents
+    record_of(agents, pid, born).and_then(|agent| agent.spec.labels.get("session_id").cloned())
+}
+
+/// The live record of the CLI process `pid`, born at `born`, where it has
+/// one that names its session.
+pub fn record_of(
+    agents: &[agentdocker_core::AgentRecord],
+    pid: u32,
+    born: chrono::DateTime<chrono::Utc>,
+) -> Option<&agentdocker_core::AgentRecord> {
+    agents.iter().find(|agent| {
+        agent.status.is_live()
+            && agent.spec.runtime == RUNTIME
+            && agent.pid == Some(pid)
+            && agent.process_started_at == Some(born)
+            && agent.spec.labels.contains_key("session_id")
+    })
+}
+
+/// The timeout of AgentDocker's turn-end hook as installed beneath `home`,
+/// in seconds: what a standby's bound must stay under, since the CLI kills
+/// a hook at its timeout and loses its answer.
+pub fn installed_stop_timeout(home: &Path) -> Option<u64> {
+    stop_timeout_in(&home.join(".gemini").join("config"))
+}
+
+/// The timeout of AgentDocker's turn-end hook in the hooks file of
+/// `folder`, in seconds. The CLI runs a hook in the folder of the file
+/// that names it (the machine's, or a trusted workspace's `.agents`), so
+/// a hook reads its own room from its working directory.
+pub fn stop_timeout_in(folder: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(folder.join("hooks.json")).ok()?;
+    let document: Value = serde_json::from_str(&raw).ok()?;
+    document
+        .get(agentdocker_core::runtime::ANTIGRAVITY_HOOK_NAME)?
+        .get("Stop")?
+        .as_array()?
         .iter()
-        .filter(|agent| {
-            agent.status.is_live()
-                && agent.spec.runtime == RUNTIME
-                && agent.pid == Some(pid)
-                && agent.process_started_at == Some(born)
-        })
-        .find_map(|agent| agent.spec.labels.get("session_id").cloned())
+        .filter_map(|handler| handler.get("timeout").and_then(Value::as_u64))
+        .min()
+}
+
+/// What a woken standby tells the session: the messages, worded for a
+/// session that was idle, not for one at work on the person's task.
+pub fn standby_wake(count: usize, messages: &str) -> String {
+    format!(
+        "AgentDocker: {count} message(s) arrived while you stood by. Read them and act on what they ask; use the original conversation's reply destination below:\n{messages}"
+    )
 }
 
 /// What an event asks of the adapter.
@@ -224,6 +267,77 @@ pub struct Event {
     /// runs in the background.
     #[serde(default)]
     pub fully_idle: Option<bool>,
+    /// The conversation's own record of its steps, the turn's prompt among
+    /// them (`transcript_full.jsonl`).
+    #[serde(default)]
+    pub transcript_path: Option<PathBuf>,
+}
+
+/// How much of the end of a file the standby reads: the history's newest
+/// lines, the transcript's last steps.
+const TAIL_BYTES: u64 = 256 * 1024;
+
+/// The end of `path`, at most [`TAIL_BYTES`], from the start of a line.
+fn tail(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let from = length.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Some(if from > 0 {
+        text.split_once('\n')
+            .map_or(String::new(), |(_, rest)| rest.to_owned())
+    } else {
+        text
+    })
+}
+
+/// The CLI's history of what the person typed, a line a prompt, written
+/// as it is entered, a line typed while a turn runs included: `{display,
+/// timestamp (ms), workspace, conversationId}`. Beside its settings.
+pub fn history_path(home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("antigravity-cli")
+        .join("history.jsonl")
+}
+
+/// When the turn's prompt came, in milliseconds: the last step the person
+/// gave the conversation (`USER_INPUT`) in its transcript, which the CLI
+/// dates to the second. `None` when the transcript cannot be read.
+pub fn turn_began(transcript: &Path) -> Option<i64> {
+    tail(transcript)?
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|step| step.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
+        .and_then(|step| {
+            let at = step.get("created_at")?.as_str()?;
+            chrono::DateTime::parse_from_rfc3339(at)
+                .ok()
+                .map(|at| at.timestamp_millis())
+        })
+}
+
+/// Whether the history holds a line of `conversation` entered after
+/// `after` (milliseconds): a line the person typed that waits for the
+/// session. Never the text: only whose it is and when. A history that
+/// cannot be read says nothing was typed.
+pub fn typed_after(history: &Path, conversation: &str, after: i64) -> bool {
+    let Some(text) = tail(history) else {
+        return false;
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|entry| {
+            entry.get("conversationId").and_then(Value::as_str) == Some(conversation)
+                && entry
+                    .get("timestamp")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|at| at > after)
+        })
 }
 
 #[derive(Deserialize, Debug, Default, Clone, PartialEq)]
@@ -1021,7 +1135,10 @@ mod tests {
             };
             assert_eq!(handler["type"], "command", "{event}");
             assert_eq!(handler["command"], COMMAND, "{event}");
-            assert!(handler["timeout"].as_u64().unwrap() >= 2, "{event}");
+            // The turn's end has room for a standby; the rest a few
+            // seconds.
+            let room = if *event == "Stop" { 3600 } else { 10 };
+            assert_eq!(handler["timeout"].as_u64(), Some(room), "{event}");
         }
         assert!(hook.get("PostInvocation").is_none());
         let file = json!({ "agentdocker": hook });
@@ -1062,6 +1179,12 @@ mod tests {
         short["agentdocker"].as_object_mut().unwrap().remove("Stop");
         assert_eq!(merge(&mut short, COMMAND).unwrap(), 1);
         assert_eq!(short, written);
+        // An entry from before standbys, its turn end at ten seconds: put
+        // right, so a standby is not killed at ten.
+        let mut older = written.clone();
+        older["agentdocker"]["Stop"][0]["timeout"] = json!(10);
+        assert_eq!(merge(&mut older, COMMAND).unwrap(), 1);
+        assert_eq!(older, written);
         // A tool event under a narrower matcher does not cover every tool.
         let mut narrow = written.clone();
         narrow["agentdocker"]["PreToolUse"][0]["matcher"] = json!("edit_file");
@@ -1115,5 +1238,113 @@ mod tests {
         assert!(remove(&mut short));
         assert_eq!(short, json!({}));
         assert!(!remove(&mut json!([])));
+    }
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+
+    /// A line of the CLI's history, as it writes them.
+    fn entry(conversation: &str, at: i64) -> String {
+        json!({
+            "display": "whatever the person typed",
+            "timestamp": at,
+            "workspace": "/work/app",
+            "conversationId": conversation,
+        })
+        .to_string()
+    }
+
+    /// A line the person typed into this conversation after the turn
+    /// began waits for it; their text is never looked at, a line of
+    /// another conversation is not this one's, and a history that cannot
+    /// be read has nothing typed.
+    #[test]
+    fn a_typed_line_is_one_of_this_conversation_after_the_turn_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("history.jsonl");
+        assert!(!typed_after(&history, "c-1", 0), "no history");
+        std::fs::write(
+            &history,
+            [
+                entry("c-1", 1_000),
+                entry("c-2", 9_000),
+                "not json".into(),
+                entry("c-1", 5_000),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        assert!(typed_after(&history, "c-1", 4_999));
+        assert!(!typed_after(&history, "c-1", 5_000), "not after");
+        assert!(!typed_after(&history, "c-3", 0), "another conversation's");
+        assert!(typed_after(&history, "c-2", 8_999));
+        // A long history is read from its end, a whole line at a time.
+        let mut long: Vec<String> = (0..20_000).map(|n| entry("c-old", n)).collect();
+        long.push(entry("c-1", 7_000));
+        std::fs::write(&history, long.join("\n")).unwrap();
+        assert!(typed_after(&history, "c-1", 6_000));
+    }
+
+    /// The turn began with the last step the person gave the
+    /// conversation, by the transcript, dated to its second.
+    #[test]
+    fn a_turn_began_with_the_last_input_in_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript_full.jsonl");
+        assert_eq!(turn_began(&transcript), None);
+        let step = |kind: &str, at: &str| {
+            json!({"step_index": "0", "type": kind, "status": "DONE", "created_at": at}).to_string()
+        };
+        std::fs::write(
+            &transcript,
+            [
+                step("USER_INPUT", "2026-01-02T03:04:05Z"),
+                step("PLANNER_RESPONSE", "2026-01-02T03:04:06Z"),
+                step("USER_INPUT", "2026-01-02T03:05:00Z"),
+                step("PLANNER_RESPONSE", "2026-01-02T03:05:09Z"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let began = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:05:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(turn_began(&transcript), Some(began));
+    }
+
+    /// The installed turn-end hook's timeout is read from the hooks file
+    /// beneath the home; none without it.
+    #[test]
+    fn the_installed_turn_end_timeout_is_read_from_the_hooks_file() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(installed_stop_timeout(home.path()), None);
+        let config = home.path().join(".gemini").join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let file = json!({ "agentdocker": named_hook("agentdocker hook antigravity || true") });
+        std::fs::write(config.join("hooks.json"), file.to_string()).unwrap();
+        assert_eq!(installed_stop_timeout(home.path()), Some(3600));
+        assert_eq!(
+            stop_timeout_in(&config),
+            Some(3600),
+            "the hook's own folder"
+        );
+        assert_eq!(
+            history_path(home.path()),
+            home.path().join(".gemini/antigravity-cli/history.jsonl")
+        );
+    }
+
+    /// A woken standby's words are for a session that was idle.
+    #[test]
+    fn a_wake_says_the_messages_came_while_the_session_stood_by() {
+        let said = standby_wake(2, "the messages");
+        assert!(
+            said.contains("2 message(s) arrived while you stood by"),
+            "{said}"
+        );
+        assert!(!said.contains("current task"), "{said}");
+        assert!(said.ends_with("the messages"));
     }
 }

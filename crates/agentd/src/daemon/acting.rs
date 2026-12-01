@@ -165,7 +165,13 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         | R::ChannelClose { agent, .. }
         | R::ReviewRequest { agent, .. }
         | R::Review { agent, .. }
-        | R::SupersedeVerdict { agent, .. } => Some(agent),
+        | R::SupersedeVerdict { agent, .. }
+        | R::StandbySet { agent, .. }
+        | R::StandbyLaunch { agent, .. }
+        | R::Standby { agent, .. }
+        | R::StandbyEnd { agent, .. }
+        | R::StandbyTold { agent, .. }
+        | R::StandbyTurn { agent, .. } => Some(agent),
         R::MergeBranch { from, .. }
         | R::Send { from, .. }
         | R::RequestRelease { from, .. }

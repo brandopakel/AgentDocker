@@ -1034,6 +1034,29 @@ pub fn event_line(event: &Event) -> String {
             crate::out::text::shown(model),
             crate::out::text::shown(turn)
         ),
+        EventKind::AgentStandbySet {
+            agent,
+            bound_secs,
+            by,
+            ..
+        } => match bound_secs {
+            0 => format!("agent standby    {} off, by {by}", agent.short()),
+            bound => format!(
+                "agent standby    {} up to {}, by {by}",
+                agent.short(),
+                span_secs(*bound)
+            ),
+        },
+        EventKind::AgentStandingBy { agent, until } => format!(
+            "agent standing by {} until {}",
+            agent.short(),
+            until.format("%H:%M:%S")
+        ),
+        EventKind::AgentStandbyEnded { agent, reason } => format!(
+            "agent standby    {} ended: {}",
+            agent.short(),
+            reason.word()
+        ),
         EventKind::AgentThreadLearned {
             agent,
             role,

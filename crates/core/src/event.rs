@@ -541,6 +541,24 @@ pub enum EventKind {
         turn: String,
         observed_at: DateTime<Utc>,
     },
+    /// An agent's standby was armed, changed or ended (`bound_secs` 0), by
+    /// `by`.
+    AgentStandbySet {
+        agent: AgentId,
+        bound_secs: u64,
+        by: String,
+        launched: bool,
+    },
+    /// Its turn-end hook stands by for a message until `until`.
+    AgentStandingBy {
+        agent: AgentId,
+        until: DateTime<Utc>,
+    },
+    /// A standby in progress ended, and why.
+    AgentStandbyEnded {
+        agent: AgentId,
+        reason: crate::agent::StandbyEnd,
+    },
     /// A record has learned what its provider says of its conversation:
     /// the role the provider gave the thread and the thread that spawned
     /// it (Codex's multi-agent threads), from the rollout's first record or
@@ -1283,6 +1301,9 @@ impl EventKind {
         "agent_session_bound",
         "agent_model_stated",
         "agent_model_reported",
+        "agent_standby_set",
+        "agent_standing_by",
+        "agent_standby_ended",
         "agent_thread_learned",
         "agent_reconciled",
         "contest_opened",

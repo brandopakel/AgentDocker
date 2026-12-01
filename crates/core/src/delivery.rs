@@ -103,7 +103,7 @@ impl State {
             Readiness::Unreachable => Self::Unreachable,
             Readiness::AwaitsCheckIn => Self::WaitsForCheckIn,
             Readiness::WaitsForPrompt => Self::WaitingForPrompt,
-            Readiness::Ready { .. } => Self::WaitingToTake,
+            Readiness::Ready { .. } | Readiness::StandingBy => Self::WaitingToTake,
             Readiness::HeldForTyping => Self::HeldForTyping,
         }
     }
