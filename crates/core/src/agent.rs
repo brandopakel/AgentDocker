@@ -654,6 +654,12 @@ pub enum StandbyClock {
 /// listening from one wait to the next is a line and its answer.
 pub const STANDBY_BETWEEN_WAITS: chrono::Duration = chrono::Duration::minutes(5);
 
+/// How long after a standby ended a hook contact of its session is still
+/// that standby's own: the turn-end hook that waited goes on for a moment
+/// after its wait, and its last word to the daemon is not the session
+/// back at work.
+pub const STANDBY_END_SETTLES: chrono::Duration = chrono::Duration::seconds(15);
+
 /// What `record`'s standby clock reads at `now`: listening, while a wait
 /// is in progress or the next one of the same listening is about to
 /// begin; ended, when an armed session's standby ran out or was cut and
@@ -691,7 +697,7 @@ pub fn standby_clock(record: &AgentRecord, now: DateTime<Utc>) -> Option<Standby
             if record
                 .adapter_contacts
                 .get(&crate::AdapterKind::Hooks)
-                .is_none_or(|contact| contact.observed_at <= ended.at) =>
+                .is_none_or(|contact| contact.observed_at <= ended.at + STANDBY_END_SETTLES) =>
         {
             Some(StandbyClock::Ended {
                 at: ended.at,
@@ -2354,14 +2360,24 @@ mod standby_tests {
             standby_clock(&record, now).unwrap().words(now),
             "ended 3h 5m ago"
         );
-        // A hook of the session has run since: it is in a turn again.
+        // The waiting hook's own last word, a moment after its wait, is
+        // not the session back at work.
+        let contact = |observed_at| crate::AdapterContact {
+            process_started_at: now,
+            observed_at,
+        };
         record.adapter_contacts.insert(
             crate::AdapterKind::Hooks,
-            crate::AdapterContact {
-                process_started_at: now,
-                observed_at: now - minutes(2),
-            },
+            contact(now - minutes(185) + chrono::Duration::seconds(2)),
         );
+        assert!(matches!(
+            standby_clock(&record, now),
+            Some(StandbyClock::Ended { .. })
+        ));
+        // A hook of the session has run since: it is in a turn again.
+        record
+            .adapter_contacts
+            .insert(crate::AdapterKind::Hooks, contact(now - minutes(2)));
         assert_eq!(standby_clock(&record, now), None);
         record.adapter_contacts.clear();
         for (reason, reads) in [
