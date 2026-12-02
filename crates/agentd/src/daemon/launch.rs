@@ -26,7 +26,7 @@ impl Daemon {
         // A pane is somebody else's to own, so that path registers what
         // tmux starts rather than supervising a child of ours.
         if spec.in_pane {
-            if let Err(refusal) = self.antigravity_session(&mut spec, None) {
+            if let Err(refusal) = self.antigravity_session_command(&spec, None, &spec.command) {
                 return *refusal;
             }
             return self.run_in_pane(spec).await;
@@ -46,10 +46,17 @@ impl Daemon {
                 Err(response) => return *response,
             }
         }
-        let worktree = (trust_worktree && record.spec.isolate)
-            .then(|| record.spec.workdir.clone())
+        record.trust_worktree = trust_worktree && record.spec.isolate;
+        let worktree = record
+            .trust_worktree
+            .then_some(record.spec.workdir.as_deref())
             .flatten();
-        if let Err(refusal) = self.antigravity_session(&mut record.spec, worktree.as_deref()) {
+        // Validate before inserting the record so refusals leave no record
+        // or worktree; the `--settings` flag itself is built fresh at each
+        // spawn so `spec.command` stays as given and relaunches see edits.
+        if let Err(refusal) =
+            self.antigravity_session_command(&record.spec, worktree, &record.spec.command)
+        {
             self.cleanup_isolate(&record).await;
             return *refusal;
         }
@@ -825,22 +832,24 @@ fn activation_refusal(error: &anyhow::Error) -> Response {
 }
 
 impl Daemon {
-    /// An Antigravity CLI launch's session-only settings (`--settings`),
-    /// where it needs any: `worktree` trusted for the session, and
-    /// AgentDocker's own MCP tools allowed where the person opted in on a
-    /// launch the daemon verified as theirs (`launched_by=user`). Built from
-    /// the person's own agy settings, read only, since agy replaces each
-    /// key it is given. Refused: the opt-in on anyone else's launch, a
-    /// launch that passes its own `--settings`, and agy's settings that
-    /// cannot be read.
-    pub(super) fn antigravity_session(
+    /// An Antigravity CLI launch's command with its session-only settings
+    /// (`--settings`), where it needs any: `worktree` trusted for the
+    /// session, and AgentDocker's own MCP tools allowed where the person
+    /// opted in on a launch the daemon verified as theirs
+    /// (`launched_by=user`). Built fresh at spawn from the person's own agy
+    /// settings, read only, since agy replaces each key it is given, and
+    /// never stored in `spec.command`. Refused: the opt-in on anyone else's
+    /// launch, a launch that passes its own `--settings`, and agy's
+    /// settings that cannot be read.
+    pub(crate) fn antigravity_session_command(
         &self,
-        spec: &mut AgentSpec,
+        spec: &AgentSpec,
         worktree: Option<&std::path::Path>,
-    ) -> Result<(), Box<Response>> {
+        command: &[String],
+    ) -> Result<Vec<String>, Box<Response>> {
         let allow = spec.allow_agentdocker_tools;
         if spec.runtime != "antigravity" || (!allow && worktree.is_none()) {
-            return Ok(());
+            return Ok(command.to_vec());
         }
         if allow
             && spec
@@ -854,8 +863,7 @@ impl Daemon {
                 "only the person allows AgentDocker's own tools in an Antigravity session, on a launch of their own",
             )));
         }
-        if spec
-            .command
+        if command
             .iter()
             .any(|word| word == "--settings" || word.starts_with("--settings="))
         {
@@ -877,14 +885,14 @@ impl Daemon {
                 .to_string_lossy()
                 .into_owned()
         });
+        let mut built = command.to_vec();
         if let Some(settings) =
             agentdocker_core::runtime::antigravity_settings(&person, worktree.as_deref(), allow)
-            && !spec.command.is_empty()
+            && !built.is_empty()
         {
-            spec.command
-                .splice(1..1, ["--settings".to_owned(), settings.to_string()]);
+            built.splice(1..1, ["--settings".to_owned(), settings.to_string()]);
         }
-        Ok(())
+        Ok(built)
     }
 }
 

@@ -586,6 +586,11 @@ pub struct AgentRecord {
     /// process after `/clear`, or a switch. What a relaunch resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    /// Whether this record's isolated worktree is trusted for its
+    /// Antigravity CLI session alone: set only by a card start that verified
+    /// trust on the checkout it isolated from, never by a client launch spec.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_worktree: bool,
 }
 
 /// A session's standby at the end of each turn the model finished: its
@@ -1281,6 +1286,7 @@ impl AgentRecord {
             thread: None,
             standby: None,
             conversation: None,
+            trust_worktree: false,
         }
     }
 }

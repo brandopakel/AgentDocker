@@ -154,7 +154,8 @@ pub fn antigravity_settings(
 /// An Antigravity CLI launch command relaunched for the session it ran:
 /// its first prompt (`-i`/`--prompt-interactive`) is not given again, and
 /// it resumes `conversation` (`--conversation`) instead of starting
-/// another. Any earlier choice of conversation is replaced.
+/// another. Any earlier choice of conversation (`--conversation`, `-r`,
+/// `--resume`, `-c`, `--continue`) is replaced.
 pub fn antigravity_relaunch(command: &[String], conversation: &str) -> Vec<String> {
     let mut kept = Vec::new();
     let mut words = command.iter();
@@ -168,20 +169,35 @@ pub fn antigravity_relaunch(command: &[String], conversation: &str) -> Vec<Strin
         "-r",
         "--resume",
     ];
+    let switches = ["-c", "--continue"];
+    let mut tail = Vec::new();
     while let Some(word) = words.next() {
+        if word == "--" {
+            tail.push(word.clone());
+            tail.extend(words.cloned());
+            break;
+        }
         if valued.contains(&word.as_str()) {
             words.next();
             continue;
         }
         if valued
             .iter()
-            .any(|flag| flag.starts_with("--") && word.starts_with(&format!("{flag}=")))
+            .any(|flag| word.starts_with(&format!("{flag}=")))
+        {
+            continue;
+        }
+        if switches.contains(&word.as_str())
+            || switches
+                .iter()
+                .any(|flag| word.starts_with(&format!("{flag}=")))
         {
             continue;
         }
         kept.push(word.clone());
     }
     kept.extend(["--conversation".to_owned(), conversation.to_owned()]);
+    kept.extend(tail);
     kept
 }
 
@@ -756,11 +772,18 @@ mod tests {
                     "c-1",
                     "-r",
                     "c-0",
-                    "--resume=c-9"
+                    "-r=c-8",
+                    "-i=first",
+                    "--resume=c-9",
+                    "--continue",
+                    "-c",
+                    "--continue=true",
+                    "--model",
+                    "m"
                 ]),
                 "c-2"
             ),
-            words(&["/bin/agy", "--conversation", "c-2"])
+            words(&["/bin/agy", "--model", "m", "--conversation", "c-2"])
         );
         assert_eq!(
             antigravity_relaunch(&words(&["/bin/agy"]), "c-2"),

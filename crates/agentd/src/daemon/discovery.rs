@@ -124,7 +124,7 @@ impl Daemon {
 
     /// Where the runtime inventory looks: this machine's own places, or
     /// in a test the machine the test laid out (a bare one by default).
-    pub(in crate::daemon) fn runtime_roots(&self) -> agentdocker_host::runtimes::Roots {
+    pub(crate) fn runtime_roots(&self) -> agentdocker_host::runtimes::Roots {
         #[cfg(test)]
         {
             lock(&self.runtime_roots).clone()

@@ -110,20 +110,9 @@ pub fn card_session_notes(agent: &agentdocker_core::AgentRecord) -> Vec<String> 
         "It stands by for messages for up to {} after each turn; past that, nothing reaches it until someone types at its prompt (`agentdocker attach {name}`).",
         crate::format::span_secs(agentdocker_core::agent::STANDBY_MAX_SECS)
     )];
-    let settings = agent
-        .spec
-        .command
-        .iter()
-        .position(|word| word == "--settings")
-        .and_then(|at| agent.spec.command.get(at + 1))
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-    let trusted = settings
-        .as_ref()
-        .zip(agent.spec.workdir.as_deref())
-        .is_some_and(|(settings, workdir)| {
-            agentdocker_host::runtimes::antigravity_trusts(settings, workdir)
-        });
-    if trusted && let Some(workdir) = &agent.spec.workdir {
+    if agent.trust_worktree
+        && let Some(workdir) = &agent.spec.workdir
+    {
         notes.push(format!(
             "Its worktree {} is trusted for this session alone, as a checkout of a project agy trusts; agy's own settings are not changed.",
             workdir.display()
@@ -164,22 +153,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let worktree = dir.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let canonical = std::fs::canonicalize(&worktree).unwrap();
-        let settings = serde_json::json!({
-            "trustedWorkspaces": [canonical.to_string_lossy()],
-        })
-        .to_string();
         let mut agent = AgentRecord::new(
             AgentSpec {
                 name: "antigravity-ad-1".into(),
                 runtime: antigravity::RUNTIME.into(),
                 workdir: Some(worktree),
-                command: vec!["/bin/agy".into(), "--settings".into(), settings],
+                command: vec!["/bin/agy".into(), "-i".into(), "Work on card AD-1".into()],
                 ..AgentSpec::default()
             },
             true,
             chrono::Utc::now(),
         );
+        agent.trust_worktree = true;
         let notes = card_session_notes(&agent);
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(
@@ -189,18 +174,13 @@ mod tests {
         assert!(notes[1].contains("trusted for this session alone"));
         assert!(notes[2].contains("agy asks before"));
 
+        agent.trust_worktree = false;
         agent.spec.allow_agentdocker_tools = true;
-        agent.spec.workdir = Some(dir.path().join("missing-other"));
-        agent.spec.command = vec![
-            "/bin/agy".into(),
-            "--settings".into(),
-            r#"{"trustedWorkspaces":["/no/such/path"]}"#.into(),
-        ];
         let notes = card_session_notes(&agent);
         assert_eq!(
             notes.len(),
             2,
-            "unmatched missing paths are never equal: {notes:?}"
+            "without trust_worktree, no worktree trust note: {notes:?}"
         );
         assert!(notes[1].contains("without agy asking"));
     }

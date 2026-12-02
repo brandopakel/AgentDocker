@@ -777,7 +777,8 @@ impl Daemon {
                 ),
             );
         }
-        if antigravity && let Err(refusal) = self.antigravity_card_ready(hooks, &workdir) {
+        if antigravity && let Err(refusal) = self.antigravity_card_ready(hooks, &workdir, git).await
+        {
             return *refusal;
         }
         let mut command = vec![cli.to_string_lossy().into_owned()];
@@ -937,13 +938,16 @@ impl Daemon {
     /// Whether an Antigravity CLI session can be started on a card in
     /// `workdir`: its hooks installed here (not Windows) and set up, its
     /// turn end with room for a standby, since its standby is how anything
-    /// reaches it; and agy trusting the project, since nobody answers its
+    /// reaches it; and agy trusting the folder the session will work from
+    /// (when `isolate`, the canonical checkout root `isolate` makes the
+    /// worktree from; otherwise `workdir` itself), since nobody answers its
     /// trust question in a terminal the daemon runs. agy's own settings are
     /// read, never written.
-    fn antigravity_card_ready(
+    async fn antigravity_card_ready(
         &self,
         hooks: agentdocker_core::runtime::Wiring,
         workdir: &std::path::Path,
+        isolate: bool,
     ) -> Result<(), Box<Response>> {
         use agentdocker_core::runtime::Wiring;
         if !super::super::standby::stands_by("antigravity") {
@@ -956,16 +960,30 @@ impl Daemon {
                 "the Antigravity CLI's hooks are not set up with room for a standby, so nothing could reach the session: run `agentdocker setup antigravity` first",
             )));
         }
+        let trust_folder = if isolate {
+            let Some(base) = self
+                .project_for(Some(workdir.to_path_buf()), false)
+                .await
+                .filter(|p| p.source == ProjectSource::Git)
+            else {
+                return Err(Box::new(Response::invalid(
+                    "isolate needs a working directory inside a git checkout",
+                )));
+            };
+            agentdocker_host::project::canonical(base.dir())
+        } else {
+            workdir.to_path_buf()
+        };
         let home = self.runtime_roots().home;
         let settings = agentdocker_host::runtimes::antigravity_person_settings(&home).map_err(|why| {
             Box::new(Response::unavailable(format!(
                 "the Antigravity CLI's settings cannot be read ({why}), so whether it trusts this project is not known"
             )))
         })?;
-        if !agentdocker_host::runtimes::antigravity_trusts(&settings, workdir) {
+        if !agentdocker_host::runtimes::antigravity_trusts(&settings, &trust_folder) {
             return Err(Box::new(Response::unavailable(format!(
                 "the Antigravity CLI has not trusted {}: open it in agy once and trust it, then start again",
-                workdir.display()
+                trust_folder.display()
             ))));
         }
         Ok(())

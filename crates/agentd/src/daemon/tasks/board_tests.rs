@@ -3078,6 +3078,15 @@ async fn an_antigravity_session_starts_on_a_card_told_it_first_and_standing_by()
         Some((agentdocker_core::agent::STANDBY_MAX_SECS, true)),
         "the start answer carries its armed standby"
     );
+    assert!(
+        !agent.spec.command.iter().any(|arg| arg == "--settings"),
+        "stored spec stays clean of the generated session settings: {:?}",
+        agent.spec.command
+    );
+    assert!(
+        !agent.trust_worktree,
+        "non-isolated card start does not mark a worktree to trust"
+    );
     let argv = launched().await;
     let lines: Vec<&str> = argv.lines().collect();
     assert_eq!(lines[0], "--settings", "{argv}");
@@ -3161,8 +3170,222 @@ async fn an_antigravity_session_starts_on_a_card_told_it_first_and_standing_by()
         Some((agentdocker_core::agent::STANDBY_MAX_SECS, true)),
         "the start answer carries its armed standby"
     );
+    assert!(
+        !agent.spec.command.iter().any(|arg| arg == "--settings"),
+        "stored spec stays clean of the generated session settings: {:?}",
+        agent.spec.command
+    );
+    assert!(
+        !agent.trust_worktree,
+        "non-isolated card start does not mark a worktree to trust"
+    );
     let argv = launched().await;
     assert!(argv.starts_with("-i\n"), "{argv}");
+    d.handle(Request::Stop {
+        agent: agent.id.to_string(),
+        force: true,
+    })
+    .await;
+}
+
+/// An isolated Antigravity card start makes a worktree from the git
+/// checkout's root, so trust is checked on that canonical checkout root,
+/// never on the subfolder the start was asked from:
+/// - a trusted subfolder under an untrusted repo root is refused, naming
+///   the repo root and launching nothing;
+/// - a subfolder under a trusted repo root succeeds, with the new worktree
+///   trusted for that session alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_antigravity_git_card_start_checks_trust_on_the_project_root_not_the_subfolder() {
+    use agentdocker_core::runtime::Wiring;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mono = dir.path().join("mono");
+    let svc = mono.join("svc");
+    std::fs::create_dir_all(&svc).unwrap();
+    std::fs::write(svc.join("a.txt"), "a\n").unwrap();
+    let run_git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&mono)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(ok, "git {args:?}");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "root"]);
+
+    let d = Arc::new(Daemon::open(dir.path().join("home"), dir.path().join("sock")).unwrap());
+    // Register one agent in the git project so the daemon knows the project
+    // is a Git repository and card starts isolate into a worktree.
+    assert!(matches!(
+        d.handle(Request::Register {
+            spec: AgentSpec {
+                name: "seed".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(mono.clone()),
+                ..AgentSpec::default()
+            },
+            pid: None,
+            session: None,
+        })
+        .await,
+        Response::Agent { .. }
+    ));
+
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let daemon_exe = bin.join("agentd");
+    std::fs::write(&daemon_exe, "fixture").unwrap();
+    let provider = bin.join("agy");
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > launch.txt\nexec /bin/sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let settings = d
+        .runtime_roots()
+        .home
+        .join(".gemini")
+        .join("antigravity-cli");
+    std::fs::create_dir_all(&settings).unwrap();
+    let trust = |folders: &[&std::path::Path]| {
+        let list: Vec<String> = folders
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        std::fs::write(
+            settings.join("settings.json"),
+            serde_json::json!({"trustedWorkspaces": list}).to_string(),
+        )
+        .unwrap();
+    };
+
+    let mono_canon = std::fs::canonicalize(&mono).unwrap();
+    let filed = card(
+        d.handle(create(
+            HUMAN,
+            &mono.to_string_lossy(),
+            "Subfolder trust check",
+            Some("ready"),
+            &[],
+        ))
+        .await,
+    );
+    let from_svc = super::rules::Start {
+        rule: None,
+        task: filed.id.clone(),
+        runtime: "antigravity".into(),
+        args: Vec::new(),
+        from: HUMAN.into(),
+        workdir: Some(svc.clone()),
+        allow_agentdocker_tools: false,
+    };
+
+    // Direction 1: subfolder trusted, repo root untrusted -> refused, naming
+    // the canonical repo root and launching nothing.
+    trust(&[&svc]);
+    let before = lock(&d.state).registry.all().count();
+    let refused = d
+        .start_on_card_command(
+            &from_svc,
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await;
+    let Response::Error { code, message, .. } = refused else {
+        panic!("trusted subfolder under untrusted root must be refused: {refused:?}")
+    };
+    assert_eq!(code, ErrorCode::Unavailable, "{message}");
+    assert!(
+        message.contains(&mono_canon.display().to_string()),
+        "refusal names canonical repo root, not subfolder: {message}"
+    );
+    assert_eq!(
+        lock(&d.state).registry.all().count(),
+        before,
+        "nothing launched"
+    );
+    assert!(
+        !mono.join(".agentdocker").join("worktrees").exists(),
+        "no worktree created"
+    );
+
+    // Direction 2: repo root trusted, subfolder not explicitly listed ->
+    // starting from the subfolder succeeds with the worktree trusted.
+    trust(&[&mono]);
+    let Response::Agent { agent } = d
+        .start_on_card_command(
+            &from_svc,
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await
+    else {
+        panic!("subfolder start under trusted root must succeed")
+    };
+    assert!(
+        agent.trust_worktree,
+        "isolated card start records worktree trust"
+    );
+    assert!(
+        !agent
+            .spec
+            .command
+            .iter()
+            .any(|word| word == "--settings" || word.starts_with("--settings=")),
+        "spec.command keeps no settings snapshot: {:?}",
+        agent.spec.command
+    );
+    let worktree = std::fs::canonicalize(agent.spec.workdir.clone().unwrap()).unwrap();
+    assert_ne!(worktree, mono_canon, "isolated into its own worktree");
+    let marker = worktree.join("launch.txt");
+    let mut argv = String::new();
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && !text.is_empty()
+        {
+            argv = text;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines[0], "--settings", "{argv}");
+    let session: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(
+        session,
+        serde_json::json!({
+            "trustedWorkspaces": [mono.to_string_lossy(), worktree.to_string_lossy()]
+        })
+    );
+    assert_eq!(lines[2], "-i");
     d.handle(Request::Stop {
         agent: agent.id.to_string(),
         force: true,

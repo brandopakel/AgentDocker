@@ -17117,7 +17117,11 @@ async fn an_antigravity_cards_worktree_is_trusted_for_its_session_alone() {
     assert!(git(dir.path(), &repo, &["add", "."]));
     assert!(git(dir.path(), &repo, &["commit", "-q", "-m", "root"]));
     let agy = dir.path().join("agy");
-    std::fs::write(&agy, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+    std::fs::write(
+        &agy,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > launch.txt\nexec /bin/sleep 10\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
     let daemon = Arc::new(Daemon::open(dir.path().join("home"), dir.path().join("sock")).unwrap());
     let settings = daemon
@@ -17143,6 +17147,23 @@ async fn an_antigravity_cards_worktree_is_trusted_for_its_session_alone() {
         ],
         ..AgentSpec::default()
     };
+    let read_launch = |workdir: &Path| {
+        let marker = workdir.join("launch.txt");
+        async move {
+            for _ in 0..200 {
+                if let Ok(text) = std::fs::read_to_string(&marker)
+                    && !text.is_empty()
+                {
+                    return text;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!(
+                "fixture agy did not record its arguments in {}",
+                marker.display()
+            );
+        }
+    };
     let Response::Agent { agent } = daemon.run_trusting(launch("card-1"), true).await else {
         panic!("not launched")
     };
@@ -17152,17 +17173,24 @@ async fn an_antigravity_cards_worktree_is_trusted_for_its_session_alone() {
         std::fs::canonicalize(&repo).unwrap(),
         "its own worktree"
     );
-    assert_eq!(
-        agent.spec.command[1], "--settings",
-        "{:?}",
-        agent.spec.command
+    assert!(
+        agent.trust_worktree,
+        "card start records session worktree trust"
     );
-    let session: serde_json::Value = serde_json::from_str(&agent.spec.command[2]).unwrap();
+    assert_eq!(
+        agent.spec.command,
+        launch("card-1").command,
+        "the person's settings snapshot is never kept in spec.command"
+    );
+    let argv = read_launch(&worktree).await;
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines[0], "--settings", "{argv}");
+    let session: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(
         session,
         serde_json::json!({"trustedWorkspaces": ["/work/app", worktree.to_string_lossy()]})
     );
-    assert_eq!(agent.spec.command[3..], ["-i", "Work on it"]);
+    assert_eq!(lines[2..], ["-i", "Work on it"]);
     let Response::Agent { agent: plain } = daemon
         .handle(Request::Run {
             spec: launch("plain"),
@@ -17171,10 +17199,20 @@ async fn an_antigravity_cards_worktree_is_trusted_for_its_session_alone() {
     else {
         panic!("not launched")
     };
+    assert!(
+        !plain.trust_worktree,
+        "plain run does not trust its worktree"
+    );
     assert_eq!(
         plain.spec.command,
         launch("plain").command,
         "nothing trusted"
+    );
+    let plain_argv = read_launch(plain.spec.workdir.as_deref().unwrap()).await;
+    assert_eq!(
+        plain_argv.lines().collect::<Vec<_>>(),
+        ["-i", "Work on it"],
+        "plain run receives no --settings"
     );
     for agent in [agent, plain] {
         daemon

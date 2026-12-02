@@ -1074,54 +1074,69 @@ mod tests {
             }
             spec
         };
-        let settings_of = |spec: &AgentSpec| -> serde_json::Value {
-            assert_eq!(spec.command[1], "--settings", "{:?}", spec.command);
-            serde_json::from_str(&spec.command[2]).unwrap()
+        let settings_of = |command: &[String]| -> serde_json::Value {
+            assert_eq!(command[1], "--settings", "{command:?}");
+            serde_json::from_str(&command[2]).unwrap()
         };
-        let mut trusted = spec(false, false);
-        daemon
-            .antigravity_session(&mut trusted, Some(&worktree))
+        let trusted = spec(false, false);
+        let built = daemon
+            .antigravity_session_command(&trusted, Some(&worktree), &trusted.command)
             .unwrap();
         let canonical = std::fs::canonicalize(&worktree)
             .unwrap()
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            settings_of(&trusted),
+            settings_of(&built),
             json!({"trustedWorkspaces": ["/work/app", canonical]}),
             "the worktree beside the person's own, and nothing more"
         );
-        assert_eq!(trusted.command[3..], ["-i", "Work on card AD-1"]);
-        let mut allowed = spec(true, true);
-        daemon.antigravity_session(&mut allowed, None).unwrap();
+        assert_eq!(built[3..], ["-i", "Work on card AD-1"]);
+        let allowed = spec(true, true);
+        let built = daemon
+            .antigravity_session_command(&allowed, None, &allowed.command)
+            .unwrap();
         assert_eq!(
-            settings_of(&allowed),
+            settings_of(&built),
             json!({"permissions": {"deny": ["mcp(other/*)"], "allow": ["mcp(agentdocker/*)"]}})
         );
-        let mut plain = spec(false, false);
-        daemon.antigravity_session(&mut plain, None).unwrap();
-        assert_eq!(plain, spec(false, false), "nothing asked, nothing added");
-        let refused = |result: Result<(), Box<Response>>| match result {
+        assert_eq!(
+            agentdocker_core::agentfile::launch_change(&allowed, &spec(true, true)),
+            None,
+            "spec.command is untouched so Agentfile entries still match their own run"
+        );
+        let plain = spec(false, false);
+        let built = daemon
+            .antigravity_session_command(&plain, None, &plain.command)
+            .unwrap();
+        assert_eq!(built, plain.command, "nothing asked, nothing added");
+        let refused = |result: Result<Vec<String>, Box<Response>>| match result {
             Err(response) => match *response {
                 Response::Error { code, .. } => code,
                 other => panic!("{other:?}"),
             },
-            Ok(()) => panic!("not refused"),
+            Ok(cmd) => panic!("not refused: {cmd:?}"),
         };
+        let unverified = spec(true, false);
         assert_eq!(
-            refused(daemon.antigravity_session(&mut spec(true, false), None)),
+            refused(daemon.antigravity_session_command(&unverified, None, &unverified.command)),
             ErrorCode::Forbidden,
             "not the person's launch"
         );
         let mut own = spec(false, false);
         own.command.insert(1, "--settings={}".into());
         assert_eq!(
-            refused(daemon.antigravity_session(&mut own, Some(&worktree))),
+            refused(daemon.antigravity_session_command(&own, Some(&worktree), &own.command)),
             ErrorCode::Invalid
         );
         std::fs::write(settings.join("settings.json"), "not json").unwrap();
+        let unreadable = spec(false, false);
         assert_eq!(
-            refused(daemon.antigravity_session(&mut spec(false, false), Some(&worktree))),
+            refused(daemon.antigravity_session_command(
+                &unreadable,
+                Some(&worktree),
+                &unreadable.command
+            )),
             ErrorCode::Unavailable
         );
     }
