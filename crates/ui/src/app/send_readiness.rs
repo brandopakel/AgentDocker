@@ -47,6 +47,9 @@ impl Readiness {
     pub(super) fn tone(self) -> Tone {
         match self {
             Self::Decided(State::Ready { .. } | State::StandingBy) => Tone::Positive,
+            // Armed, and no longer listening: the person meant it to be
+            // woken, so its having stopped is theirs to see.
+            Self::Decided(State::StandbyEnded) => Tone::Attention,
             Self::Sending
             | Self::Decided(State::HeldForTyping | State::WaitsForPrompt | State::AwaitsCheckIn) => {
                 Tone::Info
@@ -67,7 +70,9 @@ impl Readiness {
             }
             Self::Decided(State::ProviderBlocked(_)) => Some(Icon::Hourglass),
             Self::Decided(State::Paused) => Some(Icon::Pause),
-            Self::Decided(State::Silent | State::Unreachable) => Some(Icon::Alert),
+            Self::Decided(State::Silent | State::Unreachable | State::StandbyEnded) => {
+                Some(Icon::Alert)
+            }
             Self::Decided(State::Ended) | Self::Unavailable => None,
         }
     }
@@ -76,6 +81,21 @@ impl Readiness {
     /// the composer and the tool's sessions.
     pub(super) fn chip(self, id: impl Into<String>) -> Chip {
         Chip::new(id, self.glyph(), self.label(), self.tone())
+    }
+
+    /// Its chip for `agent`, with its standby's clock in the words where
+    /// it has one: how long it still listens, or how long ago it stopped,
+    /// read now, so each redraw moves it.
+    pub(super) fn chip_for(
+        self,
+        id: impl Into<String>,
+        agent: &agentdocker_core::AgentRecord,
+    ) -> Chip {
+        let mut chip = self.chip(id);
+        if let Self::Decided(state) = self {
+            chip.words = state.words(agent, chrono::Utc::now());
+        }
+        chip
     }
 }
 

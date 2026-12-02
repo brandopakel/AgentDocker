@@ -13,10 +13,13 @@
 
 use super::*;
 use agentdocker_core::HUMAN;
-use agentdocker_core::agent::{Standby, StandbyEnd, StandingBy, standby_change};
+use agentdocker_core::agent::{Standby, StandbyEnd, StandbyEnded, StandingBy, standby_change};
 
 /// How often a waiting standby looks at its agent's queue.
 const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+/// How much listening must be left when a wait runs out for the session
+/// to go on to another wait: less is the listening's own end.
+const LISTENING_LEFT: chrono::Duration = chrono::Duration::seconds(60);
 /// How long a launch's arming waits for its session to register.
 const LAUNCH_KEPT: chrono::Duration = chrono::Duration::minutes(10);
 
@@ -102,19 +105,31 @@ impl State {
         else {
             return;
         };
-        let mut updated = record.clone();
+        let standby = standby.clone();
+        let record = record.clone();
+        *self.standbys.generation.entry(agent.clone()).or_default() += 1;
+        self.standby_ended(record, standby, reason);
+    }
+
+    /// Write the end of `record`'s standby: none in progress, why and
+    /// when it ended, and its listening kept only when a wait ran out
+    /// with time left, for the next wait to take up.
+    fn standby_ended(&mut self, record: AgentRecord, standby: Standby, reason: StandbyEnd) {
+        let now = Utc::now();
+        let agent = record.id.clone();
+        let mut updated = record;
         updated.standby = Some(Standby {
             standing_by: None,
-            ..standby.clone()
+            listening_until: standby
+                .listening_until
+                .filter(|until| reason == StandbyEnd::Bound && *until > now + LISTENING_LEFT),
+            ended: Some(StandbyEnded { at: now, reason }),
+            ..standby
         });
-        *self.standbys.generation.entry(agent.clone()).or_default() += 1;
         let _ = self.standby_written(
             "standby ended",
             updated,
-            EventKind::AgentStandbyEnded {
-                agent: agent.clone(),
-                reason,
-            },
+            EventKind::AgentStandbyEnded { agent, reason },
         );
     }
 
@@ -140,10 +155,7 @@ impl State {
             return Response::error(ErrorCode::NotFound, "agent vanished");
         };
         if bound_secs > agentdocker_core::agent::STANDBY_MAX_SECS {
-            return Response::error(
-                ErrorCode::Invalid,
-                "a standby is at most 59 minutes and 30 seconds",
-            );
+            return Response::error(ErrorCode::Invalid, "a standby is at most 24 hours");
         }
         if bound_secs > 0 && !stands_by(&record.spec.runtime) {
             return Response::error(
@@ -207,7 +219,7 @@ impl State {
         if bound_secs == 0 || bound_secs > agentdocker_core::agent::STANDBY_MAX_SECS {
             return Response::error(
                 ErrorCode::Invalid,
-                "a standby is between one second and 59 minutes and 30 seconds",
+                "a standby is between one second and 24 hours",
             );
         }
         if !stands_by("antigravity") {
@@ -256,6 +268,8 @@ impl State {
             set_by: HUMAN.to_owned(),
             launched: true,
             standing_by: None,
+            listening_until: None,
+            ended: None,
         });
         let _ = self.standby_written(
             "standby armed at launch",
@@ -281,6 +295,8 @@ impl State {
             set_by: agentdocker_core::conversation::DAEMON.to_owned(),
             launched: true,
             standing_by: None,
+            listening_until: None,
+            ended: None,
         });
         let _ = self.standby_written(
             "standby armed at launch",
@@ -430,14 +446,32 @@ impl Daemon {
             let Some(standby) = armed.filter(|_| record.status.is_live()) else {
                 return Response::Standby {
                     ended: StandbyEnd::Off,
+                    listening_until: None,
                 };
             };
             let now = Utc::now();
-            let until = until.min(now + chrono::Duration::seconds(standby.bound_secs as i64));
+            // The listening this wait belongs to: the one a wait before it
+            // left unfinished, or a new one of the standby's bound.
+            let listening = standby
+                .listening_until
+                .filter(|listening| *listening > now)
+                .unwrap_or(now + chrono::Duration::seconds(standby.bound_secs as i64));
+            let until = until.min(listening);
             // A message already waiting needs no wait.
             if state.standby_has_mail(&id) {
+                // The session leaves its standby to work: what a wait
+                // before this one left on its record no longer holds.
+                if standby.listening_until.is_some()
+                    || standby
+                        .ended
+                        .as_ref()
+                        .is_some_and(|ended| ended.reason != StandbyEnd::Woke)
+                {
+                    state.standby_ended(record, standby, StandbyEnd::Woke);
+                }
                 return Response::Standby {
                     ended: StandbyEnd::Woke,
+                    listening_until: None,
                 };
             }
             if standby.standing_by.is_some() {
@@ -456,6 +490,8 @@ impl Daemon {
                     pid,
                     born,
                 }),
+                listening_until: Some(listening),
+                ended: None,
                 ..standby
             });
             if let failure @ Response::Error { .. } = state.standby_written(
@@ -488,6 +524,7 @@ impl Daemon {
                 waiting.answered = true;
                 return Response::Standby {
                     ended: StandbyEnd::Superseded,
+                    listening_until: None,
                 };
             }
             let record = state.registry.get(&id).cloned();
@@ -506,7 +543,16 @@ impl Daemon {
             };
             state.end_standby(&id, Some(generation), ended);
             waiting.answered = true;
-            return Response::Standby { ended };
+            // What the end left of the listening is what the hook goes on.
+            let listening_until = state
+                .registry
+                .get(&id)
+                .and_then(|record| record.standby.as_ref())
+                .and_then(|standby| standby.listening_until);
+            return Response::Standby {
+                ended,
+                listening_until,
+            };
         }
     }
 }
@@ -792,7 +838,8 @@ mod tests {
             matches!(
                 answer,
                 Response::Standby {
-                    ended: StandbyEnd::Woke
+                    ended: StandbyEnd::Woke,
+                    ..
                 }
             ),
             "{answer:?}"
@@ -814,7 +861,8 @@ mod tests {
         assert!(matches!(
             at_once,
             Response::Standby {
-                ended: StandbyEnd::Woke
+                ended: StandbyEnd::Woke,
+                ..
             }
         ));
         let messages = queued(&daemon, &lead.id);
@@ -829,7 +877,8 @@ mod tests {
             matches!(
                 bounded,
                 Response::Standby {
-                    ended: StandbyEnd::Bound
+                    ended: StandbyEnd::Bound,
+                    ..
                 }
             ),
             "{bounded:?}"
@@ -839,10 +888,98 @@ mod tests {
         assert!(matches!(
             unarmed,
             Response::Standby {
-                ended: StandbyEnd::Off
+                ended: StandbyEnd::Off,
+                ..
             }
         ));
         assert_eq!(ended(&daemon), [StandbyEnd::Woke, StandbyEnd::Bound]);
+    }
+
+    /// A listening longer than one wait is carried from wait to wait: a
+    /// wait that runs out with time left says until when the session goes
+    /// on, the record keeps that and reads as listening in between, and
+    /// the next wait belongs to the same listening instead of starting a
+    /// new one. A wait that runs out with almost nothing left is the
+    /// listening's own end: the record says it ended and when, and reads
+    /// as no longer listening.
+    #[tokio::test]
+    async fn a_listening_is_carried_across_waits_until_its_own_end() {
+        use agentdocker_core::agent::{StandbyClock, standby_clock};
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let lead = lead(&daemon).await;
+        daemon.handle(set(HUMAN, &lead, 3600)).await;
+        let first = answered(hold(&daemon, &lead, 1)).await;
+        let Response::Standby {
+            ended: StandbyEnd::Bound,
+            listening_until: Some(listening),
+        } = first
+        else {
+            panic!("{first:?}");
+        };
+        let kept = record(&daemon, &lead.id);
+        let standby = kept.standby.clone().unwrap();
+        assert_eq!(standby.listening_until, Some(listening));
+        assert_eq!(
+            standby.ended.map(|ended| ended.reason),
+            Some(StandbyEnd::Bound)
+        );
+        assert!(
+            matches!(
+                standby_clock(&kept, Utc::now()),
+                Some(StandbyClock::Listening { until }) if until == listening
+            ),
+            "between two waits of one listening it reads as listening"
+        );
+        let second = answered(hold(&daemon, &lead, 1)).await;
+        assert!(
+            matches!(
+                second,
+                Response::Standby {
+                    ended: StandbyEnd::Bound,
+                    listening_until: Some(until),
+                } if until == listening
+            ),
+            "the same listening, not a new one: {second:?}"
+        );
+        // Armed again for less than a wait can leave over: its first wait
+        // is its last.
+        daemon.handle(set(HUMAN, &lead, 30)).await;
+        let last = answered(hold(&daemon, &lead, 1)).await;
+        assert!(
+            matches!(
+                last,
+                Response::Standby {
+                    ended: StandbyEnd::Bound,
+                    listening_until: None,
+                }
+            ),
+            "{last:?}"
+        );
+        let over = record(&daemon, &lead.id);
+        assert!(over.standby.as_ref().unwrap().listening_until.is_none());
+        let now = Utc::now();
+        assert!(
+            matches!(
+                standby_clock(&over, now),
+                Some(StandbyClock::Ended {
+                    reason: StandbyEnd::Bound,
+                    ..
+                })
+            ),
+            "{:?}",
+            over.standby
+        );
+        assert_eq!(
+            agentdocker_core::readiness::decide(&over, now, None).state,
+            agentdocker_core::readiness::State::StandbyEnded
+        );
+        // A message that is already there when the next turn ends takes
+        // the session back to work: nothing of the ended standby is left.
+        let other = other(&daemon).await;
+        send(&daemon, &other, &lead, "ready for you").await;
+        answered(hold(&daemon, &lead, 1)).await;
+        assert_eq!(standby_clock(&record(&daemon, &lead.id), Utc::now()), None);
     }
 
     /// A newer standby of the session supersedes the older; one whose
@@ -865,7 +1002,8 @@ mod tests {
             matches!(
                 answer,
                 Response::Standby {
-                    ended: StandbyEnd::Superseded
+                    ended: StandbyEnd::Superseded,
+                    ..
                 }
             ),
             "{answer:?}"
@@ -895,7 +1033,8 @@ mod tests {
         assert!(matches!(
             answer,
             Response::Standby {
-                ended: StandbyEnd::Superseded
+                ended: StandbyEnd::Superseded,
+                ..
             }
         ));
         assert_eq!(
@@ -935,7 +1074,8 @@ mod tests {
         assert!(matches!(
             answered(waiting).await,
             Response::Standby {
-                ended: StandbyEnd::Woke
+                ended: StandbyEnd::Woke,
+                ..
             }
         ));
     }

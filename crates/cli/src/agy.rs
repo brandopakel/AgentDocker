@@ -14,9 +14,10 @@ use agentdocker_core::{HUMAN, Request};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// How long each standby waits for a message (`30m`, `90s`; at most
-    /// 59m30s), or `off` to start the CLI without one.
-    #[arg(long, value_name = "DURATION|off", default_value = "30m", value_parser = crate::parse_standby)]
+    /// How long the session listens for a message after each turn (`8h`,
+    /// `30m`, `90s`; at most 24h), or `off` to start the CLI without a
+    /// standby.
+    #[arg(long, value_name = "DURATION|off", default_value = "8h", value_parser = crate::parse_standby)]
     standby: u64,
     /// Let AgentDocker's own MCP tools run without agy asking each time,
     /// for this session alone: agy's rule `mcp(agentdocker/*)` in its
@@ -107,7 +108,7 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
 pub fn card_session_notes(agent: &agentdocker_core::AgentRecord) -> Vec<String> {
     let name = &agent.spec.name;
     let mut notes = vec![format!(
-        "It stands by for messages for up to {} after each turn; past that, nothing reaches it until someone types at its prompt (`agentdocker attach {name}`).",
+        "It stands by for messages for up to {} after each turn, and `agentdocker ps` says how long is left; past that, nothing reaches it until someone types at its prompt (`agentdocker attach {name}`).",
         crate::format::span_secs(agentdocker_core::agent::STANDBY_MAX_SECS)
     )];
     if agent.trust_worktree
@@ -168,7 +169,7 @@ mod tests {
         let notes = card_session_notes(&agent);
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(
-            notes[0].contains("59m") && notes[0].contains("agentdocker attach antigravity-ad-1"),
+            notes[0].contains("1d") && notes[0].contains("agentdocker attach antigravity-ad-1"),
             "{notes:?}"
         );
         assert!(notes[1].contains("trusted for this session alone"));

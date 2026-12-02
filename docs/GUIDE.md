@@ -782,7 +782,7 @@ An agent that has ended shows the exit code that was recorded for it: `exited (0
 | `role <name>…` | Give an agent (`--as`) roles from its project's palette (`roles`) — `role --as codex-1 reviewer tester` — in place of what it held; `--add reviewer` and `--remove tester` change one at a time, `--clear` takes them all away. Roles are yours to give: run from an agent's own shell it is refused. A command that names no sender speaks as you only from a terminal outside every agent: where a provider's own variables are set (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`) it asks for `--as` instead, even when the provider's process cannot be found. An agent's `send --to role:reviewer` reaches every reviewer in the project, in the role's room (one thread, where the sender hears the answers); `handoff role:reviewer` needs the role's one holder |
 | `roles` | A project's roles, each with its colour: the five every project offers (lead, implementer, reviewer, explorer, tester) and your own. `roles add "Security reviewer" --color red --description "…"` makes one, `roles set reviewer --name "Code review" --color pink` changes one (its address stays), `roles rm tester` takes one out. `roles set reviewer --tools review_verdict,review_gate,get_task` offers its holders only those MCP tools and the few every agent keeps (`--tools` works on `roles add` too), `roles set reviewer --all-tools` offers every tool again; the list shows a limited role's tools. Only you change them, and nothing holds a role until you give it; run from an agent's shell, including a Codex conversation's shared server, they are refused. `--project` names another project |
 | `team` | A project's team: its members, each with its runtime, its roles and where its session stands. With none saved it shows the team proposed from what is installed here (a writer on one vendor and a reviewer on another, where two are installed), and says so when every member runs on one vendor's runtime. `team accept <key> --project <project>` saves the proposed team as the project's, by the key it was shown under: the command is printed whole, with the key and the project that was asked about, so it means the same run from any folder. The key is that project's alone, so a team proposed since from other runtimes, or the key of another project's proposal, is refused and nothing is saved unseen; `team add <name> --runtime claude-code\|codex\|antigravity [--role <role>]… [--model …] [--effort …] [--own-worktree] [--plan <plan>] [--first-words "…"]` adds a member and `team rm <name>` takes one out. Saving and changing a team is yours; an agent can read it. `--project <id\|path>` names another project, `--json` prints the answer as the daemon gave it. Nothing here starts a session. |
-| `standby <agent> <duration\|off>` | Arm an Antigravity CLI session to stand by for messages at the end of each turn, for up to the duration (`30m`, `90s`; at most 59m30s), or end its standby with `off`. You arm any session; an agent (`--as`) may shorten or end its own, and arm itself only in a session started with `agentdocker agy`. Esc in that session gives the prompt back at once |
+| `standby <agent> <duration\|off>` | Arm an Antigravity CLI session to stand by for messages at the end of each turn, for up to the duration (`8h`, `30m`, `90s`; at most 24h), or end its standby with `off`. `ps` and the session's terminal tab title say how long is left, and say so when it has stopped listening. You arm any session; an agent (`--as`) may shorten or end its own, and arm itself only in a session started with `agentdocker agy`. Esc in that session gives the prompt back at once |
 | `agy [--standby <duration\|off>] [--allow-agentdocker-tools] [-- <agy options>]` | Start the Antigravity CLI in this terminal, armed to stand by for messages at the end of each turn (30 minutes unless said); it says first that Esc gives the prompt back. `--allow-agentdocker-tools` lets AgentDocker's own MCP tools run without agy asking in this session (off unless you give it; never shell commands or another server; refused from inside an agent's session; agy's own settings are not changed). Needs the hook set up (`setup antigravity`). Not on Windows |
 | `rename <agent> <name>` | Give a live agent a name of your choosing (up to 64 characters, unique among live agents); its id and everything addressed by id are unchanged |
 | `deregister --as <agent>` / `rm <agent>` | Mark an external agent finished, without signalling its process / forget a finished one. `rm` on a live agent says which of the two applies: `stop` for one AgentDocker started, `deregister` for one it did not. A finished record that holds nothing is forgotten by itself thirty days on, or after `[agents] retention` in `~/.agentdocker/agentd.toml` (`"off"` keeps every record) |
@@ -1136,10 +1136,17 @@ by. Sessions already open load the hook when they start again.
 A session can stand by for messages at the end of each turn: its turn-end hook
 waits for one, up to the time you give it, and keeps the session going with
 it when it comes, so a lead on standby runs a team without you prompting it.
-Start one that way with `agentdocker agy` (30 minutes unless you say
-`--standby 10m`; the CLI's own options after `--`), or arm a running one with
-`agentdocker standby <agent> 30m` (`off` ends it; at most 59m30s). While it
-waits the CLI shows its spinner and `ps` says *Standing by for messages*.
+Start one that way with `agentdocker agy` (eight hours unless you say
+`--standby 30m`; the CLI's own options after `--`), or arm a running one with
+`agentdocker standby <agent> 8h` (`off` ends it; at most 24h). While it
+waits the CLI shows its spinner, `ps` says *Standing by for messages · 7h 12m
+left*, and the title of its terminal tab counts the same time down. The hook
+can wait about an hour at a time, so a longer listening is carried on by a
+line that asks nothing of the session, about once an hour; each is one short
+call to its model. When the time is up, or you press Esc, the tab title and
+`ps` say *Standby ended … not listening*: from then on nothing wakes that
+session until a line is typed at its prompt, whatever its last words on its
+own screen say, and a sender is told so.
 **Esc gives you the prompt back at once.** A line you type while it stands by
 ends the standby too, and runs. Only you arm a standby: an agent can shorten
 or end its own, and arm itself only in a session started with `agentdocker
@@ -1147,7 +1154,7 @@ agy`. It needs the hook set up with room for it (`agentdocker setup
 antigravity` writes an hour for the turn's end; run it again after upgrading)
 and is not available on Windows. Starting a card on an Antigravity CLI session
 (`agentdocker task start <card> --runtime antigravity`) arms its standby for
-59m30s at launch, gives it the card as its first prompt, and trusts its
+24 hours at launch, gives it the card as its first prompt, and trusts its
 worktree for that session alone when `agy` already trusts the project; past
 that bound, nothing reaches it until someone types at its prompt
 (`agentdocker attach <name>`). `agy` asks before it runs an `agentdocker`
