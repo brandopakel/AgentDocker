@@ -338,19 +338,49 @@ impl Session {
     }
 }
 
-fn launch_for(daemon: &Daemon, record: &AgentRecord) -> Launch {
-    Launch {
+/// The command a record runs: its launch command, except that an
+/// Antigravity CLI session that has learned its conversation resumes it
+/// (`--conversation`) rather than starting another with its first prompt
+/// again. One that never learned one was never told its first prompt.
+/// Any session-only `--settings` (a card's trusted worktree, or the
+/// person's tool opt-in) is built fresh from the person's current agy
+/// settings here rather than kept in `spec.command`.
+fn command_of(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Vec<String>> {
+    let conversation = record
+        .conversation
+        .clone()
+        .or_else(|| record.spec.labels.get("session_id").cloned());
+    let base = match conversation {
+        Some(conversation) if record.spec.runtime == "antigravity" => {
+            agentdocker_core::runtime::antigravity_relaunch(&record.spec.command, &conversation)
+        }
+        _ => record.spec.command.clone(),
+    };
+    let worktree = record
+        .trust_worktree
+        .then_some(record.spec.workdir.as_deref())
+        .flatten();
+    daemon
+        .antigravity_session_command(&record.spec, worktree, &base)
+        .map_err(|refusal| match *refusal {
+            agentdocker_core::Response::Error { message, .. } => anyhow::anyhow!("{message}"),
+            other => anyhow::anyhow!("antigravity session refused: {other:?}"),
+        })
+}
+
+fn launch_for(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Launch> {
+    Ok(Launch {
         format: FORMAT,
         agent: record.id.clone(),
         name: record.spec.name.clone(),
-        command: record.spec.command.clone(),
+        command: command_of(daemon, record)?,
         env: record.spec.env.clone(),
         workdir: record.spec.workdir.clone(),
         tty: record.spec.tty,
         home: daemon.home.clone(),
         socket: daemon.socket.clone(),
         log: daemon.log_path(&record.id),
-    }
+    })
 }
 
 /// Start an owner for the agent's command and learn the prepared child's
@@ -379,7 +409,7 @@ impl std::error::Error for NotActivated {}
 pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spawned> {
     anyhow::ensure!(!record.spec.command.is_empty(), "empty command");
     daemon.validate_native_launch(record)?;
-    let launch = launch_for(daemon, record);
+    let launch = launch_for(daemon, record)?;
     let socket = endpoint(&daemon.home, &record.id);
     // The address is this launch's alone before an owner is started at
     // it: no earlier run's owner still serves there, and no stale exit
@@ -1365,6 +1395,126 @@ pub(crate) fn group_exists(group: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Antigravity CLI session that learned its conversation is
+    /// relaunched resuming the latest it was in (after a /clear, that one),
+    /// never told its first prompt again and with `--continue`/`-c` dropped;
+    /// one that never learned one is relaunched as it was first, since its
+    /// first prompt was never taken. Session `--settings` is built fresh
+    /// from the person's current `settings.json` at every launch so later
+    /// deny/ask or trust edits take effect on relaunch, and an unreadable
+    /// settings file refuses the relaunch.
+    #[test]
+    fn an_antigravity_relaunch_resumes_its_latest_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(dir.path().join("home"), dir.path().join("sock")).unwrap();
+        let settings_dir = daemon
+            .runtime_roots()
+            .home
+            .join(".gemini")
+            .join("antigravity-cli");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+        let settings_file = settings_dir.join("settings.json");
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let canonical = std::fs::canonicalize(&worktree)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(
+            &settings_file,
+            serde_json::json!({
+                "trustedWorkspaces": ["/work/app"],
+                "permissions": {"deny": ["mcp(a/*)"]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let words = |words: &[&str]| {
+            words
+                .iter()
+                .map(|w| (*w).to_owned())
+                .collect::<Vec<String>>()
+        };
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(
+            agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+            agentdocker_core::HUMAN.into(),
+        );
+        let mut record = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "card-1".into(),
+                runtime: "antigravity".into(),
+                command: words(&["/bin/agy", "--continue", "-i", "Work on card AD-1"]),
+                workdir: Some(worktree),
+                labels,
+                allow_agentdocker_tools: true,
+                ..Default::default()
+            },
+            true,
+            chrono::Utc::now(),
+        );
+        record.trust_worktree = true;
+
+        let first = command_of(&daemon, &record).unwrap();
+        assert_eq!(first[0], "/bin/agy");
+        assert_eq!(first[1], "--settings");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&first[2]).unwrap(),
+            serde_json::json!({
+                "trustedWorkspaces": ["/work/app", canonical],
+                "permissions": {"deny": ["mcp(a/*)"], "allow": ["mcp(agentdocker/*)"]}
+            })
+        );
+        assert_eq!(first[3..], ["--continue", "-i", "Work on card AD-1"]);
+
+        record
+            .spec
+            .labels
+            .insert("session_id".into(), "first".into());
+        let resumed = command_of(&daemon, &record).unwrap();
+        assert_eq!(resumed[3..], ["--conversation", "first"]);
+
+        // Later edits to the person's settings.json take effect on relaunch.
+        std::fs::write(
+            &settings_file,
+            serde_json::json!({
+                "trustedWorkspaces": ["/work/app", "/work/other"],
+                "permissions": {"deny": ["mcp(a/*)", "mcp(b/*)"], "ask": ["command(*)"]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        record.conversation = Some("after-clear".into());
+        let after_clear = command_of(&daemon, &record).unwrap();
+        assert_eq!(after_clear[1], "--settings");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&after_clear[2]).unwrap(),
+            serde_json::json!({
+                "trustedWorkspaces": ["/work/app", "/work/other", canonical],
+                "permissions": {
+                    "deny": ["mcp(a/*)", "mcp(b/*)"],
+                    "ask": ["command(*)"],
+                    "allow": ["mcp(agentdocker/*)"]
+                }
+            })
+        );
+        assert_eq!(after_clear[3..], ["--conversation", "after-clear"]);
+
+        // An unreadable settings file refuses the relaunch rather than
+        // dropping the person's rules.
+        std::fs::write(&settings_file, "not json").unwrap();
+        assert!(command_of(&daemon, &record).is_err());
+
+        record.spec.runtime = "claude-code".into();
+        record.spec.allow_agentdocker_tools = false;
+        record.trust_worktree = false;
+        assert_eq!(
+            command_of(&daemon, &record).unwrap(),
+            record.spec.command,
+            "another runtime as it was"
+        );
+    }
     use agentdocker_core::session::ChildIdentity;
 
     #[cfg(unix)]

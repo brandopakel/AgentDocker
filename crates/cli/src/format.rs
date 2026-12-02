@@ -1034,6 +1034,14 @@ pub fn event_line(event: &Event) -> String {
             crate::out::text::shown(model),
             crate::out::text::shown(turn)
         ),
+        EventKind::AgentConversationMoved {
+            agent,
+            conversation,
+        } => format!(
+            "agent conversation {} now {}",
+            agent.short(),
+            crate::out::text::shown(conversation)
+        ),
         EventKind::AgentStandbySet {
             agent,
             bound_secs,

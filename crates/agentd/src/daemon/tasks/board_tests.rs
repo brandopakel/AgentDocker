@@ -801,6 +801,7 @@ async fn a_start_that_panics_leaves_the_card_free_to_start_on_again() {
                 runtime: "no-such-runtime".into(),
                 args: Vec::new(),
                 workdir: None,
+                allow_agentdocker_tools: false,
             })
             .await
         }
@@ -822,6 +823,7 @@ async fn a_start_that_panics_leaves_the_card_free_to_start_on_again() {
         args: Vec::new(),
         from: HUMAN.to_owned(),
         workdir: None,
+        allow_agentdocker_tools: false,
     }]);
     for _ in 0..300 {
         if lock(&d.state).starting_cards.is_empty() {
@@ -851,6 +853,7 @@ async fn an_agent_is_started_on_a_card_only_by_the_person() {
         runtime: "no-such-runtime".into(),
         args: Vec::new(),
         workdir: None,
+        allow_agentdocker_tools: false,
     };
     assert!(matches!(
         d.handle(start(f.agent.id.as_str())).await,
@@ -929,6 +932,7 @@ async fn an_unreadable_browser_is_noted_and_costs_neither_runtimes_nor_a_start()
             runtime: "no-such-runtime".into(),
             args: Vec::new(),
             workdir: None,
+            allow_agentdocker_tools: false,
         })
         .await,
         Response::Error {
@@ -966,6 +970,7 @@ async fn a_waiting_card_is_started_on_only_once_it_clears() {
         runtime: "no-such-runtime".into(),
         args: Vec::new(),
         workdir: None,
+        allow_agentdocker_tools: false,
     };
     let refused = d.handle(start()).await;
     assert!(
@@ -1093,6 +1098,7 @@ async fn card_starts_launch_the_input_adapter_and_queue_the_assignment() {
             args: vec!["--model".into(), "chosen-model".into()],
             from: HUMAN.into(),
             workdir: Some(f.work.clone().into()),
+            allow_agentdocker_tools: false,
         };
         if rule_started {
             let Response::Rule { rule } = d
@@ -1117,7 +1123,12 @@ async fn card_starts_launch_the_input_adapter_and_queue_the_assignment() {
             start.rule = Some(rule);
         }
         let Response::Agent { agent } = d
-            .start_on_card_command(&start, provider.clone(), Ok(daemon_exe))
+            .start_on_card_command(
+                &start,
+                provider.clone(),
+                Ok(daemon_exe),
+                agentdocker_core::runtime::Wiring::Wired,
+            )
             .await
         else {
             panic!("card did not start")
@@ -1217,9 +1228,15 @@ async fn card_start_input_failures_leave_the_card_and_registry_unchanged() {
             args: args.into_iter().map(str::to_owned).collect(),
             from: HUMAN.into(),
             workdir: Some(f.work.clone().into()),
+            allow_agentdocker_tools: false,
         };
         let response = d
-            .start_on_card_command(&start, bin.join(runtime), Ok(daemon_exe.clone()))
+            .start_on_card_command(
+                &start,
+                bin.join(runtime),
+                Ok(daemon_exe.clone()),
+                agentdocker_core::runtime::Wiring::Wired,
+            )
             .await;
         assert!(
             matches!(&response, Response::Error { code: actual, .. } if *actual == code),
@@ -2915,4 +2932,463 @@ async fn only_the_person_saves_a_team_and_an_edit_names_its_revision() {
         why.contains("cannot be told what to do while idle"),
         "{why}"
     );
+}
+
+/// An Antigravity CLI session starts on a card only where something can
+/// reach it: its hooks set up with room for a standby, and agy trusting the
+/// project. It is told the card as its first prompt, none queued, and armed
+/// to stand by for the longest bound. AgentDocker's own tools run without
+/// agy asking only on the person's own opt-in, never a rule's.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_antigravity_session_starts_on_a_card_told_it_first_and_standing_by() {
+    use agentdocker_core::runtime::Wiring;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let f = fixture().await;
+    let d = &f.daemon;
+    let bin = f._dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let daemon_exe = bin.join("agentd");
+    std::fs::write(&daemon_exe, "fixture").unwrap();
+    let provider = bin.join("agy");
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > launch.txt\nexec /bin/sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = d
+        .runtime_roots()
+        .home
+        .join(".gemini")
+        .join("antigravity-cli");
+    std::fs::create_dir_all(&settings).unwrap();
+    let trust = |folders: &[&str]| {
+        std::fs::write(
+            settings.join("settings.json"),
+            serde_json::json!({ "trustedWorkspaces": folders }).to_string(),
+        )
+        .unwrap();
+    };
+    let start = |task: &Task, allow: bool| rules::Start {
+        rule: None,
+        task: task.id.clone(),
+        runtime: "antigravity".into(),
+        args: Vec::new(),
+        from: HUMAN.into(),
+        workdir: Some(f.work.clone().into()),
+        allow_agentdocker_tools: allow,
+    };
+    let launched = || async {
+        let output = PathBuf::from(&f.work).join("launch.txt");
+        let text = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&output)
+                    && text.contains("Work on card")
+                {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session was launched");
+        let _ = std::fs::remove_file(&output);
+        text
+    };
+    let filed = card(
+        d.handle(create(HUMAN, &f.work, "Carry it out", Some("ready"), &[]))
+            .await,
+    );
+    let before = lock(&d.state).registry.all().count();
+    trust(&[]);
+    for (hooks, why) in [
+        (Wiring::Missing, "setup antigravity"),
+        (Wiring::Unverified, "setup antigravity"),
+        (Wiring::Wired, "has not trusted"),
+    ] {
+        let response = d
+            .start_on_card_command(
+                &start(&filed, false),
+                provider.clone(),
+                Ok(daemon_exe.clone()),
+                hooks,
+            )
+            .await;
+        let Response::Error { code, message, .. } = response else {
+            panic!("{response:?}")
+        };
+        assert_eq!(code, ErrorCode::Unavailable, "{message}");
+        assert!(message.contains(why), "{message}");
+    }
+    std::fs::write(settings.join("settings.json"), "not json").unwrap();
+    let bad_settings = d
+        .start_on_card_command(
+            &start(&filed, false),
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await;
+    assert!(
+        matches!(&bad_settings, Response::Error { code: ErrorCode::Unavailable, message, .. } if message.contains("cannot be read")),
+        "{bad_settings:?}"
+    );
+    assert_eq!(
+        lock(&d.state).registry.all().count(),
+        before,
+        "nothing launched"
+    );
+    let mut elsewhere = start(&filed, true);
+    elsewhere.runtime = "codex".into();
+    let response = d
+        .start_on_card_command(
+            &elsewhere,
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await;
+    assert!(
+        matches!(
+            &response,
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ),
+        "the opt-in is for an Antigravity session alone: {response:?}"
+    );
+
+    trust(&[&f.work]);
+    let Response::Agent { agent } = d
+        .start_on_card_command(
+            &start(&filed, true),
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await
+    else {
+        panic!("card did not start")
+    };
+    assert_eq!(
+        agent.standby.as_ref().map(|s| (s.bound_secs, s.launched)),
+        Some((agentdocker_core::agent::STANDBY_MAX_SECS, true)),
+        "the start answer carries its armed standby"
+    );
+    assert!(
+        !agent.spec.command.iter().any(|arg| arg == "--settings"),
+        "stored spec stays clean of the generated session settings: {:?}",
+        agent.spec.command
+    );
+    assert!(
+        !agent.trust_worktree,
+        "non-isolated card start does not mark a worktree to trust"
+    );
+    let argv = launched().await;
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines[0], "--settings", "{argv}");
+    let session: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(
+        session,
+        serde_json::json!({"permissions": {"allow": ["mcp(agentdocker/*)"]}})
+    );
+    assert_eq!(lines[2], "-i");
+    assert!(
+        lines[3].starts_with(&format!("Work on card {}", filed.handle())),
+        "{argv}"
+    );
+    {
+        let mut state = lock(&d.state);
+        let record = state.registry.get(&agent.id).cloned().unwrap();
+        let standby = record.standby.unwrap();
+        assert_eq!(
+            (standby.bound_secs, standby.launched),
+            (agentdocker_core::agent::STANDBY_MAX_SECS, true)
+        );
+        assert_eq!(
+            state.inboxes.get(&agent.id).map_or(0, |queue| queue.len()),
+            0,
+            "told on its command line, none queued"
+        );
+        let assigned = state.resolve_task(filed.id.as_str()).unwrap();
+        assert_eq!(assigned.assignee.as_ref(), Some(&agent.id));
+    }
+    d.handle(Request::Stop {
+        agent: agent.id.to_string(),
+        force: true,
+    })
+    .await;
+
+    // A rule's start never carries the opt-in, whatever asked for it.
+    let second = card(
+        d.handle(create(
+            HUMAN,
+            &f.work,
+            "Carry it out too",
+            Some("ready"),
+            &[],
+        ))
+        .await,
+    );
+    let Response::Rule { rule } = d
+        .handle(Request::RuleCreate {
+            from: HUMAN.into(),
+            project: Some(f.work.clone()),
+            board: None,
+            name: "Start Ready".into(),
+            trigger: Trigger::Enter {
+                lane: "ready".into(),
+            },
+            action: RuleAction::Start {
+                runtime: "antigravity".into(),
+                args: Vec::new(),
+                max: 1,
+            },
+        })
+        .await
+    else {
+        panic!("rule was not created")
+    };
+    let mut by_rule = start(&second, true);
+    by_rule.rule = Some(rule);
+    let Response::Agent { agent } = d
+        .start_on_card_command(
+            &by_rule,
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await
+    else {
+        panic!("card did not start")
+    };
+    assert_eq!(
+        agent.standby.as_ref().map(|s| (s.bound_secs, s.launched)),
+        Some((agentdocker_core::agent::STANDBY_MAX_SECS, true)),
+        "the start answer carries its armed standby"
+    );
+    assert!(
+        !agent.spec.command.iter().any(|arg| arg == "--settings"),
+        "stored spec stays clean of the generated session settings: {:?}",
+        agent.spec.command
+    );
+    assert!(
+        !agent.trust_worktree,
+        "non-isolated card start does not mark a worktree to trust"
+    );
+    let argv = launched().await;
+    assert!(argv.starts_with("-i\n"), "{argv}");
+    d.handle(Request::Stop {
+        agent: agent.id.to_string(),
+        force: true,
+    })
+    .await;
+}
+
+/// An isolated Antigravity card start makes a worktree from the git
+/// checkout's root, so trust is checked on that canonical checkout root,
+/// never on the subfolder the start was asked from:
+/// - a trusted subfolder under an untrusted repo root is refused, naming
+///   the repo root and launching nothing;
+/// - a subfolder under a trusted repo root succeeds, with the new worktree
+///   trusted for that session alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_antigravity_git_card_start_checks_trust_on_the_project_root_not_the_subfolder() {
+    use agentdocker_core::runtime::Wiring;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mono = dir.path().join("mono");
+    let svc = mono.join("svc");
+    std::fs::create_dir_all(&svc).unwrap();
+    std::fs::write(svc.join("a.txt"), "a\n").unwrap();
+    let run_git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&mono)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(ok, "git {args:?}");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "root"]);
+
+    let d = Arc::new(Daemon::open(dir.path().join("home"), dir.path().join("sock")).unwrap());
+    // Register one agent in the git project so the daemon knows the project
+    // is a Git repository and card starts isolate into a worktree.
+    assert!(matches!(
+        d.handle(Request::Register {
+            spec: AgentSpec {
+                name: "seed".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(mono.clone()),
+                ..AgentSpec::default()
+            },
+            pid: None,
+            session: None,
+        })
+        .await,
+        Response::Agent { .. }
+    ));
+
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let daemon_exe = bin.join("agentd");
+    std::fs::write(&daemon_exe, "fixture").unwrap();
+    let provider = bin.join("agy");
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > launch.txt\nexec /bin/sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let settings = d
+        .runtime_roots()
+        .home
+        .join(".gemini")
+        .join("antigravity-cli");
+    std::fs::create_dir_all(&settings).unwrap();
+    let trust = |folders: &[&std::path::Path]| {
+        let list: Vec<String> = folders
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        std::fs::write(
+            settings.join("settings.json"),
+            serde_json::json!({"trustedWorkspaces": list}).to_string(),
+        )
+        .unwrap();
+    };
+
+    let mono_canon = std::fs::canonicalize(&mono).unwrap();
+    let filed = card(
+        d.handle(create(
+            HUMAN,
+            &mono.to_string_lossy(),
+            "Subfolder trust check",
+            Some("ready"),
+            &[],
+        ))
+        .await,
+    );
+    let from_svc = super::rules::Start {
+        rule: None,
+        task: filed.id.clone(),
+        runtime: "antigravity".into(),
+        args: Vec::new(),
+        from: HUMAN.into(),
+        workdir: Some(svc.clone()),
+        allow_agentdocker_tools: false,
+    };
+
+    // Direction 1: subfolder trusted, repo root untrusted -> refused, naming
+    // the canonical repo root and launching nothing.
+    trust(&[&svc]);
+    let before = lock(&d.state).registry.all().count();
+    let refused = d
+        .start_on_card_command(
+            &from_svc,
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await;
+    let Response::Error { code, message, .. } = refused else {
+        panic!("trusted subfolder under untrusted root must be refused: {refused:?}")
+    };
+    assert_eq!(code, ErrorCode::Unavailable, "{message}");
+    assert!(
+        message.contains(&mono_canon.display().to_string()),
+        "refusal names canonical repo root, not subfolder: {message}"
+    );
+    assert_eq!(
+        lock(&d.state).registry.all().count(),
+        before,
+        "nothing launched"
+    );
+    assert!(
+        !mono.join(".agentdocker").join("worktrees").exists(),
+        "no worktree created"
+    );
+
+    // Direction 2: repo root trusted, subfolder not explicitly listed ->
+    // starting from the subfolder succeeds with the worktree trusted.
+    trust(&[&mono]);
+    let Response::Agent { agent } = d
+        .start_on_card_command(
+            &from_svc,
+            provider.clone(),
+            Ok(daemon_exe.clone()),
+            Wiring::Wired,
+        )
+        .await
+    else {
+        panic!("subfolder start under trusted root must succeed")
+    };
+    assert!(
+        agent.trust_worktree,
+        "isolated card start records worktree trust"
+    );
+    assert!(
+        !agent
+            .spec
+            .command
+            .iter()
+            .any(|word| word == "--settings" || word.starts_with("--settings=")),
+        "spec.command keeps no settings snapshot: {:?}",
+        agent.spec.command
+    );
+    let worktree = std::fs::canonicalize(agent.spec.workdir.clone().unwrap()).unwrap();
+    assert_ne!(worktree, mono_canon, "isolated into its own worktree");
+    let marker = worktree.join("launch.txt");
+    let mut argv = String::new();
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && !text.is_empty()
+        {
+            argv = text;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines[0], "--settings", "{argv}");
+    let session: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(
+        session,
+        serde_json::json!({
+            "trustedWorkspaces": [mono.to_string_lossy(), worktree.to_string_lossy()]
+        })
+    );
+    assert_eq!(lines[2], "-i");
+    d.handle(Request::Stop {
+        agent: agent.id.to_string(),
+        force: true,
+    })
+    .await;
 }

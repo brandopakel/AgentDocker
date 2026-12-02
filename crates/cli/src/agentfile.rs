@@ -89,6 +89,7 @@ pub const AGENT_FIELDS: &[(&str, u32)] = &[
     ("config", 2),
     ("idle_messages", 2),
     ("coordinate", 2),
+    ("allow_agentdocker_tools", 2),
 ];
 
 /// The fields whose string values are expanded from version 2 on (and in
@@ -173,6 +174,11 @@ pub struct AgentEntry {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// For an Antigravity CLI agent: let AgentDocker's own MCP tools run
+    /// without agy asking each time, for its session alone. Honoured only
+    /// on the person's own `up`, which says it is in force.
+    #[serde(default)]
+    pub allow_agentdocker_tools: bool,
     /// Version 2: the first instruction, for a command agentdocker builds.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -592,6 +598,7 @@ impl Agentfile {
                     in_pane: entry.in_pane,
                     restart: entry.restart_policy(),
                     depends_on: entry.depends_on.clone(),
+                    allow_agentdocker_tools: entry.allow_agentdocker_tools,
                 };
                 let notes = launch::apply(&mut spec, &entry, host)
                     .with_context(|| format!("agent `{name}`"))?;

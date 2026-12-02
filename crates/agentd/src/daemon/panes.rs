@@ -118,7 +118,19 @@ impl Daemon {
             record.spec.name.clone(),
         );
         let session = tmux::session_name(&record.spec.name);
-        let command = record.spec.command.clone();
+        let command =
+            match self.antigravity_session_command(&record.spec, None, &record.spec.command) {
+                Ok(command) => command,
+                Err(response) => {
+                    return self
+                        .end_before_tmux(
+                            &record,
+                            "antigravity session settings unavailable",
+                            *response,
+                        )
+                        .await;
+                }
+            };
 
         self.refresh_policy_for(record.project.as_ref());
         let refused = lock(&self.state).run_refusal(&record);

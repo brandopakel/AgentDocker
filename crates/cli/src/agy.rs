@@ -18,6 +18,13 @@ pub struct Args {
     /// 59m30s), or `off` to start the CLI without one.
     #[arg(long, value_name = "DURATION|off", default_value = "30m", value_parser = crate::parse_standby)]
     standby: u64,
+    /// Let AgentDocker's own MCP tools run without agy asking each time,
+    /// for this session alone: agy's rule `mcp(agentdocker/*)` in its
+    /// session-only settings. Off unless you give it; never shell commands
+    /// or another server, and none of agy's files written. Only from your
+    /// own terminal: an agent cannot give it.
+    #[arg(long)]
+    allow_agentdocker_tools: bool,
     /// The Antigravity CLI's own options, after `--`.
     #[arg(last = true, allow_hyphen_values = true)]
     arguments: Vec<String>,
@@ -47,6 +54,29 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
             }),
             "the Antigravity CLI's hooks are not set up with room for a standby: run `agentdocker setup antigravity` first"
         );
+    }
+    let mut arguments = args.arguments;
+    if args.allow_agentdocker_tools {
+        ensure!(
+            std::env::var_os("AGENTDOCKER_AGENT_ID").is_none_or(|value| value.is_empty())
+                && crate::sender::resolve(&client, None).await?.is_none(),
+            "an agent cannot allow AgentDocker's tools for a session: only the person, from their own terminal"
+        );
+        ensure!(
+            !arguments
+                .iter()
+                .any(|word| word == "--settings" || word.starts_with("--settings=")),
+            "these options pass their own --settings, which AgentDocker's for the session would replace: give one or the other"
+        );
+        let person = agentdocker_host::runtimes::antigravity_person_settings(&roots.home).map_err(
+            |why| anyhow::anyhow!("the Antigravity CLI's settings cannot be read: {why}"),
+        )?;
+        if let Some(settings) = agentdocker_core::runtime::antigravity_settings(&person, None, true)
+        {
+            arguments.splice(0..0, ["--settings".to_owned(), settings.to_string()]);
+        }
+    }
+    if args.standby > 0 {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
             .context("this process's start cannot be read")?;
@@ -63,7 +93,39 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
             crate::format::span_secs(args.standby)
         );
     }
-    exec(&program, &args.arguments)
+    if args.allow_agentdocker_tools {
+        eprintln!(
+            "AgentDocker: its own tools run without agy asking in this session, as you allowed; agy's own settings are not changed."
+        );
+    }
+    exec(&program, &arguments)
+}
+
+/// What a person starting a card on an Antigravity CLI session is told: how
+/// long it stands by and what reaches it after, whether its worktree was
+/// trusted for it, and what agy asks them.
+pub fn card_session_notes(agent: &agentdocker_core::AgentRecord) -> Vec<String> {
+    let name = &agent.spec.name;
+    let mut notes = vec![format!(
+        "It stands by for messages for up to {} after each turn; past that, nothing reaches it until someone types at its prompt (`agentdocker attach {name}`).",
+        crate::format::span_secs(agentdocker_core::agent::STANDBY_MAX_SECS)
+    )];
+    if agent.trust_worktree
+        && let Some(workdir) = &agent.spec.workdir
+    {
+        notes.push(format!(
+            "Its worktree {} is trusted for this session alone, as a checkout of a project agy trusts; agy's own settings are not changed.",
+            workdir.display()
+        ));
+    }
+    notes.push(if agent.spec.allow_agentdocker_tools {
+        "AgentDocker's own tools run without agy asking in this session, as you allowed.".to_owned()
+    } else {
+        format!(
+            "agy asks before it runs an agentdocker command or one of AgentDocker's tools: answer in its terminal (`agentdocker attach {name}`), or allow them in agy."
+        )
+    });
+    notes
 }
 
 #[cfg(unix)]
@@ -76,4 +138,50 @@ fn exec(program: &std::path::Path, arguments: &[String]) -> Result<()> {
 #[cfg(not(unix))]
 fn exec(_: &std::path::Path, _: &[String]) -> Result<()> {
     bail!("the Antigravity CLI is started this way only on macOS and Linux")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentdocker_core::{AgentRecord, AgentSpec};
+
+    /// The card start notes tell the person the standby bound, whether
+    /// its worktree was trusted for the session alone, and whether the
+    /// permission opt-in is in force.
+    #[test]
+    fn card_session_notes_name_standby_trust_and_permission_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut agent = AgentRecord::new(
+            AgentSpec {
+                name: "antigravity-ad-1".into(),
+                runtime: antigravity::RUNTIME.into(),
+                workdir: Some(worktree),
+                command: vec!["/bin/agy".into(), "-i".into(), "Work on card AD-1".into()],
+                ..AgentSpec::default()
+            },
+            true,
+            chrono::Utc::now(),
+        );
+        agent.trust_worktree = true;
+        let notes = card_session_notes(&agent);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(
+            notes[0].contains("59m") && notes[0].contains("agentdocker attach antigravity-ad-1"),
+            "{notes:?}"
+        );
+        assert!(notes[1].contains("trusted for this session alone"));
+        assert!(notes[2].contains("agy asks before"));
+
+        agent.trust_worktree = false;
+        agent.spec.allow_agentdocker_tools = true;
+        let notes = card_session_notes(&agent);
+        assert_eq!(
+            notes.len(),
+            2,
+            "without trust_worktree, no worktree trust note: {notes:?}"
+        );
+        assert!(notes[1].contains("without agy asking"));
+    }
 }

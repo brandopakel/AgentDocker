@@ -109,6 +109,12 @@ pub struct AgentSpec {
     /// one of them is a server the others talk to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// An Antigravity CLI launch asks that AgentDocker's own MCP tools run
+    /// without agy asking each time, for this session alone: the person's
+    /// opt-in, honoured only on a launch the daemon verifies as theirs
+    /// ([`LAUNCHED_BY_LABEL`]), and never shell commands or another server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_agentdocker_tools: bool,
 }
 
 /// When a managed agent that has exited should be started again.
@@ -575,6 +581,16 @@ pub struct AgentRecord {
     /// [`Standby`]. `None` for a record that never had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby: Option<Standby>,
+    /// The conversation its provider is in now, where it moved from the
+    /// one the session began with (its `session_id`): an Antigravity CLI
+    /// process after `/clear`, or a switch. What a relaunch resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// Whether this record's isolated worktree is trusted for its
+    /// Antigravity CLI session alone: set only by a card start that verified
+    /// trust on the checkout it isolated from, never by a client launch spec.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_worktree: bool,
 }
 
 /// A session's standby at the end of each turn the model finished: its
@@ -1269,6 +1285,8 @@ impl AgentRecord {
             team: None,
             thread: None,
             standby: None,
+            conversation: None,
+            trust_worktree: false,
         }
     }
 }

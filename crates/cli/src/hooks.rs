@@ -533,6 +533,14 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                     .as_ref()
                     .is_some_and(|standby| standby.bound_secs > 0)
             });
+            // A new conversation in the same process (a /clear, a switch)
+            // is what a relaunch resumes: the record learns it.
+            if let Some(report) = record
+                .as_ref()
+                .and_then(|record| antigravity::moved_conversation(record, &event.conversation_id))
+            {
+                let _ = tokio::time::timeout_at(deadline, Backend::call(&client, report)).await;
+            }
             // A call to the model says whether what a woken standby told
             // was read: a continuation of the turn acknowledges it before
             // its own delivery, so nothing is told twice; the person's

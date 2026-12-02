@@ -2,13 +2,33 @@ use super::*;
 
 impl Daemon {
     pub(super) async fn run(self: &Arc<Self>, spec: AgentSpec) -> Response {
+        self.run_trusting(spec, false).await
+    }
+
+    /// [`Self::run`], where `trust_worktree` says that the worktree an
+    /// isolated Antigravity CLI launch is given here is trusted for its
+    /// session: a card start's, made from a project agy already trusts.
+    pub(super) async fn run_trusting(
+        self: &Arc<Self>,
+        spec: AgentSpec,
+        trust_worktree: bool,
+    ) -> Response {
         let mut spec = spec;
         if let Err(refusal) = held_to_command(&mut spec) {
             return *refusal;
         }
+        if spec.allow_agentdocker_tools && spec.runtime != "antigravity" {
+            return Response::error(
+                ErrorCode::Invalid,
+                "only an Antigravity CLI launch takes allow_agentdocker_tools",
+            );
+        }
         // A pane is somebody else's to own, so that path registers what
         // tmux starts rather than supervising a child of ours.
         if spec.in_pane {
+            if let Err(refusal) = self.antigravity_session_command(&spec, None, &spec.command) {
+                return *refusal;
+            }
             return self.run_in_pane(spec).await;
         }
         if spec.command.first().is_none_or(String::is_empty) {
@@ -25,6 +45,20 @@ impl Daemon {
                 }
                 Err(response) => return *response,
             }
+        }
+        record.trust_worktree = trust_worktree && record.spec.isolate;
+        let worktree = record
+            .trust_worktree
+            .then_some(record.spec.workdir.as_deref())
+            .flatten();
+        // Validate before inserting the record so refusals leave no record
+        // or worktree; the `--settings` flag itself is built fresh at each
+        // spawn so `spec.command` stays as given and relaunches see edits.
+        if let Err(refusal) =
+            self.antigravity_session_command(&record.spec, worktree, &record.spec.command)
+        {
+            self.cleanup_isolate(&record).await;
+            return *refusal;
         }
         let project = self.project_for(record.spec.workdir.clone(), true).await;
         let vcs = Self::vcs_for(record.spec.workdir.clone()).await;
@@ -795,6 +829,71 @@ fn activation_refusal(error: &anyhow::Error) -> Response {
         None => ErrorCode::Unconfirmed,
     };
     Response::error(code, format!("failed to execute command: {error:#}"))
+}
+
+impl Daemon {
+    /// An Antigravity CLI launch's command with its session-only settings
+    /// (`--settings`), where it needs any: `worktree` trusted for the
+    /// session, and AgentDocker's own MCP tools allowed where the person
+    /// opted in on a launch the daemon verified as theirs
+    /// (`launched_by=user`). Built fresh at spawn from the person's own agy
+    /// settings, read only, since agy replaces each key it is given, and
+    /// never stored in `spec.command`. Refused: the opt-in on anyone else's
+    /// launch, a launch that passes its own `--settings`, and agy's
+    /// settings that cannot be read.
+    pub(crate) fn antigravity_session_command(
+        &self,
+        spec: &AgentSpec,
+        worktree: Option<&std::path::Path>,
+        command: &[String],
+    ) -> Result<Vec<String>, Box<Response>> {
+        let allow = spec.allow_agentdocker_tools;
+        if spec.runtime != "antigravity" || (!allow && worktree.is_none()) {
+            return Ok(command.to_vec());
+        }
+        if allow
+            && spec
+                .labels
+                .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
+                .map(String::as_str)
+                != Some(agentdocker_core::HUMAN)
+        {
+            return Err(Box::new(Response::error(
+                ErrorCode::Forbidden,
+                "only the person allows AgentDocker's own tools in an Antigravity session, on a launch of their own",
+            )));
+        }
+        if command
+            .iter()
+            .any(|word| word == "--settings" || word.starts_with("--settings="))
+        {
+            return Err(Box::new(Response::error(
+                ErrorCode::Invalid,
+                "this launch passes its own --settings, which AgentDocker's for the session would replace: give one or the other",
+            )));
+        }
+        let home = self.runtime_roots().home;
+        let person = agentdocker_host::runtimes::antigravity_person_settings(&home).map_err(|why| {
+            Box::new(Response::error(
+                ErrorCode::Unavailable,
+                format!("the Antigravity CLI's settings cannot be read ({why}), so this session's cannot be built on them"),
+            ))
+        })?;
+        let worktree = worktree.map(|path| {
+            std::fs::canonicalize(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        });
+        let mut built = command.to_vec();
+        if let Some(settings) =
+            agentdocker_core::runtime::antigravity_settings(&person, worktree.as_deref(), allow)
+            && !built.is_empty()
+        {
+            built.splice(1..1, ["--settings".to_owned(), settings.to_string()]);
+        }
+        Ok(built)
+    }
 }
 
 /// A launch's provider and model held to what its command gives the

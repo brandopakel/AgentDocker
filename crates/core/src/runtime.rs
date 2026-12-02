@@ -100,6 +100,107 @@ pub fn hook_timeout_floor(runtime: &str, event: &str) -> Option<u64> {
     (runtime == "antigravity" && event == "Stop").then_some(ANTIGRAVITY_STOP_TIMEOUT_SECONDS)
 }
 
+/// The rule that lets AgentDocker's own MCP tools run in an Antigravity CLI
+/// session without asking: agy's own form, for the server setup names.
+pub const ANTIGRAVITY_TOOLS_RULE: &str = "mcp(agentdocker/*)";
+
+/// The Antigravity CLI's session-only settings (`--settings`) for a launch,
+/// from the person's own `settings.json` (`person`, read only): agy replaces
+/// each top-level key `--settings` names, so a key is given whole, the
+/// person's values kept. `worktree` is added to their trusted workspaces;
+/// `allow_tools` adds [`ANTIGRAVITY_TOOLS_RULE`] to their `permissions.allow`,
+/// their deny and ask rules kept. `None` when there is nothing to say.
+pub fn antigravity_settings(
+    person: &serde_json::Value,
+    worktree: Option<&str>,
+    allow_tools: bool,
+) -> Option<serde_json::Value> {
+    use serde_json::{Value, json};
+    let mut settings = serde_json::Map::new();
+    if let Some(worktree) = worktree {
+        let mut trusted: Vec<Value> = person
+            .get("trustedWorkspaces")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !trusted.iter().any(|path| path.as_str() == Some(worktree)) {
+            trusted.push(json!(worktree));
+        }
+        settings.insert("trustedWorkspaces".into(), Value::Array(trusted));
+    }
+    if allow_tools {
+        let mut permissions = person
+            .get("permissions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut allow: Vec<Value> = permissions
+            .get("allow")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !allow
+            .iter()
+            .any(|rule| rule.as_str() == Some(ANTIGRAVITY_TOOLS_RULE))
+        {
+            allow.push(json!(ANTIGRAVITY_TOOLS_RULE));
+        }
+        permissions.insert("allow".into(), Value::Array(allow));
+        settings.insert("permissions".into(), Value::Object(permissions));
+    }
+    (!settings.is_empty()).then_some(Value::Object(settings))
+}
+
+/// An Antigravity CLI launch command relaunched for the session it ran:
+/// its first prompt (`-i`/`--prompt-interactive`) is not given again, and
+/// it resumes `conversation` (`--conversation`) instead of starting
+/// another. Any earlier choice of conversation (`--conversation`, `-r`,
+/// `--resume`, `-c`, `--continue`) is replaced.
+pub fn antigravity_relaunch(command: &[String], conversation: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut words = command.iter();
+    if let Some(program) = words.next() {
+        kept.push(program.clone());
+    }
+    let valued = [
+        "-i",
+        "--prompt-interactive",
+        "--conversation",
+        "-r",
+        "--resume",
+    ];
+    let switches = ["-c", "--continue"];
+    let mut tail = Vec::new();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            tail.push(word.clone());
+            tail.extend(words.cloned());
+            break;
+        }
+        if valued.contains(&word.as_str()) {
+            words.next();
+            continue;
+        }
+        if valued
+            .iter()
+            .any(|flag| word.starts_with(&format!("{flag}=")))
+        {
+            continue;
+        }
+        if switches.contains(&word.as_str())
+            || switches
+                .iter()
+                .any(|flag| word.starts_with(&format!("{flag}=")))
+        {
+            continue;
+        }
+        kept.push(word.clone());
+    }
+    kept.extend(["--conversation".to_owned(), conversation.to_owned()]);
+    kept.extend(tail);
+    kept
+}
+
 /// The hook events AgentDocker's adapter expects a runtime to have
 /// installed, with the matcher each needs; empty for a runtime without
 /// one.
@@ -584,6 +685,111 @@ impl RuntimeSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session's settings keep the person's own values whole, since agy
+    /// replaces each key it is given, and add only the worktree and the
+    /// rule for AgentDocker's own tools.
+    #[test]
+    fn a_sessions_settings_keep_the_persons_own_and_add_only_ours() {
+        use serde_json::json;
+        let person = json!({
+            "model": "m",
+            "trustedWorkspaces": ["/work/app"],
+            "permissions": {"allow": ["command(git)"], "deny": ["mcp(other/*)"]},
+        });
+        assert_eq!(
+            antigravity_settings(&person, None, false),
+            None,
+            "nothing to say"
+        );
+        let both = antigravity_settings(
+            &person,
+            Some("/work/app/.agentdocker/worktrees/card-1"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            both["trustedWorkspaces"],
+            json!(["/work/app", "/work/app/.agentdocker/worktrees/card-1"])
+        );
+        assert_eq!(
+            both["permissions"],
+            json!({"allow": ["command(git)", ANTIGRAVITY_TOOLS_RULE], "deny": ["mcp(other/*)"]})
+        );
+        assert!(
+            both.get("model").is_none(),
+            "a key not named stays the person's"
+        );
+        let again = antigravity_settings(&both, Some("/work/app"), true).unwrap();
+        assert_eq!(
+            again["trustedWorkspaces"], both["trustedWorkspaces"],
+            "never twice"
+        );
+        assert_eq!(again["permissions"], both["permissions"]);
+        let bare = antigravity_settings(&json!({}), None, true).unwrap();
+        assert_eq!(
+            bare,
+            json!({"permissions": {"allow": [ANTIGRAVITY_TOOLS_RULE]}})
+        );
+        assert_eq!(ANTIGRAVITY_TOOLS_RULE, "mcp(agentdocker/*)");
+    }
+
+    /// A relaunch resumes the conversation and never gives the first
+    /// prompt again; another choice of conversation gives way to it.
+    #[test]
+    fn a_relaunch_resumes_its_conversation_without_its_first_prompt() {
+        let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            antigravity_relaunch(
+                &words(&[
+                    "/bin/agy",
+                    "--settings",
+                    "{}",
+                    "-i",
+                    "Work on card AD-1",
+                    "--model",
+                    "m"
+                ]),
+                "c-2"
+            ),
+            words(&[
+                "/bin/agy",
+                "--settings",
+                "{}",
+                "--model",
+                "m",
+                "--conversation",
+                "c-2"
+            ])
+        );
+        assert_eq!(
+            antigravity_relaunch(
+                &words(&[
+                    "/bin/agy",
+                    "--prompt-interactive",
+                    "x",
+                    "--conversation",
+                    "c-1",
+                    "-r",
+                    "c-0",
+                    "-r=c-8",
+                    "-i=first",
+                    "--resume=c-9",
+                    "--continue",
+                    "-c",
+                    "--continue=true",
+                    "--model",
+                    "m"
+                ]),
+                "c-2"
+            ),
+            words(&["/bin/agy", "--model", "m", "--conversation", "c-2"])
+        );
+        assert_eq!(
+            antigravity_relaunch(&words(&["/bin/agy"]), "c-2"),
+            words(&["/bin/agy", "--conversation", "c-2"])
+        );
+    }
 
     #[test]
     fn the_table_is_consistent() {

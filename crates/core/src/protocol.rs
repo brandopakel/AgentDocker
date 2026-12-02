@@ -546,6 +546,14 @@ pub enum Request {
         agent: String,
         continuation: bool,
     },
+    /// The conversation `agent`'s provider is in now, where it moved from
+    /// the one the session began with: what a relaunch resumes
+    /// (`AgentRecord::conversation`). From inside the agent's session.
+    /// Answers `ok`.
+    ReportConversation {
+        agent: String,
+        conversation: String,
+    },
     /// Actual adapter contact, bound to a live provider process generation.
     /// It does not establish idle wake or provider message consumption.
     ReportAdapter {
@@ -1172,6 +1180,11 @@ pub enum Request {
         /// knows when absent.
         #[serde(default)]
         workdir: Option<std::path::PathBuf>,
+        /// An Antigravity CLI session may run AgentDocker's own MCP tools
+        /// without agy asking each time (`AgentSpec::allow_agentdocker_tools`):
+        /// the person's opt-in for this start alone.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_agentdocker_tools: bool,
     },
     /// A project's tags. Answers `tags`.
     Tags {

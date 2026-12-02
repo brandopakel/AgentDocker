@@ -166,6 +166,7 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         | R::ReviewRequest { agent, .. }
         | R::Review { agent, .. }
         | R::SupersedeVerdict { agent, .. }
+        | R::ReportConversation { agent, .. }
         | R::StandbySet { agent, .. }
         | R::StandbyLaunch { agent, .. }
         | R::Standby { agent, .. }

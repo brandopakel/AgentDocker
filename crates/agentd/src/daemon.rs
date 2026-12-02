@@ -2699,6 +2699,7 @@ impl Daemon {
             | Request::Report { .. }
             | Request::ReportActivity { .. }
             | Request::ReportModel { .. }
+            | Request::ReportConversation { .. }
             | Request::StandbySet { .. }
             | Request::StandbyLaunch { .. }
             | Request::Standby { .. }
@@ -3112,6 +3113,10 @@ impl Daemon {
                     reporter,
                 )
             }
+            Request::ReportConversation {
+                agent,
+                conversation,
+            } => lock(&self.state).report_conversation(&agent, &conversation),
             Request::StandbySet {
                 agent,
                 target,
@@ -3555,7 +3560,18 @@ impl Daemon {
                 runtime,
                 args,
                 workdir,
-            } => self.task_start(&from, &task, runtime, args, workdir).await,
+                allow_agentdocker_tools,
+            } => {
+                self.task_start(
+                    &from,
+                    &task,
+                    runtime,
+                    args,
+                    workdir,
+                    allow_agentdocker_tools,
+                )
+                .await
+            }
             Request::Tags { project } => self.tags(project).await,
             Request::TagSave {
                 from,

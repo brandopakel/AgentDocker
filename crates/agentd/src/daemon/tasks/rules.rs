@@ -25,6 +25,10 @@ pub(in crate::daemon) struct Start {
     pub from: String,
     /// Where to start it, when the caller said.
     pub workdir: Option<PathBuf>,
+    /// The person's opt-in, on their own start alone, that an Antigravity
+    /// CLI session runs AgentDocker's own MCP tools without agy asking.
+    /// Never a rule's.
+    pub allow_agentdocker_tools: bool,
 }
 
 fn rule_doc(rule: &Rule) -> Doc {
@@ -246,6 +250,7 @@ impl State {
                     args: args.clone(),
                     from: HUMAN.to_owned(),
                     workdir: None,
+                    allow_agentdocker_tools: false,
                 }));
             }
         }
@@ -620,6 +625,7 @@ impl Daemon {
         runtime: String,
         args: Vec<String>,
         workdir: Option<PathBuf>,
+        allow_agentdocker_tools: bool,
     ) -> Response {
         let id = {
             let mut state = lock(&self.state);
@@ -658,6 +664,7 @@ impl Daemon {
                 args,
                 from: from.to_owned(),
                 workdir,
+                allow_agentdocker_tools,
             },
             starting,
         )
@@ -692,11 +699,9 @@ impl Daemon {
                 return Response::error(ErrorCode::Unavailable, "runtime inventory worker failed");
             }
         };
-        let Some(cli) = runtimes
-            .iter()
-            .find(|r| r.name == start.runtime)
-            .and_then(|r| r.cli.clone())
-        else {
+        let found = runtimes.iter().find(|r| r.name == start.runtime);
+        let hooks = found.map(|r| r.hooks).unwrap_or_default();
+        let Some(cli) = found.and_then(|r| r.cli.clone()) else {
             return Response::error(
                 ErrorCode::NotFound,
                 format!(
@@ -705,8 +710,13 @@ impl Daemon {
                 ),
             );
         };
-        self.start_on_card_command(start, cli, agentdocker_host::procinfo::executable_path())
-            .await
+        self.start_on_card_command(
+            start,
+            cli,
+            agentdocker_host::procinfo::executable_path(),
+            hooks,
+        )
+        .await
     }
 
     // Both manual and rule starts use this launch path. The selected provider
@@ -717,6 +727,7 @@ impl Daemon {
         start: &Start,
         cli: PathBuf,
         executable: std::io::Result<PathBuf>,
+        hooks: agentdocker_core::runtime::Wiring,
     ) -> Response {
         let (task, workdir, git, persons) = {
             let mut state = lock(&self.state);
@@ -756,8 +767,27 @@ impl Daemon {
                 return refusal;
             }
         }
+        let antigravity = start.runtime == "antigravity";
+        if start.allow_agentdocker_tools && !antigravity {
+            return Response::error(
+                ErrorCode::Invalid,
+                format!(
+                    "allowing AgentDocker's tools without asking is for an Antigravity CLI session, and this one runs `{}`",
+                    start.runtime
+                ),
+            );
+        }
+        if antigravity && let Err(refusal) = self.antigravity_card_ready(hooks, &workdir, git).await
+        {
+            return *refusal;
+        }
         let mut command = vec![cli.to_string_lossy().into_owned()];
         command.extend(start.args.iter().cloned());
+        // The Antigravity CLI is told the card as its first prompt: nothing
+        // can reach it before its first turn ends, when its standby begins.
+        if antigravity {
+            command.extend(["-i".to_owned(), rule::start_prompt(&task)]);
+        }
         let mut labels = BTreeMap::from([(
             agentdocker_core::agent::NAME_LABEL.to_owned(),
             agentdocker_core::agent::GENERATED_NAME.to_owned(),
@@ -780,16 +810,27 @@ impl Daemon {
             labels,
             isolate: git,
             tty: true,
+            // The person's own start alone: a rule's never carries it.
+            allow_agentdocker_tools: antigravity
+                && start.rule.is_none()
+                && persons
+                && start.allow_agentdocker_tools,
             ..AgentSpec::default()
         };
         if let Err(response) = prepare_card_input(&mut spec, executable) {
             return *response;
         }
-        let agent = match self.run(spec).await {
+        // The worktree it is given is a checkout of a project agy already
+        // trusts, made here: trusted for this session alone.
+        let agent = match self.run_trusting(spec, antigravity).await {
             Response::Agent { agent } => agent,
             other => return other,
         };
         let mut state = lock(&self.state);
+        if antigravity {
+            state.arm_own_launch(&agent.id, agentdocker_core::agent::STANDBY_MAX_SECS);
+        }
+        let agent = state.registry.get(&agent.id).cloned().unwrap_or(agent);
         let now = Utc::now();
         state.expire_leases_at(now);
         let mut task = match state.resolve_task(start.task.as_str()) {
@@ -886,8 +927,66 @@ impl Daemon {
         ) {
             return error;
         }
-        state.tell_holder(&start.from, &agent.id, &task, rule::start_prompt(&task));
+        // The Antigravity CLI was told it as its first prompt: a queued
+        // copy would be told again at that prompt.
+        if !antigravity {
+            state.tell_holder(&start.from, &agent.id, &task, rule::start_prompt(&task));
+        }
         Response::Agent { agent }
+    }
+
+    /// Whether an Antigravity CLI session can be started on a card in
+    /// `workdir`: its hooks installed here (not Windows) and set up, its
+    /// turn end with room for a standby, since its standby is how anything
+    /// reaches it; and agy trusting the folder the session will work from
+    /// (when `isolate`, the canonical checkout root `isolate` makes the
+    /// worktree from; otherwise `workdir` itself), since nobody answers its
+    /// trust question in a terminal the daemon runs. agy's own settings are
+    /// read, never written.
+    async fn antigravity_card_ready(
+        &self,
+        hooks: agentdocker_core::runtime::Wiring,
+        workdir: &std::path::Path,
+        isolate: bool,
+    ) -> Result<(), Box<Response>> {
+        use agentdocker_core::runtime::Wiring;
+        if !super::super::standby::stands_by("antigravity") {
+            return Err(Box::new(Response::unavailable(
+                "an Antigravity CLI session starts on a card only where its hooks are installed, and they are not on Windows",
+            )));
+        }
+        if hooks != Wiring::Wired {
+            return Err(Box::new(Response::unavailable(
+                "the Antigravity CLI's hooks are not set up with room for a standby, so nothing could reach the session: run `agentdocker setup antigravity` first",
+            )));
+        }
+        let trust_folder = if isolate {
+            let Some(base) = self
+                .project_for(Some(workdir.to_path_buf()), false)
+                .await
+                .filter(|p| p.source == ProjectSource::Git)
+            else {
+                return Err(Box::new(Response::invalid(
+                    "isolate needs a working directory inside a git checkout",
+                )));
+            };
+            agentdocker_host::project::canonical(base.dir())
+        } else {
+            workdir.to_path_buf()
+        };
+        let home = self.runtime_roots().home;
+        let settings = agentdocker_host::runtimes::antigravity_person_settings(&home).map_err(|why| {
+            Box::new(Response::unavailable(format!(
+                "the Antigravity CLI's settings cannot be read ({why}), so whether it trusts this project is not known"
+            )))
+        })?;
+        if !agentdocker_host::runtimes::antigravity_trusts(&settings, &trust_folder) {
+            return Err(Box::new(Response::unavailable(format!(
+                "the Antigravity CLI has not trusted {}: open it in agy once and trust it, then start again",
+                trust_folder.display()
+            ))));
+        }
+        Ok(())
     }
 }
 
@@ -940,6 +1039,8 @@ fn prepare_card_input(
     let enable = match spec.runtime.as_str() {
         "claude-code" => enable_claude_channel,
         "codex" => enable_codex_input,
+        // Its standby, armed at launch, is its input: nothing to wrap.
+        "antigravity" => return Ok(()),
         _ => {
             return Err(Box::new(Response::unavailable(format!(
                 "starting on a card needs idle message delivery; {} has no supported input adapter",

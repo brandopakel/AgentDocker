@@ -711,6 +711,7 @@ fn registration_spec(
         in_pane: false,
         restart: Default::default(),
         depends_on: Vec::new(),
+        allow_agentdocker_tools: false,
     }
 }
 
