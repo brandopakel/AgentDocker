@@ -3139,6 +3139,11 @@ impl Daemon {
                 match state.resolve(&agent) {
                     Ok(id) => {
                         state.end_standby(&id, None, reason);
+                        // With no wait in progress there is still a
+                        // listening to end, and a record to say so.
+                        if reason == agentdocker_core::agent::StandbyEnd::Stopped {
+                            state.standby_stopped(&id);
+                        }
                         state.write_failure().unwrap_or(Response::Ok)
                     }
                     Err(error) => *error,

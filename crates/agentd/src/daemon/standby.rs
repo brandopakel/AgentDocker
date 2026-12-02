@@ -133,6 +133,32 @@ impl State {
         );
     }
 
+    /// A turn of `agent`'s, a session armed to stand by, ended and no
+    /// standby followed it ([`StandbyEnd::Stopped`]): the listening an
+    /// earlier wait left is over, and the record says that it stopped and
+    /// when, so that it reads as no longer listening. Nothing to say for a
+    /// session that is not armed, and nothing twice.
+    pub(super) fn standby_stopped(&mut self, agent: &AgentId) {
+        let Some(record) = self.registry.get(agent) else {
+            return;
+        };
+        let Some(standby) = record.standby.as_ref().filter(|standby| {
+            standby.bound_secs > 0
+                && record.status.is_live()
+                && standby.standing_by.is_none()
+                && (standby.listening_until.is_some()
+                    || standby
+                        .ended
+                        .as_ref()
+                        .is_none_or(|ended| ended.reason != StandbyEnd::Stopped))
+        }) else {
+            return;
+        };
+        let standby = standby.clone();
+        let record = record.clone();
+        self.standby_ended(record, standby, StandbyEnd::Stopped);
+    }
+
     /// Arm, change or end a standby ([`standby_change`]).
     pub(super) fn standby_set(
         &mut self,
@@ -166,7 +192,8 @@ impl State {
         if bound_secs > 0 && !record.status.is_live() {
             return Response::error(ErrorCode::Conflict, "a standby is armed for a live session");
         }
-        let standby = match standby_change(&record, &actor.id, actor.human, bound_secs) {
+        let standby = match standby_change(&record, &actor.id, actor.human, bound_secs, Utc::now())
+        {
             Ok(standby) => standby,
             Err(why) => return Response::error(ErrorCode::Forbidden, why),
         };
@@ -451,10 +478,9 @@ impl Daemon {
             };
             let now = Utc::now();
             // The listening this wait belongs to: the one a wait before it
-            // left unfinished, or a new one of the standby's bound.
+            // carried to it, or a new one of the standby's bound.
             let listening = standby
-                .listening_until
-                .filter(|listening| *listening > now)
+                .listening_at(now)
                 .unwrap_or(now + chrono::Duration::seconds(standby.bound_secs as i64));
             let until = until.min(listening);
             // A message already waiting needs no wait.
@@ -980,6 +1006,138 @@ mod tests {
         send(&daemon, &other, &lead, "ready for you").await;
         answered(hold(&daemon, &lead, 1)).await;
         assert_eq!(standby_clock(&record(&daemon, &lead.id), Utc::now()), None);
+    }
+
+    /// Arming again while a wait is in progress keeps the session
+    /// listening for the bound now set: the record reads it at once, and
+    /// the wait that then runs out is answered with that listening, for
+    /// the hook to carry on.
+    #[tokio::test]
+    async fn arming_again_during_a_wait_keeps_listening_for_the_new_bound() {
+        use agentdocker_core::agent::{StandbyClock, standby_clock};
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let lead = lead(&daemon).await;
+        daemon.handle(set(HUMAN, &lead, 600)).await;
+        let held = hold(&daemon, &lead, 2);
+        assert!(standing(&daemon, &lead.id).await);
+        let hours = chrono::Duration::hours;
+        let before = Utc::now();
+        daemon.handle(set(HUMAN, &lead, 8 * 3600)).await;
+        let after = Utc::now();
+        let armed = record(&daemon, &lead.id);
+        assert!(
+            matches!(
+                standby_clock(&armed, after),
+                Some(StandbyClock::Listening { until })
+                    if until >= before + hours(8) && until <= after + hours(8)
+            ),
+            "{:?}",
+            armed.standby
+        );
+        let answer = answered(held).await;
+        let Response::Standby {
+            ended: StandbyEnd::Bound,
+            listening_until: Some(until),
+        } = answer
+        else {
+            panic!("the wait ran out with nothing to carry on: {answer:?}");
+        };
+        assert!(until >= before + hours(8) && until <= after + hours(8));
+        // Armed for less while it waits: the wait ends with the listening.
+        let held = hold(&daemon, &lead, 60);
+        assert!(standing(&daemon, &lead.id).await);
+        daemon.handle(set(HUMAN, &lead, 1)).await;
+        let short = answered(held).await;
+        assert!(
+            matches!(
+                short,
+                Response::Standby {
+                    ended: StandbyEnd::Bound,
+                    listening_until: None,
+                }
+            ),
+            "{short:?}"
+        );
+    }
+
+    /// A turn of an armed session that ends with no standby after it (the
+    /// turn that was to carry a listening on did not finish) is told by
+    /// its hook: the listening is over, the record says it stopped and
+    /// reads as no longer listening, once; and the next turn's wait
+    /// begins a listening of its own. A session that is not armed has
+    /// nothing to say.
+    #[tokio::test]
+    async fn a_turn_that_ends_with_no_standby_after_it_reads_as_not_listening() {
+        use agentdocker_core::agent::{StandbyClock, standby_clock};
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let lead = lead(&daemon).await;
+        daemon.handle(set(HUMAN, &lead, 3600)).await;
+        let first = answered(hold(&daemon, &lead, 1)).await;
+        let Response::Standby {
+            ended: StandbyEnd::Bound,
+            listening_until: Some(listening),
+        } = first
+        else {
+            panic!("{first:?}");
+        };
+        let stop = || Request::StandbyEnd {
+            agent: lead.id.to_string(),
+            reason: StandbyEnd::Stopped,
+        };
+        assert!(matches!(daemon.handle(stop()).await, Response::Ok));
+        let stopped = record(&daemon, &lead.id);
+        let standby = stopped.standby.clone().unwrap();
+        assert_eq!(standby.listening_until, None);
+        assert_eq!(
+            standby.ended.map(|ended| ended.reason),
+            Some(StandbyEnd::Stopped)
+        );
+        let now = Utc::now();
+        assert!(
+            matches!(
+                standby_clock(&stopped, now),
+                Some(StandbyClock::Ended {
+                    reason: StandbyEnd::Stopped,
+                    ..
+                })
+            ),
+            "{:?}",
+            stopped.standby
+        );
+        assert_eq!(
+            agentdocker_core::readiness::decide(&stopped, now, None).state,
+            agentdocker_core::readiness::State::StandbyEnded
+        );
+        let said = |daemon: &Arc<Daemon>| {
+            ended(daemon)
+                .into_iter()
+                .filter(|reason| *reason == StandbyEnd::Stopped)
+                .count()
+        };
+        assert_eq!(said(&daemon), 1);
+        daemon.handle(stop()).await;
+        assert_eq!(said(&daemon), 1, "said once");
+        let next = answered(hold(&daemon, &lead, 1)).await;
+        assert!(
+            matches!(
+                next,
+                Response::Standby {
+                    ended: StandbyEnd::Bound,
+                    listening_until: Some(until),
+                } if until > listening
+            ),
+            "a listening of its own, not the one that stopped: {next:?}"
+        );
+        let other = other(&daemon).await;
+        daemon
+            .handle(Request::StandbyEnd {
+                agent: other.id.to_string(),
+                reason: StandbyEnd::Stopped,
+            })
+            .await;
+        assert!(record(&daemon, &other.id).standby.is_none(), "never armed");
     }
 
     /// A newer standby of the session supersedes the older; one whose

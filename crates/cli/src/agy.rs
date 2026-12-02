@@ -12,12 +12,16 @@ use crate::client::Client;
 use crate::hooks::antigravity;
 use agentdocker_core::{HUMAN, Request};
 
+/// How long a session started here listens unless told, as the option's
+/// default is written: [`agentdocker_core::agent::STANDBY_LAUNCH_SECS`].
+pub(crate) const STANDBY_DEFAULT: &str = "8h";
+
 #[derive(clap::Args)]
 pub struct Args {
     /// How long the session listens for a message after each turn (`8h`,
     /// `30m`, `90s`; at most 24h), or `off` to start the CLI without a
     /// standby.
-    #[arg(long, value_name = "DURATION|off", default_value = "8h", value_parser = crate::parse_standby)]
+    #[arg(long, value_name = "DURATION|off", default_value = STANDBY_DEFAULT, value_parser = crate::parse_standby)]
     standby: u64,
     /// Let AgentDocker's own MCP tools run without agy asking each time,
     /// for this session alone: agy's rule `mcp(agentdocker/*)` in its

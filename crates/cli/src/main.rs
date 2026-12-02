@@ -8212,6 +8212,11 @@ mod tests {
         assert_eq!(parse_standby("OFF"), Ok(0));
         assert_eq!(parse_standby("59m"), Ok(3540));
         assert_eq!(parse_standby("8h"), Ok(28800));
+        // `agentdocker agy` listens for the launch's span unless told.
+        assert_eq!(
+            parse_standby(agy::STANDBY_DEFAULT),
+            Ok(agentdocker_core::agent::STANDBY_LAUNCH_SECS)
+        );
         assert_eq!(parse_standby("24h"), Ok(86400));
         for bad in ["25h", "0m", "5d", "m", "", "-5m", "86401s"] {
             assert!(parse_standby(bad).is_err(), "{bad:?}");

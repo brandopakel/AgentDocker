@@ -629,6 +629,20 @@ pub struct Standby {
     pub ended: Option<StandbyEnded>,
 }
 
+impl Standby {
+    /// The listening a wait beginning at `now` belongs to, where an
+    /// earlier wait left one to take up: the one in progress, or one whose
+    /// last wait ran out at its bound no longer than
+    /// [`STANDBY_BETWEEN_WAITS`] ago. A listening left by a wait that
+    /// nothing carried on is over, and the next wait begins a new one.
+    pub fn listening_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let carried = self.ended.as_ref().is_none_or(|ended| {
+            ended.reason == StandbyEnd::Bound && now - ended.at < STANDBY_BETWEEN_WAITS
+        });
+        self.listening_until.filter(|until| carried && *until > now)
+    }
+}
+
 /// The end of a standby: when, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandbyEnded {
@@ -662,11 +676,16 @@ pub const STANDBY_END_SETTLES: chrono::Duration = chrono::Duration::seconds(15);
 
 /// What `record`'s standby clock reads at `now`: listening, while a wait
 /// is in progress or the next one of the same listening is about to
-/// begin; ended, when an armed session's standby ran out or was cut and
-/// nothing of the session has run since; none for a session that is not
-/// armed, or that left its standby to work (a message woke it, the person
-/// typed, or one of its hooks has run since the standby ended: it is in
-/// a turn, and stands by again at that turn's end).
+/// begin; ended, when an armed session's standby ran out, was cut or was
+/// not taken up again and nothing of the session has run since; none for a
+/// session that is not armed, or that left its standby to work (a message
+/// woke it, the person typed, or one of its hooks has run since the
+/// standby ended: it is in a turn, and stands by again at that turn's
+/// end). A wait that ran out with listening left is carried on by a short
+/// turn of the session: that turn's hooks are the standby's own, so a
+/// listening no wait took up within [`STANDBY_BETWEEN_WAITS`] reads as
+/// ended whatever ran in that time, and only a hook that ran after it
+/// says the session is in a turn again.
 pub fn standby_clock(record: &AgentRecord, now: DateTime<Utc>) -> Option<StandbyClock> {
     let standby = record
         .standby
@@ -684,27 +703,34 @@ pub fn standby_clock(record: &AgentRecord, now: DateTime<Utc>) -> Option<Standby
         });
     }
     let ended = standby.ended.as_ref()?;
+    // Whether a hook of the session has run later than `after` the end.
+    let ran_since = |after: chrono::Duration| {
+        record
+            .adapter_contacts
+            .get(&crate::AdapterKind::Hooks)
+            .is_some_and(|contact| contact.observed_at > ended.at + after)
+    };
+    let stopped = Some(StandbyClock::Ended {
+        at: ended.at,
+        reason: ended.reason,
+    });
     match ended.reason {
-        StandbyEnd::Bound
-            if standby.listening_until.is_some_and(|until| until > now)
-                && now - ended.at < STANDBY_BETWEEN_WAITS =>
-        {
-            Some(StandbyClock::Listening {
-                until: standby.listening_until?,
-            })
+        StandbyEnd::Bound if standby.listening_until.is_some() => {
+            if let Some(until) = standby.listening_at(now) {
+                Some(StandbyClock::Listening { until })
+            } else if ran_since(STANDBY_BETWEEN_WAITS) {
+                None
+            } else {
+                stopped
+            }
         }
-        StandbyEnd::Bound | StandbyEnd::Closed | StandbyEnd::Unknown
-            if record
-                .adapter_contacts
-                .get(&crate::AdapterKind::Hooks)
-                .is_none_or(|contact| contact.observed_at <= ended.at + STANDBY_END_SETTLES) =>
-        {
-            Some(StandbyClock::Ended {
-                at: ended.at,
-                reason: ended.reason,
-            })
+        StandbyEnd::Bound | StandbyEnd::Closed | StandbyEnd::Stopped | StandbyEnd::Unknown => {
+            if ran_since(STANDBY_END_SETTLES) {
+                None
+            } else {
+                stopped
+            }
         }
-        StandbyEnd::Bound | StandbyEnd::Closed | StandbyEnd::Unknown => None,
         StandbyEnd::Woke
         | StandbyEnd::Typed
         | StandbyEnd::ParentGone
@@ -784,6 +810,11 @@ pub enum StandbyEnd {
     /// The hook went without a word: the person pressed Esc, or the hook
     /// was killed.
     Closed,
+    /// A turn of the armed session ended and no standby followed it: the
+    /// turn did not finish (it failed, met a provider limit, or the person
+    /// stopped it), it had been kept going [`STANDBY_WAKES`] times, or a
+    /// wait that ran out with listening left was too short to carry on.
+    Stopped,
     #[serde(other)]
     Unknown,
 }
@@ -798,6 +829,7 @@ impl StandbyEnd {
             Self::Off => "off",
             Self::Superseded => "superseded",
             Self::Closed => "closed",
+            Self::Stopped => "stopped",
             Self::Unknown => "unknown",
         }
     }
@@ -807,12 +839,15 @@ impl StandbyEnd {
 /// (`bound_secs` 0 ends it), asked by `by`: the person arms any session's;
 /// an agent may shorten or end its own, and arm itself (or lengthen its
 /// own) only in a session launched to stand by; never another's. A message
-/// from another agent can therefore never put a session into standby.
+/// from another agent can therefore never put a session into standby. A
+/// wait in progress at `now` goes on under the new bound: the session
+/// listens for `bound_secs` from `now`, and its wait ends no later.
 pub fn standby_change(
     record: &AgentRecord,
     by: &str,
     by_is_human: bool,
     bound_secs: u64,
+    now: DateTime<Utc>,
 ) -> Result<Standby, &'static str> {
     if bound_secs > STANDBY_MAX_SECS {
         return Err("a standby is at most 24 hours");
@@ -830,17 +865,25 @@ pub fn standby_change(
             );
         }
     }
+    // The wait in progress, kept unless the standby is turned off: the
+    // listening it belongs to is the bound now set, from now, whether that
+    // is longer than what it had or shorter, and the wait ends within it.
+    let listening = now + chrono::Duration::seconds(bound_secs as i64);
+    let standing_by = current
+        .and_then(|standby| standby.standing_by.clone())
+        .filter(|_| bound_secs > 0)
+        .map(|standing| StandingBy {
+            until: standing.until.min(listening),
+            ..standing
+        });
     Ok(Standby {
         bound_secs,
         set_by: by.to_owned(),
         launched,
-        standing_by: if bound_secs == 0 {
-            None
-        } else {
-            current.and_then(|standby| standby.standing_by.clone())
-        },
-        // A listening in progress is never longer than the bound now set.
-        listening_until: None,
+        // With no wait in progress the next one begins a listening of the
+        // bound now set, never one an earlier bound left.
+        listening_until: standing_by.as_ref().map(|_| listening),
+        standing_by,
         ended: current.and_then(|standby| standby.ended.clone()),
     })
 }
@@ -2275,23 +2318,127 @@ mod standby_tests {
     fn the_person_arms_and_an_agent_only_shortens_or_ends_its_own() {
         let mut record = session("antigravity");
         let me = record.id.to_string();
-        let armed = standby_change(&record, crate::HUMAN, true, 600).unwrap();
+        let now = Utc::now();
+        let armed = standby_change(&record, crate::HUMAN, true, 600, now).unwrap();
         assert_eq!((armed.bound_secs, armed.launched), (600, false));
         record.standby = Some(armed);
-        assert!(standby_change(&record, &me, false, 300).is_ok(), "shorter");
-        assert!(standby_change(&record, &me, false, 0).is_ok(), "off");
-        assert!(standby_change(&record, &me, false, 900).is_err(), "longer");
         assert!(
-            standby_change(&record, "another", false, 0).is_err(),
+            standby_change(&record, &me, false, 300, now).is_ok(),
+            "shorter"
+        );
+        assert!(standby_change(&record, &me, false, 0, now).is_ok(), "off");
+        assert!(
+            standby_change(&record, &me, false, 900, now).is_err(),
+            "longer"
+        );
+        assert!(
+            standby_change(&record, "another", false, 0, now).is_err(),
             "another's"
         );
-        assert!(standby_change(&record, crate::HUMAN, true, STANDBY_MAX_SECS + 1).is_err());
+        assert!(standby_change(&record, crate::HUMAN, true, STANDBY_MAX_SECS + 1, now).is_err());
         record.standby.as_mut().unwrap().launched = true;
         record.standby.as_mut().unwrap().bound_secs = 0;
-        let again = standby_change(&record, &me, false, STANDBY_MAX_SECS).unwrap();
+        let again = standby_change(&record, &me, false, STANDBY_MAX_SECS, now).unwrap();
         assert!(again.launched, "launched stays launched");
         const { assert!(STANDBY_WAIT_MAX_SECS < crate::runtime::ANTIGRAVITY_STOP_TIMEOUT_SECONDS) };
         const { assert!(STANDBY_KEEP_MIN_SECS < STANDBY_WAIT_MAX_SECS) };
+    }
+
+    /// Arming again during a wait keeps the session listening for the
+    /// bound now set, from now: longer, and the wait in progress goes on to
+    /// be carried; shorter, and the wait ends with it. With no wait in
+    /// progress the next one begins a listening of the new bound.
+    #[test]
+    fn arming_again_during_a_wait_listens_for_the_new_bound_from_now() {
+        let now = Utc::now();
+        let minutes = chrono::Duration::minutes;
+        let mut record = session("antigravity");
+        let wait = StandingBy {
+            since: now - minutes(18),
+            until: now + minutes(41),
+            pid: 40,
+            born: now,
+        };
+        record.standby = Some(Standby {
+            bound_secs: 3570,
+            set_by: crate::HUMAN.into(),
+            launched: false,
+            standing_by: Some(wait.clone()),
+            listening_until: Some(now + minutes(41)),
+            ended: None,
+        });
+        let longer = standby_change(&record, crate::HUMAN, true, 8 * 3600, now).unwrap();
+        assert_eq!(longer.standing_by, Some(wait.clone()), "the wait goes on");
+        assert_eq!(longer.listening_until, Some(now + minutes(480)));
+        record.standby = Some(longer);
+        record.status = AgentStatus::Running;
+        assert_eq!(
+            standby_clock(&record, now).unwrap().words(now),
+            "8h left",
+            "what the person was just told"
+        );
+        let shorter = standby_change(&record, crate::HUMAN, true, 600, now).unwrap();
+        assert_eq!(shorter.listening_until, Some(now + minutes(10)));
+        assert_eq!(
+            shorter.standing_by.map(|standing| standing.until),
+            Some(now + minutes(10)),
+            "the wait ends with the shorter listening"
+        );
+        let off = standby_change(&record, crate::HUMAN, true, 0, now).unwrap();
+        assert_eq!((off.standing_by, off.listening_until), (None, None));
+        // No wait in progress: what an earlier bound left is not kept.
+        record.standby = Some(Standby {
+            standing_by: None,
+            ended: Some(StandbyEnded {
+                at: now - minutes(1),
+                reason: StandbyEnd::Bound,
+            }),
+            ..record.standby.clone().unwrap()
+        });
+        let idle = standby_change(&record, crate::HUMAN, true, 3600, now).unwrap();
+        assert_eq!((idle.standing_by, idle.listening_until), (None, None));
+    }
+
+    /// The listening a new wait takes up: one in progress, or one whose
+    /// last wait ran out a moment ago; never one nothing carried on, one
+    /// that ended for another reason, or one that is over.
+    #[test]
+    fn a_wait_takes_up_only_a_listening_that_was_carried_to_it() {
+        let now = Utc::now();
+        let minutes = chrono::Duration::minutes;
+        let left = |listening_until, ended: Option<(i64, StandbyEnd)>| Standby {
+            bound_secs: 8 * 3600,
+            set_by: crate::HUMAN.into(),
+            launched: false,
+            standing_by: None,
+            listening_until,
+            ended: ended.map(|(ago, reason)| StandbyEnded {
+                at: now - minutes(ago),
+                reason,
+            }),
+        };
+        let later = Some(now + minutes(400));
+        assert_eq!(left(later, None).listening_at(now), later, "in progress");
+        assert_eq!(
+            left(later, Some((1, StandbyEnd::Bound))).listening_at(now),
+            later,
+            "carried"
+        );
+        assert_eq!(
+            left(later, Some((30, StandbyEnd::Bound))).listening_at(now),
+            None,
+            "nothing carried it on"
+        );
+        assert_eq!(
+            left(later, Some((1, StandbyEnd::Stopped))).listening_at(now),
+            None
+        );
+        assert_eq!(
+            left(Some(now - minutes(1)), Some((1, StandbyEnd::Bound))).listening_at(now),
+            None,
+            "over"
+        );
+        assert_eq!(left(None, None).listening_at(now), None);
     }
 
     /// The standby's clock: listening until the listening's end while a
@@ -2379,9 +2526,27 @@ mod standby_tests {
             .adapter_contacts
             .insert(crate::AdapterKind::Hooks, contact(now - minutes(2)));
         assert_eq!(standby_clock(&record, now), None);
+        // A wait ran out with listening left, and the turn that was to
+        // carry it on never stood by again (it failed, or was stopped):
+        // that turn's own hooks do not make the session read as at work.
+        record.standby = Some(armed(None, Some(now + minutes(400)), ran_out(30)));
+        record
+            .adapter_contacts
+            .insert(crate::AdapterKind::Hooks, contact(now - minutes(28)));
+        assert_eq!(
+            standby_clock(&record, now).unwrap().words(now),
+            "ended 30m ago",
+            "the carrying turn's hooks are the standby's own"
+        );
+        // A hook later than any carrying turn is a turn begun since.
+        record
+            .adapter_contacts
+            .insert(crate::AdapterKind::Hooks, contact(now - minutes(2)));
+        assert_eq!(standby_clock(&record, now), None);
         record.adapter_contacts.clear();
         for (reason, reads) in [
             (StandbyEnd::Closed, true),
+            (StandbyEnd::Stopped, true),
             (StandbyEnd::Woke, false),
             (StandbyEnd::Typed, false),
             (StandbyEnd::Off, false),
@@ -2436,7 +2601,7 @@ mod standby_tests {
             crate::InputReadiness::StandingBy,
             "its time is up"
         );
-        let off = standby_change(&record, crate::HUMAN, true, 0).unwrap();
+        let off = standby_change(&record, crate::HUMAN, true, 0, now).unwrap();
         assert!(off.standing_by.is_none());
         assert_eq!(
             crate::runtime::hook_timeout_floor("antigravity", "Stop"),

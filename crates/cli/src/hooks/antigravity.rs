@@ -275,12 +275,17 @@ impl TitleClock {
         ));
     }
 
+    /// The listening goes on to `until`: what the daemon answered when a
+    /// wait ran out, which is later than this clock began with when the
+    /// standby was armed again while it waited.
+    pub fn listen_until(&mut self, until: chrono::DateTime<chrono::Utc>) {
+        self.listening = until;
+        self.tick();
+    }
+
     /// The standby is over and nothing wakes the session now.
     pub fn ended(&mut self) {
-        self.show(format!(
-            "standby ended {} · not listening",
-            chrono::Local::now().format("%H:%M")
-        ));
+        self.show(ended_words());
     }
 
     /// The session is at work again: the title is its own.
@@ -295,6 +300,22 @@ impl TitleClock {
             self.shown = Some(words);
         }
     }
+}
+
+/// What the title says of a session that no longer listens, with when it
+/// stopped, by the clock on the wall.
+fn ended_words() -> String {
+    format!(
+        "standby ended {} · not listening",
+        chrono::Local::now().format("%H:%M")
+    )
+}
+
+/// Say in the terminal tab's title that the session no longer listens:
+/// for a turn of an armed session that ends with no standby after it,
+/// where no [`TitleClock`] runs and the last one's words would stay.
+pub fn standby_stopped_title() {
+    title(&format!("AgentDocker: {}", ended_words()));
 }
 
 /// Set the title of the terminal this process is in, by the escape every
