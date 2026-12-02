@@ -58,6 +58,7 @@ pub mod terminal;
 pub mod transport;
 
 pub mod relay;
+pub mod repo;
 
 pub mod files;
 pub mod seed;

@@ -162,6 +162,14 @@ fn read_hook(hook: &Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok((bytes.len() as u64 <= HOOK_BYTES).then_some(bytes))
 }
 
+/// What [`install_hook_recorded`] created or found when putting our witness
+/// hook in place, for the repository ledger.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InstallOutcome {
+    pub hooks_dir_made: bool,
+    pub chained_existed: bool,
+}
+
 /// Put our post-commit hook in `hooks`, under the folder's installer lock
 /// so that installers one after another each see what the last one left.
 /// A hook there that is ours (it carries [`HOOK_MARK`]) is brought up to
@@ -170,12 +178,21 @@ fn read_hook(hook: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// reports. A hook that cannot be read whole, or another hook beside one
 /// already chained, is left as it is, and the reason said.
 pub(super) fn install_hook(hooks: &Path, script: &str) -> Result<(), String> {
+    install_hook_recorded(hooks, script).map(|_| ())
+}
+
+pub(super) fn install_hook_recorded(hooks: &Path, script: &str) -> Result<InstallOutcome, String> {
     use std::io::ErrorKind;
     let failed = |what: &str, error: std::io::Error| format!("{what}: {error}");
+    let hooks_dir_made = !hooks.exists();
     std::fs::create_dir_all(hooks).map_err(|e| failed("the hooks folder", e))?;
     let _lock = hook_lock(hooks)?;
     let hook = hooks.join("post-commit");
     let chained = hooks.join(CHAINED);
+    let outcome = || InstallOutcome {
+        hooks_dir_made,
+        chained_existed: std::fs::symlink_metadata(&chained).is_ok(),
+    };
     // Twice at most: a hook written meanwhile by something that takes no
     // lock is looked at again rather than written over.
     for _ in 0..2 {
@@ -183,7 +200,7 @@ pub(super) fn install_hook(hooks: &Path, script: &str) -> Result<(), String> {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 match write_executable(&hook, script) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(outcome()),
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                     Err(error) => return Err(failed("the hook", error)),
                 }
@@ -199,10 +216,11 @@ pub(super) fn install_hook(hooks: &Path, script: &str) -> Result<(), String> {
         let mark = HOOK_MARK.as_bytes();
         if bytes.windows(mark.len()).any(|w| w == mark) {
             if bytes == script.as_bytes() {
-                return Ok(());
+                return Ok(outcome());
             }
             // Ours, from another build: replaced whole.
-            return replace_executable(hooks, &hook, script).map_err(|e| failed("the hook", e));
+            replace_executable(hooks, &hook, script).map_err(|e| failed("the hook", e))?;
+            return Ok(outcome());
         }
         // Theirs: linked under the chained name, which fails rather than
         // replace a file already there, and only then unlinked here.
@@ -221,7 +239,7 @@ pub(super) fn install_hook(hooks: &Path, script: &str) -> Result<(), String> {
             return Err(failed("the existing hook", error));
         }
         match write_executable(&hook, script) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(outcome()),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 // Theirs goes back where it was, so it still runs.
@@ -529,7 +547,12 @@ impl Daemon {
     /// reports the commits made there, and keep it as witnessed. Why not,
     /// when it was not: commits made there with git alone are then not
     /// witnessed. Nothing here fails the worktree.
-    pub(super) async fn witness_worktree(&self, path: &Path, agent: &AgentId) -> Option<String> {
+    pub(super) async fn witness_worktree_locked(
+        &self,
+        path: &Path,
+        agent: &AgentId,
+        held_lock: Option<Arc<agentdocker_host::lock::Lock>>,
+    ) -> Option<String> {
         let Some(cli) = self.witness_cli() else {
             return Some(
                 "there is no agentdocker command beside the daemon for a hook to report with"
@@ -555,6 +578,54 @@ impl Daemon {
         };
         let script = hook_script(&cli);
         let dir = path.to_path_buf();
+        let home = self.home.clone();
+        // If the caller did not already enter `CreatingWorktree` and acquire the
+        // repository ledger lock, do both here so `witness_worktree` never races
+        // a concurrent `RepoClean` or offline clean.
+        let (_creating, repo_lock, resolved_repo) = if let Some(lock) = held_lock {
+            (None, Some(lock), None)
+        } else {
+            let dir_for_resolve = dir.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                agentdocker_host::repo::resolve_repo(&dir_for_resolve)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if let Some((ref project_root, ref common_git)) = resolved {
+                let guard = match worktrees::CreatingWorktree::enter(self, common_git.clone()) {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        return Some(
+                            "repository is currently being cleaned; witness hook was not installed"
+                                .to_owned(),
+                        );
+                    }
+                };
+                let h = home.clone();
+                let cg = common_git.clone();
+                let lock = match tokio::task::spawn_blocking(move || {
+                    agentdocker_host::repo::acquire_lock(
+                        &h,
+                        &cg,
+                        agentdocker_host::repo::LEDGER_LOCK_WAIT,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(l)) => Arc::new(l),
+                    Ok(Err(why)) => return Some(why),
+                    Err(_) => return Some("could not acquire repository lock".to_owned()),
+                };
+                (
+                    Some(guard),
+                    Some(lock),
+                    Some((project_root.clone(), common_git.clone())),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
         let installed = tokio::task::spawn_blocking(move || {
             let git_dir = git_out(&dir, &["rev-parse", "--absolute-git-dir"])?
                 .ok_or("git could not say where the worktree's git directory is")?;
@@ -566,8 +637,40 @@ impl Daemon {
             {
                 return Err("core.hooksPath is set, and AgentDocker installs no hook there".into());
             }
-            install_hook(&dir.join(common).join("hooks"), &script)?;
-            write_witness(Path::new(&git_dir), &witness)
+            let common_git = project::canonical(&dir.join(common));
+            let hooks_dir = common_git.join("hooks");
+            let outcome = install_hook_recorded(&hooks_dir, &script)?;
+            write_witness(Path::new(&git_dir), &witness)?;
+            if let Some(lock) = repo_lock.as_deref() {
+                let project_root = resolved_repo
+                    .map(|(root, _)| root)
+                    .or_else(|| {
+                        agentdocker_host::repo::resolve_repo(&dir)
+                            .ok()
+                            .map(|(root, _)| root)
+                    })
+                    .unwrap_or_else(|| {
+                        common_git
+                            .parent()
+                            .map(project::canonical)
+                            .unwrap_or_else(|| common_git.clone())
+                    });
+                if let Err(err) = agentdocker_host::repo::update_ledger_locked(
+                    &home,
+                    &common_git,
+                    &project_root,
+                    lock,
+                    |ledger| {
+                        if outcome.hooks_dir_made {
+                            ledger.record_dir(hooks_dir.clone());
+                        }
+                        ledger.record_witness_hook(outcome.chained_existed);
+                    },
+                ) {
+                    warn!(%err, "could not record witness hook in repository ledger");
+                }
+            }
+            Ok::<(), String>(())
         })
         .await
         .unwrap_or_else(|_| Err("the hook's installation did not complete".to_owned()));

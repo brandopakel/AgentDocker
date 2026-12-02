@@ -82,6 +82,7 @@ mod recovery;
 mod relay;
 mod release_requests;
 pub mod reload;
+mod repo_clean;
 mod restarts;
 mod restore;
 mod retention;
@@ -544,6 +545,22 @@ pub struct Daemon {
     held: Mutex<Option<reload::Held>>,
     /// Signalled once a successor is serving and this daemon may leave.
     transferred_exit: Notify,
+    /// Signalled when an in-flight worktree creation on a repository finishes
+    /// (reaching zero for that repository), waking a waiting `RepoClean`.
+    repo_clean_notify: Notify,
+    /// A test's hold inside `RepoClean` after entering `cleaning_repos` and
+    /// draining in-flight creations, so a concurrent `worktree_create` can race
+    /// against it. Taken once; never held across an await.
+    #[cfg(test)]
+    repo_clean_hold: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// A test's hold inside `worktree_create` while holding a
+    /// `CreatingWorktree` guard, so `RepoClean`'s bounded wait can be exercised.
+    #[cfg(test)]
+    worktree_create_hold: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// A test's bound on how long `RepoClean` waits for in-flight worktree
+    /// creations to drain before returning `Conflict`.
+    #[cfg(test)]
+    repo_clean_wait_limit: Mutex<Option<std::time::Duration>>,
     /// A test's hold on a relaunch between its checks and its commit, so
     /// the record can be changed underneath it. Taken once; never held
     /// across an await.
@@ -783,6 +800,14 @@ struct State {
     /// several commands to remove a worktree, and an agent let in between
     /// them would lose the checkout it was just told it had.
     removing: BTreeMap<PathBuf, Option<String>>,
+    /// Canonical `common_git` directories currently being cleaned by `RepoClean`.
+    /// Checked in the same single-mutex hold as `creating_worktrees` so
+    /// concurrent worktree creations are refused while a clean runs.
+    cleaning_repos: HashSet<PathBuf>,
+    /// Count of in-flight worktree creations (`worktree_create`, `isolate`,
+    /// `witness_worktree`) per canonical `common_git`. `RepoClean` waits with a
+    /// bounded timeout for this count to reach 0 before touching repository files.
+    creating_worktrees: HashMap<PathBuf, usize>,
     /// A shared installation pin per binding that has a launch descriptor,
     /// held for the binding's life so the release its controller runs
     /// from is not pruned while the controller is dead and waiting to be
@@ -2194,6 +2219,8 @@ impl Daemon {
                     checkout_scans: HashSet::new(),
                     committing: std::collections::BTreeSet::new(),
                     removing: BTreeMap::new(),
+                    cleaning_repos: HashSet::new(),
+                    creating_worktrees: HashMap::new(),
                     controller_pins: HashMap::new(),
                     question_waiters: HashSet::new(),
                     held_answers: HashMap::new(),
@@ -2233,6 +2260,13 @@ impl Daemon {
             webhooks: Mutex::new(webhooks::Sinks::default()),
             held: Mutex::new(None),
             transferred_exit: Notify::new(),
+            repo_clean_notify: Notify::new(),
+            #[cfg(test)]
+            repo_clean_hold: Mutex::new(None),
+            #[cfg(test)]
+            worktree_create_hold: Mutex::new(None),
+            #[cfg(test)]
+            repo_clean_wait_limit: Mutex::new(None),
             #[cfg(test)]
             relaunch_hold: Mutex::new(None),
             #[cfg(test)]
@@ -2669,6 +2703,7 @@ impl Daemon {
             | Request::WorktreeDiff { .. }
             | Request::WorktreeRemove { .. }
             | Request::WorktreeRemoveNamed { .. }
+            | Request::RepoClean { .. }
             | Request::ReviewBranch { .. }
             | Request::MergeBranch { .. }
             | Request::Commit { .. }
@@ -2928,6 +2963,12 @@ impl Daemon {
                 path,
                 branch,
             } => self.worktree_remove_named(&agent, path, branch).await,
+            Request::RepoClean {
+                from,
+                path,
+                preview,
+                plan_id,
+            } => self.repo_clean(&from, path, preview, plan_id).await,
             Request::ReviewBranch { agent } => self.review_branch(&agent).await,
             Request::MergeBranch { from, agent, head } => {
                 self.merge_branch(&from, &agent, &head).await

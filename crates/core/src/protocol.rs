@@ -197,6 +197,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
     },
+    /// Take out what AgentDocker put in a git repository (worktrees and
+    /// dangling entries, `.git/info/exclude` rules, the shared witness hook
+    /// and its lock, and crash probes), fenced against concurrent worktree
+    /// creation. The person's to do (`actor.human`). Answers `repo_clean`.
+    RepoClean {
+        from: String,
+        path: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preview: bool,
+        /// Apply a previously prepared receipt saved under `<home>/repos/receipts/<id>.json`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_id: Option<String>,
+    },
     /// What an agent's branch would bring to the branch in the project's
     /// main checkout, and whether it can be merged now. Answers
     /// `branch_review`.
@@ -2265,6 +2278,9 @@ pub enum Response {
         branch_removed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+    },
+    RepoClean {
+        report: crate::repo::RepoCleanReport,
     },
     CodeVerdict {
         verdict: crate::gate::CodeVerdict,

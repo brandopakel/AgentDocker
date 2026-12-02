@@ -731,6 +731,16 @@ impl Daemon {
             return false;
         };
         let (worktree_removed, branch_removed, reason) = worktrees::cleanup_unstarted(record).await;
+        if worktree_removed
+            && let Some(project) = &record.project
+        {
+            worktrees::forget_removed_worktree(
+                self.home.clone(),
+                project.root.clone(),
+                path.clone(),
+            )
+            .await;
+        }
         self.emit(EventKind::WorktreeCleanup {
             agent: record.id.clone(),
             path: path.clone(),
@@ -773,9 +783,11 @@ impl Daemon {
             ))));
         }
         let home = self.worktree_place(&base)?;
-        self.worktree_make(&home).await?;
-        let dir = &home.dir;
         let root = project::canonical(base.dir());
+        let (project_root, common_git, _creating, ledger_lock) =
+            worktrees::resolve_and_lock_repo(self, root.clone()).await?;
+        self.worktree_make(&home, ledger_lock.clone()).await?;
+        let dir = &home.dir;
         let candidates = [
             (dir.join(&name), format!("agent/{name}")),
             (
@@ -788,8 +800,19 @@ impl Daemon {
             if path.exists() {
                 continue;
             }
+            let git_worktrees_made = !common_git.join("worktrees").exists();
             match worktrees::add_worktree(root.clone(), &path, &branch, None, Some(&home)).await {
                 Ok(()) => {
+                    worktrees::record_created_worktree(
+                        self.home.clone(),
+                        project_root.clone(),
+                        common_git.clone(),
+                        path.clone(),
+                        branch.clone(),
+                        git_worktrees_made,
+                        ledger_lock.clone(),
+                    )
+                    .await;
                     let (copied, trouble) =
                         worktrees::copy_includes(root.clone(), path.clone()).await;
                     if let Some(trouble) = trouble {
@@ -803,7 +826,10 @@ impl Daemon {
                         agent: record.id.clone(),
                         path: path.clone(),
                     });
-                    if let Some(why) = self.witness_worktree(&path, &record.id).await {
+                    if let Some(why) = self
+                        .witness_worktree_locked(&path, &record.id, Some(ledger_lock.clone()))
+                        .await
+                    {
                         info!(agent = %record.id.short(), %why, "commits in the agent's worktree are not witnessed");
                     }
                     return Ok(path);
