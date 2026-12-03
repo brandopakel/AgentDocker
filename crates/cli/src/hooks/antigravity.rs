@@ -322,14 +322,14 @@ pub fn standby_stopped_title() {
 /// terminal takes for it, written to the terminal itself: the hook's own
 /// output is the CLI's to read.
 fn title(text: &str) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(test)))]
     {
         use std::io::Write;
         if let Ok(mut terminal) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
             let _ = write!(terminal, "\x1b]2;{text}\x07");
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, not(test))))]
     let _ = text;
 }
 
@@ -1215,7 +1215,13 @@ mod tests {
         let busy = engine(&stop(
             json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false}),
         ));
+        assert!(!busy.unfinished);
         assert_eq!(busy.background_tasks.map(|tasks| tasks.len()), Some(1));
+        let idle = engine(&stop(
+            json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+        ));
+        assert!(!idle.unfinished);
+        assert!(idle.background_tasks.is_none());
     }
 
     /// The model is reported once a turn, at its first call to the

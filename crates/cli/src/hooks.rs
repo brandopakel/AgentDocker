@@ -598,48 +598,20 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 }
             };
             let telling = output.as_mut().and_then(take_telling);
-            // Read from the engine's own answer, before it is put into
-            // the CLI's words: a turn kept going is still working.
-            let mut observed = if observe_only_step {
-                Some(Observed::from(agentdocker_core::ReportedActivity::Working))
-            } else {
-                observation(&input, output.as_ref())
-            };
-            // A turn the model finished with nothing to tell, in a session
-            // armed to stand by: wait for a message, and keep the session
-            // going with it. What it tells is kept unacknowledged by the
-            // daemon until the next call to the model says it was read.
-            let mut deadline = deadline;
-            let mut answer = event.answer(output.as_ref());
-            if event.hook_event_name == "Stop"
-                && output.is_none()
-                && !input.unfinished
-                && let Some(record) = &armed
-            {
-                if let Some(agent) = session_agent(&client, &input).await.ok().flatten() {
-                    let _ =
-                        report_hook_completion(&client, &agent, observed.take(), observed_at, 0)
-                            .await;
-                }
-                if let Some(woken) = stand_by(&client, &event, record).await {
-                    observed = Some(Observed::from(agentdocker_core::ReportedActivity::Working));
-                    answer = Some(woken);
-                }
-                // The wait took its time: the answer and the reports after
-                // it get a second of their own.
-                deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-            } else if event.hook_event_name == "Stop"
-                && input.unfinished
-                && let Some(record) = &armed
-            {
-                // A turn that did not finish (it failed, met a provider
-                // limit, or the person stopped it) is followed by no
-                // standby: the session no longer listens, and says so. With
-                // a second of its own, as the answer after it has.
-                let second = || tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-                standby_stopped(&client, record, second()).await;
-                deadline = second();
+            let (answer, mut observed, refreshed) = finish_antigravity_turn(
+                &client,
+                &event,
+                &input,
+                output.as_ref(),
+                armed.as_ref(),
+                observed_at,
+                |record| stand_by(&client, &event, record),
+            )
+            .await;
+            if observe_only_step {
+                observed = Some(Observed::from(agentdocker_core::ReportedActivity::Working));
             }
+            let deadline = refreshed.unwrap_or(deadline);
             let mut emitted_bytes = 0;
             if let Some(answer) = answer {
                 let bytes = format!("{answer}\n");
@@ -1689,6 +1661,72 @@ pub async fn claude_code<B: Backend>(
     }
 }
 
+/// Finish one Antigravity hook event after the shared engine ran: read the
+/// activity observation and CLI answer from the engine's output, and on a
+/// `Stop` event of an armed session either wait in standby, end standby when
+/// the turn did not finish, or return immediately when background work is
+/// still running (`fullyIdle: false`) so the CLI can deliver its own
+/// background-task wakeup.
+///
+/// Returns `(answer, observed, refreshed_deadline)` where `refreshed_deadline`
+/// is set when standby ran or ended so trailing reports get a fresh one-second
+/// budget.
+async fn finish_antigravity_turn<'a, B, F, Fut>(
+    backend: &B,
+    event: &antigravity::Event,
+    input: &HookInput,
+    output: Option<&Value>,
+    armed: Option<&'a AgentRecord>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+    wait_in_standby: F,
+) -> (
+    Option<Value>,
+    Option<Observed>,
+    Option<tokio::time::Instant>,
+)
+where
+    B: Backend,
+    F: FnOnce(&'a AgentRecord) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    // Read from the engine's own answer, before it is put into the CLI's
+    // words: a turn kept going or with background work running is still working.
+    let mut observed = observation(input, output);
+    let mut answer = event.answer(output);
+    let mut refreshed_deadline = None;
+    // A turn the model finished with nothing to tell and nothing still running
+    // in the background, in a session armed to stand by: wait for a message,
+    // and keep the session going with it. What it tells is kept unacknowledged
+    // by the daemon until the next call to the model says it was read.
+    if event.hook_event_name == "Stop"
+        && output.is_none()
+        && !input.unfinished
+        && !background_work(input)
+        && let Some(record) = armed
+    {
+        let _ = report_hook_completion(backend, record, observed.take(), observed_at, 0).await;
+        if let Some(woken) = wait_in_standby(record).await {
+            observed = Some(Observed::from(agentdocker_core::ReportedActivity::Working));
+            answer = Some(woken);
+        }
+        // The wait took its time: the answer and the reports after
+        // it get a second of their own.
+        refreshed_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    } else if event.hook_event_name == "Stop"
+        && input.unfinished
+        && let Some(record) = armed
+    {
+        // A turn that did not finish (it failed, met a provider
+        // limit, or the person stopped it) is followed by no
+        // standby: the session no longer listens, and says so. With
+        // a second of its own, as the answer after it has.
+        let second = || tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        standby_stopped(backend, record, second()).await;
+        refreshed_deadline = Some(second());
+    }
+    (answer, observed, refreshed_deadline)
+}
+
 /// Stand by at the end of a finished turn of `record`'s, a session armed
 /// to: wait, up to its bound, for a message to it, and answer the CLI with
 /// one that keeps the session going with what came. `None`, and the turn
@@ -1876,10 +1914,14 @@ async fn stand_by(
 /// listening instead of as a session never armed, and the terminal tab's
 /// title says so in place of the last countdown. Best effort, within
 /// `deadline`: a hook never fails for it.
-async fn standby_stopped(client: &Client, record: &AgentRecord, deadline: tokio::time::Instant) {
+async fn standby_stopped<B: Backend>(
+    backend: &B,
+    record: &AgentRecord,
+    deadline: tokio::time::Instant,
+) {
     antigravity::standby_stopped_title();
     let told = Backend::call(
-        client,
+        backend,
         Request::StandbyEnd {
             agent: record.id.to_string(),
             reason: agentdocker_core::agent::StandbyEnd::Stopped,
@@ -8049,5 +8091,239 @@ mod tests {
             "{text}"
         );
         assert!(text.len() < 2_000, "{} bytes", text.len());
+    }
+
+    /// An armed Antigravity session whose `Stop` event reports `fullyIdle: false`
+    /// (background command or subagent still running) must not enter `stand_by`
+    /// and must not call `standby_stopped`: it reports `Working` and returns
+    /// `{}` immediately so the CLI can deliver its own background-task wakeup.
+    /// Once a subsequent turn ends with `fullyIdle: true`, `stand_by` runs as
+    /// armed; an unfinished turn (`USER_CANCELED`) still ends standby.
+    #[tokio::test]
+    async fn antigravity_stop_with_background_work_skips_standby_until_fully_idle() {
+        use agentdocker_core::ReportedActivity::{Idle, Working};
+        use agentdocker_core::agent::{Standby, StandbyEnd};
+        use std::cell::Cell;
+
+        struct RecordingBackend {
+            requests: RefCell<Vec<Request>>,
+        }
+
+        impl RecordingBackend {
+            fn new() -> Self {
+                Self {
+                    requests: RefCell::new(Vec::new()),
+                }
+            }
+
+            fn activities(&self) -> Vec<agentdocker_core::ReportedActivity> {
+                self.requests
+                    .borrow()
+                    .iter()
+                    .filter_map(|req| match req {
+                        Request::ReportActivity { observation, .. } => Some(observation.activity),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            fn standby_ends(&self) -> Vec<StandbyEnd> {
+                self.requests
+                    .borrow()
+                    .iter()
+                    .filter_map(|req| match req {
+                        Request::StandbyEnd { reason, .. } => Some(*reason),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        impl Backend for RecordingBackend {
+            async fn call(&self, request: Request) -> Result<Response> {
+                self.requests.borrow_mut().push(request);
+                Ok(Response::Ok)
+            }
+        }
+
+        let parse_stop = |extra: Value| -> (antigravity::Event, HookInput) {
+            let mut body = json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-bg",
+                "executionNum": 0,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let event: antigravity::Event = serde_json::from_value(body).unwrap();
+            let input = match event.step().expect("Stop maps to engine step") {
+                antigravity::Step::Engine(input) => input,
+                antigravity::Step::Observe(_) => panic!("Stop must not be observe-only"),
+            };
+            (event, input)
+        };
+
+        let mut armed = agent("agy-worker", true);
+        armed.spec.runtime = antigravity::RUNTIME.to_owned();
+        armed.standby = Some(Standby {
+            bound_secs: 3600,
+            set_by: "user".into(),
+            launched: true,
+            standing_by: None,
+            listening_until: None,
+            ended: None,
+        });
+        let now = Utc::now();
+
+        // 1. Stop with fullyIdle: false — background work is still running.
+        //    Must NOT enter stand_by and must NOT call standby_stopped; must
+        //    return `{}` and report Working.
+        let (busy_event, busy_input) = parse_stop(json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+        }));
+        assert!(background_work(&busy_input));
+        let backend = RecordingBackend::new();
+        let calls = Cell::new(0usize);
+        let (answer, observed, refreshed) = finish_antigravity_turn(
+            &backend,
+            &busy_event,
+            &busy_input,
+            None,
+            Some(&armed),
+            now,
+            |_| {
+                calls.set(calls.get() + 1);
+                async { None }
+            },
+        )
+        .await;
+        assert_eq!(
+            calls.get(),
+            0,
+            "stand_by must not run while fullyIdle is false"
+        );
+        assert_eq!(answer, Some(json!({})));
+        assert_eq!(observed, Some(Observed::from(Working)));
+        assert!(refreshed.is_none());
+        assert!(
+            backend.standby_ends().is_empty(),
+            "fullyIdle: false must not hit standby_stopped"
+        );
+        report_hook_completion(&backend, &armed, observed, now, 3)
+            .await
+            .unwrap();
+        assert_eq!(backend.activities(), vec![Working]);
+
+        // 2. Subsequent turn ends with fullyIdle: true on the same armed
+        //    session — reports Idle before waiting and enters stand_by as armed.
+        let (idle_event, idle_input) = parse_stop(json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+        }));
+        assert!(!background_work(&idle_input));
+        let backend = RecordingBackend::new();
+        let calls = Cell::new(0usize);
+        let woke = json!({"decision": "continue", "reason": "woke"});
+        let (answer, observed, refreshed) = finish_antigravity_turn(
+            &backend,
+            &idle_event,
+            &idle_input,
+            None,
+            Some(&armed),
+            now,
+            |_| {
+                calls.set(calls.get() + 1);
+                // Idle must already have been reported before standby blocks.
+                assert_eq!(backend.activities(), vec![Idle]);
+                let woke = woke.clone();
+                async move { Some(woke) }
+            },
+        )
+        .await;
+        assert_eq!(calls.get(), 1, "stand_by must run once fullyIdle is true");
+        assert_eq!(answer, Some(woke));
+        assert_eq!(observed, Some(Observed::from(Working)));
+        assert!(refreshed.is_some());
+        assert!(backend.standby_ends().is_empty());
+
+        // 3. Subsequent turn with fullyIdle: true where standby returns None
+        //    (no wake): returns `{}` and leaves observed as None (already Idle).
+        let backend = RecordingBackend::new();
+        let calls = Cell::new(0usize);
+        let (answer, observed, refreshed) = finish_antigravity_turn(
+            &backend,
+            &idle_event,
+            &idle_input,
+            None,
+            Some(&armed),
+            now,
+            |_| {
+                calls.set(calls.get() + 1);
+                async { None }
+            },
+        )
+        .await;
+        assert_eq!(calls.get(), 1);
+        assert_eq!(answer, Some(json!({})));
+        assert_eq!(observed, None);
+        assert!(refreshed.is_some());
+        assert_eq!(backend.activities(), vec![Idle]);
+        assert!(backend.standby_ends().is_empty());
+
+        // 4. An unfinished turn (USER_CANCELED), even with fullyIdle: false,
+        //    still stops standby without entering stand_by.
+        let (canceled_event, canceled_input) = parse_stop(json!({
+            "terminationReason": "USER_CANCELED",
+            "fullyIdle": false,
+        }));
+        assert!(canceled_input.unfinished);
+        let backend = RecordingBackend::new();
+        let calls = Cell::new(0usize);
+        let (answer, observed, refreshed) = finish_antigravity_turn(
+            &backend,
+            &canceled_event,
+            &canceled_input,
+            None,
+            Some(&armed),
+            now,
+            |_| {
+                calls.set(calls.get() + 1);
+                async { None }
+            },
+        )
+        .await;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(answer, Some(json!({})));
+        assert_eq!(observed, Some(Observed::from(Working)));
+        assert!(refreshed.is_some());
+        assert_eq!(backend.standby_ends(), vec![StandbyEnd::Stopped]);
+
+        // 5. A Stop where the engine already drained waiting messages keeps the
+        //    turn going immediately without entering or stopping standby.
+        let engine_block = json!({"decision": "block", "reason": "queued"});
+        let backend = RecordingBackend::new();
+        let calls = Cell::new(0usize);
+        let (answer, observed, refreshed) = finish_antigravity_turn(
+            &backend,
+            &idle_event,
+            &idle_input,
+            Some(&engine_block),
+            Some(&armed),
+            now,
+            |_| {
+                calls.set(calls.get() + 1);
+                async { None }
+            },
+        )
+        .await;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            answer,
+            Some(json!({"decision": "continue", "reason": "queued"}))
+        );
+        assert_eq!(observed, Some(Observed::from(Working)));
+        assert!(refreshed.is_none());
+        assert!(backend.standby_ends().is_empty());
     }
 }
