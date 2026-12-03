@@ -146,7 +146,7 @@ pub use handoff::{HandoffBundle, HandoffDiff};
 
 pub mod runtime;
 pub mod usage;
-pub use runtime::{RuntimeInfo, Wiring};
+pub use runtime::{Capability, RuntimeInfo, SupportTier, Wiring};
 pub mod webhook;
 pub use webhook::{AttemptResult, WebhookAttempt};
 

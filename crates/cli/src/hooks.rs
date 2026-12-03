@@ -210,6 +210,10 @@ pub struct HookInput {
     pub hook_event_name: String,
     #[serde(default)]
     pub source: Option<String>,
+    /// The model Claude Code names on `SessionStart` (`startup`, `resume`,
+    /// `clear`, `compact`, `model`).
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
@@ -276,6 +280,64 @@ pub struct Delivered {
 impl HookInput {
     pub fn runtime(&self) -> &'static str {
         self.runtime.unwrap_or(RUNTIME)
+    }
+
+    /// The model and turn identifier a root Claude Code event reports:
+    /// `model` on `SessionStart`, or the latest root assistant message's
+    /// `(model, id)` from `transcript_path` on `PostToolUse` / `Stop`.
+    pub fn claude_reported_model(&self) -> Option<(String, String)> {
+        if self.runtime() != RUNTIME || self.agent_id.is_some() || self.session_id.is_empty() {
+            return None;
+        }
+        match self.hook_event_name.as_str() {
+            "SessionStart" => {
+                let model = self.model.as_deref()?.trim();
+                if model.is_empty() || model.chars().any(char::is_control) {
+                    return None;
+                }
+                let source = self.source.as_deref().unwrap_or("startup");
+                Some((model.to_owned(), format!("session_start:{source}")))
+            }
+            "PostToolUse" | "Stop" => {
+                let path = self.transcript_path.as_deref()?;
+                let tail = transcript_tail(path)?;
+                for line in tail.lines().rev() {
+                    let Ok(record) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if record.get("type").and_then(Value::as_str) != Some("assistant") {
+                        continue;
+                    }
+                    if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if record
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|sid| sid != self.session_id)
+                    {
+                        continue;
+                    }
+                    let Some(model) = record
+                        .pointer("/message/model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
+                    else {
+                        continue;
+                    };
+                    let turn = record
+                        .pointer("/message/id")
+                        .or_else(|| record.get("uuid"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or("assistant");
+                    return Some((model.to_owned(), turn.to_owned()));
+                }
+                None
+            }
+            _ => None,
+        }
     }
 }
 
@@ -786,6 +848,17 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             {
                 let _ = tokio::time::timeout_at(deadline, async {
                     if let Some(agent) = session_agent(&client, &input).await? {
+                        if let Some((model, turn)) = input.claude_reported_model() {
+                            let report = Request::ReportModel {
+                                agent: agent.id.to_string(),
+                                session: input.session_id.clone(),
+                                process_started_at: agent.process_started_at,
+                                turn,
+                                model,
+                                observed_at,
+                            };
+                            let _ = Backend::call(&client, report).await;
+                        }
                         report_hook_completion(
                             &client,
                             &agent,
@@ -8049,5 +8122,54 @@ mod tests {
             "{text}"
         );
         assert!(text.len() < 2_000, "{} bytes", text.len());
+    }
+
+    #[test]
+    fn claude_reported_model_reads_root_session_start_and_transcript_tail() {
+        let mut start = HookInput {
+            session_id: "sess-1".into(),
+            hook_event_name: "SessionStart".into(),
+            source: Some("startup".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            start.claude_reported_model(),
+            Some(("claude-sonnet-4-6".into(), "session_start:startup".into()))
+        );
+
+        // Subagent events never report as the root session's model.
+        start.agent_id = Some("subagent-1".into());
+        assert_eq!(start.claude_reported_model(), None);
+        start.agent_id = None;
+
+        // Control characters or blank strings are ignored.
+        start.model = Some("claude\njected".into());
+        assert_eq!(start.claude_reported_model(), None);
+
+        // Stop reads the latest root assistant message's model from transcript_path,
+        // skipping sidechains and other sessionIds.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sess-1.jsonl");
+        let lines = [
+            json!({"type": "assistant", "sessionId": "sess-1", "message": {"id": "m1", "model": "claude-sonnet-4-6"}}),
+            json!({"type": "assistant", "sessionId": "sess-1", "isSidechain": true, "message": {"id": "m2", "model": "claude-haiku-4-5"}}),
+            json!({"type": "assistant", "sessionId": "other", "message": {"id": "m3", "model": "claude-opus-4-6"}}),
+        ];
+        std::fs::write(
+            &path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let stop = HookInput {
+            session_id: "sess-1".into(),
+            hook_event_name: "Stop".into(),
+            transcript_path: Some(path),
+            ..Default::default()
+        };
+        assert_eq!(
+            stop.claude_reported_model(),
+            Some(("claude-sonnet-4-6".into(), "m1".into()))
+        );
     }
 }

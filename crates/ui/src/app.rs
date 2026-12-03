@@ -5936,6 +5936,8 @@ pub(crate) mod tests {
             version: Some("1.0.93".into()),
             bridge: None,
         };
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("claude-browser");
         let runtime = RuntimeInfo {
             name: "claude-browser".into(),
             vendor: "Anthropic".into(),
@@ -5955,6 +5957,8 @@ pub(crate) mod tests {
             hooks_missing: vec![],
             shell: Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         };
         assert!(runtime.installed() && runtime.in_browser());
         let serving = agentdocker_host::connector::Serving {
@@ -6037,6 +6041,8 @@ pub(crate) mod tests {
     #[test]
     fn the_tools_row_says_which_hook_is_missing() {
         use agentdocker_core::runtime::{RuntimeInfo, Wiring};
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("claude-code");
         let mut runtime = RuntimeInfo {
             name: "claude-code".into(),
             vendor: "Anthropic".into(),
@@ -6052,6 +6058,8 @@ pub(crate) mod tests {
             hooks_missing: vec!["StopFailure".into()],
             shell: Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         };
         assert_eq!(
             missing_setup(&runtime),

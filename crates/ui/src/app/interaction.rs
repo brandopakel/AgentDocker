@@ -522,6 +522,7 @@ fn a_keyboard_choice_in_the_launch_dialog_returns_to_its_chip() {
 fn a_keyboard_choice_that_opens_the_dialog_leaves_the_focus_there() {
     use iced::keyboard::key::Named;
     let mut app = app();
+    let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of("claude-code");
     app.runtimes = vec![agentdocker_core::runtime::RuntimeInfo {
         name: "claude-code".into(),
         vendor: "fixture".into(),
@@ -537,6 +538,8 @@ fn a_keyboard_choice_that_opens_the_dialog_leaves_the_focus_there() {
         hooks_missing: vec![],
         shell: agentdocker_core::runtime::Wiring::Unsupported,
         running: 0,
+        support_tier,
+        missing_capabilities,
     }];
     project_page(&mut app, &fixture_root("keel"));
     let mut window = window(&app);

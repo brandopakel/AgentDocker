@@ -374,6 +374,8 @@ mod tests {
     }
 
     fn claude_installed(app: &mut App) {
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("claude-code");
         app.runtimes = vec![agentdocker_core::runtime::RuntimeInfo {
             name: "claude-code".into(),
             vendor: "fixture".into(),
@@ -389,6 +391,8 @@ mod tests {
             hooks_missing: vec![],
             shell: agentdocker_core::runtime::Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         }];
     }
 

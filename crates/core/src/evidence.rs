@@ -83,6 +83,9 @@ pub struct ReportedModel {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportSource {
+    /// Claude Code's hook adapter, at `SessionStart` or from the root
+    /// turn's transcript tail at `PostToolUse` / `Stop`.
+    ClaudeHook,
     /// Codex's `UserPromptSubmit` hook, at a root turn.
     CodexHook,
     /// The Antigravity CLI's `PreInvocation` hook, at a turn's first call
@@ -97,6 +100,7 @@ pub enum ReportSource {
 impl ReportSource {
     pub fn word(self) -> &'static str {
         match self {
+            ReportSource::ClaudeHook => "claude_hook",
             ReportSource::CodexHook => "codex_hook",
             ReportSource::AntigravityHook => "antigravity_hook",
             ReportSource::Unknown => "unknown",
@@ -109,6 +113,7 @@ impl ReportSource {
     /// is kept should it ever send any.
     pub fn of_runtime(runtime: &str) -> Self {
         match runtime {
+            "claude-code" => ReportSource::ClaudeHook,
             "codex" => ReportSource::CodexHook,
             "antigravity" => ReportSource::AntigravityHook,
             _ => ReportSource::Unknown,

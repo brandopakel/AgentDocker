@@ -1031,7 +1031,7 @@ row, so a page that arrives late moves nothing. Losing the daemon ends the
 search for the row; a click still waiting waits on for the reconnection, and
 gives up ten seconds after it was made.
 
-Each Tools row is the tool's mark and name with a state chip; the part of its
+Each Tools row is the tool's mark and name with a state chip, over a quiet line naming its conformance tier (*Supported*, *Partial · lacks …*, or *None*); installed tools sort by tier (*Supported* first, then *Partial*, then *None*), and the part of the state chip's
 words that is not the state (*Connected*, *Configured*, what is missing) and
 the version are the chip's detail. The chip says **Receiving messages** only with a fresh report from the message
 delivery bound to a live session. **Messages wait for its next prompt**
@@ -1052,7 +1052,7 @@ needs review**, **Waiting for contact** (*Configured*), **Integration
 unavailable** and **Not installed**.
 Peer input needs the opt-in adapters in [CODEX-INPUT.md](CODEX-INPUT.md) and
 [CLAUDE-CHANNEL-INPUT.md](CLAUDE-CHANNEL-INPUT.md). Missing supported setup offers
-**Set up**. **Details** holds the facts the tool has — MCP, Hooks, Shell,
+**Set up**. **Details** holds the facts the tool has — Support, MCP, Hooks, Shell,
 Version, Command, Browser, URL, Code — and each live session as its name with
 its readiness chip and its contact chips (*MCP · recent*, *Hooks · none*), plus **Review setup**,
 **Check connections** and **Setup history**; an incomplete inventory is the

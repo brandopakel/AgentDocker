@@ -217,6 +217,8 @@ pub fn inspect(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> std::io::Resu
         hooks: hooks_wiring_file(spec, &hook_config_path(spec, roots), marker),
         hooks_missing: hooks_missing_file(spec, &hook_config_path(spec, roots), marker),
         running: 0,
+        support_tier: spec.support_tier(),
+        missing_capabilities: spec.missing_capabilities(),
     })
 }
 

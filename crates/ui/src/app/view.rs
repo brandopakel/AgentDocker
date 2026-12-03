@@ -5998,6 +5998,7 @@ mod tests {
         assert!(!menu.texts.iter().any(|t| t.contains("/fixture/alpha")));
 
         app.shell.catalog.selected = Some(project.root.clone());
+        let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of("codex");
         app.runtimes = vec![agentdocker_core::runtime::RuntimeInfo {
             name: "codex".into(),
             vendor: "fixture".into(),
@@ -6013,6 +6014,8 @@ mod tests {
             hooks_missing: vec![],
             shell: agentdocker_core::runtime::Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         }];
         app.shell.launch = true;
         app.shell.launch_runtime = Some("codex".into());
