@@ -20,12 +20,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agentdocker_core::gate::WITNESS_FILE;
 use agentdocker_core::repo::{
-    EXCLUDE_COMMENT, ExcludeEdit, ExcludeFootprint, FileSnapshot, LEDGER_FORMAT,
-    MOUNT_PROBE_PREFIX, RECEIPT_FORMAT, RELAY_PROBE_PREFIX, RepoCleanPhase, RepoCleanReceipt,
-    RepoCleanRemoved, RepoCleanReport, RepoFootprint, RepoLedger, WITNESS_HOOK_CHAINED,
-    WITNESS_HOOK_LOCK, WITNESS_HOOK_MARK, WITNESS_HOOK_NEW_PREFIX, WitnessHookFootprint,
-    WorktreeFootprint, WorktreeRecord, extract_exclude_rules, remove_exclude_rules,
-    unescape_exclude_rule,
+    ExcludeEdit, ExcludeFootprint, FileSnapshot, LEDGER_FORMAT, MOUNT_PROBE_PREFIX, RECEIPT_FORMAT,
+    RELAY_PROBE_PREFIX, RepoCleanPhase, RepoCleanReceipt, RepoCleanRemoved, RepoCleanReport,
+    RepoFootprint, RepoLedger, WITNESS_HOOK_CHAINED, WITNESS_HOOK_LOCK, WITNESS_HOOK_MARK,
+    WITNESS_HOOK_NEW_PREFIX, WitnessHookFootprint, WorktreeFootprint, extract_exclude_rules,
+    remove_exclude_rules, unescape_exclude_rule,
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -251,7 +250,11 @@ pub fn list_receipts(home: &Path) -> Result<Vec<RepoCleanReport>, String> {
             receipts.push(receipt);
         }
     }
-    receipts.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    receipts.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     Ok(receipts.into_iter().map(|r| r.report()).collect())
 }
 
@@ -312,10 +315,9 @@ pub fn resolve_repo(path: &Path) -> Result<(PathBuf, PathBuf), String> {
             Ok(out) if out.success && !out.stdout.trim().is_empty() => {
                 project::canonical(Path::new(out.stdout.trim()))
             }
-            _ => common
-                .parent()
-                .map(project::canonical)
-                .ok_or_else(|| format!("cannot determine repository root for {}", path.display()))?,
+            _ => common.parent().map(project::canonical).ok_or_else(|| {
+                format!("cannot determine repository root for {}", path.display())
+            })?,
         },
     };
 
@@ -353,7 +355,6 @@ fn parse_worktree_list(porcelain: &str) -> Vec<GitWorktreeEntry> {
 
 #[derive(Clone, Debug)]
 struct AdminWorktree {
-    admin_dir: PathBuf,
     checkout: Option<PathBuf>,
     branch: Option<String>,
     witnessed: bool,
@@ -375,8 +376,8 @@ fn scan_admin_worktrees(common_git: &Path) -> Vec<AdminWorktree> {
         if !meta.is_dir() {
             continue;
         }
-        let witnessed = std::fs::symlink_metadata(admin_dir.join(WITNESS_FILE))
-            .is_ok_and(|m| m.is_file());
+        let witnessed =
+            std::fs::symlink_metadata(admin_dir.join(WITNESS_FILE)).is_ok_and(|m| m.is_file());
         let checkout = std::fs::read_to_string(admin_dir.join("gitdir"))
             .ok()
             .map(|s| s.trim().to_owned())
@@ -400,7 +401,6 @@ fn scan_admin_worktrees(common_git: &Path) -> Vec<AdminWorktree> {
                     .map(str::to_owned)
             });
         found.push(AdminWorktree {
-            admin_dir,
             checkout,
             branch,
             witnessed,
@@ -521,15 +521,13 @@ fn discover_worktrees(
             .any(|h| ge.path != *h && ge.path.starts_with(h));
         let in_extra = extra_set.contains(&ge.path);
         if in_home || in_extra || by_path.contains_key(&ge.path) {
-            let entry = by_path
-                .entry(ge.path.clone())
-                .or_insert(CandidateWorktree {
-                    path: ge.path.clone(),
-                    branch: ge.branch.clone(),
-                    dangling: ge.prunable || !ge.path.exists(),
-                    witnessed: false,
-                    in_ledger: false,
-                });
+            let entry = by_path.entry(ge.path.clone()).or_insert(CandidateWorktree {
+                path: ge.path.clone(),
+                branch: ge.branch.clone(),
+                dangling: ge.prunable || !ge.path.exists(),
+                witnessed: false,
+                in_ledger: false,
+            });
             if entry.branch.is_none() {
                 entry.branch = ge.branch.clone();
             }
@@ -736,8 +734,11 @@ fn is_worktree_dirty(wt: &Path) -> Result<bool, String> {
 }
 
 fn is_branch_merged(project_root: &Path, branch: &str) -> bool {
-    run_git(project_root, &["merge-base", "--is-ancestor", branch, "HEAD"])
-        .is_ok_and(|out| out.success)
+    run_git(
+        project_root,
+        &["merge-base", "--is-ancestor", branch, "HEAD"],
+    )
+    .is_ok_and(|out| out.success)
 }
 
 /// Inspect everything AgentDocker has put in a repository without modifying
@@ -752,7 +753,8 @@ pub fn inspect_repo(
     let ledger = read_ledger(home, &common_git)?;
     let witness_hook = inspect_witness_hook(&common_git)?;
     let exclude = inspect_exclude(&common_git, ledger.as_ref())?;
-    let candidates = discover_worktrees(&project_root, &common_git, ledger.as_ref(), extra_witnessed);
+    let candidates =
+        discover_worktrees(&project_root, &common_git, ledger.as_ref(), extra_witnessed);
     let probes = discover_probes(&project_root, &common_git);
     let made_dirs = existing_made_dirs(&project_root, &common_git, ledger.as_ref());
 
@@ -884,7 +886,10 @@ fn write_preserving_mode(path: &Path, text: &str, mode: Option<u32>) -> Result<(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("exclude");
-    let tmp = parent.join(format!(".{stem}.agentdocker-tmp.{}", uuid::Uuid::new_v4().simple()));
+    let tmp = parent.join(format!(
+        ".{stem}.agentdocker-tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1030,9 +1035,7 @@ pub fn execute_clean(
     let mut kept_worktrees: BTreeSet<PathBuf> = BTreeSet::new();
     let mut branches_to_delete: Vec<String> = Vec::new();
     let mut had_dangling = false;
-    let caller_cwd = std::env::current_dir()
-        .ok()
-        .map(|p| project::canonical(&p));
+    let caller_cwd = std::env::current_dir().ok().map(|p| project::canonical(&p));
 
     for cand in &candidates {
         if cand.dangling {
@@ -1116,12 +1119,7 @@ pub fn execute_clean(
         } else {
             match run_git(
                 &project_root,
-                &[
-                    "worktree",
-                    "remove",
-                    "--",
-                    &cand.path.to_string_lossy(),
-                ],
+                &["worktree", "remove", "--", &cand.path.to_string_lossy()],
             ) {
                 Ok(out) if out.success => {
                     removed.worktrees.push(cand.path.clone());
@@ -1227,9 +1225,9 @@ pub fn execute_clean(
                 let has_non_dir = std::fs::read_dir(dir)
                     .ok()
                     .map(|entries| {
-                        entries
-                            .flatten()
-                            .any(|entry| !std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir()))
+                        entries.flatten().any(|entry| {
+                            !std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir())
+                        })
                     })
                     .unwrap_or(true);
                 if !remaining_admins && !has_non_dir {
@@ -1243,8 +1241,7 @@ pub fn execute_clean(
                     .map(|entries| {
                         entries.flatten().any(|entry| {
                             let p = project::canonical(&entry.path());
-                            !removed.worktrees.contains(&p)
-                                && !predicted_removed_dirs.contains(&p)
+                            !removed.worktrees.contains(&p) && !predicted_removed_dirs.contains(&p)
                         })
                     })
                     .unwrap_or(true);
@@ -1272,7 +1269,8 @@ pub fn execute_clean(
             .and_then(|l| l.exclude.as_ref())
             .map(|e| e.rules.as_slice())
             .unwrap_or(&[]);
-        let (comment_present, found_rules) = extract_exclude_rules(&current_exclude, recorded_rules);
+        let (comment_present, found_rules) =
+            extract_exclude_rules(&current_exclude, recorded_rules);
         if comment_present || !found_rules.is_empty() {
             let mut removable_rules = Vec::new();
             let mut kept_rules = Vec::new();
@@ -1330,9 +1328,7 @@ pub fn execute_clean(
                     } else if ledger_made_set.contains(&info_dir) {
                         let other_in_info = std::fs::read_dir(&info_dir)
                             .ok()
-                            .map(|entries| {
-                                entries.flatten().any(|e| e.file_name() != "exclude")
-                            })
+                            .map(|entries| entries.flatten().any(|e| e.file_name() != "exclude"))
                             .unwrap_or(true);
                         if !other_in_info {
                             removed.dirs.push(info_dir.clone());
@@ -1375,9 +1371,9 @@ pub fn execute_clean(
             .into_iter()
             .filter(|a| a.witnessed)
             .filter(|a| {
-                a.checkout
-                    .as_ref()
-                    .is_none_or(|c| !removed.worktrees.contains(c) && !removed.pruned_worktrees.contains(c))
+                a.checkout.as_ref().is_none_or(|c| {
+                    !removed.worktrees.contains(c) && !removed.pruned_worktrees.contains(c)
+                })
             })
             .count()
     } else {
@@ -1587,9 +1583,7 @@ pub fn execute_clean(
                 container_transport_live: false,
                 ..
             } => {
-                if preview {
-                    removed.probes.push(probe);
-                } else if std::fs::remove_file(&probe).is_ok() {
+                if preview || std::fs::remove_file(&probe).is_ok() {
                     removed.probes.push(probe);
                 }
             }
@@ -1605,9 +1599,7 @@ pub fn execute_clean(
                         probe.display(),
                         probe_min_age.as_secs() / 60
                     ));
-                } else if preview {
-                    removed.probes.push(probe);
-                } else if std::fs::remove_file(&probe).is_ok() {
+                } else if preview || std::fs::remove_file(&probe).is_ok() {
                     removed.probes.push(probe);
                 }
             }
@@ -1680,7 +1672,7 @@ pub fn execute_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentdocker_core::repo::LEDGER_FORMAT;
+    use agentdocker_core::repo::{LEDGER_FORMAT, WorktreeRecord};
 
     fn git_ok(dir: &Path, args: &[&str]) -> String {
         let out = run_git(dir, args).expect("run git");
@@ -1773,7 +1765,10 @@ mod tests {
         drop(lock);
 
         assert!(fresh.exists(), "fresh probe must stay offline");
-        assert!(!stale.exists(), "stale probe (>10m) must be removed offline");
+        assert!(
+            !stale.exists(),
+            "stale probe (>10m) must be removed offline"
+        );
         assert_eq!(res.receipt.removed.probes, vec![stale]);
         assert!(
             res.receipt
@@ -1804,11 +1799,7 @@ mod tests {
         let hook = hooks.join("post-commit");
         let chained = hooks.join(WITNESS_HOOK_CHAINED);
         symlink(&target_script, &chained).unwrap();
-        std::fs::write(
-            &hook,
-            format!("#!/bin/sh\n{WITNESS_HOOK_MARK}\nexit 0\n"),
-        )
-        .unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{WITNESS_HOOK_MARK}\nexit 0\n")).unwrap();
 
         let lock = acquire_lock(&home, &common, Duration::from_secs(2)).unwrap();
         let res = execute_clean(

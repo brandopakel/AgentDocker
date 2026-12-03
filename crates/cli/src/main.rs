@@ -28,6 +28,7 @@ mod mcp;
 mod opencode_plugin;
 mod out;
 mod provider_status;
+mod repo;
 mod rtk;
 mod secret_review;
 mod sender;
@@ -191,6 +192,10 @@ enum Command {
         #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
         from: Option<String>,
     },
+    /// Inspect or clean what AgentDocker has put in a git repository
+    /// (witness hook, `.git/info/exclude`, worktrees, crash probes, and
+    /// repo-local setup).
+    Repo(repo::RepoArgs),
     /// What an agent's branch would bring to the branch in the project's
     /// main checkout: its commits and files, and what stops a merge now.
     ReviewBranch {
@@ -2928,6 +2933,7 @@ async fn run() -> Result<()> {
                 other => bail!("unexpected worktree-remove response: {other:?}"),
             }
         }
+        Command::Repo(args) => repo::run(args, socket).await?,
         Command::ReviewBranch { agent, patch, json } => {
             match client.call(&Request::ReviewBranch { agent }).await? {
                 Response::BranchReview { review } if json => print_json(&review)?,

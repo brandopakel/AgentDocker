@@ -694,14 +694,20 @@ pub fn upgrade(file: Option<&Path>, print: bool) -> Result<()> {
             crate::agentfile::LATEST
         );
     } else {
-        std::fs::write(&path, &upgraded.text)
-            .with_context(|| format!("cannot write {}", path.display()))?;
+        let note = format!(
+            "Agentfile upgraded from version {} to {}{dollars}",
+            upgraded.from,
+            crate::agentfile::LATEST
+        );
+        let plan_id =
+            crate::setup::guided::record_agentfile_upgrade(&path, text, upgraded.text, note)?;
         println!(
             "{}: upgraded from version {} to {}{dollars}; comments kept",
             path.display(),
             upgraded.from,
             crate::agentfile::LATEST
         );
+        println!("Undo this upgrade: agentdocker setup --undo {plan_id}");
     }
     Ok(())
 }

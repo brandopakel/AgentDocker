@@ -640,7 +640,10 @@ impl RepoFootprint {
             || !self.worktrees.is_empty()
             || !self.made_dirs.is_empty()
             || !self.probes.is_empty()
-            || self.repo_setup.iter().any(|entry| !entry.is_agentfile_upgrade)
+            || self
+                .repo_setup
+                .iter()
+                .any(|entry| !entry.is_agentfile_upgrade)
     }
 }
 

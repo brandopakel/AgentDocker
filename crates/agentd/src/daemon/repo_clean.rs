@@ -132,7 +132,11 @@ impl State {
                 };
                 busy.insert(
                     wt.clone(),
-                    format!("{} ({}) is {how} in this worktree", record.spec.name, record.id.short()),
+                    format!(
+                        "{} ({}) is {how} in this worktree",
+                        record.spec.name,
+                        record.id.short()
+                    ),
                 );
                 continue;
             }
@@ -251,7 +255,12 @@ impl Daemon {
             let cg_for_cand = common_git.clone();
             let ew_for_cand = extra_witnessed.clone();
             let candidates = match tokio::task::spawn_blocking(move || {
-                repo::candidate_live_worktrees(&home_for_cand, &pr_for_cand, &cg_for_cand, &ew_for_cand)
+                repo::candidate_live_worktrees(
+                    &home_for_cand,
+                    &pr_for_cand,
+                    &cg_for_cand,
+                    &ew_for_cand,
+                )
             })
             .await
             {
@@ -536,7 +545,10 @@ mod tests {
                 #[cfg(not(unix))]
                 let mode = 0u32;
                 if meta.file_type().is_symlink() {
-                    out.insert(rel, (mode, EntryKind::Symlink(std::fs::read_link(&path).unwrap())));
+                    out.insert(
+                        rel,
+                        (mode, EntryKind::Symlink(std::fs::read_link(&path).unwrap())),
+                    );
                 } else if meta.is_dir() {
                     out.insert(rel, (mode, EntryKind::Dir));
                     walk(base, &path, skip_index, out);
@@ -551,9 +563,7 @@ mod tests {
     }
 
     fn daemon_with_fake_cli(tmp: &Path) -> Arc<Daemon> {
-        let daemon = Arc::new(
-            Daemon::open(tmp.join("state"), tmp.join("agentd.sock")).unwrap(),
-        );
+        let daemon = Arc::new(Daemon::open(tmp.join("state"), tmp.join("agentd.sock")).unwrap());
         let cli = tmp.join("agentdocker-fake");
         std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
@@ -681,7 +691,11 @@ mod tests {
                 other => panic!("repo_clean failed ({variant}): {other:?}"),
             };
 
-            assert!(report.kept.is_empty(), "{variant}: unexpected kept: {:?}", report.kept);
+            assert!(
+                report.kept.is_empty(),
+                "{variant}: unexpected kept: {:?}",
+                report.kept
+            );
             assert_eq!(report.removed.worktrees.len(), 1, "{variant}");
             assert_eq!(report.removed.pruned_worktrees.len(), 1, "{variant}");
             assert_eq!(report.removed.branches.len(), 2, "{variant}");
@@ -710,7 +724,10 @@ mod tests {
                 .store
                 .witnessed_worktree_paths()
                 .unwrap();
-            assert!(remaining_witnessed.is_empty(), "{variant}: witnessed rows left");
+            assert!(
+                remaining_witnessed.is_empty(),
+                "{variant}: witnessed rows left"
+            );
             assert!(
                 daemon
                     .recent_events(10)
@@ -761,8 +778,11 @@ mod tests {
         std::fs::write(hooks.join(WITNESS_HOOK_LOCK), b"").unwrap();
         // Put a witness file inside the worktree's admin dir.
         let wt_git = git_ok(&wt, &["rev-parse", "--absolute-git-dir"]).await;
-        std::fs::write(Path::new(&wt_git).join(agentdocker_core::gate::WITNESS_FILE), b"{}")
-            .unwrap();
+        std::fs::write(
+            Path::new(&wt_git).join(agentdocker_core::gate::WITNESS_FILE),
+            b"{}",
+        )
+        .unwrap();
 
         let daemon = daemon_with_fake_cli(tmp.path());
         // Verify NO ledger file exists.
@@ -850,7 +870,10 @@ mod tests {
         );
         assert!(!report.removed.hook_removed);
         assert!(
-            report.kept.iter().any(|k| k.contains("uncommitted or untracked"))
+            report
+                .kept
+                .iter()
+                .any(|k| k.contains("uncommitted or untracked"))
                 && report.kept.iter().any(|k| k.contains("info/exclude"))
                 && report.kept.iter().any(|k| k.contains("witness hook")),
             "expected worktree, exclude, and hook kept reasons: {:?}",
@@ -906,7 +929,10 @@ mod tests {
             report.kept
         );
         let branches = git_ok(&repo, &["branch", "--list", "agent/unmerged"]).await;
-        assert!(branches.contains("agent/unmerged"), "unmerged branch must still exist in git");
+        assert!(
+            branches.contains("agent/unmerged"),
+            "unmerged branch must still exist in git"
+        );
     }
 
     /// Agent caller is refused `ErrorCode::Forbidden` on RepoClean.
@@ -993,7 +1019,10 @@ mod tests {
 
         // Release RepoClean to finish cleanly.
         barrier.wait().await;
-        assert!(matches!(clean_task.await.unwrap(), Response::RepoClean { .. }));
+        assert!(matches!(
+            clean_task.await.unwrap(),
+            Response::RepoClean { .. }
+        ));
     }
 
     /// Bounded wait timeout: if an in-flight `worktree_create` outlives
@@ -1050,7 +1079,10 @@ mod tests {
 
         // Release worktree_create and verify a follow-up RepoClean succeeds.
         barrier.wait().await;
-        assert!(matches!(create_task.await.unwrap(), Response::Worktree { .. }));
+        assert!(matches!(
+            create_task.await.unwrap(),
+            Response::Worktree { .. }
+        ));
         let cleaned = daemon
             .handle(Request::RepoClean {
                 from: HUMAN.into(),

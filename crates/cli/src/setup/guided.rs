@@ -135,6 +135,7 @@ impl Plan {
                         (true, _, false) if change.channel == "backup" => "delete the backup AgentDocker left",
                         (true, _, false) => "delete the file AgentDocker installed",
                         (true, _, true) => "remove AgentDocker's entries",
+                        (false, true, _) if change.channel == "agentfile" => "upgrade Agentfile",
                         (false, true, _) => "add to existing configuration",
                         (false, false, _) => "create configuration",
                     }
@@ -1885,12 +1886,18 @@ impl History {
 
     /// Every file a plan wired, with the runtime and the channel it was
     /// wired for: where a removal looks beyond the inventory's own paths.
+    /// An `agentfile upgrade` receipt is the person's own edit, never wiring
+    /// for `setup --remove` or `setup --leftovers` to take out.
     fn wired(&self) -> Vec<(&str, &str, &Path)> {
         let mut seen = std::collections::BTreeSet::new();
         self.plans
             .iter()
             .flat_map(|plan| &plan.changes)
-            .filter(|change| !change.removal && seen.insert(change.target.clone()))
+            .filter(|change| {
+                !change.removal
+                    && !(change.runtime == "agentfile" && change.channel == "agentfile")
+                    && seen.insert(change.target.clone())
+            })
             .map(|change| {
                 (
                     change.runtime.as_str(),
@@ -2517,6 +2524,286 @@ fn hooks_plan(
         );
     }
     Ok(Some(plan))
+}
+
+/// Write an `agentfile upgrade` rewrite through a Format-2 setup receipt in
+/// `<home>/setup/` (`runtime: "agentfile"`, `channel: "agentfile"`) so
+/// `agentdocker setup --undo <id>` restores the version-1 bytes verbatim.
+/// Returns the saved setup plan id.
+pub fn record_agentfile_upgrade(
+    path: &Path,
+    before: String,
+    after: String,
+    note: String,
+) -> Result<String> {
+    let abs =
+        std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
+    let directory = directory(&dirs::home())?;
+    let lock_path = directory.join("setup.lock");
+    dirs::private_file(&lock_path, true, false)?;
+    let _lock = agentdocker_host::lock::try_exclusive(&lock_path)?
+        .context("another setup operation is in progress")?;
+    let executable = crate::desktop::setup_executable()
+        .context("cannot locate the active agentdocker binary")?;
+    let mut plan = Plan {
+        format: 2,
+        id: uuid::Uuid::new_v4().to_string(),
+        phase: Phase::Prepared,
+        executable,
+        changes: vec![Change {
+            runtime: "agentfile".into(),
+            channel: "agentfile".into(),
+            target: project::try_canonical(&abs)?,
+            path: abs,
+            before: Some(before),
+            after: Some(after),
+            removal: false,
+            executable: false,
+            mode: None,
+            made: Vec::new(),
+            restored_mode: None,
+        }],
+        delegated: Vec::new(),
+        notes: vec![note],
+        kept: Vec::new(),
+    };
+    save(&directory, &plan)?;
+    if let Err(error) = apply(&directory, &mut plan, false) {
+        bail!(
+            "{error:#}; plan {} is retained for review/resume or undo",
+            plan.id
+        );
+    }
+    Ok(plan.id)
+}
+
+/// Build (without saving) a Format-2 setup removal plan covering all
+/// repo-local setup entries inside `(project_root, common_git)`: the
+/// repository's `pre-commit` backstop hook, repo-local hooks files
+/// (`.claude/settings{,.local}.json`, `.codex/hooks.json`, `.agents/hooks.json`),
+/// and any setup receipt targeting a file inside the repository or its common
+/// git directory (such as a Docker Agent YAML file). `agentfile upgrade`
+/// receipts are excluded because they are the person's own edits.
+fn plan_repo_setup_removal(
+    project_root: &Path,
+    common_git: &Path,
+    history: &History,
+    executable: &Path,
+) -> Result<Plan> {
+    let canon_root = project::canonical(project_root);
+    let canon_common = project::canonical(common_git);
+    let mut plan = Plan {
+        format: 2,
+        id: uuid::Uuid::new_v4().to_string(),
+        phase: Phase::Prepared,
+        executable: executable.to_owned(),
+        changes: Vec::new(),
+        delegated: Vec::new(),
+        notes: Vec::new(),
+        kept: Vec::new(),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut looked: Vec<(String, PathBuf)> = Vec::new();
+
+    if let Some(hook) = crate::git_hook::hook_path(&canon_root) {
+        let target = project::try_canonical(&hook)?;
+        if seen.insert(target) {
+            looked.push(("git".to_owned(), hook.clone()));
+            git_hook_removal(&mut plan, history, hook, false)?;
+        }
+    }
+
+    for (runtime, rel) in [
+        ("claude-code", Path::new(".claude").join("settings.json")),
+        (
+            "claude-code",
+            Path::new(".claude").join("settings.local.json"),
+        ),
+        ("codex", Path::new(".codex").join("hooks.json")),
+        ("antigravity", Path::new(".agents").join("hooks.json")),
+    ] {
+        let path = canon_root.join(rel);
+        let Ok(target) = project::try_canonical(&path) else {
+            continue;
+        };
+        if !seen.insert(target) {
+            continue;
+        }
+        looked.push((runtime.to_owned(), path.clone()));
+        if let Err(error) = removal_at(&mut plan, history, runtime, "hooks", path.clone()) {
+            plan.kept.push(format!(
+                "{runtime}: {} was not read ({error:#}); take AgentDocker's entries out of it by hand",
+                path.display()
+            ));
+        }
+    }
+
+    for (runtime, channel, path) in history.wired() {
+        let Ok(target) = project::try_canonical(path) else {
+            continue;
+        };
+        if !target.starts_with(&canon_root) && !target.starts_with(&canon_common) {
+            continue;
+        }
+        if !seen.insert(target) {
+            continue;
+        }
+        looked.push((runtime.to_owned(), path.to_owned()));
+        if let Err(error) = removal_at(&mut plan, history, runtime, channel, path.to_owned()) {
+            plan.kept.push(format!(
+                "{runtime}: {} was not read ({error:#}); take AgentDocker's entries out of it by hand",
+                path.display()
+            ));
+        }
+    }
+
+    for (runtime, path) in &looked {
+        backup_removals(&mut plan, runtime, path)?;
+    }
+
+    if !plan.changes.is_empty() {
+        plan.notes.push(
+            "Removal takes out only repo-local AgentDocker setup entries; `agentdocker setup --undo <id>` puts back what this removed, while the files are unchanged since."
+                .into(),
+        );
+    }
+
+    Ok(plan)
+}
+
+/// Inspect repo-local setup entries and active `agentfile upgrade` receipts
+/// inside `(project_root, common_git)` without writing anything or creating
+/// directories.
+pub fn repo_setup_entries(
+    project_root: &Path,
+    common_git: &Path,
+) -> Result<(Vec<agentdocker_core::repo::RepoSetupFootprint>, Vec<String>)> {
+    use agentdocker_core::repo::{RepoSetupFootprint, SETUP_REMOVE_HINT};
+
+    let canon_root = project::canonical(project_root);
+    let canon_common = project::canonical(common_git);
+    let history = History::read(&dirs::home().join("setup"));
+    let plan = plan_repo_setup_removal(
+        &canon_root,
+        &canon_common,
+        &history,
+        &std::env::current_exe()?,
+    )?;
+
+    let mut entries: Vec<RepoSetupFootprint> = plan
+        .changes
+        .into_iter()
+        .map(|change| RepoSetupFootprint {
+            runtime: change.runtime,
+            channel: change.channel,
+            path: change.path,
+            receipt_id: None,
+            is_agentfile_upgrade: false,
+            hint: SETUP_REMOVE_HINT.to_owned(),
+        })
+        .collect();
+
+    // Surface the latest active `agentfile upgrade` receipt for any Agentfile
+    // inside this repository so the person sees its `--undo` id; `has_leftovers`
+    // never counts it as AgentDocker footprint.
+    let mut seen_agentfiles = std::collections::BTreeSet::new();
+    for receipt in &history.plans {
+        for change in &receipt.changes {
+            if change.runtime != "agentfile" || change.channel != "agentfile" {
+                continue;
+            }
+            if !change.target.starts_with(&canon_root) && !change.target.starts_with(&canon_common)
+            {
+                continue;
+            }
+            if !seen_agentfiles.insert(change.target.clone()) {
+                continue;
+            }
+            if receipt.phase != Phase::Undone && change.path.exists() {
+                entries.push(RepoSetupFootprint {
+                    runtime: "agentfile".into(),
+                    channel: "agentfile".into(),
+                    path: change.path.clone(),
+                    receipt_id: Some(receipt.id.clone()),
+                    is_agentfile_upgrade: true,
+                    hint: format!("agentdocker setup --undo {}", receipt.id),
+                });
+            }
+        }
+    }
+
+    Ok((entries, plan.kept))
+}
+
+/// Summary of removing repo-local setup entries through setup's own receipt
+/// mechanism (`--include-setup` on `agentdocker repo clean`).
+pub struct RepoSetupRemoval {
+    pub plan_id: Option<String>,
+    pub changes: usize,
+    pub kept: Vec<String>,
+}
+
+/// Remove (or preview removing) repo-local setup entries by creating and
+/// saving a Format-2 plan in `<home>/setup/` (preserving setup `History`) and,
+/// when `!preview`, applying it via [`apply`].
+pub fn remove_repo_setup(
+    project_root: &Path,
+    common_git: &Path,
+    preview: bool,
+) -> Result<Option<RepoSetupRemoval>> {
+    let directory = directory(&dirs::home())?;
+    let lock_path = directory.join("setup.lock");
+    dirs::private_file(&lock_path, true, false)?;
+    let _lock = agentdocker_host::lock::try_exclusive(&lock_path)?
+        .context("another setup operation is in progress")?;
+    let executable = crate::desktop::setup_executable()
+        .context("cannot locate the active agentdocker binary")?;
+    let history = History::read(&directory);
+    let mut plan = plan_repo_setup_removal(project_root, common_git, &history, &executable)?;
+    if plan.changes.is_empty() && plan.kept.is_empty() {
+        return Ok(None);
+    }
+    if plan.changes.is_empty() {
+        return Ok(Some(RepoSetupRemoval {
+            plan_id: None,
+            changes: 0,
+            kept: plan.kept,
+        }));
+    }
+    save(&directory, &plan)?;
+    if !preview && let Err(error) = apply(&directory, &mut plan, false) {
+        bail!(
+            "{error:#}; setup plan {} is retained for review/resume or undo",
+            plan.id
+        );
+    }
+    Ok(Some(RepoSetupRemoval {
+        plan_id: Some(plan.id),
+        changes: plan.changes.len(),
+        kept: plan.kept,
+    }))
+}
+
+/// Apply a previously prepared `<home>/setup/` plan referenced by a prepared
+/// repository clean receipt (`agentdocker repo clean --apply <id>`).
+pub fn apply_saved_setup_plan(plan_id: &str) -> Result<RepoSetupRemoval> {
+    let directory = directory(&dirs::home())?;
+    let lock_path = directory.join("setup.lock");
+    dirs::private_file(&lock_path, true, false)?;
+    let _lock = agentdocker_host::lock::try_exclusive(&lock_path)?
+        .context("another setup operation is in progress")?;
+    let mut plan = load(&directory, plan_id)?;
+    if let Err(error) = apply(&directory, &mut plan, false) {
+        bail!(
+            "{error:#}; setup plan {} is retained for review/resume or undo",
+            plan.id
+        );
+    }
+    Ok(RepoSetupRemoval {
+        plan_id: Some(plan.id),
+        changes: plan.changes.len(),
+        kept: plan.kept,
+    })
 }
 
 /// One mutually exclusive guided setup operation.

@@ -1496,7 +1496,9 @@ mod tests {
                 project_root: std::path::PathBuf::from("/tmp/repo"),
                 common_git: std::path::PathBuf::from("/tmp/repo/.git"),
                 receipt_id: "rec-1".to_owned(),
-                worktrees_removed: vec![std::path::PathBuf::from("/tmp/repo/.agentdocker/worktrees/a")],
+                worktrees_removed: vec![std::path::PathBuf::from(
+                    "/tmp/repo/.agentdocker/worktrees/a",
+                )],
                 branches_deleted: vec!["agent/a".to_owned()],
                 exclude_cleaned: true,
                 hook_cleaned: true,

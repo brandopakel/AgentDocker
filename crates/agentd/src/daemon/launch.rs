@@ -731,9 +731,7 @@ impl Daemon {
             return false;
         };
         let (worktree_removed, branch_removed, reason) = worktrees::cleanup_unstarted(record).await;
-        if worktree_removed
-            && let Some(project) = &record.project
-        {
+        if worktree_removed && let Some(project) = &record.project {
             worktrees::forget_removed_worktree(
                 self.home.clone(),
                 project.root.clone(),

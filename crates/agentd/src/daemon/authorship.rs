@@ -177,6 +177,7 @@ pub(super) struct InstallOutcome {
 /// link that never replaces a file there, and run by ours after it
 /// reports. A hook that cannot be read whole, or another hook beside one
 /// already chained, is left as it is, and the reason said.
+#[cfg(test)]
 pub(super) fn install_hook(hooks: &Path, script: &str) -> Result<(), String> {
     install_hook_recorded(hooks, script).map(|_| ())
 }

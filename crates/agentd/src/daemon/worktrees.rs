@@ -872,7 +872,8 @@ fn prepare_home(
     let file = info_dir.join("exclude");
     let existed_before = file.exists();
     let known = if existed_before {
-        std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?
+        std::fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?
     } else {
         String::new()
     };
