@@ -65,15 +65,33 @@ pub(crate) enum Status {
     Refused(String),
 }
 
-/// A bound listener and the task serving it; dropping it stops both.
+/// A bound listener and the task serving it. Call [`Receiver::stop`] to
+/// close the listener before proceeding; [`Drop`] aborts the task as a
+/// fallback if the keeper itself is cancelled.
 struct Receiver {
     address: SocketAddr,
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Receiver {
+    /// Abort the serving task and wait until it exits and drops its
+    /// [`TcpListener`], so the socket is closed before `keep` publishes
+    /// a non-listening [`Status`] or binds a replacement address.
+    async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+async fn stop(current: &mut Option<Receiver>) {
+    if let Some(receiver) = current.take() {
+        receiver.stop().await;
     }
 }
 
@@ -85,6 +103,7 @@ async fn keep(weak: Weak<Daemon>, tick: Duration) {
     loop {
         ticker.tick().await;
         let Some(daemon) = weak.upgrade() else {
+            stop(&mut current).await;
             return;
         };
         let home = daemon.home.clone();
@@ -95,18 +114,18 @@ async fn keep(weak: Weak<Daemon>, tick: Duration) {
         .unwrap_or_else(|_| Err("usage configuration read did not complete".into()));
         let next = match wanted {
             Err(reason) => {
-                current = None;
+                stop(&mut current).await;
                 Status::Refused(reason)
             }
             Ok(None) => {
-                current = None;
+                stop(&mut current).await;
                 Status::Off
             }
             Ok(Some(address)) if current.as_ref().is_some_and(|r| r.address == address) => {
                 Status::Listening(address)
             }
             Ok(Some(address)) => {
-                current = None;
+                stop(&mut current).await;
                 match bind(address).await {
                     Ok(listener) => {
                         let task = tokio::spawn(serve(weak.clone(), listener));
@@ -482,6 +501,33 @@ mod tests {
         probe.local_addr().unwrap()
     }
 
+    /// Two distinct loopback addresses nothing listens on.
+    fn free_pair() -> (SocketAddr, SocketAddr) {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        (first.local_addr().unwrap(), second.local_addr().unwrap())
+    }
+
+    /// Replace `agentd.toml` atomically so the keeper never reads a
+    /// half-written file while ticking rapidly.
+    fn write_config(home: &std::path::Path, text: &str) {
+        let staged = home.join("agentd.toml.tmp");
+        std::fs::write(&staged, text).unwrap();
+        std::fs::rename(&staged, home.join("agentd.toml")).unwrap();
+    }
+
+    /// Verify that nothing listens on `address` and that the port can be
+    /// bound again immediately.
+    fn assert_closed_and_rebindable(address: SocketAddr, context: &str) {
+        assert!(
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err(),
+            "{context}: listener still accepts connections on {address}"
+        );
+        let probe = std::net::TcpListener::bind(address)
+            .unwrap_or_else(|error| panic!("{context}: port {address} still bound: {error}"));
+        drop(probe);
+    }
+
     fn post(address: SocketAddr, path: &str, kind: &str, body: &str) -> (u16, String) {
         send(
             address,
@@ -535,6 +581,20 @@ mod tests {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    /// Like [`status_becomes`], but yields instead of sleeping so a test
+    /// observes status transitions as soon as the keeper publishes them.
+    async fn status_becomes_tight(daemon: &Arc<Daemon>, wanted: impl Fn(&Status) -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let now = super::super::lock(&daemon.state).otlp_status.clone();
+            if wanted(&now) {
+                return true;
+            }
+            tokio::task::yield_now().await;
         }
         false
     }
@@ -888,7 +948,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let daemon =
             Arc::new(Daemon::open(temp.path().to_owned(), temp.path().join("sock")).unwrap());
-        let config = |text: String| std::fs::write(temp.path().join("agentd.toml"), text).unwrap();
+        let config = |text: String| write_config(temp.path(), &text);
         let address = free_address();
         config(format!("[usage]\notlp_listen = \"{address}\"\n"));
         let keeper = tokio::spawn(keep(Arc::downgrade(&daemon), Duration::from_millis(25)));
@@ -939,5 +999,140 @@ mod tests {
         );
         assert!(std::net::TcpStream::connect_timeout(&taken, Duration::from_secs(1)).is_err());
         keeper.abort();
+    }
+
+    /// Stopping a receiver awaits the serving task until its listener is
+    /// dropped, so the port is already closed and rebindable when `stop`
+    /// returns.
+    #[tokio::test]
+    async fn receiver_stop_closes_the_listener_before_returning() {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon =
+            Arc::new(Daemon::open(temp.path().to_owned(), temp.path().join("sock")).unwrap());
+        let address = free_address();
+        let listener = bind(address).await.unwrap();
+        let receiver = Receiver {
+            address,
+            task: tokio::spawn(serve(Arc::downgrade(&daemon), listener)),
+        };
+        tokio::task::yield_now().await;
+        assert!(std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok());
+
+        receiver.stop().await;
+        assert_closed_and_rebindable(address, "immediately after Receiver::stop");
+    }
+
+    /// Rapidly turn the receiver off, rebind the same port, switch to
+    /// another port, fail a bind, refuse an invalid address, and drop the
+    /// daemon, asserting on every transition that the prior listener is
+    /// already closed and rebindable before the new status is visible or
+    /// the replacement address is bound.
+    async fn exercise_rapid_rebind(rounds: usize) {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon =
+            Arc::new(Daemon::open(temp.path().to_owned(), temp.path().join("sock")).unwrap());
+        let (first, second) = free_pair();
+        write_config(temp.path(), "[usage]\n");
+        let keeper = tokio::spawn(keep(Arc::downgrade(&daemon), Duration::from_millis(5)));
+
+        for round in 0..rounds {
+            write_config(
+                temp.path(),
+                &format!("[usage]\notlp_listen = \"{first}\"\n"),
+            );
+            assert!(
+                status_becomes_tight(&daemon, |s| *s == Status::Listening(first)).await,
+                "round {round}: listening on first"
+            );
+            assert!(std::net::TcpStream::connect_timeout(&first, Duration::from_secs(1)).is_ok());
+
+            write_config(temp.path(), "[usage]\n");
+            assert!(
+                status_becomes_tight(&daemon, |s| *s == Status::Off).await,
+                "round {round}: off"
+            );
+            assert_closed_and_rebindable(first, &format!("round {round} after Status::Off"));
+
+            write_config(
+                temp.path(),
+                &format!("[usage]\notlp_listen = \"{first}\"\n"),
+            );
+            assert!(
+                status_becomes_tight(&daemon, |s| *s == Status::Listening(first)).await,
+                "round {round}: immediate rebind of first"
+            );
+            assert!(std::net::TcpStream::connect_timeout(&first, Duration::from_secs(1)).is_ok());
+
+            write_config(
+                temp.path(),
+                &format!("[usage]\notlp_listen = \"{second}\"\n"),
+            );
+            assert!(
+                status_becomes_tight(&daemon, |s| *s == Status::Listening(second)).await,
+                "round {round}: switched to second"
+            );
+            assert_closed_and_rebindable(
+                first,
+                &format!("round {round} after switching to second"),
+            );
+            assert!(std::net::TcpStream::connect_timeout(&second, Duration::from_secs(1)).is_ok());
+
+            write_config(temp.path(), "[usage]\notlp_listen = \"0.0.0.0:4318\"\n");
+            assert!(
+                status_becomes_tight(&daemon, |s| matches!(
+                    s,
+                    Status::Refused(reason) if reason.starts_with("usage.otlp_listen must be loopback")
+                ))
+                .await,
+                "round {round}: refused non-loopback"
+            );
+            assert_closed_and_rebindable(
+                second,
+                &format!("round {round} after invalid-config Status::Refused"),
+            );
+        }
+
+        // Switching to an address held by another program closes the prior
+        // listener before publishing the bind failure.
+        write_config(
+            temp.path(),
+            &format!("[usage]\notlp_listen = \"{first}\"\n"),
+        );
+        assert!(status_becomes_tight(&daemon, |s| *s == Status::Listening(first)).await);
+        let held = std::net::TcpListener::bind(second).unwrap();
+        write_config(
+            temp.path(),
+            &format!("[usage]\notlp_listen = \"{second}\"\n"),
+        );
+        assert!(
+            status_becomes_tight(&daemon, |s| matches!(
+                s,
+                Status::Refused(reason) if reason.starts_with(&format!("cannot listen on {second}"))
+            ))
+            .await,
+            "bind failure refused"
+        );
+        assert_closed_and_rebindable(first, "after bind-failure Status::Refused");
+        drop(held);
+        assert!(
+            status_becomes_tight(&daemon, |s| *s == Status::Listening(second)).await,
+            "binds second once freed"
+        );
+        assert!(std::net::TcpStream::connect_timeout(&second, Duration::from_secs(1)).is_ok());
+
+        // Dropping the daemon closes the active listener before `keep` exits.
+        drop(daemon);
+        keeper.await.unwrap();
+        assert_closed_and_rebindable(second, "after daemon drop");
+    }
+
+    #[tokio::test]
+    async fn the_keeper_closes_its_listener_before_publishing_status_or_rebinding_current_thread() {
+        exercise_rapid_rebind(5).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_keeper_closes_its_listener_before_publishing_status_or_rebinding_multi_thread() {
+        exercise_rapid_rebind(5).await;
     }
 }
