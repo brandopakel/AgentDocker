@@ -782,7 +782,7 @@ impl Daemon {
         }
         let home = self.worktree_place(&base)?;
         let root = project::canonical(base.dir());
-        let (project_root, common_git, _creating, ledger_lock) =
+        let (project_root, common_git, creating, ledger_lock) =
             worktrees::resolve_and_lock_repo(self, root.clone()).await?;
         self.worktree_make(&home, ledger_lock.clone()).await?;
         let dir = &home.dir;
@@ -811,12 +811,6 @@ impl Daemon {
                         ledger_lock.clone(),
                     )
                     .await;
-                    let (copied, trouble) =
-                        worktrees::copy_includes(root.clone(), path.clone()).await;
-                    if let Some(trouble) = trouble {
-                        warn!(agent = %record.id.short(), %trouble, "worktree includes copied in part");
-                    }
-                    info!(agent = %record.id.short(), path = %path.display(), %branch, copied, "isolated in a worktree");
                     lock(&self.state)
                         .worktree_creators
                         .insert(path.clone(), record.id.clone());
@@ -825,11 +819,21 @@ impl Daemon {
                         path: path.clone(),
                     });
                     if let Some(why) = self
-                        .witness_worktree_locked(&path, &record.id, Some(ledger_lock.clone()))
+                        .witness_worktree_locked(&path, &record.id, ledger_lock.clone())
                         .await
                     {
                         info!(agent = %record.id.short(), %why, "commits in the agent's worktree are not witnessed");
                     }
+                    // Worktree is recorded and witnessed: release the repository
+                    // lock and creation fence before copying `.worktreeinclude` files.
+                    drop(ledger_lock);
+                    drop(creating);
+                    let (copied, trouble) =
+                        worktrees::copy_includes(root.clone(), path.clone()).await;
+                    if let Some(trouble) = trouble {
+                        warn!(agent = %record.id.short(), %trouble, "worktree includes copied in part");
+                    }
+                    info!(agent = %record.id.short(), path = %path.display(), %branch, copied, "isolated in a worktree");
                     return Ok(path);
                 }
                 Err(response) => last = Some(response),

@@ -368,7 +368,10 @@ pub fn remove_exclude_rules(
     if anything_before && !anything_after && out.ends_with('\n') {
         match record {
             Some(rec) if !rec.had_trailing_newline => {
-                // Restore exact bytes before AgentDocker prepended `\n`.
+                // Restore the pre-AgentDocker EOF state (`had_trailing_newline`
+                // records the file before AgentDocker's first edit; if the user
+                // added a trailing newline later, trimming it changes no git
+                // semantics).
                 out.pop();
             }
             Some(_) => {}

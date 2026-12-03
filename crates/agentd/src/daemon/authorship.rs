@@ -548,11 +548,15 @@ impl Daemon {
     /// reports the commits made there, and keep it as witnessed. Why not,
     /// when it was not: commits made there with git alone are then not
     /// witnessed. Nothing here fails the worktree.
+    ///
+    /// Callers hold `CreatingWorktree` and the repository ledger lock
+    /// (`ledger_lock`) so witness hook installation and ledger updates never
+    /// race a concurrent `RepoClean` or offline clean.
     pub(super) async fn witness_worktree_locked(
         &self,
         path: &Path,
         agent: &AgentId,
-        held_lock: Option<Arc<agentdocker_host::lock::Lock>>,
+        ledger_lock: Arc<agentdocker_host::lock::Lock>,
     ) -> Option<String> {
         let Some(cli) = self.witness_cli() else {
             return Some(
@@ -580,53 +584,6 @@ impl Daemon {
         let script = hook_script(&cli);
         let dir = path.to_path_buf();
         let home = self.home.clone();
-        // If the caller did not already enter `CreatingWorktree` and acquire the
-        // repository ledger lock, do both here so `witness_worktree` never races
-        // a concurrent `RepoClean` or offline clean.
-        let (_creating, repo_lock, resolved_repo) = if let Some(lock) = held_lock {
-            (None, Some(lock), None)
-        } else {
-            let dir_for_resolve = dir.clone();
-            let resolved = tokio::task::spawn_blocking(move || {
-                agentdocker_host::repo::resolve_repo(&dir_for_resolve)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok);
-            if let Some((ref project_root, ref common_git)) = resolved {
-                let guard = match worktrees::CreatingWorktree::enter(self, common_git.clone()) {
-                    Ok(guard) => guard,
-                    Err(_) => {
-                        return Some(
-                            "repository is currently being cleaned; witness hook was not installed"
-                                .to_owned(),
-                        );
-                    }
-                };
-                let h = home.clone();
-                let cg = common_git.clone();
-                let lock = match tokio::task::spawn_blocking(move || {
-                    agentdocker_host::repo::acquire_lock(
-                        &h,
-                        &cg,
-                        agentdocker_host::repo::LEDGER_LOCK_WAIT,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(l)) => Arc::new(l),
-                    Ok(Err(why)) => return Some(why),
-                    Err(_) => return Some("could not acquire repository lock".to_owned()),
-                };
-                (
-                    Some(guard),
-                    Some(lock),
-                    Some((project_root.clone(), common_git.clone())),
-                )
-            } else {
-                (None, None, None)
-            }
-        };
         let installed = tokio::task::spawn_blocking(move || {
             let git_dir = git_out(&dir, &["rev-parse", "--absolute-git-dir"])?
                 .ok_or("git could not say where the worktree's git directory is")?;
@@ -642,34 +599,28 @@ impl Daemon {
             let hooks_dir = common_git.join("hooks");
             let outcome = install_hook_recorded(&hooks_dir, &script)?;
             write_witness(Path::new(&git_dir), &witness)?;
-            if let Some(lock) = repo_lock.as_deref() {
-                let project_root = resolved_repo
-                    .map(|(root, _)| root)
-                    .or_else(|| {
-                        agentdocker_host::repo::resolve_repo(&dir)
-                            .ok()
-                            .map(|(root, _)| root)
-                    })
-                    .unwrap_or_else(|| {
-                        common_git
-                            .parent()
-                            .map(project::canonical)
-                            .unwrap_or_else(|| common_git.clone())
-                    });
-                if let Err(err) = agentdocker_host::repo::update_ledger_locked(
-                    &home,
-                    &common_git,
-                    &project_root,
-                    lock,
-                    |ledger| {
-                        if outcome.hooks_dir_made {
-                            ledger.record_dir(hooks_dir.clone());
-                        }
-                        ledger.record_witness_hook(outcome.chained_existed);
-                    },
-                ) {
-                    warn!(%err, "could not record witness hook in repository ledger");
-                }
+            let project_root = agentdocker_host::repo::resolve_repo(&dir)
+                .ok()
+                .map(|(root, _)| root)
+                .unwrap_or_else(|| {
+                    common_git
+                        .parent()
+                        .map(project::canonical)
+                        .unwrap_or_else(|| common_git.clone())
+                });
+            if let Err(err) = agentdocker_host::repo::update_ledger_locked(
+                &home,
+                &common_git,
+                &project_root,
+                &ledger_lock,
+                |ledger| {
+                    if outcome.hooks_dir_made {
+                        ledger.record_dir(hooks_dir.clone());
+                    }
+                    ledger.record_witness_hook(outcome.chained_existed);
+                },
+            ) {
+                warn!(%err, "could not record witness hook in repository ledger");
             }
             Ok::<(), String>(())
         })

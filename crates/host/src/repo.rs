@@ -1034,16 +1034,15 @@ pub fn execute_clean(
 
     let mut kept_worktrees: BTreeSet<PathBuf> = BTreeSet::new();
     let mut branches_to_delete: Vec<String> = Vec::new();
-    let mut had_dangling = false;
+    let mut dangling_paths: Vec<PathBuf> = Vec::new();
+    let mut dangling_branches: Vec<String> = Vec::new();
     let caller_cwd = std::env::current_dir().ok().map(|p| project::canonical(&p));
 
     for cand in &candidates {
         if cand.dangling {
-            had_dangling = true;
-            removed.pruned_worktrees.push(cand.path.clone());
-            cleaned_worktree_paths.push(cand.path.clone());
+            dangling_paths.push(cand.path.clone());
             if let Some(branch) = &cand.branch {
-                branches_to_delete.push(branch.clone());
+                dangling_branches.push(branch.clone());
             }
             continue;
         }
@@ -1144,13 +1143,29 @@ pub fn execute_clean(
         }
     }
 
-    if had_dangling && !preview {
-        let out = run_git(&project_root, &["worktree", "prune"])?;
-        if !out.success {
-            kept.push(format!(
-                "dangling worktree entries could not be pruned: {}",
-                out.text.trim()
-            ));
+    if !dangling_paths.is_empty() {
+        if preview {
+            removed.pruned_worktrees.extend(dangling_paths);
+            branches_to_delete.extend(dangling_branches);
+        } else {
+            match run_git(&project_root, &["worktree", "prune"]) {
+                Ok(out) if out.success => {
+                    removed.pruned_worktrees.extend(dangling_paths.clone());
+                    cleaned_worktree_paths.extend(dangling_paths);
+                    branches_to_delete.extend(dangling_branches);
+                }
+                Ok(out) => {
+                    kept.push(format!(
+                        "dangling worktree entries could not be pruned: {}",
+                        out.text.trim()
+                    ));
+                }
+                Err(why) => {
+                    kept.push(format!(
+                        "dangling worktree entries could not be pruned: {why}"
+                    ));
+                }
+            }
         }
     }
 
@@ -1313,35 +1328,60 @@ pub fn execute_clean(
             match edit_res.edit {
                 ExcludeEdit::Unchanged => {}
                 ExcludeEdit::DeleteFile => {
-                    removed.exclude_rules = edit_res.removed_rules;
-                    removed.exclude_comment = edit_res.comment_removed;
-                    removed.exclude_deleted = true;
                     if !preview {
-                        std::fs::remove_file(&exclude_path).map_err(|e| {
-                            format!("cannot remove {}: {e}", exclude_path.display())
-                        })?;
-                        if ledger_made_set.contains(&info_dir)
-                            && std::fs::remove_dir(&info_dir).is_ok()
-                        {
-                            removed.dirs.push(info_dir.clone());
+                        match std::fs::remove_file(&exclude_path) {
+                            Ok(()) => {
+                                removed.exclude_rules = edit_res.removed_rules;
+                                removed.exclude_comment = edit_res.comment_removed;
+                                removed.exclude_deleted = true;
+                                if ledger_made_set.contains(&info_dir)
+                                    && std::fs::remove_dir(&info_dir).is_ok()
+                                {
+                                    removed.dirs.push(info_dir.clone());
+                                }
+                            }
+                            Err(e) => {
+                                remaining_exclude_rules = found_rules.clone();
+                                kept.push(format!(
+                                    "info/exclude kept: cannot remove {}: {e}",
+                                    exclude_path.display()
+                                ));
+                            }
                         }
-                    } else if ledger_made_set.contains(&info_dir) {
-                        let other_in_info = std::fs::read_dir(&info_dir)
-                            .ok()
-                            .map(|entries| entries.flatten().any(|e| e.file_name() != "exclude"))
-                            .unwrap_or(true);
-                        if !other_in_info {
-                            removed.dirs.push(info_dir.clone());
+                    } else {
+                        removed.exclude_rules = edit_res.removed_rules;
+                        removed.exclude_comment = edit_res.comment_removed;
+                        removed.exclude_deleted = true;
+                        if ledger_made_set.contains(&info_dir) {
+                            let other_in_info = std::fs::read_dir(&info_dir)
+                                .ok()
+                                .map(|entries| {
+                                    entries.flatten().any(|e| e.file_name() != "exclude")
+                                })
+                                .unwrap_or(true);
+                            if !other_in_info {
+                                removed.dirs.push(info_dir.clone());
+                            }
                         }
                     }
                 }
                 ExcludeEdit::Write(new_text) => {
-                    removed.exclude_rules = edit_res.removed_rules;
-                    removed.exclude_comment = edit_res.comment_removed;
                     if !preview {
                         let mode_bits = file_mode(&exclude_path);
-                        write_preserving_mode(&exclude_path, &new_text, mode_bits)?;
-                        exclude_after = snapshot_file(&exclude_path);
+                        match write_preserving_mode(&exclude_path, &new_text, mode_bits) {
+                            Ok(()) => {
+                                removed.exclude_rules = edit_res.removed_rules;
+                                removed.exclude_comment = edit_res.comment_removed;
+                                exclude_after = snapshot_file(&exclude_path);
+                            }
+                            Err(e) => {
+                                remaining_exclude_rules = found_rules.clone();
+                                kept.push(format!("info/exclude kept: {e}"));
+                            }
+                        }
+                    } else {
+                        removed.exclude_rules = edit_res.removed_rules;
+                        removed.exclude_comment = edit_res.comment_removed;
                     }
                 }
             }
@@ -1386,8 +1426,15 @@ pub fn execute_clean(
     let hook_before = snapshot_file(&hook_path);
     let chained_before = snapshot_file(&chained_path);
 
-    let hook_footprint = inspect_witness_hook(&common_git)?;
     let mut hook_kept_in_ledger = false;
+    let hook_footprint = match inspect_witness_hook(&common_git) {
+        Ok(fp) => fp,
+        Err(why) => {
+            hook_kept_in_ledger = true;
+            kept.push(format!("post-commit witness hook kept: {why}"));
+            None
+        }
+    };
     if remaining_witnessed > 0 {
         if hook_footprint.is_some() {
             hook_kept_in_ledger = true;
@@ -1400,17 +1447,25 @@ pub fn execute_clean(
             if fp.hook_present && fp.hook_is_ours {
                 removed.hook_removed = true;
                 if fp.chained_present {
-                    let chained_is_ours = read_bounded_bytes(&chained_path, MAX_HOOK_BYTES)?
-                        .is_some_and(|b| contains_hook_mark(&b));
-                    if chained_is_ours {
-                        removed.hook_removed = false;
-                        hook_kept_in_ledger = true;
-                        kept.push(format!(
-                            "post-commit hook kept: {} also carries AgentDocker's mark",
-                            chained_path.display()
-                        ));
-                    } else {
-                        removed.hook_restored_from_chained = true;
+                    match read_bounded_bytes(&chained_path, MAX_HOOK_BYTES) {
+                        Ok(bytes) => {
+                            let chained_is_ours = bytes.is_some_and(|b| contains_hook_mark(&b));
+                            if chained_is_ours {
+                                removed.hook_removed = false;
+                                hook_kept_in_ledger = true;
+                                kept.push(format!(
+                                    "post-commit hook kept: {} also carries AgentDocker's mark",
+                                    chained_path.display()
+                                ));
+                            } else {
+                                removed.hook_restored_from_chained = true;
+                            }
+                        }
+                        Err(why) => {
+                            removed.hook_removed = false;
+                            hook_kept_in_ledger = true;
+                            kept.push(format!("post-commit hook kept: {why}"));
+                        }
                     }
                 }
             } else if fp.hook_present && !fp.hook_is_ours {
@@ -1420,16 +1475,23 @@ pub fn execute_clean(
                     hook_path.display()
                 ));
             } else if !fp.hook_present && fp.chained_present {
-                let chained_is_ours = read_bounded_bytes(&chained_path, MAX_HOOK_BYTES)?
-                    .is_some_and(|b| contains_hook_mark(&b));
-                if !chained_is_ours {
-                    removed.hook_restored_from_chained = true;
-                } else {
-                    hook_kept_in_ledger = true;
-                    kept.push(format!(
-                        "{} carries AgentDocker's mark; kept for inspection",
-                        chained_path.display()
-                    ));
+                match read_bounded_bytes(&chained_path, MAX_HOOK_BYTES) {
+                    Ok(bytes) => {
+                        let chained_is_ours = bytes.is_some_and(|b| contains_hook_mark(&b));
+                        if !chained_is_ours {
+                            removed.hook_restored_from_chained = true;
+                        } else {
+                            hook_kept_in_ledger = true;
+                            kept.push(format!(
+                                "{} carries AgentDocker's mark; kept for inspection",
+                                chained_path.display()
+                            ));
+                        }
+                    }
+                    Err(why) => {
+                        hook_kept_in_ledger = true;
+                        kept.push(format!("post-commit hook kept: {why}"));
+                    }
                 }
             }
             if !hook_kept_in_ledger {
@@ -1457,100 +1519,129 @@ pub fn execute_clean(
                 }
             }
         } else {
-            let _hlock = hook_lock(&hooks_dir)?;
-            let hook_meta = std::fs::symlink_metadata(&hook_path).ok();
-            let hook_exists = hook_meta.is_some();
-            let chained_exists = std::fs::symlink_metadata(&chained_path).is_ok();
-            let hook_is_ours = match hook_meta {
-                Some(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                    read_bounded_bytes(&hook_path, MAX_HOOK_BYTES)?
-                        .is_some_and(|b| contains_hook_mark(&b))
-                }
-                _ => false,
-            };
-            let chained_is_ours = if chained_exists {
-                read_bounded_bytes(&chained_path, MAX_HOOK_BYTES)?
-                    .is_some_and(|b| contains_hook_mark(&b))
-            } else {
-                false
-            };
-
-            if hook_exists && hook_is_ours {
-                if chained_exists {
-                    if chained_is_ours {
-                        hook_kept_in_ledger = true;
-                        kept.push(format!(
-                            "post-commit hook kept: {} also carries AgentDocker's mark",
-                            chained_path.display()
-                        ));
-                    } else {
-                        // Rename restores symlinks as symlinks and preserves original mode.
-                        std::fs::rename(&chained_path, &hook_path).map_err(|e| {
-                            format!(
-                                "cannot restore {} to {}: {e}",
-                                chained_path.display(),
-                                hook_path.display()
-                            )
-                        })?;
-                        removed.hook_removed = true;
-                        removed.hook_restored_from_chained = true;
-                    }
-                } else {
-                    std::fs::remove_file(&hook_path)
-                        .map_err(|e| format!("cannot remove {}: {e}", hook_path.display()))?;
-                    removed.hook_removed = true;
-                }
-            } else if hook_exists && !hook_is_ours {
-                hook_kept_in_ledger = true;
-                kept.push(format!(
-                    "post-commit hook kept: {} was replaced and is not AgentDocker's",
-                    hook_path.display()
-                ));
-            } else if !hook_exists && chained_exists {
-                if chained_is_ours {
+            match hook_lock(&hooks_dir) {
+                Err(why) => {
                     hook_kept_in_ledger = true;
-                    kept.push(format!(
-                        "{} carries AgentDocker's mark; kept for inspection",
-                        chained_path.display()
-                    ));
-                } else {
-                    std::fs::rename(&chained_path, &hook_path).map_err(|e| {
-                        format!(
-                            "cannot restore {} to {}: {e}",
-                            chained_path.display(),
-                            hook_path.display()
-                        )
-                    })?;
-                    removed.hook_restored_from_chained = true;
+                    kept.push(format!("post-commit witness hook kept: {why}"));
                 }
-            }
+                Ok(_hlock) => {
+                    let hook_meta = std::fs::symlink_metadata(&hook_path).ok();
+                    let hook_exists = hook_meta.is_some();
+                    let chained_exists = std::fs::symlink_metadata(&chained_path).is_ok();
+                    let hook_read = match hook_meta {
+                        Some(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                            read_bounded_bytes(&hook_path, MAX_HOOK_BYTES)
+                                .map(|b| b.is_some_and(|bytes| contains_hook_mark(&bytes)))
+                        }
+                        _ => Ok(false),
+                    };
+                    let chained_read = if chained_exists {
+                        read_bounded_bytes(&chained_path, MAX_HOOK_BYTES)
+                            .map(|b| b.is_some_and(|bytes| contains_hook_mark(&bytes)))
+                    } else {
+                        Ok(false)
+                    };
+                    match (hook_read, chained_read) {
+                        (Err(why), _) | (_, Err(why)) => {
+                            hook_kept_in_ledger = true;
+                            kept.push(format!("post-commit witness hook kept: {why}"));
+                        }
+                        (Ok(hook_is_ours), Ok(chained_is_ours)) => {
+                            if hook_exists && hook_is_ours {
+                                if chained_exists {
+                                    if chained_is_ours {
+                                        hook_kept_in_ledger = true;
+                                        kept.push(format!(
+                                            "post-commit hook kept: {} also carries AgentDocker's mark",
+                                            chained_path.display()
+                                        ));
+                                    } else {
+                                        // Rename restores symlinks as symlinks and preserves original mode.
+                                        match std::fs::rename(&chained_path, &hook_path) {
+                                            Ok(()) => {
+                                                removed.hook_removed = true;
+                                                removed.hook_restored_from_chained = true;
+                                            }
+                                            Err(e) => {
+                                                hook_kept_in_ledger = true;
+                                                kept.push(format!(
+                                                    "post-commit hook kept: cannot restore {} to {}: {e}",
+                                                    chained_path.display(),
+                                                    hook_path.display()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    match std::fs::remove_file(&hook_path) {
+                                        Ok(()) => removed.hook_removed = true,
+                                        Err(e) => {
+                                            hook_kept_in_ledger = true;
+                                            kept.push(format!(
+                                                "post-commit hook kept: cannot remove {}: {e}",
+                                                hook_path.display()
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else if hook_exists && !hook_is_ours {
+                                hook_kept_in_ledger = true;
+                                kept.push(format!(
+                                    "post-commit hook kept: {} was replaced and is not AgentDocker's",
+                                    hook_path.display()
+                                ));
+                            } else if !hook_exists && chained_exists {
+                                if chained_is_ours {
+                                    hook_kept_in_ledger = true;
+                                    kept.push(format!(
+                                        "{} carries AgentDocker's mark; kept for inspection",
+                                        chained_path.display()
+                                    ));
+                                } else {
+                                    match std::fs::rename(&chained_path, &hook_path) {
+                                        Ok(()) => removed.hook_restored_from_chained = true,
+                                        Err(e) => {
+                                            hook_kept_in_ledger = true;
+                                            kept.push(format!(
+                                                "post-commit hook kept: cannot restore {} to {}: {e}",
+                                                chained_path.display(),
+                                                hook_path.display()
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
 
-            if !hook_kept_in_ledger {
-                for temp in fp.stale_temps {
-                    if std::fs::symlink_metadata(&temp).is_ok_and(|m| m.is_file())
-                        && std::fs::remove_file(&temp).is_ok()
+                            if !hook_kept_in_ledger {
+                                for temp in fp.stale_temps {
+                                    if std::fs::symlink_metadata(&temp).is_ok_and(|m| m.is_file())
+                                        && std::fs::remove_file(&temp).is_ok()
+                                    {
+                                        removed.hook_temps.push(temp);
+                                    }
+                                }
+                                // Unlink `post-commit.agentdocker-lock` LAST while still holding `_hlock`,
+                                // then drop `_hlock` (preventing races with any installer).
+                                if std::fs::symlink_metadata(&lock_file).is_ok()
+                                    && std::fs::remove_file(&lock_file).is_ok()
+                                {
+                                    removed.hook_lock_removed = true;
+                                }
+                            }
+                        }
+                    }
+                    drop(_hlock);
+
+                    if !hook_kept_in_ledger
+                        && ledger_made_set.contains(&hooks_dir)
+                        && std::fs::remove_dir(&hooks_dir).is_ok()
                     {
-                        removed.hook_temps.push(temp);
+                        removed.dirs.push(hooks_dir.clone());
                     }
                 }
-                // Unlink `post-commit.agentdocker-lock` LAST while still holding `_hlock`,
-                // then drop `_hlock` (preventing races with any installer).
-                if std::fs::symlink_metadata(&lock_file).is_ok()
-                    && std::fs::remove_file(&lock_file).is_ok()
-                {
-                    removed.hook_lock_removed = true;
-                }
-            }
-            drop(_hlock);
-
-            if !hook_kept_in_ledger
-                && ledger_made_set.contains(&hooks_dir)
-                && std::fs::remove_dir(&hooks_dir).is_ok()
-            {
-                removed.dirs.push(hooks_dir.clone());
             }
         }
-    } else if ledger_made_set.contains(&hooks_dir) && hooks_dir.is_dir() {
+    } else if !hook_kept_in_ledger && ledger_made_set.contains(&hooks_dir) && hooks_dir.is_dir() {
         if preview {
             let empty = std::fs::read_dir(&hooks_dir)
                 .ok()
@@ -1632,7 +1723,9 @@ pub fn execute_clean(
         {
             ledger.witness_hook = None;
         }
-        write_ledger_locked(home, &common_git, ledger, lock)?;
+        if let Err(why) = write_ledger_locked(home, &common_git, ledger, lock) {
+            kept.push(format!("repository ledger could not be updated: {why}"));
+        }
     }
 
     if removed.is_empty() && kept.is_empty() {
@@ -1826,5 +1919,96 @@ mod tests {
         );
         assert_eq!(std::fs::read_link(&hook).unwrap(), target_script);
         assert!(!hooks.join(WITNESS_HOOK_LOCK).exists());
+    }
+
+    /// An I/O failure in a later clean step (e.g. step 3 hook lock failure)
+    /// must be recorded in `kept` rather than aborting before the final
+    /// `Applied` receipt is saved, so earlier removals (step 1 worktrees and
+    /// branches) are faithfully recorded in the receipt and ledger.
+    #[test]
+    fn step_io_error_preserves_earlier_removed_worktrees_in_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let (root, common) = resolve_repo(&repo).unwrap();
+
+        let wt_dir = root.join(".agentdocker/worktrees");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let wt = wt_dir.join("w1");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "agent/w1", &wt.to_string_lossy()],
+        );
+        let wt_canon = project::canonical(&wt);
+
+        // Install an AgentDocker witness hook, and sabotage its lock path with
+        // a directory so step 3's `hook_lock` fails with an I/O error.
+        let hooks = common.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("post-commit"),
+            format!("#!/bin/sh\n{WITNESS_HOOK_MARK}\nexit 0\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(hooks.join(WITNESS_HOOK_LOCK)).unwrap();
+
+        let lock = acquire_lock(&home, &common, Duration::from_secs(2)).unwrap();
+        update_ledger_locked(&home, &common, &root, &lock, |ledger| {
+            ledger.record_dir(root.join(".agentdocker"));
+            ledger.record_dir(wt_dir.clone());
+            ledger.record_witness_hook(false);
+            ledger.record_worktree(WorktreeRecord {
+                path: wt_canon.clone(),
+                branch: Some("agent/w1".to_owned()),
+                start_head: None,
+                created_at: Utc::now(),
+            });
+        })
+        .unwrap();
+
+        let res = execute_clean(
+            &home,
+            &root,
+            &common,
+            CleanMode::Online {
+                busy_worktrees: std::collections::HashMap::new(),
+                extra_witnessed: Vec::new(),
+                container_transport_live: false,
+            },
+            false,
+            None,
+            Some(&lock),
+        )
+        .expect("clean must save partial progress instead of failing");
+        drop(lock);
+
+        assert_eq!(res.receipt.phase, RepoCleanPhase::Applied);
+        assert_eq!(res.receipt.removed.worktrees, vec![wt_canon.clone()]);
+        assert_eq!(res.receipt.removed.branches, vec!["agent/w1".to_owned()]);
+        assert_eq!(res.cleaned_worktree_paths, vec![wt_canon]);
+        assert!(!wt.exists(), "clean worktree must have been removed");
+        assert!(
+            res.receipt
+                .kept
+                .iter()
+                .any(|k| k.contains("post-commit witness hook kept")),
+            "step 3 error must be recorded in kept: {:?}",
+            res.receipt.kept
+        );
+
+        let persisted = load_receipt(&home, &res.receipt.id).unwrap();
+        assert_eq!(persisted.phase, RepoCleanPhase::Applied);
+        assert_eq!(persisted.removed.worktrees.len(), 1);
+
+        let ledger = read_ledger(&home, &common).unwrap().expect("ledger exists");
+        assert!(
+            ledger.worktrees.is_empty(),
+            "removed worktree must be cleared from ledger"
+        );
+        assert!(
+            ledger.witness_hook.is_some(),
+            "kept witness hook must remain in ledger"
+        );
     }
 }

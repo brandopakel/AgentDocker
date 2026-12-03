@@ -1138,4 +1138,82 @@ mod tests {
         assert!(repo.join(".agentdocker/worktrees").exists());
         assert!(!common.join("hooks").join(WITNESS_HOOK_CHAINED).exists());
     }
+
+    /// Releasing the repository ledger lock and `CreatingWorktree` fence before
+    /// `seed_build_dirs` lets a second `worktree_create` on the same repository
+    /// proceed while the first is still seeding build directories.
+    #[tokio::test]
+    async fn concurrent_worktree_create_succeeds_while_another_is_seeding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo).await;
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        std::fs::write(repo.join("target/artifact.bin"), b"ok").unwrap();
+        let (_, common) = repo::resolve_repo(&repo).unwrap();
+        let daemon = daemon_with_fake_cli(tmp.path());
+        let worker = register_worker(&daemon, "worker", &repo).await;
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *lock(&daemon.seed_build_hold) = Some(barrier.clone());
+
+        let d1 = daemon.clone();
+        let w1 = worker.to_string();
+        let create1 = tokio::spawn(async move {
+            d1.handle(Request::WorktreeCreate {
+                agent: w1,
+                path: None,
+                branch: "agent/first".into(),
+                from: None,
+                seed_build: vec!["target".into()],
+            })
+            .await
+        });
+
+        // Wait until `create1` has recorded and witnessed its worktree,
+        // dropped `ledger_lock` and `CreatingWorktree`, and reached seeding.
+        barrier.wait().await;
+        assert!(
+            lock(&daemon.state).creating_worktrees.is_empty(),
+            "CreatingWorktree fence must be released before seed_build_dirs"
+        );
+
+        // A second worktree_create on the same repo must succeed immediately
+        // instead of waiting on `ledger_lock` and hitting `Conflict`.
+        let create2_resp = tokio::time::timeout(
+            StdDuration::from_secs(5),
+            daemon.handle(Request::WorktreeCreate {
+                agent: worker.to_string(),
+                path: None,
+                branch: "agent/second".into(),
+                from: None,
+                seed_build: Vec::new(),
+            }),
+        )
+        .await
+        .expect("second worktree_create must not block behind first create's seeding");
+        assert!(
+            matches!(create2_resp, Response::Worktree { .. }),
+            "expected second worktree_create to succeed while first seeds, got {create2_resp:?}"
+        );
+
+        // Let the first worktree finish seeding.
+        barrier.wait().await;
+        let create1_resp = create1.await.unwrap();
+        let first_path = match create1_resp {
+            Response::Worktree { path, seeded, .. } => {
+                assert!(
+                    seeded.iter().any(|s| s.dir == "target"),
+                    "expected target to be seeded, got {seeded:?}"
+                );
+                path
+            }
+            other => panic!("expected first worktree_create to succeed, got {other:?}"),
+        };
+        assert!(first_path.join("target/artifact.bin").exists());
+
+        let ledger = repo::read_ledger(&daemon.home, &common)
+            .unwrap()
+            .expect("ledger written");
+        assert_eq!(ledger.worktrees.len(), 2);
+    }
 }

@@ -1048,7 +1048,7 @@ impl Daemon {
                 path.display()
             ));
         }
-        let (project_root, common_git, _creating, ledger_lock) =
+        let (project_root, common_git, creating, ledger_lock) =
             match resolve_and_lock_repo(self, root.clone()).await {
                 Ok(v) => v,
                 Err(response) => return *response,
@@ -1083,8 +1083,22 @@ impl Daemon {
             });
         }
         let unwitnessed = self
-            .witness_worktree_locked(&path, &agent, Some(ledger_lock.clone()))
+            .witness_worktree_locked(&path, &agent, ledger_lock.clone())
             .await;
+        // Worktree is recorded in the ledger and witnessed: release the
+        // repository lock and in-flight creation count before seeding (which
+        // can copy large trees for up to SEED_LIMIT) so concurrent worktree
+        // creations and cleans on the same repository are not blocked.
+        drop(ledger_lock);
+        drop(creating);
+        #[cfg(test)]
+        {
+            let hold = lock(&self.seed_build_hold).take();
+            if let Some(hold) = hold {
+                hold.wait().await;
+                hold.wait().await;
+            }
+        }
         let seeded = seed_build_dirs(root, path.clone(), seed_build).await;
         Response::Worktree {
             path,

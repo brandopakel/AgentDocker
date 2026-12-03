@@ -557,6 +557,11 @@ pub struct Daemon {
     /// `CreatingWorktree` guard, so `RepoClean`'s bounded wait can be exercised.
     #[cfg(test)]
     worktree_create_hold: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// A test's hold inside `worktree_create` right before `seed_build_dirs`
+    /// (after releasing `ledger_lock` and `CreatingWorktree`), so concurrent
+    /// worktree creations during seeding can be verified.
+    #[cfg(test)]
+    seed_build_hold: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     /// A test's bound on how long `RepoClean` waits for in-flight worktree
     /// creations to drain before returning `Conflict`.
     #[cfg(test)]
@@ -2265,6 +2270,8 @@ impl Daemon {
             repo_clean_hold: Mutex::new(None),
             #[cfg(test)]
             worktree_create_hold: Mutex::new(None),
+            #[cfg(test)]
+            seed_build_hold: Mutex::new(None),
             #[cfg(test)]
             repo_clean_wait_limit: Mutex::new(None),
             #[cfg(test)]
