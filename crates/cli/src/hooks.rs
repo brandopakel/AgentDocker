@@ -283,8 +283,8 @@ impl HookInput {
     }
 
     /// The model and turn identifier a root Claude Code event reports:
-    /// `model` on `SessionStart`, or the latest root assistant message's
-    /// `(model, id)` from `transcript_path` on `PostToolUse` / `Stop`.
+    /// `model` on `SessionStart`, or the latest non-synthetic root assistant
+    /// message's `(model, id)` from `transcript_path` on `Stop`.
     pub fn claude_reported_model(&self) -> Option<(String, String)> {
         if self.runtime() != RUNTIME || self.agent_id.is_some() || self.session_id.is_empty() {
             return None;
@@ -292,13 +292,14 @@ impl HookInput {
         match self.hook_event_name.as_str() {
             "SessionStart" => {
                 let model = self.model.as_deref()?.trim();
-                if model.is_empty() || model.chars().any(char::is_control) {
+                if model.is_empty() || model.starts_with('<') || model.chars().any(char::is_control)
+                {
                     return None;
                 }
                 let source = self.source.as_deref().unwrap_or("startup");
                 Some((model.to_owned(), format!("session_start:{source}")))
             }
-            "PostToolUse" | "Stop" => {
+            "Stop" => {
                 let path = self.transcript_path.as_deref()?;
                 let tail = transcript_tail(path)?;
                 for line in tail.lines().rev() {
@@ -322,7 +323,9 @@ impl HookInput {
                         .pointer("/message/model")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
+                        .filter(|m| {
+                            !m.is_empty() && !m.starts_with('<') && !m.chars().any(char::is_control)
+                        })
                     else {
                         continue;
                     };
@@ -848,17 +851,6 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             {
                 let _ = tokio::time::timeout_at(deadline, async {
                     if let Some(agent) = session_agent(&client, &input).await? {
-                        if let Some((model, turn)) = input.claude_reported_model() {
-                            let report = Request::ReportModel {
-                                agent: agent.id.to_string(),
-                                session: input.session_id.clone(),
-                                process_started_at: agent.process_started_at,
-                                turn,
-                                model,
-                                observed_at,
-                            };
-                            let _ = Backend::call(&client, report).await;
-                        }
                         report_hook_completion(
                             &client,
                             &agent,
@@ -867,6 +859,7 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                             emitted_bytes,
                         )
                         .await?;
+                        maybe_report_claude_model(&client, &agent, &input, observed_at).await;
                     }
                     Ok::<_, anyhow::Error>(())
                 })
@@ -1066,6 +1059,37 @@ async fn report_hook_completion<B: Backend>(
     )
     .await;
     status
+}
+
+/// Report a Claude Code root session's model (`SessionStart` or `Stop`) after
+/// the hook's completion report, skipping unchanged `(session, model)` pairs so
+/// root turns that stay on the same model do not re-authenticate or emit
+/// duplicate `agent_model_reported` events.
+async fn maybe_report_claude_model<B: Backend>(
+    backend: &B,
+    agent: &AgentRecord,
+    input: &HookInput,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) {
+    let Some((model, turn)) = input.claude_reported_model() else {
+        return;
+    };
+    if agent
+        .reported_model
+        .as_ref()
+        .is_some_and(|reported| reported.session == input.session_id && reported.model == model)
+    {
+        return;
+    }
+    let report = Request::ReportModel {
+        agent: agent.id.to_string(),
+        session: input.session_id.clone(),
+        process_started_at: agent.process_started_at,
+        turn,
+        model,
+        observed_at,
+    };
+    let _ = backend.call(report).await;
 }
 
 /// An OpenCode answer and the messages it carries. The inbox is read before
@@ -8147,20 +8171,30 @@ mod tests {
         start.model = Some("claude\njected".into());
         assert_eq!(start.claude_reported_model(), None);
 
-        // Stop reads the latest root assistant message's model from transcript_path,
-        // skipping sidechains and other sessionIds.
+        // Stop reads the latest non-synthetic root assistant message's model from
+        // transcript_path, skipping `<synthetic>` error/limit records, sidechains
+        // and other sessionIds; PostToolUse does not report a model.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sess-1.jsonl");
         let lines = [
             json!({"type": "assistant", "sessionId": "sess-1", "message": {"id": "m1", "model": "claude-sonnet-4-6"}}),
             json!({"type": "assistant", "sessionId": "sess-1", "isSidechain": true, "message": {"id": "m2", "model": "claude-haiku-4-5"}}),
             json!({"type": "assistant", "sessionId": "other", "message": {"id": "m3", "model": "claude-opus-4-6"}}),
+            json!({"type": "assistant", "sessionId": "sess-1", "message": {"id": "m4", "model": "<synthetic>"}}),
         ];
         std::fs::write(
             &path,
             lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
         )
         .unwrap();
+        let post_tool = HookInput {
+            session_id: "sess-1".into(),
+            hook_event_name: "PostToolUse".into(),
+            transcript_path: Some(path.clone()),
+            ..Default::default()
+        };
+        assert_eq!(post_tool.claude_reported_model(), None);
+
         let stop = HookInput {
             session_id: "sess-1".into(),
             hook_event_name: "Stop".into(),
@@ -8171,5 +8205,55 @@ mod tests {
             stop.claude_reported_model(),
             Some(("claude-sonnet-4-6".into(), "m1".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn maybe_report_claude_model_skips_unchanged_session_model() {
+        let now = Utc::now();
+        let mut me = agent("claude-01234567", true);
+        let input = HookInput {
+            session_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            hook_event_name: "SessionStart".into(),
+            source: Some("startup".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+
+        // First report sends `Request::ReportModel`.
+        let first = Mock::with(vec![Response::Ok]);
+        maybe_report_claude_model(&first, &me, &input, now).await;
+        assert_eq!(first.requests().len(), 1);
+        assert!(matches!(
+            &first.requests()[0],
+            Request::ReportModel { model, session, .. }
+                if model == "claude-sonnet-4-6" && session == "01234567-89ab-cdef-0123-456789abcdef"
+        ));
+
+        // Second report of the same `(session, model)` sends nothing.
+        me.reported_model = Some(agentdocker_core::evidence::ReportedModel {
+            model: "claude-sonnet-4-6".into(),
+            session: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            turn: "session_start:startup".into(),
+            observed_at: now,
+            source: agentdocker_core::evidence::ReportSource::ClaudeHook,
+        });
+        let unchanged = Mock::with(vec![]);
+        maybe_report_claude_model(&unchanged, &me, &input, now).await;
+        assert!(
+            unchanged.requests().is_empty(),
+            "repeating the same session model must send nothing: {:?}",
+            unchanged.requests()
+        );
+
+        // Switching models in the same session sends the new model.
+        let mut switched = input;
+        switched.model = Some("claude-opus-4-6".into());
+        let changed = Mock::with(vec![Response::Ok]);
+        maybe_report_claude_model(&changed, &me, &switched, now).await;
+        assert_eq!(changed.requests().len(), 1);
+        assert!(matches!(
+            &changed.requests()[0],
+            Request::ReportModel { model, .. } if model == "claude-opus-4-6"
+        ));
     }
 }

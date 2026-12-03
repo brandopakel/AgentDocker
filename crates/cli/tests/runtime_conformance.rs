@@ -91,6 +91,12 @@ mod standin {
         let mut stdout = std::io::stdout().lock();
         writeln!(stdout, "{}", json!({"pid": std::process::id()})).unwrap();
         stdout.flush().unwrap();
+        let mut active_channel: Option<(
+            std::process::Child,
+            std::process::ChildStdin,
+            BufReader<std::process::ChildStdout>,
+        )> = None;
+        let mut next_rpc_id: u64 = 10;
 
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
@@ -99,7 +105,14 @@ mod standin {
             }
             let cmd: Value = serde_json::from_str(&line).expect("driver JSON command");
             match cmd["kind"].as_str().unwrap_or_default() {
-                "exit" => return 0,
+                "exit" => {
+                    if let Some((mut child, child_in, _)) = active_channel.take() {
+                        drop(child_in);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return 0;
+                }
                 "hook" => {
                     let runtime = cmd["runtime"].as_str().unwrap();
                     let cwd = cmd["cwd"].as_str().unwrap();
@@ -251,7 +264,7 @@ mod standin {
                     writeln!(stdout, "{}", json!({"whoami": whoami, "denied": denied})).unwrap();
                     stdout.flush().unwrap();
                 }
-                "claude_channel_idle_wake" => {
+                "claude_channel_start" => {
                     let cwd = cmd["cwd"].as_str().unwrap();
                     let mut child = Command::new(&exe)
                         .args(["mcp", "--runtime", "claude-code", "--claude-channel"])
@@ -295,10 +308,14 @@ mod standin {
                             "params": {"name": "whoami", "arguments": {}}
                         }),
                     );
+                    active_channel = Some((child, child_in, child_out));
                     writeln!(stdout, "{}", json!({"ready": true, "whoami": whoami})).unwrap();
                     stdout.flush().unwrap();
-
-                    // Wait for the pushed channel notification frame with zero user prompt.
+                }
+                "claude_channel_next" => {
+                    let ack = cmd["ack"].as_bool().unwrap_or(false);
+                    let (_, child_in, child_out) =
+                        active_channel.as_mut().expect("active_channel not started");
                     let mut notification = Value::Null;
                     loop {
                         let mut frame_line = String::new();
@@ -312,9 +329,24 @@ mod standin {
                             break;
                         }
                     }
-                    drop(child_in);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if ack
+                        && let Some(msg_id) = notification["params"]["meta"]["message_id"].as_str()
+                    {
+                        next_rpc_id += 1;
+                        let _ = mcp_exchange(
+                            child_in,
+                            child_out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": next_rpc_id,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "acknowledge_messages",
+                                    "arguments": {"messages": [msg_id]}
+                                }
+                            }),
+                        );
+                    }
                     writeln!(stdout, "{}", json!({"notification": notification})).unwrap();
                     stdout.flush().unwrap();
                 }
@@ -1570,17 +1602,6 @@ mod unix_suite {
             assert!(n > 0, "driver exited unexpectedly on {cmd}");
             serde_json::from_str(&line).unwrap()
         }
-
-        fn send_only(&mut self, cmd: &Value) -> Value {
-            self.ask(cmd)
-        }
-
-        fn read_next(&mut self) -> Value {
-            let mut line = String::new();
-            let n = self.stdout.read_line(&mut line).unwrap();
-            assert!(n > 0, "driver closed stdout");
-            serde_json::from_str(&line).unwrap()
-        }
     }
 
     impl Drop for Driver {
@@ -2109,7 +2130,12 @@ mod unix_suite {
             .env("AGENTDOCKER_NO_AUTOSTART", "1")
             .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
             .output()
-            .unwrap();
+            .unwrap_or_else(|err| {
+                panic!(
+                    "Node.js (`node`) is required on PATH to run OpenCode plugin conformance tests \
+                     (see CLAUDE.md and docs/TESTING-AND-BENCHMARKS.md): {err}"
+                )
+            });
         assert!(
             out.status.success(),
             "opencode plugin runner failed: stdout={} stderr={}",
@@ -2788,8 +2814,10 @@ mod unix_suite {
 
     fn idle_wake_claude_code(env: &Env) {
         // Must run under AgentDocker's channel launch (`--dangerously-load-development-channels server:agentdocker`),
-        // survive a cancelled/aborted turn (`StopFailure`), have no 24h/20-wake cliff on test clock,
-        // and push-wake with zero typed line.
+        // push-wake with zero typed line after an `Esc`-cancelled turn (`UserPromptSubmit` with
+        // no `Stop`, leaving the record `working`), keep the channel live across a `StopFailure`
+        // provider interruption (holding while blocked per Schema 18, then pushing with zero typed
+        // line once lifted), and have no 24h/20-wake cliff on the test clock.
         let proj = env.fresh_git_project("wake-claude");
         let mut drv = env.spawn_driver(
             "claude",
@@ -2799,8 +2827,8 @@ mod unix_suite {
             ],
             &proj,
         );
-        let ready = drv.send_only(&json!({
-            "kind": "claude_channel_idle_wake",
+        let ready = drv.ask(&json!({
+            "kind": "claude_channel_start",
             "cwd": proj,
         }));
         assert_eq!(ready["ready"], true, "{ready}");
@@ -2811,13 +2839,87 @@ mod unix_suite {
         )
         .unwrap();
         let id = who["id"].as_str().unwrap().to_owned();
-
-        // Simulate a cancelled/failed turn (`StopFailure`) before idle wake.
         let sid = env.next_id("claude-cancel");
-        let _ = env.cli_in(&env.machine_home, &proj, &["inbox", "--as", &id, "--peek"]);
-        let _ = sid;
 
-        // Verify readiness holds past 48h when the channel keeps heartbeating (no standby bound).
+        // Leg 1: User `Esc` cancel — Claude Code runs `SessionStart` + `UserPromptSubmit` and NO
+        // `Stop` hook on `Esc`, so `reported_activity` remains `Working`. The channel must still
+        // push incoming messages with no typed line.
+        let started = drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "claude-code",
+            "cwd": proj,
+            "event": {"hook_event_name": "SessionStart", "session_id": sid, "cwd": proj}
+        }));
+        assert_eq!(started["status"], 0, "{started}");
+        let prompt = drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "claude-code",
+            "cwd": proj,
+            "event": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": sid,
+                "cwd": proj,
+                "prompt": "cancelled turn with no Stop hook",
+            }
+        }));
+        assert_eq!(prompt["status"], 0, "{prompt}");
+        let after_esc = env.rpc(json!({"op": "inspect", "agent": id}));
+        assert_eq!(
+            after_esc["agent"]["reported_activity"]["activity"], "working",
+            "UserPromptSubmit with no Stop leaves reported_activity working: {after_esc}"
+        );
+        send_peer_message(env, &proj, &id, "wake-claude-after-esc");
+        let pushed_after_esc = drv.ask(&json!({"kind": "claude_channel_next", "ack": true}));
+        assert!(
+            pushed_after_esc["notification"]
+                .to_string()
+                .contains("wake-claude-after-esc"),
+            "Claude channel must push-wake after Esc (no Stop hook, record working) with no typed line: {pushed_after_esc}"
+        );
+
+        // Leg 2: `StopFailure` — Claude Code's typed API-failure hook records a Schema-18
+        // `ProviderReport::Blocked` (`DeliveryQueue` returns `InputWaiting` while the provider is
+        // down, just like Codex's `provider_status::codex`), without ending or deafening the
+        // channel; as soon as the block lifts, the channel pushes queued input with no typed line.
+        let failed = drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "claude-code",
+            "cwd": proj,
+            "event": {
+                "hook_event_name": "StopFailure",
+                "session_id": sid,
+                "cwd": proj,
+                "error": "overloaded",
+            }
+        }));
+        assert_eq!(failed["status"], 0, "{failed}");
+        send_peer_message(env, &proj, &id, "wake-claude-after-stop-failure");
+        let held = env.rpc(json!({"op": "delivery_queue", "agent": id}));
+        assert_eq!(
+            held["type"], "input_waiting",
+            "StopFailure pauses DeliveryQueue while provider block stands: {held}"
+        );
+        let blocked_inspect = env.rpc(json!({"op": "inspect", "agent": id}));
+        let blocked_at = blocked_inspect["agent"]["provider_availability"]["observed_at"]
+            .as_str()
+            .expect("provider_availability.observed_at")
+            .to_owned();
+        std::thread::sleep(Duration::from_millis(5));
+        let lifted = env.rpc(json!({
+            "op": "resume_provider",
+            "agent": id,
+            "blocked_at": blocked_at,
+        }));
+        assert_eq!(lifted["type"], "ok", "{lifted}");
+        let pushed_after_failure = drv.ask(&json!({"kind": "claude_channel_next", "ack": true}));
+        assert!(
+            pushed_after_failure["notification"]
+                .to_string()
+                .contains("wake-claude-after-stop-failure"),
+            "Claude channel must survive StopFailure and push-wake with no typed line once lifted: {pushed_after_failure}"
+        );
+
+        // Leg 3: Verify readiness holds past 48h when the channel keeps heartbeating (no standby bound).
         let inspected = env.rpc(json!({"op": "inspect", "agent": id}));
         let mut record: AgentRecord = serde_json::from_value(inspected["agent"].clone()).unwrap();
         assert!(
@@ -2830,18 +2932,8 @@ mod unix_suite {
         }
         assert_eq!(
             readiness::decide(&record, future, None).state,
-            State::Ready { receiving: false },
-            "Claude channel stays Ready at +48h with zero wake ceiling"
-        );
-
-        // Send a message while idle with zero typed user input: channel pushes notification.
-        send_peer_message(env, &proj, &id, "wake-claude-while-idle");
-        let pushed = drv.read_next();
-        assert!(
-            pushed["notification"]
-                .to_string()
-                .contains("wake-claude-while-idle"),
-            "Claude channel must push-wake idle session with no typed line: {pushed}"
+            State::Ready { receiving: true },
+            "Claude channel stays Ready (verified receiving) at +48h with zero wake ceiling"
         );
     }
 
