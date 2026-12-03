@@ -928,7 +928,7 @@ turn. A copied instruction is not executed by AgentDocker.
 
 | Command | What it does |
 |---|---|
-| `runtimes` | Agent tools installed here, and whether we are wired in; UNREGISTERED counts that tool's processes nobody registered (what `discover` lists), not its sessions — `ps` shows those; browser extensions per profile, with the note that their sessions never appear; anything the inventory could not read within its bounds is listed as `inventory incomplete` rather than passed off as absent, and so is a browser whose data the system will not let it list (macOS asks the person before a program reads another app's data); the rest of the table is still shown |
+| `runtimes [--json]` | Agent tools installed here, each tool's conformance tier (`SUPPORT`: `supported`, `partial: lacks …`, or `none`; `--json` includes `support_tier` and `missing_capabilities`), and whether we are wired in; UNREGISTERED counts that tool's processes nobody registered (what `discover` lists), not its sessions — `ps` shows those; browser extensions per profile, with the note that their sessions never appear; anything the inventory could not read within its bounds is listed as `inventory incomplete` rather than passed off as absent, and so is a browser whose data the system will not let it list (macOS asks the person before a program reads another app's data); the rest of the table is still shown |
 | `setup` | Wire us in: MCP registration, and hooks for Claude Code. Docker Agent keeps its MCP servers in each agent's YAML, so `setup docker-agent --agent <file>` adds the toolset to that file's default agent (`root`, else the first) and `setup --remove docker-agent --agent <file>` takes it out; `--git-hook` plans the pre-commit backstop for this repository (below) |
 | `skill` | Print the portable coordination `SKILL.md`, the one `setup` installs for the providers that take one, without connecting to a daemon |
 | `ui` | Open the desktop app |
@@ -1064,6 +1064,18 @@ session is offered, not what its shell can run.
 Results are compact rather than pretty-printed, and most answer with a
 projection — the fields an agent uses, not every field the daemon keeps.
 Pass `verbose: true` for the whole record.
+
+## Runtime conformance
+
+A runtime is listed as `supported` in `agentdocker runtimes` and on the desktop app's Tools page only when it passes every capability in the conformance list: discovery, setup and exact removal, self-registration, model report, roles, edit leases, mid-turn messages, idle wake (woken while idle with no typed line and no time or wake-count limit to mind), managed launch with an initial prompt, and truthful status in `ps` and the app. A tool with a partial integration is listed as `partial` together with the exact capabilities it lacks; tools AgentDocker only inventories on the machine read `none`.
+
+| Runtime | Support tier | Missing capabilities |
+|---|---|---|
+| `claude-code`, `codex` | `supported` | none |
+| `antigravity` (`agy`, macOS and Linux) | `partial` | `idle wake` (its turn-end standby listens up to 24 hours across bounded waits and stops on cancel; on Windows hooks are not installed, so it joins through MCP alone) |
+| `opencode` | `partial` | `model report`, `managed launch` (its plugin provides edit leases, mid-turn messages, and unbounded `watch` + `promptAsync` idle wake) |
+| `gemini-cli`, `cursor`, `windsurf`, `claude-desktop` (macOS), `docker-agent` | `partial` | `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch` |
+| `copilot`, `vscode`, `aider`, `goose`, `amp`, `codex-desktop`, `chatgpt`, `claude-browser`, `chatgpt-browser` | `none` | inventory only (`claude-browser` and `chatgpt-browser` join project messaging when paired through `agentdocker connector`) |
 
 ## Hooks
 

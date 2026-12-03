@@ -250,6 +250,143 @@ pub struct BrowserExtension {
     pub label: &'static str,
 }
 
+/// One capability in the conformance list every runtime is held to.
+///
+/// A runtime is [`SupportTier::Supported`] only when it passes every
+/// capability in [`Self::ALL`] on this platform; one with a partial
+/// integration is [`SupportTier::Partial`] and names the exact
+/// capabilities it lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// CLI, desktop app, or browser extension detected on the machine, and
+    /// running sessions recognised in the process table where the runtime
+    /// runs as a local CLI session.
+    Discovery,
+    /// `agentdocker setup <runtime>` wires the runtime and
+    /// `setup --remove <runtime>` restores user files byte-for-byte.
+    SetupAndRemoval,
+    /// A session registers itself on start without manual `register`.
+    SelfRegistration,
+    /// A session reports its active model (`reported_model`).
+    ModelReport,
+    /// A session holds project roles, respects role tool limits, and
+    /// participates in `role:<name>` rooms.
+    Roles,
+    /// File edits acquire path leases beforehand and refuse paths held by
+    /// another agent.
+    EditLeases,
+    /// Queued messages reach a running session between tool calls or model
+    /// turns without waiting for the person's next prompt.
+    MidTurnMessages,
+    /// An idle session is woken by an arriving message with no typed line
+    /// and no time or wake-count limit a person must mind.
+    IdleWake,
+    /// AgentDocker launches the runtime (`task start`, crews, `Agentfile`)
+    /// carrying its initial prompt.
+    ManagedLaunch,
+    /// `ps` and the desktop app's Tools and Agents views distinguish live,
+    /// listening, waiting-for-prompt, and unconfigured states truthfully.
+    TruthfulStatus,
+}
+
+impl Capability {
+    /// Every capability a runtime must pass to be [`SupportTier::Supported`],
+    /// in canonical display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Discovery,
+        Self::SetupAndRemoval,
+        Self::SelfRegistration,
+        Self::ModelReport,
+        Self::Roles,
+        Self::EditLeases,
+        Self::MidTurnMessages,
+        Self::IdleWake,
+        Self::ManagedLaunch,
+        Self::TruthfulStatus,
+    ];
+
+    /// Short human-readable name for tables, chips, and prose.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::SetupAndRemoval => "setup and removal",
+            Self::SelfRegistration => "self-registration",
+            Self::ModelReport => "model report",
+            Self::Roles => "roles",
+            Self::EditLeases => "edit leases",
+            Self::MidTurnMessages => "mid-turn messages",
+            Self::IdleWake => "idle wake",
+            Self::ManagedLaunch => "managed launch",
+            Self::TruthfulStatus => "truthful status",
+        }
+    }
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Where AgentDocker's integration for a runtime stands on a platform,
+/// derived from [`RuntimeSpec::capabilities_on`] against [`Capability::ALL`].
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportTier {
+    /// Passes every capability in [`Capability::ALL`].
+    Supported,
+    /// Has a local integration beyond discovery and lacks one or more
+    /// capabilities in [`Capability::ALL`].
+    Partial,
+    /// Inventoried on the machine when present; no local integration
+    /// beyond discovery is claimed.
+    #[default]
+    InventoryOnly,
+}
+
+const DISCOVERY_ONLY: &[Capability] = &[Capability::Discovery];
+
+const MCP_ONLY_CAPABILITIES: &[Capability] = &[
+    Capability::Discovery,
+    Capability::SetupAndRemoval,
+    Capability::SelfRegistration,
+    Capability::Roles,
+    Capability::TruthfulStatus,
+];
+
+const MCP_ONLY_NO_DISCOVERY: &[Capability] = &[
+    Capability::SetupAndRemoval,
+    Capability::SelfRegistration,
+    Capability::Roles,
+    Capability::TruthfulStatus,
+];
+
+const ANTIGRAVITY_UNIX_CAPABILITIES: &[Capability] = &[
+    Capability::Discovery,
+    Capability::SetupAndRemoval,
+    Capability::SelfRegistration,
+    Capability::ModelReport,
+    Capability::Roles,
+    Capability::EditLeases,
+    Capability::MidTurnMessages,
+    Capability::ManagedLaunch,
+    Capability::TruthfulStatus,
+];
+
+const OPENCODE_CAPABILITIES: &[Capability] = &[
+    Capability::Discovery,
+    Capability::SetupAndRemoval,
+    Capability::SelfRegistration,
+    Capability::Roles,
+    Capability::EditLeases,
+    Capability::MidTurnMessages,
+    Capability::IdleWake,
+    Capability::TruthfulStatus,
+];
+
 /// One runtime AgentDocker can recognise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeSpec {
@@ -271,6 +408,12 @@ pub struct RuntimeSpec {
     pub mcp: McpWiring,
     /// AgentDocker ships a hooks adapter for it.
     pub hooks: bool,
+    /// Conformance capabilities this runtime passes on macOS (and on other
+    /// platforms unless [`Self::linux_capabilities`] or
+    /// [`Self::windows_capabilities`] overrides them).
+    pub capabilities: &'static [Capability],
+    pub linux_capabilities: Option<&'static [Capability]>,
+    pub windows_capabilities: Option<&'static [Capability]>,
 }
 
 /// Every runtime the table knows, in display order.
@@ -288,6 +431,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".claude.json",
         },
         hooks: true,
+        capabilities: Capability::ALL,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "claude-desktop",
@@ -306,6 +452,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             McpWiring::None
         },
         hooks: false,
+        capabilities: MCP_ONLY_CAPABILITIES,
+        linux_capabilities: Some(&[]),
+        windows_capabilities: Some(&[]),
     },
     RuntimeSpec {
         name: "claude-browser",
@@ -321,6 +470,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "codex",
@@ -335,6 +487,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codex/config.toml",
         },
         hooks: true,
+        capabilities: Capability::ALL,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "codex-desktop",
@@ -347,6 +502,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: Some(&[]),
+        windows_capabilities: Some(&[]),
     },
     RuntimeSpec {
         name: "chatgpt",
@@ -359,6 +517,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: Some(&[]),
+        windows_capabilities: Some(&[]),
     },
     RuntimeSpec {
         name: "chatgpt-browser",
@@ -374,6 +535,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "gemini-cli",
@@ -388,6 +552,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/settings.json",
         },
         hooks: false,
+        capabilities: MCP_ONLY_CAPABILITIES,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     // Google's terminal agent beside the Gemini CLI: its own binary
     // (`agy`, running as `antigravity`), its own session state under
@@ -406,6 +573,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/config/mcp_config.json",
         },
         hooks: true,
+        capabilities: ANTIGRAVITY_UNIX_CAPABILITIES,
+        linux_capabilities: None,
+        windows_capabilities: Some(MCP_ONLY_CAPABILITIES),
     },
     RuntimeSpec {
         name: "cursor",
@@ -420,6 +590,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".cursor/mcp.json",
         },
         hooks: false,
+        capabilities: MCP_ONLY_CAPABILITIES,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "windsurf",
@@ -434,6 +607,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codeium/windsurf/mcp_config.json",
         },
         hooks: false,
+        capabilities: MCP_ONLY_CAPABILITIES,
+        linux_capabilities: None,
+        windows_capabilities: Some(MCP_ONLY_NO_DISCOVERY),
     },
     RuntimeSpec {
         name: "copilot",
@@ -446,6 +622,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".copilot"),
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "vscode",
@@ -463,6 +642,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         // An editor bundle does not prove an agent extension is installed.
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: None,
+        windows_capabilities: Some(&[]),
     },
     RuntimeSpec {
         name: "aider",
@@ -475,6 +657,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "goose",
@@ -487,6 +672,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/goose"),
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "amp",
@@ -499,6 +687,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/amp"),
         mcp: McpWiring::None,
         hooks: false,
+        capabilities: DISCOVERY_ONLY,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     RuntimeSpec {
         name: "opencode",
@@ -513,6 +704,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".config/opencode/opencode.json",
         },
         hooks: false,
+        capabilities: OPENCODE_CAPABILITIES,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
     // Docker's agent runtime (formerly cagent): it runs the model loop
     // itself from a YAML file per agent, and ships both standalone and as
@@ -530,6 +724,9 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/cagent"),
         mcp: McpWiring::AgentConfig,
         hooks: false,
+        capabilities: MCP_ONLY_CAPABILITIES,
+        linux_capabilities: None,
+        windows_capabilities: None,
     },
 ];
 
@@ -599,8 +796,74 @@ pub struct InstalledExtension {
     pub bridge: Option<PathBuf>,
 }
 
+/// The support tier and missing capabilities for a named runtime on this
+/// platform (`std::env::consts::OS`). Unknown runtime names read as
+/// [`SupportTier::InventoryOnly`] lacking every capability.
+pub fn support_of(name: &str) -> (SupportTier, Vec<Capability>) {
+    match spec(name) {
+        Some(spec) => (spec.support_tier(), spec.missing_capabilities()),
+        None => (SupportTier::InventoryOnly, Capability::ALL.to_vec()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RuntimeInfoWire {
+    name: String,
+    vendor: String,
+    label: String,
+    #[serde(default)]
+    cli: Option<PathBuf>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    apps: Vec<InstalledApp>,
+    #[serde(default)]
+    extensions: Vec<InstalledExtension>,
+    #[serde(default)]
+    incomplete: Vec<String>,
+    #[serde(default)]
+    config_dir: Option<PathBuf>,
+    mcp: Wiring,
+    hooks: Wiring,
+    #[serde(default)]
+    shell: Wiring,
+    #[serde(default)]
+    hooks_missing: Vec<String>,
+    #[serde(default)]
+    running: usize,
+    #[serde(default)]
+    support_tier: Option<SupportTier>,
+    #[serde(default)]
+    missing_capabilities: Option<Vec<Capability>>,
+}
+
+impl From<RuntimeInfoWire> for RuntimeInfo {
+    fn from(wire: RuntimeInfoWire) -> Self {
+        let (fallback_tier, fallback_missing) = support_of(&wire.name);
+        Self {
+            name: wire.name,
+            vendor: wire.vendor,
+            label: wire.label,
+            cli: wire.cli,
+            version: wire.version,
+            apps: wire.apps,
+            extensions: wire.extensions,
+            incomplete: wire.incomplete,
+            config_dir: wire.config_dir,
+            mcp: wire.mcp,
+            hooks: wire.hooks,
+            shell: wire.shell,
+            hooks_missing: wire.hooks_missing,
+            running: wire.running,
+            support_tier: wire.support_tier.unwrap_or(fallback_tier),
+            missing_capabilities: wire.missing_capabilities.unwrap_or(fallback_missing),
+        }
+    }
+}
+
 /// What `agentdocker runtimes` reports for one runtime.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RuntimeInfoWire")]
 pub struct RuntimeInfo {
     pub name: String,
     pub vendor: String,
@@ -643,6 +906,13 @@ pub struct RuntimeInfo {
     /// registered agent claims.
     #[serde(default)]
     pub running: usize,
+    /// Where AgentDocker's integration for this runtime stands on this
+    /// platform, separate from whether the tool is installed or wired here.
+    pub support_tier: SupportTier,
+    /// Capabilities in [`Capability::ALL`] this runtime lacks on this
+    /// platform; empty iff [`Self::support_tier`] is
+    /// [`SupportTier::Supported`].
+    pub missing_capabilities: Vec<Capability>,
 }
 
 impl RuntimeInfo {
@@ -673,12 +943,98 @@ impl RuntimeInfo {
     pub fn hooks_fix(&self) -> String {
         format!("agentdocker setup {}", self.name)
     }
+
+    /// Comma-separated labels of [`Self::missing_capabilities`].
+    pub fn missing_capabilities_words(&self) -> String {
+        self.missing_capabilities
+            .iter()
+            .map(|cap| cap.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The `SUPPORT` column in `agentdocker runtimes`: strictly the tier
+    /// and what is missing, separate from wiring and machine state.
+    pub fn support_column(&self) -> String {
+        match self.support_tier {
+            SupportTier::Supported => "supported".to_owned(),
+            SupportTier::Partial if self.missing_capabilities.is_empty() => "partial".to_owned(),
+            SupportTier::Partial => {
+                format!("partial: lacks {}", self.missing_capabilities_words())
+            }
+            SupportTier::InventoryOnly => "none".to_owned(),
+        }
+    }
+
+    /// Sentence-cased tier label for the desktop app's Tools page.
+    pub fn support_label(&self) -> String {
+        match self.support_tier {
+            SupportTier::Supported => "Supported".to_owned(),
+            SupportTier::Partial if self.missing_capabilities.is_empty() => "Partial".to_owned(),
+            SupportTier::Partial => {
+                format!("Partial · lacks {}", self.missing_capabilities_words())
+            }
+            SupportTier::InventoryOnly => "None".to_owned(),
+        }
+    }
 }
 
 impl RuntimeSpec {
     /// See [`RuntimeInfo::in_browser`].
     pub fn in_browser(&self) -> bool {
         !self.extensions.is_empty() && self.clis.is_empty() && self.apps.is_empty()
+    }
+
+    /// Conformance capabilities this runtime passes on this platform.
+    pub fn capabilities(&self) -> &'static [Capability] {
+        self.capabilities_on(std::env::consts::OS)
+    }
+
+    /// Conformance capabilities this runtime passes on `os` (`"macos"`,
+    /// `"linux"`, `"windows"`).
+    pub fn capabilities_on(&self, os: &str) -> &'static [Capability] {
+        match os {
+            "linux" => self.linux_capabilities.unwrap_or(self.capabilities),
+            "windows" => self.windows_capabilities.unwrap_or(self.capabilities),
+            _ => self.capabilities,
+        }
+    }
+
+    /// Capabilities in [`Capability::ALL`] this runtime lacks on this
+    /// platform.
+    pub fn missing_capabilities(&self) -> Vec<Capability> {
+        self.missing_capabilities_on(std::env::consts::OS)
+    }
+
+    /// Capabilities in [`Capability::ALL`] this runtime lacks on `os`.
+    pub fn missing_capabilities_on(&self, os: &str) -> Vec<Capability> {
+        let declared = self.capabilities_on(os);
+        Capability::ALL
+            .iter()
+            .copied()
+            .filter(|cap| !declared.contains(cap))
+            .collect()
+    }
+
+    /// Support tier on this platform.
+    pub fn support_tier(&self) -> SupportTier {
+        self.support_tier_on(std::env::consts::OS)
+    }
+
+    /// Support tier on `os`: [`SupportTier::Supported`] iff every
+    /// capability in [`Capability::ALL`] is passed,
+    /// [`SupportTier::Partial`] when at least one integration capability
+    /// beyond [`Capability::Discovery`] is passed, and
+    /// [`SupportTier::InventoryOnly`] otherwise.
+    pub fn support_tier_on(&self, os: &str) -> SupportTier {
+        let declared = self.capabilities_on(os);
+        if Capability::ALL.iter().all(|cap| declared.contains(cap)) {
+            SupportTier::Supported
+        } else if declared.iter().any(|cap| *cap != Capability::Discovery) {
+            SupportTier::Partial
+        } else {
+            SupportTier::InventoryOnly
+        }
     }
 }
 
@@ -829,7 +1185,54 @@ mod tests {
             } else {
                 assert!(hook_events(r.name).is_empty(), "{}", r.name);
             }
+            for os in ["macos", "linux", "windows"] {
+                let caps = r.capabilities_on(os);
+                let mut sorted = caps.to_vec();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(
+                    caps,
+                    sorted.as_slice(),
+                    "{} capabilities on {os} must follow Capability::ALL order with no duplicates",
+                    r.name
+                );
+                let tier = r.support_tier_on(os);
+                let missing = r.missing_capabilities_on(os);
+                assert_eq!(
+                    tier == SupportTier::Supported,
+                    missing.is_empty(),
+                    "{} on {os}: Supported iff zero capabilities are missing",
+                    r.name
+                );
+                if r.in_browser() {
+                    assert_eq!(tier, SupportTier::InventoryOnly, "{} on {os}", r.name);
+                }
+            }
         }
+        for os in ["macos", "linux"] {
+            for supported in ["claude-code", "codex"] {
+                let s = spec(supported).unwrap();
+                assert_eq!(s.support_tier_on(os), SupportTier::Supported);
+                assert!(s.missing_capabilities_on(os).is_empty());
+            }
+            let agy = spec("antigravity").unwrap();
+            assert_eq!(agy.support_tier_on(os), SupportTier::Partial);
+            assert_eq!(agy.missing_capabilities_on(os), vec![Capability::IdleWake]);
+            let oc = spec("opencode").unwrap();
+            assert_eq!(oc.support_tier_on(os), SupportTier::Partial);
+            assert_eq!(
+                oc.missing_capabilities_on(os),
+                vec![Capability::ModelReport, Capability::ManagedLaunch]
+            );
+        }
+        assert_eq!(
+            spec("claude-desktop").unwrap().support_tier_on("macos"),
+            SupportTier::Partial
+        );
+        assert_eq!(
+            spec("claude-desktop").unwrap().support_tier_on("linux"),
+            SupportTier::InventoryOnly
+        );
         assert_eq!(spec("codex").map(|r| r.vendor), Some("OpenAI"));
         assert!(spec("nope").is_none());
         // Docker Agent is found under either of its names and takes its
@@ -864,6 +1267,7 @@ mod tests {
     /// them is hooks never set up, and all of them wired is current.
     #[test]
     fn a_partly_wired_hook_set_is_outdated() {
+        let (support_tier, missing_capabilities) = support_of("claude-code");
         let mut runtime = RuntimeInfo {
             name: "claude-code".into(),
             vendor: "Anthropic".into(),
@@ -879,7 +1283,11 @@ mod tests {
             shell: Wiring::Unsupported,
             hooks_missing: vec!["PermissionRequest".into(), "CwdChanged".into()],
             running: 0,
+            support_tier,
+            missing_capabilities,
         };
+        assert_eq!(runtime.support_column(), "supported");
+        assert_eq!(runtime.support_label(), "Supported");
         assert!(runtime.hooks_outdated());
         assert_eq!(runtime.hooks_fix(), "agentdocker setup claude-code");
         runtime.hooks_missing = hook_events("claude-code")

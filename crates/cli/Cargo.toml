@@ -53,3 +53,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [[test]]
 name = "codex_bridge"
 harness = false
+
+[[test]]
+name = "runtime_conformance"
+harness = false

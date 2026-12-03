@@ -3022,6 +3022,7 @@ mod tests {
     #[test]
     fn the_first_steps_are_rows_without_a_heading() {
         let (mut app, _commands) = app();
+        let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of("codex");
         app.runtimes = vec![agentdocker_core::runtime::RuntimeInfo {
             name: "codex".into(),
             vendor: "fixture".into(),
@@ -3037,6 +3038,8 @@ mod tests {
             hooks_missing: vec![],
             shell: agentdocker_core::runtime::Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         }];
         assert!(app.all_projects());
         let view = seen(app.needs_you(Colors::new(false)).expect("a first step"));

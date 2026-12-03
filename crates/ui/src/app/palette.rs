@@ -1687,6 +1687,7 @@ mod tests {
         let project = agentdocker_core::ProjectRef::directory(dir.path().join("alpha"));
         app.shell.catalog.remember(project.clone(), true).unwrap();
         app.shell.catalog.selected = Some(project.root.clone());
+        let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of("codex");
         app.runtimes = vec![agentdocker_core::runtime::RuntimeInfo {
             name: "codex".into(),
             vendor: "fixture".into(),
@@ -1702,6 +1703,8 @@ mod tests {
             hooks_missing: vec![],
             shell: agentdocker_core::runtime::Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         }];
 
         let _ = app.update(Message::CommandPalette);

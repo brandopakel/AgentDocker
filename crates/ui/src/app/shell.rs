@@ -7563,21 +7563,26 @@ mod tests {
     fn a_launch_runs_and_records_the_model_and_effort_chosen() {
         use agentdocker_core::model_choice::{EFFORT_LABEL, ModelChoices, ModelOption};
         let (mut app, _, _) = app();
-        let runtime = |name: &str| agentdocker_core::runtime::RuntimeInfo {
-            name: name.into(),
-            vendor: "fixture".into(),
-            label: runtime_label(name),
-            cli: Some("/fixture/provider".into()),
-            version: None,
-            apps: vec![],
-            extensions: vec![],
-            incomplete: vec![],
-            config_dir: None,
-            mcp: agentdocker_core::runtime::Wiring::Missing,
-            hooks: agentdocker_core::runtime::Wiring::Missing,
-            hooks_missing: vec![],
-            shell: agentdocker_core::runtime::Wiring::Unsupported,
-            running: 0,
+        let runtime = |name: &str| {
+            let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of(name);
+            agentdocker_core::runtime::RuntimeInfo {
+                name: name.into(),
+                vendor: "fixture".into(),
+                label: runtime_label(name),
+                cli: Some("/fixture/provider".into()),
+                version: None,
+                apps: vec![],
+                extensions: vec![],
+                incomplete: vec![],
+                config_dir: None,
+                mcp: agentdocker_core::runtime::Wiring::Missing,
+                hooks: agentdocker_core::runtime::Wiring::Missing,
+                hooks_missing: vec![],
+                shell: agentdocker_core::runtime::Wiring::Unsupported,
+                running: 0,
+                support_tier,
+                missing_capabilities,
+            }
         };
         app.runtimes = vec![runtime("codex"), runtime("claude-code")];
         app.shell
@@ -7683,6 +7688,7 @@ mod tests {
         let (mut app, _, _) = app();
         app.runtimes = {
             let name = "claude-code";
+            let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of(name);
             vec![agentdocker_core::runtime::RuntimeInfo {
                 name: name.into(),
                 vendor: "fixture".into(),
@@ -7698,6 +7704,8 @@ mod tests {
                 hooks_missing: vec![],
                 shell: agentdocker_core::runtime::Wiring::Unsupported,
                 running: 0,
+                support_tier,
+                missing_capabilities,
             }]
         };
         app.shell.launch_runtime = Some("claude-code".into());
@@ -12322,6 +12330,8 @@ mod tests {
         app.link.open();
         let cli = tempfile::NamedTempFile::new().unwrap();
         let cli_path = cli.path().to_path_buf();
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("claude-code");
         app.runtimes = vec![agentdocker_core::runtime::RuntimeInfo {
             name: "claude-code".into(),
             vendor: "fixture".into(),
@@ -12337,6 +12347,8 @@ mod tests {
             hooks_missing: vec![],
             shell: agentdocker_core::runtime::Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         }];
         let mut agent = AgentRecord::new(
             agentdocker_core::AgentSpec {
@@ -12626,6 +12638,8 @@ mod tests {
             .pin(ProjectRef::directory("/fixture"))
             .unwrap();
         for runtime in ["codex", "claude-code"] {
+            let (support_tier, missing_capabilities) =
+                agentdocker_core::runtime::support_of(runtime);
             app.runtimes = vec![agentdocker_core::runtime::RuntimeInfo {
                 name: runtime.into(),
                 vendor: "fixture".into(),
@@ -12641,6 +12655,8 @@ mod tests {
                 hooks_missing: vec![],
                 shell: agentdocker_core::runtime::Wiring::Unsupported,
                 running: 0,
+                support_tier,
+                missing_capabilities,
             }];
             app.shell.launch_runtime = Some(runtime.into());
             app.shell.launch_name.clear();

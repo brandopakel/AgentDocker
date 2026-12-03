@@ -16,7 +16,7 @@ use super::view::{
 use super::*;
 use crate::controls::{Kind, button as action, custom, ghost, input, primary, segment};
 use agentdocker_core::readiness::State;
-use agentdocker_core::runtime::{McpWiring, Wiring};
+use agentdocker_core::runtime::{McpWiring, SupportTier, Wiring};
 use agentdocker_core::setup::{self, Phase};
 use iced::{
     Border, Center, Element, Fill, Font, Length, Padding,
@@ -538,7 +538,7 @@ impl App {
         let expanded = self.shell.connection_details.as_deref() == Some(runtime.name.as_str());
         let installed = runtime.installed();
         let reporting = self.tool_reports(&runtime.name);
-        let supported = runtime.mcp != Wiring::Unsupported || runtime.hooks != Wiring::Unsupported;
+        let supported = runtime.support_tier != SupportTier::InventoryOnly;
         let unverified = runtime.mcp == Wiring::Unverified || runtime.hooks == Wiring::Unverified;
         let sessions: Vec<_> = self
             .agents
@@ -730,7 +730,7 @@ impl App {
             .iter()
             .filter(|r| self.shell.other_tools || r.installed())
             .collect();
-        runtimes.sort_by_key(|r| !r.installed());
+        runtimes.sort_by_key(|r| (!r.installed(), r.support_tier));
         let other_count = self.runtimes.iter().filter(|r| !r.installed()).count();
         if runtimes.is_empty() {
             page = page.push(empty(None, c));
@@ -908,10 +908,14 @@ impl App {
             head = head.push(tool_mark(&runtime.label, &runtime.name, c));
         }
         head = head.push(
-            row![text(runtime.label.clone()).size(14).font(MEDIUM), status]
-                .spacing(8)
-                .align_y(Center)
-                .width(Fill),
+            column![
+                row![text(runtime.label.clone()).size(14).font(MEDIUM), status]
+                    .spacing(8)
+                    .align_y(Center),
+                small(runtime.support_label(), c),
+            ]
+            .spacing(2)
+            .width(Fill),
         );
         head = head.push(trailing);
         let mut block = column![container(head).padding([12, 16]).width(Fill)].width(Fill);
@@ -940,7 +944,16 @@ impl App {
             status_word(word, tone, c)
         };
         let per_agent_file = per_agent_file(runtime);
+        let support_tone = match runtime.support_tier {
+            SupportTier::Supported => c.green,
+            SupportTier::Partial => c.amber,
+            SupportTier::InventoryOnly => c.faint,
+        };
         let mut facts: Vec<(String, Element<'a, Message>)> = vec![
+            (
+                "Support".into(),
+                status_word(runtime.support_label(), support_tone, c),
+            ),
             (
                 "MCP".into(),
                 if per_agent_file {
@@ -2811,6 +2824,8 @@ mod tests {
         let (tx, _commands) = crate::app::queue::channel();
         let (_sender, rx) = std::sync::mpsc::channel();
         let app = crate::app::App::bare(tx, rx);
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("docker-agent");
         let runtime = RuntimeInfo {
             name: "docker-agent".into(),
             vendor: "fixture".into(),
@@ -2826,6 +2841,8 @@ mod tests {
             hooks_missing: vec![],
             shell: Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         };
         let chip = app.tool_state(&runtime).chip;
         assert_eq!(
@@ -2837,6 +2854,9 @@ mod tests {
         );
         let mut other = runtime.clone();
         other.name = "aider".into();
+        let (other_tier, other_missing) = agentdocker_core::runtime::support_of("aider");
+        other.support_tier = other_tier;
+        other.missing_capabilities = other_missing;
         assert_eq!(app.tool_state(&other).chip.words, "Integration unavailable");
     }
 
@@ -2850,6 +2870,7 @@ mod tests {
         let (_sender, rx) = std::sync::mpsc::channel();
         let mut app = crate::app::App::bare(tx, rx);
         app.link.open();
+        let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of("codex");
         let runtime = RuntimeInfo {
             name: "codex".into(),
             vendor: "fixture".into(),
@@ -2865,6 +2886,8 @@ mod tests {
             hooks_missing: vec![],
             shell: Wiring::Unsupported,
             running: 1,
+            support_tier,
+            missing_capabilities,
         };
         let now = Utc::now();
         let birth = now - chrono::Duration::minutes(5);
@@ -2966,6 +2989,8 @@ mod tests {
         let (_sender, rx) = std::sync::mpsc::channel();
         let mut app = crate::app::App::bare(tx, rx);
         app.link.open();
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("claude-code");
         let mut runtime = RuntimeInfo {
             name: "claude-code".into(),
             vendor: "fixture".into(),
@@ -2981,6 +3006,8 @@ mod tests {
             hooks_missing: vec!["PermissionRequest".into(), "CwdChanged".into()],
             shell: Wiring::Unsupported,
             running: 0,
+            support_tier,
+            missing_capabilities,
         };
         let outdated_chip = |app: &crate::app::App, runtime: &RuntimeInfo| {
             let chip = app.tool_state(runtime).chip;
@@ -3120,6 +3147,7 @@ mod tests {
             assert!(!view.reads("Saved;"));
         }
 
+        let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of("codex");
         let runtime = RuntimeInfo {
             name: "codex".into(),
             vendor: "fixture".into(),
@@ -3135,6 +3163,8 @@ mod tests {
             hooks_missing: vec![],
             shell: Wiring::Unsupported,
             running: 1,
+            support_tier,
+            missing_capabilities,
         };
         let now = Utc::now();
         let birth = now - chrono::Duration::minutes(5);
@@ -3285,5 +3315,47 @@ mod tests {
             view.control("installation").map(|c| c.1.as_str()),
             Some("Manage installation and retained versions")
         );
+    }
+
+    #[test]
+    fn tools_view_groups_by_support_tier_and_names_missing_capabilities() {
+        use crate::app::view::testing::seen;
+        let (tx, _commands) = crate::app::queue::channel();
+        let (_sender, rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::bare(tx, rx);
+        let mk = |name: &str, label: &str| {
+            let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of(name);
+            RuntimeInfo {
+                name: name.into(),
+                vendor: "fixture".into(),
+                label: label.into(),
+                cli: Some(format!("/fixture/{name}").into()),
+                mcp: Wiring::Wired,
+                hooks: Wiring::Wired,
+                support_tier,
+                missing_capabilities,
+                ..Default::default()
+            }
+        };
+        app.runtimes = vec![
+            mk("aider", "Aider"),
+            mk("antigravity", "Antigravity CLI"),
+            mk("claude-code", "Claude Code"),
+            mk("opencode", "OpenCode"),
+        ];
+        let view = seen(app.connections(Colors::new(false)));
+        let pos = |label: &str| {
+            view.texts
+                .iter()
+                .position(|t| t == label)
+                .unwrap_or_else(|| panic!("{label} missing in {:?}", view.texts))
+        };
+        assert!(pos("Claude Code") < pos("Antigravity CLI"));
+        assert!(pos("Antigravity CLI") < pos("Aider"));
+        assert!(pos("OpenCode") < pos("Aider"));
+        assert!(view.reads("Supported"));
+        assert!(view.reads("Partial · lacks idle wake"));
+        assert!(view.reads("Partial · lacks model report, managed launch"));
+        assert!(view.reads("None"));
     }
 }

@@ -566,8 +566,12 @@ enum Command {
     },
     /// The local gate runs recorded, newest first: each its runner's report of what it ran, how it ended and on which head.
     GateRuns(gate_runs::GateRunsArgs),
-    /// The agent tools installed on this machine — CLI, version, apps — and whether AgentDocker is wired into each.
-    Runtimes,
+    /// The agent tools installed on this machine — CLI, version, apps — their support tier, and whether AgentDocker is wired into each.
+    Runtimes {
+        /// Print the runtime inventory as JSON, including `support_tier` and `missing_capabilities`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Open the desktop app: a native window over the same socket, showing agents, runtimes, the journal, leases and events.
     Ui,
     /// Install, inspect or roll back the native desktop for this user.
@@ -4920,9 +4924,13 @@ async fn run() -> Result<()> {
         }
         Command::GateRun { command } => gate_runs::record(&client, command).await?,
         Command::GateRuns(args) => gate_runs::list(&client, args).await?,
-        Command::Runtimes => {
+        Command::Runtimes { json } => {
             if let Response::Runtimes { runtimes } = client.call(&Request::Runtimes).await? {
-                print_runtimes(&runtimes);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&runtimes)?);
+                } else {
+                    print_runtimes(&runtimes);
+                }
             }
         }
         Command::Attach { agent } => attach::run(&client, &agent).await?,
@@ -7377,7 +7385,7 @@ fn hooks_column(runtime: &agentdocker_core::RuntimeInfo) -> String {
 
 fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
     let mut sorted: Vec<&agentdocker_core::RuntimeInfo> = runtimes.iter().collect();
-    sorted.sort_by_key(|r| !r.installed());
+    sorted.sort_by_key(|r| (!r.installed(), r.support_tier));
     let rows: Vec<Vec<String>> = sorted
         .iter()
         .map(|r| {
@@ -7395,6 +7403,7 @@ fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
             vec![
                 r.name.clone(),
                 r.vendor.clone(),
+                r.support_column(),
                 r.cli
                     .as_ref()
                     .map(|c| c.display().to_string())
@@ -7422,6 +7431,7 @@ fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
         &[
             "RUNTIME",
             "VENDOR",
+            "SUPPORT",
             "CLI",
             "VERSION",
             "APP",
@@ -7956,6 +7966,8 @@ mod tests {
     #[test]
     fn the_hooks_column_says_outdated_with_the_missing_events() {
         use agentdocker_core::runtime::Wiring;
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("claude-code");
         let mut runtime = agentdocker_core::RuntimeInfo {
             name: "claude-code".into(),
             vendor: "Anthropic".into(),
@@ -7971,6 +7983,8 @@ mod tests {
             shell: Wiring::Unsupported,
             hooks_missing: vec!["PermissionRequest".into(), "CwdChanged".into()],
             running: 0,
+            support_tier,
+            missing_capabilities,
         };
         assert_eq!(
             super::hooks_column(&runtime),
