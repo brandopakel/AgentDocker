@@ -1146,7 +1146,7 @@ session that sits idle takes a message at its next prompt, unless it stands
 by. Sessions already open load the hook when they start again.
 `agentdocker setup --remove antigravity` takes the entry out.
 
-A session can stand by for messages at the end of each turn: its turn-end hook
+A session can stand by for messages at the end of each idle turn: its turn-end hook
 waits for one, up to the time you give it, and keeps the session going with
 it when it comes, so a lead on standby runs a team without you prompting it.
 Start one that way with `agentdocker agy` (eight hours unless you say
@@ -1157,7 +1157,16 @@ left*, and the title of its terminal tab counts the same time down. The hook
 can wait about an hour at a time, so a longer listening is carried on by a
 line that asks nothing of the session, about once an hour; each is one short
 call to its model. Arming a session again while it waits (`agentdocker
-standby <agent> 8h`) keeps it listening for that long from then. When the
+standby <agent> 8h`) keeps it listening for that long from then. When a turn
+ends while background work the session started is still running (`fullyIdle:
+false`), the hook returns at once without entering or ending standby so the
+CLI can wake the session when that work finishes: `ps` continues to read the
+session as working, waiting messages are delivered at the turn the CLI starts
+when the background work completes, and standby waits at that turn's end once
+the session is idle. Because the hook sees only whether the session is idle,
+long-lived background work that never finishes (a dev server, a watcher or a
+monitor) keeps an armed session from standing by until you type at its prompt,
+without `ps` or the tab title saying standby ended. When the
 time is up, or a turn ends without finishing (it failed, met a provider
 limit, or you stopped it), the tab title and `ps` say *Standby ended … not
 listening*: from then on nothing wakes that session until a line is typed at
