@@ -10,7 +10,7 @@ pub(super) struct Transport {
     bridge: Option<Bridge>,
 }
 impl Transport {
-    fn alive(&mut self) -> bool {
+    pub(super) fn alive(&mut self) -> bool {
         self.listener.as_ref().is_none_or(|t| !t.is_finished())
             && self.bridge.as_mut().is_none_or(Bridge::alive)
     }

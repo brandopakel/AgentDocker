@@ -51,6 +51,43 @@ pub async fn resolve(client: &Client, explicit: Option<String>) -> Result<Option
     Ok(Some(sender))
 }
 
+/// Offline counterpart to the daemon's `person_refusal` check: used when
+/// `agentd` is positively absent (`presence::Reading::Vacant`) so an agent
+/// running inside a provider session or passing `--as <agent>` can never run
+/// a person-only offline operation such as `agentdocker repo clean`.
+pub fn ensure_person_offline(explicit: Option<&str>) -> Result<()> {
+    if let Some(who) = explicit
+        && !who.is_empty()
+        && who != agentdocker_core::HUMAN
+    {
+        bail!("only the person may clean a repository");
+    }
+    if let Some(agent_id) = std::env::var_os("AGENTDOCKER_AGENT_ID")
+        && !agent_id.is_empty()
+        && agent_id != agentdocker_core::HUMAN
+    {
+        bail!("only the person may clean a repository");
+    }
+    let table =
+        procinfo::processes().context("cannot determine the CLI caller's process ancestry")?;
+    let parent = table
+        .iter()
+        .find(|process| process.pid == std::process::id())
+        .context("CLI caller is missing from the process snapshot; cannot verify person caller")?
+        .ppid;
+    if let Some((_, runtime)) = provider_ancestor(parent, &table)? {
+        bail!(
+            "only the person may clean a repository (this command runs inside a {runtime} session)"
+        );
+    }
+    if let Some(variable) = provider_environment(|name| std::env::var_os(name)) {
+        bail!(
+            "only the person may clean a repository (this command runs inside a provider session; {variable} is set)"
+        );
+    }
+    Ok(())
+}
+
 /// The variable a provider sets in every command it runs, if one is set:
 /// Claude Code's `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID`, Codex's
 /// `CODEX_THREAD_ID`, the Antigravity CLI's `ANTIGRAVITY_CONVERSATION_ID`.

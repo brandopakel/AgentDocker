@@ -56,6 +56,177 @@ impl Drop for Removing<'_> {
     }
 }
 
+/// Marks an in-flight worktree creation on a repository (`common_git`) in
+/// `State::creating_worktrees` after checking `State::cleaning_repos` in the
+/// same single-mutex hold. Refuses with `ErrorCode::Conflict` while a
+/// `RepoClean` is running on that repository, and notifies waiting cleaners
+/// when the repository's creation count drops to zero.
+///
+/// Dropping it takes the state lock, so it must never be dropped by a holder
+/// of a state guard.
+pub(super) struct CreatingWorktree<'a> {
+    daemon: &'a Daemon,
+    common_git: PathBuf,
+}
+
+impl<'a> CreatingWorktree<'a> {
+    pub(super) fn enter(daemon: &'a Daemon, common_git: PathBuf) -> Result<Self, Box<Response>> {
+        let common_git = project::canonical(&common_git);
+        let mut state = lock(&daemon.state);
+        if state.cleaning_repos.contains(&common_git) {
+            return Err(Box::new(Response::error(
+                ErrorCode::Conflict,
+                "this repository is currently being cleaned; try again once `agentdocker repo clean` finishes",
+            )));
+        }
+        *state
+            .creating_worktrees
+            .entry(common_git.clone())
+            .or_insert(0) += 1;
+        Ok(Self { daemon, common_git })
+    }
+}
+
+impl Drop for CreatingWorktree<'_> {
+    fn drop(&mut self) {
+        let notify = {
+            let mut state = lock(&self.daemon.state);
+            match state.creating_worktrees.get_mut(&self.common_git) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    state.creating_worktrees.remove(&self.common_git);
+                    true
+                }
+                None => false,
+            }
+        };
+        if notify {
+            self.daemon.repo_clean_notify.notify_waiters();
+        }
+    }
+}
+
+/// Resolve `(project_root, common_git)` for `path`, enter [`CreatingWorktree`],
+/// and acquire the repository's advisory ledger lock so an offline clean
+/// running concurrently with a freshly started daemon finishes before this
+/// worktree creation touches repository files.
+pub(super) async fn resolve_and_lock_repo(
+    daemon: &Daemon,
+    path: PathBuf,
+) -> Result<
+    (
+        PathBuf,
+        PathBuf,
+        CreatingWorktree<'_>,
+        Arc<agentdocker_host::lock::Lock>,
+    ),
+    Box<Response>,
+> {
+    let resolved = tokio::task::spawn_blocking(move || agentdocker_host::repo::resolve_repo(&path))
+        .await
+        .map_err(|e| Box::new(Response::internal(e)))?;
+    let (project_root, common_git) = resolved.map_err(|why| Box::new(Response::invalid(why)))?;
+    let creating = CreatingWorktree::enter(daemon, common_git.clone())?;
+    #[cfg(test)]
+    {
+        let hold = lock(&daemon.worktree_create_hold).take();
+        if let Some(hold) = hold {
+            hold.wait().await;
+            hold.wait().await;
+        }
+    }
+    let home = daemon.home.clone();
+    let cg = common_git.clone();
+    let ledger_lock = tokio::task::spawn_blocking(move || {
+        agentdocker_host::repo::acquire_lock(&home, &cg, agentdocker_host::repo::LEDGER_LOCK_WAIT)
+    })
+    .await
+    .map_err(|e| Box::new(Response::internal(e)))?
+    .map_err(|why| Box::new(Response::error(ErrorCode::Conflict, why)))?;
+    Ok((project_root, common_git, creating, Arc::new(ledger_lock)))
+}
+
+/// Record a newly added worktree (and `<common_git>/worktrees` if git just
+/// created it) in the repository ledger under an already-held ledger lock.
+pub(super) async fn record_created_worktree(
+    daemon_home: PathBuf,
+    project_root: PathBuf,
+    common_git: PathBuf,
+    path: PathBuf,
+    branch: String,
+    git_worktrees_made: bool,
+    ledger_lock: Arc<agentdocker_host::lock::Lock>,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let start_head = agentdocker_host::command::run(
+            &path,
+            &["git".to_owned(), "rev-parse".to_owned(), "HEAD".to_owned()],
+            std::time::Duration::from_secs(10),
+        )
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| out.stdout.trim().to_owned())
+        .filter(|s| !s.is_empty());
+        if let Err(err) = agentdocker_host::repo::update_ledger_locked(
+            &daemon_home,
+            &common_git,
+            &project_root,
+            &ledger_lock,
+            |ledger| {
+                if git_worktrees_made {
+                    ledger.record_dir(common_git.join("worktrees"));
+                }
+                ledger.record_worktree(agentdocker_core::repo::WorktreeRecord {
+                    path: project::canonical(&path),
+                    branch: Some(branch),
+                    start_head,
+                    created_at: Utc::now(),
+                });
+            },
+        ) {
+            warn!(%err, "could not record created worktree in repository ledger");
+        }
+    })
+    .await;
+}
+
+/// Best-effort removal of a deleted worktree from the repository ledger after
+/// explicit `worktree_remove` / `worktree_remove_named` / `cleanup_isolate`.
+pub(super) async fn forget_removed_worktree(daemon_home: PathBuf, root: PathBuf, path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok((project_root, common_git)) = agentdocker_host::repo::resolve_repo(&root) else {
+            return;
+        };
+        let Ok(lock) = agentdocker_host::repo::acquire_lock(
+            &daemon_home,
+            &common_git,
+            std::time::Duration::from_secs(2),
+        ) else {
+            return;
+        };
+        let Ok(Some(mut ledger)) = agentdocker_host::repo::read_ledger(&daemon_home, &common_git)
+        else {
+            return;
+        };
+        let canon = project::canonical(&path);
+        let before = ledger.worktrees.len();
+        ledger.remove_worktree(&canon);
+        if ledger.worktrees.len() != before {
+            let _ = agentdocker_host::repo::write_ledger_locked(
+                &daemon_home,
+                &common_git,
+                &ledger,
+                &lock,
+            );
+            let _ = project_root;
+        }
+    })
+    .await;
+}
+
 /// The subject of a commit message: what a journal line can carry.
 fn first_line(message: &str) -> &str {
     message.lines().next().unwrap_or("").trim()
@@ -647,7 +818,12 @@ fn through_a_link(project_root: &Path, home: &Path) -> Option<String> {
 /// line is added to the end of the file, whose other lines are left as
 /// they are. Answers the folders it made, the deepest first, for a
 /// caller that finds the place unusable after all.
-fn prepare_home(project_root: &Path, home: &Path) -> Result<Vec<PathBuf>, String> {
+fn prepare_home(
+    daemon_home: &Path,
+    project_root: &Path,
+    home: &Path,
+    ledger_lock: &agentdocker_host::lock::Lock,
+) -> Result<Vec<PathBuf>, String> {
     // One at a time: two checkouts asked for at once would both find the
     // line missing and write it twice.
     static ONE: Mutex<()> = Mutex::new(());
@@ -664,6 +840,22 @@ fn prepare_home(project_root: &Path, home: &Path) -> Result<Vec<PathBuf>, String
         .collect();
     std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     let Some(line) = line else {
+        if !made.is_empty()
+            && let Some((_, common)) = vcs::git_dirs(project_root)
+        {
+            let common = project::canonical(&common);
+            agentdocker_host::repo::update_ledger_locked(
+                daemon_home,
+                &common,
+                project_root,
+                ledger_lock,
+                |ledger| {
+                    for dir in &made {
+                        ledger.record_dir(project::canonical(dir));
+                    }
+                },
+            )?;
+        }
         return Ok(Vec::new());
     };
     // Looked at again now that it exists: what was missing a moment ago
@@ -674,28 +866,55 @@ fn prepare_home(project_root: &Path, home: &Path) -> Result<Vec<PathBuf>, String
     let Some((_, common)) = vcs::git_dirs(project_root) else {
         return Err(format!("{} is not a git checkout", project_root.display()));
     };
-    let file = common.join("info").join("exclude");
-    let known = std::fs::read_to_string(&file).unwrap_or_default();
-    if known.lines().any(|known| known.trim() == line) {
-        return Ok(made);
-    }
-    let mut text = String::new();
-    if !known.is_empty() && !known.ends_with('\n') {
+    let common = project::canonical(&common);
+    let info_dir = common.join("info");
+    let info_dir_made = !info_dir.exists();
+    let file = info_dir.join("exclude");
+    let existed_before = file.exists();
+    let known = if existed_before {
+        std::fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?
+    } else {
+        String::new()
+    };
+    let had_trailing_newline = known.is_empty() || known.ends_with('\n');
+    let wrote_exclude = if known.lines().any(|known| known.trim() == line) {
+        false
+    } else {
+        let mut text = String::new();
+        if !known.is_empty() && !known.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("# Checkouts AgentDocker makes for this project's agents.\n");
+        text.push_str(&line);
         text.push('\n');
-    }
-    text.push_str("# Checkouts AgentDocker makes for this project's agents.\n");
-    text.push_str(&line);
-    text.push('\n');
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)
-            .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&file)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        std::fs::create_dir_all(&info_dir)
+            .map_err(|e| format!("cannot create {}: {e}", info_dir.display()))?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        true
+    };
+    agentdocker_host::repo::update_ledger_locked(
+        daemon_home,
+        &common,
+        project_root,
+        ledger_lock,
+        |ledger| {
+            for dir in &made {
+                ledger.record_dir(project::canonical(dir));
+            }
+            if wrote_exclude {
+                if info_dir_made {
+                    ledger.record_dir(info_dir.clone());
+                }
+                ledger.record_exclude(existed_before, had_trailing_newline, line);
+            }
+        },
+    )?;
     Ok(made)
 }
 
@@ -731,9 +950,21 @@ impl Daemon {
     /// all have a path of their own never gets the folder. A folder git
     /// would not leave alone is refused, with the rule that says so, and
     /// what was made for it is taken away again.
-    pub(super) async fn worktree_make(&self, home: &Home) -> Result<(), Box<Response>> {
-        let (root, dir) = (home.project_root.clone(), home.dir.clone());
-        let made = match tokio::task::spawn_blocking(move || prepare_home(&root, &dir)).await {
+    pub(super) async fn worktree_make(
+        &self,
+        home: &Home,
+        ledger_lock: Arc<agentdocker_host::lock::Lock>,
+    ) -> Result<(), Box<Response>> {
+        let (daemon_home, root, dir) = (
+            self.home.clone(),
+            home.project_root.clone(),
+            home.dir.clone(),
+        );
+        let made = match tokio::task::spawn_blocking(move || {
+            prepare_home(&daemon_home, &root, &dir, &ledger_lock)
+        })
+        .await
+        {
             Ok(Ok(made)) => made,
             Ok(Err(why)) => {
                 return Err(Box::new(Response::error(
@@ -817,16 +1048,32 @@ impl Daemon {
                 path.display()
             ));
         }
+        let (project_root, common_git, creating, ledger_lock) =
+            match resolve_and_lock_repo(self, root.clone()).await {
+                Ok(v) => v,
+                Err(response) => return *response,
+            };
         if let Some(home) = home.as_ref().filter(|home| home.holds(&path))
-            && let Err(response) = self.worktree_make(home).await
+            && let Err(response) = self.worktree_make(home, ledger_lock.clone()).await
         {
             return *response;
         }
+        let git_worktrees_made = !common_git.join("worktrees").exists();
         if let Err(response) =
             add_worktree(root.clone(), &path, &branch, from.as_deref(), home.as_ref()).await
         {
             return *response;
         }
+        record_created_worktree(
+            self.home.clone(),
+            project_root,
+            common_git,
+            path.clone(),
+            branch.clone(),
+            git_worktrees_made,
+            ledger_lock.clone(),
+        )
+        .await;
         {
             let mut state = lock(&self.state);
             state.worktree_creators.insert(path.clone(), agent.clone());
@@ -835,7 +1082,23 @@ impl Daemon {
                 path: path.clone(),
             });
         }
-        let unwitnessed = self.witness_worktree(&path, &agent).await;
+        let unwitnessed = self
+            .witness_worktree_locked(&path, &agent, ledger_lock.clone())
+            .await;
+        // Worktree is recorded in the ledger and witnessed: release the
+        // repository lock and in-flight creation count before seeding (which
+        // can copy large trees for up to SEED_LIMIT) so concurrent worktree
+        // creations and cleans on the same repository are not blocked.
+        drop(ledger_lock);
+        drop(creating);
+        #[cfg(test)]
+        {
+            let hold = lock(&self.seed_build_hold).take();
+            if let Some(hold) = hold {
+                hold.wait().await;
+                hold.wait().await;
+            }
+        }
         let seeded = seed_build_dirs(root, path.clone(), seed_build).await;
         Response::Worktree {
             path,
@@ -883,8 +1146,9 @@ impl Daemon {
                 format!("{} is already gone", path.display()),
             );
         }
-        match remove_finished(root, path.clone()).await {
+        match remove_finished(root.clone(), path.clone()).await {
             Ok((branch_removed, reason)) => {
+                forget_removed_worktree(self.home.clone(), root, path.clone()).await;
                 lock(&self.state).emit(EventKind::WorktreeCleanup {
                     agent: id,
                     path: path.clone(),
@@ -1079,8 +1343,9 @@ impl Daemon {
                 hold.wait().await;
             }
         }
-        match remove_finished(main, target.clone()).await {
+        match remove_finished(main.clone(), target.clone()).await {
             Ok((branch_removed, reason)) => {
+                forget_removed_worktree(self.home.clone(), main, target.clone()).await;
                 let mut state = lock(&self.state);
                 state.worktree_creators.remove(&target);
                 state.emit(EventKind::WorktreeRemoved {

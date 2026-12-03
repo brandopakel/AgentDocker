@@ -792,6 +792,68 @@ pub fn event_line(event: &Event) -> String {
                 .map(|r| format!(" ({r})"))
                 .unwrap_or_default()
         ),
+        EventKind::RepoCleaned {
+            by,
+            project_root,
+            receipt_id,
+            worktrees_removed,
+            branches_deleted,
+            exclude_cleaned,
+            hook_cleaned,
+            probes_removed,
+            kept,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if !worktrees_removed.is_empty() {
+                parts.push(format!(
+                    "{} worktree{}",
+                    worktrees_removed.len(),
+                    if worktrees_removed.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+            }
+            if !branches_deleted.is_empty() {
+                parts.push(format!(
+                    "{} branch{}",
+                    branches_deleted.len(),
+                    if branches_deleted.len() == 1 {
+                        ""
+                    } else {
+                        "es"
+                    }
+                ));
+            }
+            if *exclude_cleaned {
+                parts.push("info/exclude".to_owned());
+            }
+            if *hook_cleaned {
+                parts.push("witness hook".to_owned());
+            }
+            if *probes_removed > 0 {
+                parts.push(format!(
+                    "{probes_removed} probe{}",
+                    if *probes_removed == 1 { "" } else { "s" }
+                ));
+            }
+            let summary = if parts.is_empty() {
+                "nothing to remove".to_owned()
+            } else {
+                format!("removed {}", parts.join(", "))
+            };
+            let stayed = if kept.is_empty() {
+                String::new()
+            } else {
+                format!("; {} kept", kept.len())
+            };
+            format!(
+                "{by} cleaned repository {} ({summary}{stayed}; receipt {receipt_id})",
+                project_root.display()
+            )
+        }
         EventKind::IntegrationPrepared {
             agent,
             source_head,

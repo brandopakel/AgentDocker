@@ -54,6 +54,7 @@ pub use provider::{
 pub use team::{Team, TeamMembership, TeamRole, Teammate};
 pub use tone::Tone;
 pub mod registry;
+pub mod repo;
 pub mod restart;
 pub mod secret;
 pub mod seed;

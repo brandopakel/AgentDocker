@@ -731,6 +731,14 @@ impl Daemon {
             return false;
         };
         let (worktree_removed, branch_removed, reason) = worktrees::cleanup_unstarted(record).await;
+        if worktree_removed && let Some(project) = &record.project {
+            worktrees::forget_removed_worktree(
+                self.home.clone(),
+                project.root.clone(),
+                path.clone(),
+            )
+            .await;
+        }
         self.emit(EventKind::WorktreeCleanup {
             agent: record.id.clone(),
             path: path.clone(),
@@ -773,9 +781,11 @@ impl Daemon {
             ))));
         }
         let home = self.worktree_place(&base)?;
-        self.worktree_make(&home).await?;
-        let dir = &home.dir;
         let root = project::canonical(base.dir());
+        let (project_root, common_git, creating, ledger_lock) =
+            worktrees::resolve_and_lock_repo(self, root.clone()).await?;
+        self.worktree_make(&home, ledger_lock.clone()).await?;
+        let dir = &home.dir;
         let candidates = [
             (dir.join(&name), format!("agent/{name}")),
             (
@@ -788,14 +798,19 @@ impl Daemon {
             if path.exists() {
                 continue;
             }
+            let git_worktrees_made = !common_git.join("worktrees").exists();
             match worktrees::add_worktree(root.clone(), &path, &branch, None, Some(&home)).await {
                 Ok(()) => {
-                    let (copied, trouble) =
-                        worktrees::copy_includes(root.clone(), path.clone()).await;
-                    if let Some(trouble) = trouble {
-                        warn!(agent = %record.id.short(), %trouble, "worktree includes copied in part");
-                    }
-                    info!(agent = %record.id.short(), path = %path.display(), %branch, copied, "isolated in a worktree");
+                    worktrees::record_created_worktree(
+                        self.home.clone(),
+                        project_root.clone(),
+                        common_git.clone(),
+                        path.clone(),
+                        branch.clone(),
+                        git_worktrees_made,
+                        ledger_lock.clone(),
+                    )
+                    .await;
                     lock(&self.state)
                         .worktree_creators
                         .insert(path.clone(), record.id.clone());
@@ -803,9 +818,22 @@ impl Daemon {
                         agent: record.id.clone(),
                         path: path.clone(),
                     });
-                    if let Some(why) = self.witness_worktree(&path, &record.id).await {
+                    if let Some(why) = self
+                        .witness_worktree_locked(&path, &record.id, ledger_lock.clone())
+                        .await
+                    {
                         info!(agent = %record.id.short(), %why, "commits in the agent's worktree are not witnessed");
                     }
+                    // Worktree is recorded and witnessed: release the repository
+                    // lock and creation fence before copying `.worktreeinclude` files.
+                    drop(ledger_lock);
+                    drop(creating);
+                    let (copied, trouble) =
+                        worktrees::copy_includes(root.clone(), path.clone()).await;
+                    if let Some(trouble) = trouble {
+                        warn!(agent = %record.id.short(), %trouble, "worktree includes copied in part");
+                    }
+                    info!(agent = %record.id.short(), path = %path.display(), %branch, copied, "isolated in a worktree");
                     return Ok(path);
                 }
                 Err(response) => last = Some(response),

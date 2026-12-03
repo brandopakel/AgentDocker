@@ -174,6 +174,7 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         | R::StandbyTold { agent, .. }
         | R::StandbyTurn { agent, .. } => Some(agent),
         R::MergeBranch { from, .. }
+        | R::RepoClean { from, .. }
         | R::Send { from, .. }
         | R::RequestRelease { from, .. }
         | R::RespondRelease { from, .. }

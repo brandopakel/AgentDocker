@@ -377,6 +377,24 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The person cleaned AgentDocker's footprint from a git repository
+    /// (`repo_clean`), removing clean/dangling worktrees, `.git/info/exclude`
+    /// lines, the shared witness hook, and stale probes as safe.
+    RepoCleaned {
+        by: crate::AgentId,
+        project_root: std::path::PathBuf,
+        common_git: std::path::PathBuf,
+        receipt_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        worktrees_removed: Vec<std::path::PathBuf>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        branches_deleted: Vec<String>,
+        exclude_cleaned: bool,
+        hook_cleaned: bool,
+        probes_removed: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept: Vec<String>,
+    },
     IntegrationPrepared {
         agent: crate::AgentId,
         source_head: String,
@@ -1277,6 +1295,7 @@ impl EventKind {
         "branch_merged",
         "worktree_cleanup",
         "worktree_removed",
+        "repo_cleaned",
         "integration_prepared",
         "access_granted",
         "access_revoked",
@@ -1471,6 +1490,20 @@ mod tests {
                 branch: Some("agent/fix".to_owned()),
                 branch_removed: false,
                 reason: None,
+            },
+            EventKind::RepoCleaned {
+                by: AgentId::from("user"),
+                project_root: std::path::PathBuf::from("/tmp/repo"),
+                common_git: std::path::PathBuf::from("/tmp/repo/.git"),
+                receipt_id: "rec-1".to_owned(),
+                worktrees_removed: vec![std::path::PathBuf::from(
+                    "/tmp/repo/.agentdocker/worktrees/a",
+                )],
+                branches_deleted: vec!["agent/a".to_owned()],
+                exclude_cleaned: true,
+                hook_cleaned: true,
+                probes_removed: 1,
+                kept: Vec::new(),
             },
             EventKind::InputHeldForTyping {
                 agent: AgentId::from("a1b2c3"),

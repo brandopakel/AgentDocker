@@ -443,6 +443,32 @@ impl Store {
         })
         .transpose()
     }
+
+    /// Every worktree path the daemon currently witnesses.
+    pub(crate) fn witnessed_worktree_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT path FROM witnessed_worktrees ORDER BY path")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().map(PathBuf::from).collect())
+    }
+
+    /// Delete cleaned worktree paths from `witnessed_worktrees` and append the
+    /// `repo_cleaned` event in the same SQLite write transaction.
+    pub(crate) fn repo_cleaned(&self, removed_paths: &[PathBuf], event: &Event) -> Result<()> {
+        let tx = write_transaction(&self.conn)?;
+        for path in removed_paths {
+            self.conn.execute(
+                "DELETE FROM witnessed_worktrees WHERE path = ?1",
+                params![path.to_string_lossy()],
+            )?;
+        }
+        self.append_event(event)?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -980,5 +1006,62 @@ mod tests {
         );
         let none = Store::in_memory().unwrap();
         assert_eq!(page(&none, "refs/heads/x", 0, 2).oldest_retained, None);
+    }
+
+    #[test]
+    fn repo_cleaned_deletes_witnessed_paths_and_appends_event_atomically() {
+        let store = Store::in_memory().unwrap();
+        for (path, agent) in [("/w/a", "a"), ("/w/b", "b")] {
+            let wt = WitnessedWorktree {
+                path: PathBuf::from(path),
+                project: ProjectId::from("p"),
+                agent: AgentId::from(agent),
+                token_hash: "h".into(),
+                created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            };
+            let mut ev = Event::new(
+                EventKind::WorktreeWitnessed {
+                    agent: wt.agent.clone(),
+                    path: wt.path.clone(),
+                },
+                wt.created_at,
+            );
+            ev.seq = store.max_event_seq().unwrap() + 1;
+            store.witness_worktree(&wt, &ev).unwrap();
+        }
+        assert_eq!(
+            store.witnessed_worktree_paths().unwrap(),
+            vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")]
+        );
+        let mut cleaned = Event::new(
+            EventKind::RepoCleaned {
+                by: AgentId::from("user"),
+                project_root: PathBuf::from("/repo"),
+                common_git: PathBuf::from("/repo/.git"),
+                receipt_id: "r1".into(),
+                worktrees_removed: vec![PathBuf::from("/w/a")],
+                branches_deleted: vec!["agent/a".into()],
+                exclude_cleaned: true,
+                hook_cleaned: true,
+                probes_removed: 0,
+                kept: Vec::new(),
+            },
+            Utc::now(),
+        );
+        cleaned.seq = store.max_event_seq().unwrap() + 1;
+        store
+            .repo_cleaned(&[PathBuf::from("/w/a")], &cleaned)
+            .unwrap();
+        assert_eq!(store.witnessed_worktree(Path::new("/w/a")).unwrap(), None);
+        assert!(
+            store
+                .witnessed_worktree(Path::new("/w/b"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            store.recent_events(1).unwrap().first().map(|e| &e.kind),
+            Some(EventKind::RepoCleaned { receipt_id, .. }) if receipt_id == "r1"
+        ));
     }
 }
