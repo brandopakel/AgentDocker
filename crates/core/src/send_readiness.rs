@@ -139,7 +139,9 @@ impl RecipientReadiness {
             State::Paused => SendIssue::DeliveryPaused,
             State::Silent => SendIssue::ReceiverSilent,
             State::Unreachable => SendIssue::Unreachable,
-            State::AwaitsCheckIn | State::WaitsForPrompt => SendIssue::NoReceiver,
+            State::AwaitsCheckIn | State::WaitsForPrompt | State::StandbyEnded => {
+                SendIssue::NoReceiver
+            }
             // Nothing for the sender to do: it goes in once the person
             // stops typing.
             State::Ready { .. } | State::HeldForTyping | State::StandingBy => return None,

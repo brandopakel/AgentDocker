@@ -25,6 +25,7 @@ A machine that has never built this needs, before its first gate: rustup, which 
 - Errors returned to clients use `ErrorCode`; add a variant rather than overloading `Internal`.
 - When several agents share a checkout through AgentDocker, work in your own worktree (`agentdocker worktree-create --branch <name> [--from <ref>]`, which puts it in the project's own worktrees folder, `.agentdocker/worktrees/<name>`, kept out of git) and hold `path:` on what you edit, released with a summary when done. Hold files and folders of your own checkout, never the project's root: a path lease covers everything under its folder, the worktrees inside the project included.
 - Nothing personal belongs in the tree: no home paths, host or machine names, account details, session or agent ids from a real run, or trial evidence. Fixtures use made-up names.
+- Every runtime has the same capabilities, a tool that runs a local model included. A feature is done when it works for each runtime AgentDocker supports, and a runtime is called supported only when it has what the others have: discovery, setup and its exact removal, self-registration, a reported model, roles, edit leases, messages mid-turn, being woken by a message while idle with no line typed and no limit a person has to mind, launch by AgentDocker with a first prompt, and a true reading in `ps` and the app. What one runtime lacks is a defect with a card, said plainly, not a footnote in its documentation.
 
 ## Documentation contract
 

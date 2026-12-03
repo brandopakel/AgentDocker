@@ -628,6 +628,17 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 // The wait took its time: the answer and the reports after
                 // it get a second of their own.
                 deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            } else if event.hook_event_name == "Stop"
+                && input.unfinished
+                && let Some(record) = &armed
+            {
+                // A turn that did not finish (it failed, met a provider
+                // limit, or the person stopped it) is followed by no
+                // standby: the session no longer listens, and says so. With
+                // a second of its own, as the answer after it has.
+                let second = || tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                standby_stopped(&client, record, second()).await;
+                deadline = second();
             }
             let mut emitted_bytes = 0;
             if let Some(answer) = answer {
@@ -1694,9 +1705,12 @@ async fn stand_by(
     event: &antigravity::Event,
     record: &AgentRecord,
 ) -> Option<Value> {
-    use agentdocker_core::agent::{STANDBY_WAKES, StandbyEnd};
+    use agentdocker_core::agent::{STANDBY_KEEP_MIN_SECS, STANDBY_WAKES, StandbyEnd};
     let standby = record.standby.as_ref()?;
+    let soon = || tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     if event.execution_num.unwrap_or(0) >= STANDBY_WAKES {
+        // Kept going as often as one turn may be: it stops listening here.
+        standby_stopped(client, record, soon()).await;
         return None;
     }
     // The person's own home, where the CLI keeps its history and hooks
@@ -1732,8 +1746,15 @@ async fn stand_by(
     let me = std::process::id();
     let me_born = agentdocker_host::procinfo::start_time(me)?;
     let until = started + chrono::Duration::seconds(i64::try_from(bound).ok()?);
+    // Until when the session listens, for the clock in its terminal's
+    // title: the listening a wait before this one left unfinished, or a
+    // new one of the standby's bound. The daemon decides the same.
+    let listening = standby
+        .listening_at(started)
+        .unwrap_or(started + chrono::Duration::seconds(i64::try_from(standby.bound_secs).ok()?));
+    let mut clock = antigravity::TitleClock::new(listening);
     let agent = record.id.to_string();
-    let ended = 'asked: loop {
+    let (ended, kept) = 'asked: loop {
         let held = Backend::call(
             client,
             Request::Standby {
@@ -1750,7 +1771,9 @@ async fn stand_by(
                 () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                     let typed = antigravity::typed_after(&history, conversation, after);
                     let gone = agentdocker_host::procinfo::start_time(host) != Some(host_born);
+                    clock.tick();
                     if typed || gone {
+                        clock.clear();
                         let reason = if typed { StandbyEnd::Typed } else { StandbyEnd::ParentGone };
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(1),
@@ -1763,18 +1786,55 @@ async fn stand_by(
             }
         };
         match answer {
-            Ok(Response::Standby { ended }) => break 'asked ended,
+            Ok(Response::Standby {
+                ended,
+                listening_until,
+            }) => break 'asked (ended, listening_until),
             // The daemon went away mid-standby (an install): ask again once
             // it is back, while the bound lasts.
             _ if chrono::Utc::now() < until => {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            _ => return None,
+            _ => {
+                clock.ended();
+                return None;
+            }
         }
     };
-    if ended != StandbyEnd::Woke {
+    // A wait that ran out with listening left goes on to another: the
+    // session is kept going with a line that asks nothing of it, and its
+    // next turn's end waits again. Only after a wait long enough that this
+    // is rare (each one is a call to the model), and inside the turn's cap.
+    if ended == StandbyEnd::Bound {
+        let now = chrono::Utc::now();
+        let waited = (now - started).num_seconds();
+        if let Some(until) = kept.filter(|until| *until > now) {
+            if waited >= i64::try_from(STANDBY_KEEP_MIN_SECS).unwrap_or(i64::MAX)
+                && event.execution_num.unwrap_or(0) + 1 < STANDBY_WAKES
+            {
+                clock.listen_until(until);
+                return Some(json!({
+                    "decision": "continue",
+                    "reason": antigravity::standby_keep(until - now),
+                }));
+            }
+            // Listening is left and this wait does not carry it on (too
+            // short a wait, or the turn's cap): it is over, said now and
+            // not when the time between two waits has passed.
+            standby_stopped(client, record, soon()).await;
+            return None;
+        }
+        clock.ended();
         return None;
     }
+    if ended != StandbyEnd::Woke {
+        match ended {
+            StandbyEnd::Closed | StandbyEnd::Unknown => clock.ended(),
+            _ => clock.clear(),
+        }
+        return None;
+    }
+    clock.clear();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     let (messages, agents) = tokio::time::timeout_at(deadline, async {
         let messages = match Backend::call(
@@ -1809,6 +1869,23 @@ async fn stand_by(
         "decision": "continue",
         "reason": antigravity::standby_wake(messages.len(), &messages_text(&messages, &agents)),
     }))
+}
+
+/// A turn of `record`'s, a session armed to stand by, ended and no standby
+/// follows it: the daemon is told, so that the record reads as no longer
+/// listening instead of as a session never armed, and the terminal tab's
+/// title says so in place of the last countdown. Best effort, within
+/// `deadline`: a hook never fails for it.
+async fn standby_stopped(client: &Client, record: &AgentRecord, deadline: tokio::time::Instant) {
+    antigravity::standby_stopped_title();
+    let told = Backend::call(
+        client,
+        Request::StandbyEnd {
+            agent: record.id.to_string(),
+            reason: agentdocker_core::agent::StandbyEnd::Stopped,
+        },
+    );
+    let _ = tokio::time::timeout_at(deadline, told).await;
 }
 
 /// What a tool just edited is observed as its session's: the session has
