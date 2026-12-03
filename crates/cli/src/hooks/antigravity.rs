@@ -234,6 +234,105 @@ pub fn standby_wake(count: usize, messages: &str) -> String {
     )
 }
 
+/// What a session is told when one wait of its standby ran out and its
+/// listening goes on: nothing to do, and how to say so in the fewest
+/// words, since the answer is a call to its model.
+pub fn standby_keep(left: chrono::Duration) -> String {
+    format!(
+        "AgentDocker: no message came while you stood by, and you are still standing by ({} left). There is nothing to do. Reply with the two words \"Standing by.\" and end your turn; do not call a tool or start any work.",
+        agentdocker_core::agent::clock_span(left)
+    )
+}
+
+/// The standby's clock where the person looks: the title of the session's
+/// terminal tab, which says how long the session still listens and, once
+/// it does not, that it stopped and when. The title is the one place a
+/// hook can write that the CLI's own screen does not repaint, and what
+/// the model last said on that screen ("standing by") stays there long
+/// after it is untrue. Best effort: a session with no terminal of its own
+/// has no title, and nothing here ever fails a hook.
+pub struct TitleClock {
+    listening: chrono::DateTime<chrono::Utc>,
+    shown: Option<String>,
+}
+
+impl TitleClock {
+    pub fn new(listening: chrono::DateTime<chrono::Utc>) -> Self {
+        let mut clock = Self {
+            listening,
+            shown: None,
+        };
+        clock.tick();
+        clock
+    }
+
+    /// Show how long is left, when the words for it have changed.
+    pub fn tick(&mut self) {
+        let left = self.listening - chrono::Utc::now();
+        self.show(format!(
+            "standing by · {} left",
+            agentdocker_core::agent::clock_span(left)
+        ));
+    }
+
+    /// The listening goes on to `until`: what the daemon answered when a
+    /// wait ran out, which is later than this clock began with when the
+    /// standby was armed again while it waited.
+    pub fn listen_until(&mut self, until: chrono::DateTime<chrono::Utc>) {
+        self.listening = until;
+        self.tick();
+    }
+
+    /// The standby is over and nothing wakes the session now.
+    pub fn ended(&mut self) {
+        self.show(ended_words());
+    }
+
+    /// The session is at work again: the title is its own.
+    pub fn clear(&mut self) {
+        self.shown = None;
+        title("");
+    }
+
+    fn show(&mut self, words: String) {
+        if self.shown.as_deref() != Some(words.as_str()) {
+            title(&format!("AgentDocker: {words}"));
+            self.shown = Some(words);
+        }
+    }
+}
+
+/// What the title says of a session that no longer listens, with when it
+/// stopped, by the clock on the wall.
+fn ended_words() -> String {
+    format!(
+        "standby ended {} · not listening",
+        chrono::Local::now().format("%H:%M")
+    )
+}
+
+/// Say in the terminal tab's title that the session no longer listens:
+/// for a turn of an armed session that ends with no standby after it,
+/// where no [`TitleClock`] runs and the last one's words would stay.
+pub fn standby_stopped_title() {
+    title(&format!("AgentDocker: {}", ended_words()));
+}
+
+/// Set the title of the terminal this process is in, by the escape every
+/// terminal takes for it, written to the terminal itself: the hook's own
+/// output is the CLI's to read.
+fn title(text: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        if let Ok(mut terminal) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = write!(terminal, "\x1b]2;{text}\x07");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = text;
+}
+
 /// What an event asks of the adapter.
 #[derive(Debug)]
 pub enum Step {

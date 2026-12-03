@@ -3279,7 +3279,9 @@ impl App {
             // An ended session's last message is a fact under Details, not
             // a line of its own here.
             if agent.status.is_live() {
-                let mut readiness = self.input_readiness(agent).chip("inspector-readiness");
+                let mut readiness = self
+                    .input_readiness(agent)
+                    .chip_for("inspector-readiness", agent);
                 if let Some(last) = &last {
                     readiness = readiness.detail(last.clone());
                 }

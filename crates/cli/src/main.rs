@@ -641,9 +641,10 @@ enum Command {
         project: Option<String>,
     },
     /// Arm an Antigravity CLI session to stand by at the end of each turn
-    /// its model finishes: its turn-end hook waits up to DURATION (`30m`,
-    /// `90s`; at most 59m30s) for a message, and keeps the session going
-    /// with one when it comes. `off` ends it. The person arms any session;
+    /// its model finishes: it listens for up to DURATION (`8h`, `30m`,
+    /// `90s`; at most 24h) for a message, and goes on with one when it
+    /// comes. Its terminal tab's title counts the time down and says when
+    /// it has stopped listening, as `ps` does. `off` ends it. The person arms any session;
     /// an agent may shorten or end its own, and arm itself only in a
     /// session launched to stand by (`agentdocker agy`).
     Standby {
@@ -2217,8 +2218,8 @@ async fn card_links(
     Ok(links)
 }
 
-/// A standby's bound in seconds, from `30m` or `90s` (at most 59m30s),
-/// or `off` for none.
+/// How long a standby listens, in seconds, from `8h`, `30m` or `90s` (at
+/// most 24h), or `off` for none.
 fn parse_standby(text: &str) -> Result<u64, String> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("off") {
@@ -2230,7 +2231,7 @@ fn parse_standby(text: &str) -> Result<u64, String> {
         .parse()
         .ok()
         .filter(|count| *count > 0)
-        .ok_or_else(|| format!("{text:?} is neither `off` nor a span like 30m or 90s"))?;
+        .ok_or_else(|| format!("{text:?} is neither `off` nor a span like 8h, 30m or 90s"))?;
     let seconds = match unit {
         "s" => Some(count),
         "m" => count.checked_mul(60),
@@ -2239,7 +2240,7 @@ fn parse_standby(text: &str) -> Result<u64, String> {
     }
     .ok_or_else(|| format!("{text:?}: a standby is a number of s, m or h"))?;
     if seconds > agentdocker_core::agent::STANDBY_MAX_SECS {
-        return Err(format!("{text:?}: a standby is at most 59m30s"));
+        return Err(format!("{text:?}: a standby is at most 24h"));
     }
     Ok(seconds)
 }
@@ -5339,7 +5340,7 @@ async fn run() -> Result<()> {
                     .filter(|standby| standby.bound_secs > 0)
                 {
                     Some(standby) => println!(
-                        "{} stands by for messages for up to {} at the end of each turn",
+                        "{} stands by for messages for up to {} at the end of each turn; its terminal's title and `agentdocker ps` say how long is left",
                         agent.spec.name,
                         format::span_secs(standby.bound_secs)
                     ),
@@ -7093,8 +7094,7 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                 } else {
                     agentdocker_core::readiness::decide_among(a, input_sources, now)
                         .state
-                        .label()
-                        .into()
+                        .words(a, now)
                 },
                 doing(&a.id),
             ];
@@ -8204,14 +8204,21 @@ mod tests {
     }
 
     /// A standby's bound is a span of seconds, minutes or hours, at most
-    /// 59m30s, or `off`.
+    /// 24h, or `off`.
     #[test]
     fn a_standby_is_a_short_span_or_off() {
         assert_eq!(parse_standby("30m"), Ok(1800));
         assert_eq!(parse_standby("90s"), Ok(90));
         assert_eq!(parse_standby("OFF"), Ok(0));
         assert_eq!(parse_standby("59m"), Ok(3540));
-        for bad in ["1h", "0m", "5d", "m", "", "-5m", "3571s"] {
+        assert_eq!(parse_standby("8h"), Ok(28800));
+        // `agentdocker agy` listens for the launch's span unless told.
+        assert_eq!(
+            parse_standby(agy::STANDBY_DEFAULT),
+            Ok(agentdocker_core::agent::STANDBY_LAUNCH_SECS)
+        );
+        assert_eq!(parse_standby("24h"), Ok(86400));
+        for bad in ["25h", "0m", "5d", "m", "", "-5m", "86401s"] {
             assert!(parse_standby(bad).is_err(), "{bad:?}");
         }
     }

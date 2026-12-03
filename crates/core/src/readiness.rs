@@ -40,6 +40,10 @@ pub enum State {
     /// Its turn-end hook waits for a message, which wakes it
     /// ([`crate::agent::Standby`]).
     StandingBy,
+    /// Armed to stand by, and its standby ran out or was cut with none
+    /// begun since ([`crate::agent::standby_clock`]): it no longer
+    /// listens, whatever its last words on its own screen say.
+    StandbyEnded,
 }
 
 impl State {
@@ -57,6 +61,23 @@ impl State {
             Self::Ready { receiving: true } => "Receiving messages",
             Self::HeldForTyping => "Waiting for the person to stop typing",
             Self::StandingBy => "Standing by for messages",
+            Self::StandbyEnded => "Standby ended: not listening",
+        }
+    }
+
+    /// The words for it on `agent`'s row, with its standby's clock where
+    /// it has one: how long it still listens, or how long ago it stopped.
+    /// The clock is read at `now`, so a surface that redraws shows it move.
+    pub fn words(self, agent: &AgentRecord, now: DateTime<Utc>) -> String {
+        use crate::agent::{StandbyClock, standby_clock};
+        match (self, standby_clock(agent, now)) {
+            (Self::StandingBy, Some(clock @ StandbyClock::Listening { .. })) => {
+                format!("{} · {}", self.label(), clock.words(now))
+            }
+            (Self::StandbyEnded, Some(clock @ StandbyClock::Ended { .. })) => {
+                format!("Standby {}: not listening", clock.words(now))
+            }
+            _ => self.label().to_owned(),
         }
     }
 
@@ -201,6 +222,16 @@ fn state(
         InputReadiness::Unverified if agent.via_connector() || agent.session_absent(now) => {
             State::AwaitsCheckIn
         }
+        // Armed, and no longer listening: said as that, not as a session
+        // that was never going to be woken.
+        InputReadiness::Unverified
+            if matches!(
+                crate::agent::standby_clock(agent, now),
+                Some(crate::agent::StandbyClock::Ended { .. })
+            ) =>
+        {
+            State::StandbyEnded
+        }
         InputReadiness::Unverified => State::WaitsForPrompt,
         // A ready receiver that is holding its input for the person's
         // typing says so: what was sent waits on them, not on it.
@@ -251,6 +282,8 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
     let runtime = agent.spec.runtime.as_str();
     match state {
         State::Ready { .. } | State::HeldForTyping | State::StandingBy => Fix::None,
+        // Only a line at its own prompt starts it listening again.
+        State::StandbyEnded => Fix::None,
         State::ProviderBlocked(_) => Fix::WaitForProvider,
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
@@ -394,7 +427,7 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
                 "This {name} session takes messages at its next prompt; nothing wakes it while it is idle."
             ),
             "antigravity" => format!(
-                "This {name} session takes messages at its next prompt; nothing wakes it while it is idle unless it stands by (`agentdocker standby`, for at most 59m30s after a turn)."
+                "This {name} session takes messages at its next prompt; nothing wakes it while it is idle unless it stands by (`agentdocker standby`, for up to 24h after a turn)."
             ),
             "opencode" => "An OpenCode session with AgentDocker's plugin takes this at its next turn, and is woken for it when idle.".into(),
             other => format!("A {other} session cannot be woken by a message."),
@@ -403,6 +436,9 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
         State::StandingBy => {
             "It stands by at the end of its turn: a message wakes it now.".into()
         }
+        State::StandbyEnded => format!(
+            "This {name} session's standby has ended, so nothing wakes it now: it takes messages when a line is typed in its terminal, and stands by again at the end of that turn."
+        ),
         State::HeldForTyping => "The person is typing in its terminal; what was sent waits until they stop, then goes in.".into(),
     }
 }
@@ -815,14 +851,14 @@ mod tests {
 
     /// An Antigravity session past its standby bound waits for its next
     /// prompt, and both readiness and a sender's warning say the standby
-    /// lasts at most 59m30s after a turn.
+    /// lasts up to 24h after a turn.
     #[test]
     fn antigravity_waits_for_prompt_names_the_standby_bound() {
         let (agent, now, _) = session("antigravity", "waits_for_prompt", true);
         let decision = decide(&agent, now, None);
         assert_eq!(decision.state, State::WaitsForPrompt);
         let guidance = decision.guidance("antigravity", &agent.id);
-        assert!(guidance.contains("59m30s"), "{guidance}");
+        assert!(guidance.contains("24h"), "{guidance}");
         let readiness = RecipientReadiness::for_agent(&agent, now, None).unwrap();
         assert_eq!(readiness.guidance(), guidance);
     }

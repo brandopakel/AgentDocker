@@ -2416,6 +2416,11 @@ pub enum Response {
     /// How a standby ended (`standby`).
     Standby {
         ended: crate::agent::StandbyEnd,
+        /// Set when a wait ran out with listening left: until when the
+        /// session goes on standing by, which the hook carries on with a
+        /// turn that asks nothing of the model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listening_until: Option<chrono::DateTime<chrono::Utc>>,
     },
     /// The answer to `restarts`: for every agent asked about, live ones
     /// too, its restart view and the run it was read against, from one

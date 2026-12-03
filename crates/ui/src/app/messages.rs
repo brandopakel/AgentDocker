@@ -1261,9 +1261,13 @@ impl App {
             }
             // The receiver's state is its chip, beside the way to put it
             // right.
-            let mut line = row![readiness.chip(format!("input-readiness-{key}")).view(c)]
-                .spacing(6)
-                .align_y(Center);
+            let mut line = row![
+                readiness
+                    .chip_for(format!("input-readiness-{key}"), agent)
+                    .view(c)
+            ]
+            .spacing(6)
+            .align_y(Center);
             for item in actions {
                 line = line.push(item);
             }
