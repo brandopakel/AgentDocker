@@ -349,6 +349,9 @@ impl Decision {
             (Fix::None, State::Ended) => "Its messages wait until it is resumed.",
             (Fix::None, State::Ready { .. }) => "It takes messages now.",
             (Fix::None, State::HeldForTyping) => "It takes them once the person stops typing.",
+            (Fix::None, State::StandbyEnded) => {
+                "Type a line in its terminal to start it listening again."
+            }
             (Fix::None, _) => "Its plugin wakes it; without it, at its next turn.",
             (Fix::Other, _) => "Check it in AgentDocker before sending again.",
         }
@@ -437,7 +440,7 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
             "It stands by at the end of its turn: a message wakes it now.".into()
         }
         State::StandbyEnded => format!(
-            "This {name} session's standby has ended, so nothing wakes it now: it takes messages when a line is typed in its terminal, and stands by again at the end of that turn."
+            "This {name} session's standby has ended (not listening), so nothing wakes it now: it takes messages when a line is typed in its terminal, and stands by again at the end of that turn."
         ),
         State::HeldForTyping => "The person is typing in its terminal; what was sent waits until they stop, then goes in.".into(),
     }

@@ -674,6 +674,11 @@ pub const STANDBY_BETWEEN_WAITS: chrono::Duration = chrono::Duration::minutes(5)
 /// back at work.
 pub const STANDBY_END_SETTLES: chrono::Duration = chrono::Duration::seconds(15);
 
+/// How long a woken standby gives the turn-end hook and CLI to begin the
+/// continuation turn (`standby_turn`) before an unanswered wake is settled
+/// as not listening and its sender is told the message was not read.
+pub const STANDBY_WAKE_SETTLES: chrono::Duration = chrono::Duration::seconds(30);
+
 /// What `record`'s standby clock reads at `now`: listening, while a wait
 /// is in progress or the next one of the same listening is about to
 /// begin; ended, when an armed session's standby ran out, was cut or was
@@ -731,11 +736,24 @@ pub fn standby_clock(record: &AgentRecord, now: DateTime<Utc>) -> Option<Standby
                 stopped
             }
         }
-        StandbyEnd::Woke
-        | StandbyEnd::Typed
-        | StandbyEnd::ParentGone
-        | StandbyEnd::Off
-        | StandbyEnd::Superseded => None,
+        StandbyEnd::Woke => {
+            let active_turn = record.reported_activity.as_ref().is_some_and(|obs| {
+                obs.activity == crate::ReportedActivity::Working
+                    && obs.observed_at > ended.at + STANDBY_END_SETTLES
+                    && now - obs.observed_at < STANDBY_BETWEEN_WAITS
+            });
+            if now - ended.at < STANDBY_BETWEEN_WAITS
+                || ran_since(STANDBY_END_SETTLES)
+                || active_turn
+            {
+                None
+            } else {
+                stopped
+            }
+        }
+        StandbyEnd::Typed | StandbyEnd::ParentGone | StandbyEnd::Off | StandbyEnd::Superseded => {
+            None
+        }
     }
 }
 
@@ -2544,10 +2562,21 @@ mod standby_tests {
             .insert(crate::AdapterKind::Hooks, contact(now - minutes(2)));
         assert_eq!(standby_clock(&record, now), None);
         record.adapter_contacts.clear();
+        // Right after `Woke`, while the continuation turn may be starting,
+        // `standby_clock` reads as in-turn (`None`), not ended.
+        record.standby = Some(armed(
+            None,
+            None,
+            Some(StandbyEnded {
+                at: now - chrono::Duration::seconds(30),
+                reason: StandbyEnd::Woke,
+            }),
+        ));
+        assert_eq!(standby_clock(&record, now), None);
         for (reason, reads) in [
             (StandbyEnd::Closed, true),
             (StandbyEnd::Stopped, true),
-            (StandbyEnd::Woke, false),
+            (StandbyEnd::Woke, true),
             (StandbyEnd::Typed, false),
             (StandbyEnd::Off, false),
         ] {
