@@ -2704,6 +2704,7 @@ fn render_whole(response: Response) -> Value {
                 "omitted": report.omitted(),
                 "details": report.details.iter().map(|recipient| {
                     let mut value = serde_json::to_value(recipient).expect("readiness serializes");
+                    value["label"] = json!(recipient.label());
                     value["guidance"] = json!(recipient.guidance());
                     value
                 }).collect::<Vec<_>>()

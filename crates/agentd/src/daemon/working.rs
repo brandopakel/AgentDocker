@@ -688,6 +688,7 @@ impl State {
         }
         self.flush_contested();
         self.sweep_channel_ghosts();
+        self.sweep_unanswered_wakes(Utc::now());
     }
 }
 

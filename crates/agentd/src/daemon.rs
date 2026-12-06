@@ -3192,6 +3192,13 @@ impl Daemon {
                         if reason == agentdocker_core::agent::StandbyEnd::Stopped {
                             state.standby_stopped(&id);
                         }
+                        if matches!(
+                            reason,
+                            agentdocker_core::agent::StandbyEnd::Stopped
+                                | agentdocker_core::agent::StandbyEnd::Closed
+                        ) {
+                            state.settle_unanswered_wake(&id);
+                        }
                         state.write_failure().unwrap_or(Response::Ok)
                     }
                     Err(error) => *error,

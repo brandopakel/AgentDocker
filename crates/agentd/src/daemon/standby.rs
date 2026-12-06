@@ -30,8 +30,16 @@ pub(super) struct Standbys {
     generation: HashMap<AgentId, u64>,
     /// What a woken standby told, not yet known to be read.
     told: HashMap<AgentId, Vec<MessageId>>,
+    /// Woken standbys whose continuation turn has not checked in yet.
+    waking: HashMap<AgentId, PendingWake>,
     /// Launches to stand by whose session has not registered yet.
     launches: Vec<Launch>,
+}
+
+struct PendingWake {
+    at: DateTime<Utc>,
+    /// `(message_id, sender)` queued when standby ended with `Woke`.
+    messages: Vec<(MessageId, String)>,
 }
 
 struct Launch {
@@ -197,6 +205,10 @@ impl State {
             Ok(standby) => standby,
             Err(why) => return Response::error(ErrorCode::Forbidden, why),
         };
+        if bound_secs == 0 {
+            self.standbys.waking.remove(&id);
+            self.standbys.told.remove(&id);
+        }
         let ending = bound_secs == 0
             && record
                 .standby
@@ -413,6 +425,7 @@ impl State {
             Ok(taken) => taken,
             Err(response) => return *response,
         };
+        self.standbys.waking.remove(&id);
         if !continuation || told.is_empty() {
             return Response::Ok;
         }
@@ -428,8 +441,9 @@ impl State {
     }
 
     /// Whether a message waits for `agent` that a standby can hand over:
-    /// queued, and no provider limit holding the queue. Only looked at:
-    /// the hook reads the queue itself once woken.
+    /// a non-`stale` message queued, and no provider limit holding the queue.
+    /// Routine `stale` notices wait for the next real message or prompt
+    /// rather than ending standby and spending a model turn.
     fn standby_has_mail(&self, agent: &AgentId) -> bool {
         let Some(record) = self.registry.get(agent) else {
             return false;
@@ -438,7 +452,199 @@ impl State {
             && self
                 .inboxes
                 .get(agent)
-                .is_some_and(|queue| !queue.is_empty())
+                .is_some_and(|queue| queue.iter().any(|m| m.kind != "stale"))
+    }
+
+    /// Remember the non-`stale` messages queued when `agent`'s standby ended
+    /// with `Woke`, so that if no turn follows the wake its record is marked
+    /// stopped and each sender is told their message was not read.
+    fn note_standby_woke(&mut self, agent: &AgentId, at: DateTime<Utc>) {
+        let queued: Vec<(MessageId, String)> = self
+            .inboxes
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.kind != "stale")
+            .map(|m| (m.id.clone(), m.from.clone()))
+            .collect();
+        if queued.is_empty() {
+            return;
+        }
+        let entry = self
+            .standbys
+            .waking
+            .entry(agent.clone())
+            .or_insert_with(|| PendingWake {
+                at,
+                messages: Vec::new(),
+            });
+        entry.at = at;
+        for item in queued {
+            if !entry.messages.iter().any(|(id, _)| id == &item.0) {
+                entry.messages.push(item);
+            }
+        }
+    }
+
+    /// Drop acknowledged messages from any pending standby wake for `agent`.
+    pub(super) fn note_waking_messages_read(&mut self, agent: &AgentId, read: &[MessageId]) {
+        let remove = if let Some(wake) = self.standbys.waking.get_mut(agent) {
+            wake.messages.retain(|(id, _)| !read.contains(id));
+            wake.messages.is_empty()
+        } else {
+            false
+        };
+        if remove {
+            self.standbys.waking.remove(agent);
+        }
+    }
+
+    /// Settle a woken standby of `agent`'s that no turn followed: mark the
+    /// session stopped (`Standby ended: not listening`) and notify each live
+    /// sender whose waking message is still unread in `agent`'s queue.
+    pub(super) fn settle_unanswered_wake(&mut self, agent: &AgentId) {
+        let Some(wake) = self.standbys.waking.remove(agent) else {
+            return;
+        };
+        self.standbys.told.remove(agent);
+        self.standby_stopped(agent);
+        let now = Utc::now();
+        if self
+            .registry
+            .get(agent)
+            .and_then(|r| r.reported_activity.as_ref())
+            .is_some_and(|obs| obs.activity == agentdocker_core::ReportedActivity::Working)
+        {
+            let _ = self.record_activity(
+                agent,
+                agentdocker_core::ActivityObservation {
+                    activity: agentdocker_core::ReportedActivity::Idle,
+                    observed_at: now,
+                    reason: None,
+                    detail: None,
+                    source: None,
+                    evidence: None,
+                },
+                now,
+            );
+        }
+        let Some(record) = self.registry.get(agent).cloned() else {
+            return;
+        };
+        let still_queued: HashSet<MessageId> = self
+            .inboxes
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .map(|m| m.id.clone())
+            .collect();
+        let mut by_sender: BTreeMap<String, Vec<MessageId>> = BTreeMap::new();
+        for (msg_id, from) in wake.messages {
+            if still_queued.contains(&msg_id)
+                && from != agentdocker_core::conversation::DAEMON
+                && from != agent.as_str()
+            {
+                let list = by_sender.entry(from).or_default();
+                if !list.contains(&msg_id) {
+                    list.push(msg_id);
+                }
+            }
+        }
+        for (from, unread) in by_sender {
+            let sender_id = match self.registry.resolve(&from) {
+                Ok(id) => id,
+                Err(RegistryError::NotFound(_)) if from == HUMAN => {
+                    let mut human = AgentRecord::new(
+                        AgentSpec {
+                            name: HUMAN.to_owned(),
+                            runtime: agentdocker_core::HUMAN_RUNTIME.to_owned(),
+                            ..AgentSpec::default()
+                        },
+                        false,
+                        now,
+                    );
+                    human.status = AgentStatus::Running;
+                    human.started_at = Some(now);
+                    match self.insert_record(human) {
+                        Response::Agent { agent } => agent.id,
+                        _ => continue,
+                    }
+                }
+                Err(_) => continue,
+            };
+            if self
+                .registry
+                .get(&sender_id)
+                .is_none_or(|sender| !sender.status.is_live())
+            {
+                continue;
+            }
+            let reply_to = unread.first().cloned();
+            let listed = unread
+                .iter()
+                .map(MessageId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let text = format!(
+                "{}'s standby woke for your message ({listed}), but no turn ran and it is not listening: your message was not read and remains queued.",
+                record.spec.name
+            );
+            let payload = serde_json::json!({
+                "text": text,
+                "agent": record.id,
+                "name": record.spec.name,
+                "unread_messages": unread,
+                "reason": "standby_wake_unread",
+            });
+            let _ = self.send(
+                agentdocker_core::conversation::DAEMON.to_owned(),
+                Destination::Agent(sender_id),
+                "notice".to_owned(),
+                payload,
+                reply_to,
+            );
+        }
+    }
+
+    /// Settle any woken standby whose continuation turn never checked in
+    /// within [`agentdocker_core::agent::STANDBY_WAKE_SETTLES`].
+    pub(super) fn sweep_unanswered_wakes(&mut self, now: DateTime<Utc>) {
+        use agentdocker_core::agent::{STANDBY_END_SETTLES, STANDBY_WAKE_SETTLES};
+        let mut due = Vec::new();
+        let mut clear = Vec::new();
+        for (agent, wake) in &self.standbys.waking {
+            if now - wake.at < STANDBY_WAKE_SETTLES {
+                continue;
+            }
+            let Some(record) = self.registry.get(agent) else {
+                clear.push(agent.clone());
+                continue;
+            };
+            if !record.status.is_live()
+                || record
+                    .standby
+                    .as_ref()
+                    .is_some_and(|standby| standby.standing_by.is_some())
+            {
+                clear.push(agent.clone());
+                continue;
+            }
+            let hook_ran_since = record
+                .adapter_contacts
+                .get(&agentdocker_core::AdapterKind::Hooks)
+                .is_some_and(|contact| contact.observed_at > wake.at + STANDBY_END_SETTLES);
+            if hook_ran_since {
+                clear.push(agent.clone());
+            } else {
+                due.push(agent.clone());
+            }
+        }
+        for agent in clear {
+            self.standbys.waking.remove(&agent);
+        }
+        for agent in due {
+            self.settle_unanswered_wake(&agent);
+        }
     }
 }
 
@@ -485,6 +691,7 @@ impl Daemon {
             let until = until.min(listening);
             // A message already waiting needs no wait.
             if state.standby_has_mail(&id) {
+                state.note_standby_woke(&id, now);
                 // The session leaves its standby to work: what a wait
                 // before this one left on its record no longer holds.
                 if standby.listening_until.is_some()
@@ -500,6 +707,7 @@ impl Daemon {
                     listening_until: None,
                 };
             }
+            state.standbys.waking.remove(&id);
             if standby.standing_by.is_some() {
                 state.end_standby(&id, None, StandbyEnd::Superseded);
             }
@@ -561,12 +769,16 @@ impl Daemon {
                     .filter(|standby| record.status.is_live() && standby.bound_secs > 0)
                     .and_then(|standby| standby.standing_by.clone())
             });
+            let now = Utc::now();
             let ended = match current {
                 None => StandbyEnd::Off,
                 Some(_) if state.standby_has_mail(&id) => StandbyEnd::Woke,
-                Some(standing) if standing.until <= Utc::now() => StandbyEnd::Bound,
+                Some(standing) if standing.until <= now => StandbyEnd::Bound,
                 Some(_) => continue,
             };
+            if ended == StandbyEnd::Woke {
+                state.note_standby_woke(&id, now);
+            }
             state.end_standby(&id, Some(generation), ended);
             waiting.answered = true;
             // What the end left of the listening is what the hook goes on.
@@ -1477,6 +1689,203 @@ mod tests {
         assert!(
             queued(&daemon, &lead.id).is_empty(),
             "the continuation read them"
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_stale_notices_wait_for_real_messages_without_ending_standby() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let worker = lead(&daemon).await;
+        let peer = other(&daemon).await;
+        daemon.handle(set(HUMAN, &worker, 600)).await;
+        let waiting = hold(&daemon, &worker, 60);
+        assert!(standing(&daemon, &worker.id).await);
+
+        // Queue a routine `stale` notice from `agentd`: standby must stay live.
+        let stale_resp = lock(&daemon.state).send(
+            agentdocker_core::conversation::DAEMON.into(),
+            Destination::Agent(worker.id.clone()),
+            "stale".into(),
+            json!({ "text": "README.md changed after your observation." }),
+            None,
+        );
+        assert!(
+            matches!(stale_resp, Response::Sent { .. }),
+            "{stale_resp:?}"
+        );
+        tokio::time::sleep(POLL * 2).await;
+        assert!(
+            record(&daemon, &worker.id)
+                .standby
+                .as_ref()
+                .and_then(|s| s.standing_by.as_ref())
+                .is_some(),
+            "routine stale notice must not end standby"
+        );
+
+        // A real message wakes standby, and both messages sit in the queue.
+        send(&daemon, &peer, &worker, "please review").await;
+        let answer = answered(waiting).await;
+        assert!(matches!(
+            answer,
+            Response::Standby {
+                ended: StandbyEnd::Woke,
+                ..
+            }
+        ));
+        assert_eq!(queued(&daemon, &worker.id).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unanswered_wake_marks_not_listening_and_notifies_sender_message_was_not_read() {
+        use agentdocker_core::agent::STANDBY_WAKE_SETTLES;
+
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let worker = lead(&daemon).await;
+        let sender = other(&daemon).await;
+        daemon.handle(set(HUMAN, &worker, 3600)).await;
+
+        // 1. Hook stops right after `Woke` (e.g. fetch timeout or InputWaiting):
+        //    worker immediately reads as `Standby ended: not listening`, and
+        //    `sender` receives a notice naming the unread message.
+        let waiting = hold(&daemon, &worker, 60);
+        assert!(standing(&daemon, &worker.id).await);
+        send(&daemon, &sender, &worker, "next card").await;
+        let msg_id = queued(&daemon, &worker.id)[0].clone();
+        let woke = answered(waiting).await;
+        assert!(matches!(
+            woke,
+            Response::Standby {
+                ended: StandbyEnd::Woke,
+                ..
+            }
+        ));
+        daemon
+            .handle(Request::StandbyEnd {
+                agent: worker.id.to_string(),
+                reason: StandbyEnd::Stopped,
+            })
+            .await;
+
+        let now = Utc::now();
+        let current = record(&daemon, &worker.id);
+        let decision = agentdocker_core::readiness::decide(&current, now, None);
+        assert_eq!(
+            decision.state,
+            agentdocker_core::readiness::State::StandbyEnded
+        );
+        assert_eq!(decision.state.label(), "Standby ended: not listening");
+        let send_notice =
+            agentdocker_core::RecipientReadiness::for_agent(&current, now, None).unwrap();
+        assert_eq!(send_notice.issue, agentdocker_core::SendIssue::StandbyEnded);
+        assert_eq!(send_notice.label(), "Standby ended: not listening");
+
+        let Response::Messages { messages: notices } = daemon
+            .handle(Request::Inbox {
+                agent: sender.id.to_string(),
+                drain: true,
+            })
+            .await
+        else {
+            panic!("expected sender inbox");
+        };
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].kind, "notice");
+        assert_eq!(notices[0].reply_to, Some(msg_id.clone()));
+        assert_eq!(notices[0].payload["reason"], "standby_wake_unread");
+        assert!(
+            notices[0].payload["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("not listening") && t.contains("not read")),
+            "{:?}",
+            notices[0].payload
+        );
+
+        // Acknowledge first message so we can test the periodic sweep as well.
+        daemon
+            .handle(Request::AckInbox {
+                agent: worker.id.to_string(),
+                messages: vec![msg_id],
+            })
+            .await;
+
+        // 2. Hook never even sends `StandbyEnd::Stopped` (e.g. CLI ignored
+        //    `continue` or killed the hook) and no `StandbyTurn` arrives within
+        //    `STANDBY_WAKE_SETTLES`: `sweep_unanswered_wakes` marks worker
+        //    stopped and notifies `sender`.
+        let waiting = hold(&daemon, &worker, 60);
+        assert!(standing(&daemon, &worker.id).await);
+        send(&daemon, &sender, &worker, "second card").await;
+        let msg2_id = queued(&daemon, &worker.id)[0].clone();
+        let woke2 = answered(waiting).await;
+        assert!(matches!(
+            woke2,
+            Response::Standby {
+                ended: StandbyEnd::Woke,
+                ..
+            }
+        ));
+        lock(&daemon.state).sweep_unanswered_wakes(Utc::now() + STANDBY_WAKE_SETTLES);
+        let settled = record(&daemon, &worker.id);
+        assert_eq!(
+            settled
+                .standby
+                .as_ref()
+                .and_then(|s| s.ended.as_ref())
+                .map(|e| e.reason),
+            Some(StandbyEnd::Stopped)
+        );
+        let Response::Messages { messages: swept } = daemon
+            .handle(Request::Inbox {
+                agent: sender.id.to_string(),
+                drain: true,
+            })
+            .await
+        else {
+            panic!("expected sender inbox");
+        };
+        assert_eq!(swept.len(), 1, "{swept:?}");
+        assert_eq!(swept[0].reply_to, Some(msg2_id.clone()));
+
+        // 3. When `StandbyTurn` DOES run, no unread notice is sent.
+        daemon
+            .handle(Request::AckInbox {
+                agent: worker.id.to_string(),
+                messages: vec![msg2_id],
+            })
+            .await;
+        let waiting = hold(&daemon, &worker, 60);
+        assert!(standing(&daemon, &worker.id).await);
+        send(&daemon, &sender, &worker, "third card").await;
+        let msg3_id = queued(&daemon, &worker.id)[0].clone();
+        answered(waiting).await;
+        daemon
+            .handle(Request::StandbyTold {
+                agent: worker.id.to_string(),
+                messages: vec![msg3_id],
+            })
+            .await;
+        daemon
+            .handle(Request::StandbyTurn {
+                agent: worker.id.to_string(),
+                continuation: true,
+            })
+            .await;
+        lock(&daemon.state).sweep_unanswered_wakes(Utc::now() + STANDBY_WAKE_SETTLES);
+        let Response::Messages { messages: none } = daemon
+            .handle(Request::Inbox {
+                agent: sender.id.to_string(),
+                drain: true,
+            })
+            .await
+        else {
+            panic!("expected sender inbox");
+        };
+        assert!(
+            none.is_empty(),
+            "read wake must not send unread notice: {none:?}"
         );
     }
 }
