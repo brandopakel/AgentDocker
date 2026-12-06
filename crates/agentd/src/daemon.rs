@@ -1471,72 +1471,119 @@ impl Daemon {
             state
                 .registry
                 .live()
-                .filter(|a| a.container.is_none())
-                .filter(|a| !state.supervised.contains_key(&a.id))
-                .filter(|a| !(a.managed && a.status == AgentStatus::Created))
+                .filter(|a| Self::liveness_candidate(&state, a))
                 .cloned()
                 .collect()
         };
         for candidate in candidates {
-            let alive = match candidate.pid {
-                Some(pid) => {
-                    procinfo::alive(pid) && same_process(pid, candidate.process_started_at)
-                }
-                None => !candidate.managed,
-            };
-            if alive {
-                continue;
-            }
-            let group_alive = candidate
-                .process_group
-                .is_some_and(supervisor::group_exists);
-            // Looked for before the lock, as the process was: an owner
-            // that is gone too leaves nobody to let go.
-            let owner_gone = candidate
-                .owner
-                .as_ref()
-                .is_none_or(|owner| !supervisor::owner_alive(owner));
-            let mut state = lock(&self.state);
-            if !state.supervised.contains_key(&candidate.id)
-                && state.registry.get(&candidate.id).is_some_and(|a| {
-                    a.status.is_live()
-                        && a.pid == candidate.pid
-                        && a.process_started_at == candidate.process_started_at
+            self.check_candidate_liveness(candidate);
+        }
+    }
+
+    /// Reap any exited live record that shares `record`'s name or session
+    /// before committing a registration or launch: the periodic sweep runs once
+    /// a second, so a session that restarts right after an abrupt exit would
+    /// otherwise be refused for its predecessor's name or miss folding into it.
+    pub(super) fn check_registration_liveness(&self, record: &AgentRecord) {
+        let name = (!record.spec.name.is_empty()).then_some(record.spec.name.as_str());
+        let session = record
+            .spec
+            .labels
+            .get("session_id")
+            .map(String::as_str)
+            .filter(|id| !id.is_empty());
+        if name.is_none() && session.is_none() {
+            return;
+        }
+        let process = record
+            .pid
+            .zip(record.process_started_at)
+            .map(|(pid, born)| (Some(pid), Some(born)));
+        let candidates: Vec<_> = {
+            let state = lock(&self.state);
+            state
+                .registry
+                .live()
+                .filter(|a| Self::liveness_candidate(&state, a))
+                .filter(|a| {
+                    process
+                        .is_none_or(|(pid, born)| !(a.pid == pid && a.process_started_at == born))
                 })
-            {
-                if group_alive {
-                    if candidate.status != AgentStatus::Stopping {
-                        // Disk first, memory on commit: a fenced or failed
-                        // write leaves the record live, so the next look
-                        // (this daemon's after an abort, or the successor's)
-                        // finds it again.
-                        let mut agent = candidate.clone();
-                        // Published as `agent_stopping`, so marked as a
-                        // stop on its run the way a requested one is: what
-                        // the events say and what the record says agree.
-                        agent.mark_stopping();
-                        if state.persist("agent", |store| store.upsert_agent(&agent))
-                            == Persisted::Committed
-                        {
-                            state.registry.set_status(
-                                &candidate.id,
-                                AgentStatus::Stopping,
-                                Utc::now(),
-                            );
-                            if let Some(stored) = state.registry.get_mut(&candidate.id) {
-                                stored.mark_stopping();
-                            }
-                            state.emit(EventKind::AgentStopping {
-                                agent: candidate.id,
-                                force: false,
-                            });
+                .filter(|a| {
+                    name.is_some_and(|n| a.spec.name == n)
+                        || session.is_some_and(|s| {
+                            a.spec.labels.get("session_id").map(String::as_str) == Some(s)
+                        })
+                })
+                .cloned()
+                .collect()
+        };
+        for candidate in candidates {
+            self.check_candidate_liveness(candidate);
+        }
+    }
+
+    fn liveness_candidate(state: &State, a: &AgentRecord) -> bool {
+        a.container.is_none()
+            && !state.supervised.contains_key(&a.id)
+            && !(a.managed && a.status == AgentStatus::Created)
+    }
+
+    fn check_candidate_liveness(&self, candidate: AgentRecord) {
+        let alive = match candidate.pid {
+            Some(pid) => procinfo::alive(pid) && same_process(pid, candidate.process_started_at),
+            None => !candidate.managed,
+        };
+        if alive {
+            return;
+        }
+        let group_alive = candidate
+            .process_group
+            .is_some_and(supervisor::group_exists);
+        // Looked for before the lock, as the process was: an owner
+        // that is gone too leaves nobody to let go.
+        let owner_gone = candidate
+            .owner
+            .as_ref()
+            .is_none_or(|owner| !supervisor::owner_alive(owner));
+        let mut state = lock(&self.state);
+        if !state.supervised.contains_key(&candidate.id)
+            && state.registry.get(&candidate.id).is_some_and(|a| {
+                a.status.is_live()
+                    && a.pid == candidate.pid
+                    && a.process_started_at == candidate.process_started_at
+            })
+        {
+            if group_alive {
+                if candidate.status != AgentStatus::Stopping {
+                    // Disk first, memory on commit: a fenced or failed
+                    // write leaves the record live, so the next look
+                    // (this daemon's after an abort, or the successor's)
+                    // finds it again.
+                    let mut agent = candidate.clone();
+                    // Published as `agent_stopping`, so marked as a
+                    // stop on its run the way a requested one is: what
+                    // the events say and what the record says agree.
+                    agent.mark_stopping();
+                    if state.persist("agent", |store| store.upsert_agent(&agent))
+                        == Persisted::Committed
+                    {
+                        state
+                            .registry
+                            .set_status(&candidate.id, AgentStatus::Stopping, Utc::now());
+                        if let Some(stored) = state.registry.get_mut(&candidate.id) {
+                            stored.mark_stopping();
                         }
+                        state.emit(EventKind::AgentStopping {
+                            agent: candidate.id,
+                            force: false,
+                        });
                     }
-                } else {
-                    // Its process and group are gone, and nothing saw them
-                    // end: found gone, cause unknown.
-                    state.found_gone(&candidate.id, owner_gone);
                 }
+            } else {
+                // Its process and group are gone, and nothing saw them
+                // end: found gone, cause unknown.
+                state.found_gone(&candidate.id, owner_gone);
             }
         }
     }

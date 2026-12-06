@@ -64,6 +64,7 @@ impl Daemon {
         let vcs = Self::vcs_for(record.spec.workdir.clone()).await;
         record.project = project;
         record.vcs = vcs;
+        self.check_registration_liveness(&record);
         let inserted = lock(&self.state).insert_record(record.clone());
         let record = match inserted {
             Response::Agent { agent } => agent,
@@ -525,6 +526,7 @@ impl Daemon {
                 hold.wait().await;
             }
         }
+        self.check_registration_liveness(&record);
         // A Codex process proven to run a conversation known by its key
         // alone joins that record rather than becoming a second one. The
         // check and the insert share this one lock, so an attach racing

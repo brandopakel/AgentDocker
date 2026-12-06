@@ -2578,38 +2578,63 @@ mod unix_suite {
         let (peer, lease_id) = register_peer_holding(env, &proj, &target);
         let sid = env.next_id("oc-lease");
 
-        let denied_script = format!(
+        // Exercise both legs inside one OpenCode plugin session (matching the
+        // other runtimes' single-driver sessions), then let `node` exit
+        // without `session.deleted` and immediately verify a restarted `node`
+        // process for the same session also acquires the path lease without
+        // waiting on the daemon's 1s liveness sweep.
+        let session_script = format!(
             r#"
             const hooks = await AgentDocker({{
-              directory: {},
+              directory: {dir},
               client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
             }});
             let refused = null;
             try {{
               await hooks["tool.execute.before"](
-                {{ sessionID: {}, tool: "edit" }},
-                {{ args: {{ filePath: {} }} }}
+                {{ sessionID: {sid}, tool: "edit" }},
+                {{ args: {{ filePath: {target} }} }}
               );
             }} catch (err) {{
               refused = String(err.message || err);
             }}
-            console.log(JSON.stringify({{ refused }}));
+            const rel = await rpc({{ op: "release", agent: {peer}, lease: {lease_id} }});
+            await hooks["tool.execute.before"](
+              {{ sessionID: {sid}, tool: "edit" }},
+              {{ args: {{ filePath: {target} }} }}
+            );
+            const listed = await rpc({{ op: "list", all: false }});
+            const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
+            const leases = await rpc({{ op: "leases", agent: me.id }});
+            console.log(JSON.stringify({{
+              ok: true,
+              refused,
+              released: rel.type,
+              pidMatches: me?.pid === process.pid,
+              leases: leases.leases
+            }}));
             "#,
-            serde_json::to_string(&proj.to_string_lossy()).unwrap(),
-            serde_json::to_string(&sid).unwrap(),
-            serde_json::to_string(&target.to_string_lossy()).unwrap(),
+            dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
+            sid = serde_json::to_string(&sid).unwrap(),
+            target = serde_json::to_string(&target.to_string_lossy()).unwrap(),
+            peer = serde_json::to_string(&peer).unwrap(),
+            lease_id = serde_json::to_string(&lease_id).unwrap(),
         );
-        let denied = run_opencode_js(env, &proj, &denied_script);
+        let first = run_opencode_js(env, &proj, &session_script);
         assert!(
-            denied["refused"]
+            first["refused"]
                 .as_str()
                 .is_some_and(|msg| msg.contains("peer editing target")),
-            "opencode JS plugin must throw on held lease: {denied}"
+            "opencode JS plugin must throw on held lease: {first}"
+        );
+        assert_eq!(first["released"], "lease", "{first}");
+        assert_eq!(first["pidMatches"], true, "{first}");
+        assert!(
+            !first["leases"].as_array().unwrap().is_empty(),
+            "opencode JS plugin must acquire path lease: {first}"
         );
 
-        let rel = env.rpc(json!({"op": "release", "agent": peer, "lease": lease_id}));
-        assert_eq!(rel["type"], "lease", "{rel}");
-        let allowed_script = format!(
+        let restart_script = format!(
             r#"
             const hooks = await AgentDocker({{
               directory: {dir},
@@ -2623,17 +2648,25 @@ mod unix_suite {
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
             const leases = await rpc({{ op: "leases", agent: me.id }});
             await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
-            console.log(JSON.stringify({{ ok: true, leases: leases.leases }}));
+            console.log(JSON.stringify({{
+              ok: true,
+              pidMatches: me?.pid === process.pid,
+              leases: leases.leases
+            }}));
             "#,
             dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
             sid = serde_json::to_string(&sid).unwrap(),
             target = serde_json::to_string(&target.to_string_lossy()).unwrap(),
         );
-        let allowed = run_opencode_js(env, &proj, &allowed_script);
-        assert_eq!(allowed["ok"], true);
+        let restarted = run_opencode_js(env, &proj, &restart_script);
+        assert_eq!(restarted["ok"], true, "{restarted}");
+        assert_eq!(
+            restarted["pidMatches"], true,
+            "restarted opencode session must register its new pid rather than failing open on NameTaken: {restarted}"
+        );
         assert!(
-            !allowed["leases"].as_array().unwrap().is_empty(),
-            "opencode JS plugin must acquire path lease: {allowed}"
+            !restarted["leases"].as_array().unwrap().is_empty(),
+            "restarted opencode JS plugin must acquire path lease: {restarted}"
         );
     }
 
