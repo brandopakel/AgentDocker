@@ -17223,3 +17223,187 @@ async fn an_antigravity_cards_worktree_is_trusted_for_its_session_alone() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn register_reaps_exited_namesake_and_session_before_liveness_sweep() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+
+    let mut first_proc = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mut second_proc = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+
+    let spec = AgentSpec {
+        name: "opencode-oc-lease".into(),
+        runtime: "opencode".into(),
+        workdir: Some(dir.path().to_path_buf()),
+        labels: [("session_id".to_owned(), "oc-lease-1".to_owned())].into(),
+        ..AgentSpec::default()
+    };
+    let Response::Agent { agent: first } = daemon
+        .handle(Request::Register {
+            spec: spec.clone(),
+            pid: Some(first_proc.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("first registration failed");
+    };
+    assert!(first.process_started_at.is_some());
+
+    let held = daemon
+        .handle(Request::Claim {
+            agent: first.id.to_string(),
+            resource: "task:auto-edit".into(),
+            mode: LeaseMode::Exclusive,
+            amount: None,
+            ttl_secs: 300,
+            note: None,
+            wait_secs: 0,
+            priority: 0,
+            automatic: true,
+            actor: None,
+            fresh: false,
+        })
+        .await;
+    assert!(matches!(held, Response::Lease { .. }), "{held:?}");
+
+    // While `first_proc` is still running, a second process claiming the same
+    // name must still be refused with `NameTaken`.
+    let live_conflict = daemon
+        .handle(Request::Register {
+            spec: spec.clone(),
+            pid: Some(second_proc.id()),
+            session: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            live_conflict,
+            Response::Error {
+                code: ErrorCode::NameTaken,
+                ..
+            }
+        ),
+        "{live_conflict:?}"
+    );
+
+    // Exit `first_proc` abruptly without `SessionEnd` and without running the
+    // periodic `check_liveness()` sweep.
+    first_proc.kill().unwrap();
+    first_proc.wait().unwrap();
+
+    let registered = daemon
+        .handle(Request::Register {
+            spec,
+            pid: Some(second_proc.id()),
+            session: None,
+        })
+        .await;
+    let Response::Agent { agent: resumed } = registered else {
+        panic!("expected exited namesake to be reaped on register, got {registered:?}");
+    };
+    assert_ne!(resumed.id, first.id);
+    assert_eq!(resumed.spec.name, "opencode-oc-lease");
+    assert_eq!(resumed.pid, Some(second_proc.id()));
+    assert_eq!(resumed.status, AgentStatus::Running);
+    assert!(
+        !lock(&daemon.state)
+            .registry
+            .get(&first.id)
+            .unwrap()
+            .status
+            .is_live(),
+        "exited namesake must be marked ended before inserting the replacement"
+    );
+    assert!(
+        list_leases(&daemon).await.is_empty(),
+        "reaping the exited run must release its automatic lease"
+    );
+
+    let _ = second_proc.kill();
+    let _ = second_proc.wait();
+
+    // A renamed resumable session whose process exited within the second also
+    // folds back into its canonical record when its restarted hook registers
+    // under a generated name with the same `session_id`.
+    if !have_git() {
+        return;
+    }
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    assert!(git(dir.path(), &repo, &["init", "-q"]));
+    assert!(git(dir.path(), &repo, &["add", "."]));
+    assert!(git(dir.path(), &repo, &["commit", "-q", "-m", "root"]));
+
+    let mut third_proc = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mut fourth_proc = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let Response::Agent { agent: chosen } = daemon
+        .handle(Request::Register {
+            spec: AgentSpec {
+                name: "chosen-worker".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(repo.clone()),
+                labels: [
+                    ("session_id".to_owned(), "claude-sess-1".to_owned()),
+                    (
+                        agentdocker_core::agent::NAME_LABEL.to_owned(),
+                        "chosen".to_owned(),
+                    ),
+                ]
+                .into(),
+                ..AgentSpec::default()
+            },
+            pid: Some(third_proc.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("chosen registration failed");
+    };
+    third_proc.kill().unwrap();
+    third_proc.wait().unwrap();
+
+    let Response::Agent { agent: folded } = daemon
+        .handle(Request::Register {
+            spec: AgentSpec {
+                name: "claude-claude-s".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(repo),
+                labels: [
+                    ("session_id".to_owned(), "claude-sess-1".to_owned()),
+                    (
+                        agentdocker_core::agent::NAME_LABEL.to_owned(),
+                        agentdocker_core::agent::GENERATED_NAME.to_owned(),
+                    ),
+                ]
+                .into(),
+                ..AgentSpec::default()
+            },
+            pid: Some(fourth_proc.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("restarted session registration failed");
+    };
+    assert_eq!(folded.id, chosen.id);
+    assert_eq!(folded.spec.name, "chosen-worker");
+    assert_eq!(folded.pid, Some(fourth_proc.id()));
+
+    let _ = fourth_proc.kill();
+    let _ = fourth_proc.wait();
+}
