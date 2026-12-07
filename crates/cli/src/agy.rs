@@ -1,10 +1,10 @@
 //! `agentdocker agy`: the Antigravity CLI started in this terminal, armed
 //! to stand by at the end of each turn its model finishes
-//! ([`agentdocker_core::agent::Standby`]). It checks that the CLI's hooks
-//! are set up with room for a standby, tells the daemon that the session
-//! about to start in this process is the person's launch to stand by, says
-//! in the terminal how to have the prompt back, and becomes the CLI: the
-//! same process, which the session registers from.
+//! ([`agentdocker_core::agent::Standby`]) and given a first prompt of its own
+//! unless `--no-prompt` or an explicit prompt, conversation or command after
+//! `--` says otherwise. Because that CLI runs its hooks only during a turn,
+//! the first prompt registers the session through its hooks, reports its
+//! model and leaves it standing by for messages without the person typing.
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -16,6 +16,14 @@ use agentdocker_core::{HUMAN, Request};
 /// default is written: [`agentdocker_core::agent::STANDBY_LAUNCH_SECS`].
 pub(crate) const STANDBY_DEFAULT: &str = "8h";
 
+/// What a session started here is told as its first prompt when standby is
+/// armed, unless `--no-prompt` or `--` gives another.
+pub(crate) const FIRST_PROMPT_STANDBY: &str = "Read your role's profile and the project's plan in AgentDocker if any, say briefly that you are ready, and end your turn to stand by for messages.";
+
+/// What a session started with `--standby off` is told as its first prompt
+/// unless `--no-prompt` or `--` gives another.
+pub(crate) const FIRST_PROMPT_PLAIN: &str = "Read your role's profile and the project's plan in AgentDocker if any, and say briefly that you are ready.";
+
 #[derive(clap::Args)]
 pub struct Args {
     /// How long the session listens for a message after each turn (`8h`,
@@ -23,6 +31,10 @@ pub struct Args {
     /// standby.
     #[arg(long, value_name = "DURATION|off", default_value = STANDBY_DEFAULT, value_parser = crate::parse_standby)]
     standby: u64,
+    /// Start the CLI at an empty prompt instead of giving it AgentDocker's
+    /// first prompt; nothing reaches it until a line is typed there.
+    #[arg(long)]
+    no_prompt: bool,
     /// Let AgentDocker's own MCP tools run without agy asking each time,
     /// for this session alone: agy's rule `mcp(agentdocker/*)` in its
     /// session-only settings. Off unless you give it; never shell commands
@@ -60,27 +72,35 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
             "the Antigravity CLI's hooks are not set up with room for a standby: run `agentdocker setup antigravity` first"
         );
     }
-    let mut arguments = args.arguments;
-    if args.allow_agentdocker_tools {
+    let session_settings = if args.allow_agentdocker_tools {
         ensure!(
             std::env::var_os("AGENTDOCKER_AGENT_ID").is_none_or(|value| value.is_empty())
                 && crate::sender::resolve(&client, None).await?.is_none(),
             "an agent cannot allow AgentDocker's tools for a session: only the person, from their own terminal"
         );
         ensure!(
-            !arguments
-                .iter()
-                .any(|word| word == "--settings" || word.starts_with("--settings=")),
+            !args.arguments.iter().any(|word| {
+                word == "--settings"
+                    || word == "-settings"
+                    || word.starts_with("--settings=")
+                    || word.starts_with("-settings=")
+            }),
             "these options pass their own --settings, which AgentDocker's for the session would replace: give one or the other"
         );
         let person = agentdocker_host::runtimes::antigravity_person_settings(&roots.home).map_err(
             |why| anyhow::anyhow!("the Antigravity CLI's settings cannot be read: {why}"),
         )?;
-        if let Some(settings) = agentdocker_core::runtime::antigravity_settings(&person, None, true)
-        {
-            arguments.splice(0..0, ["--settings".to_owned(), settings.to_string()]);
-        }
-    }
+        agentdocker_core::runtime::antigravity_settings(&person, None, true)
+            .map(|settings| settings.to_string())
+    } else {
+        None
+    };
+    let arguments = prepare_arguments(
+        args.arguments,
+        args.standby,
+        args.no_prompt,
+        session_settings,
+    );
     if args.standby > 0 {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
@@ -104,6 +124,98 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
         );
     }
     exec(&program, &arguments)
+}
+
+/// The first prompt `agentdocker agy` passes when `--no-prompt` was not given
+/// and `--` carried none of the person's own.
+pub(crate) fn first_prompt(standby: u64) -> &'static str {
+    if standby > 0 {
+        FIRST_PROMPT_STANDBY
+    } else {
+        FIRST_PROMPT_PLAIN
+    }
+}
+
+/// Build the CLI's argv tail from the options after `--`, adding
+/// AgentDocker's first prompt unless `no_prompt` is set or `arguments`
+/// already names a prompt, a resumed conversation, help/version or a
+/// subcommand, and prepending any session-only `--settings`.
+fn prepare_arguments(
+    mut arguments: Vec<String>,
+    standby: u64,
+    no_prompt: bool,
+    session_settings: Option<String>,
+) -> Vec<String> {
+    if !no_prompt && !gives_own_prompt_or_command(&arguments) {
+        let insert_at = arguments
+            .iter()
+            .position(|word| word == "--")
+            .unwrap_or(arguments.len());
+        arguments.splice(
+            insert_at..insert_at,
+            ["-i".to_owned(), first_prompt(standby).to_owned()],
+        );
+    }
+    if let Some(settings) = session_settings {
+        arguments.splice(0..0, ["--settings".to_owned(), settings]);
+    }
+    arguments
+}
+
+/// Whether `arguments` (what followed `--`) already chooses a prompt, a
+/// resumed conversation, a subcommand or help/version, so AgentDocker's
+/// default `-i` prompt must not be added.
+fn gives_own_prompt_or_command(arguments: &[String]) -> bool {
+    const PROMPT_OR_MODE_FLAGS: &[&str] = &[
+        "i",
+        "prompt-interactive",
+        "p",
+        "print",
+        "prompt",
+        "c",
+        "continue",
+        "r",
+        "resume",
+        "conversation",
+        "h",
+        "help",
+        "v",
+        "version",
+    ];
+    const BOOLEAN_SWITCHES: &[&str] = &[
+        "dangerously-skip-permissions",
+        "disable-slash-commands",
+        "new-project",
+        "remote-agent",
+        "remote-control",
+        "sandbox",
+    ];
+    let mut iter = arguments.iter().peekable();
+    while let Some(word) = iter.next() {
+        if word == "--" {
+            return iter.peek().is_some();
+        }
+        let Some(rest) = word.strip_prefix("--").or_else(|| word.strip_prefix('-')) else {
+            return true;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let (flag, has_inline_value) = match rest.split_once('=') {
+            Some((flag, _)) => (flag, true),
+            None => (rest, false),
+        };
+        if PROMPT_OR_MODE_FLAGS.contains(&flag) {
+            return true;
+        }
+        if !has_inline_value
+            && !BOOLEAN_SWITCHES.contains(&flag)
+            && iter.peek().is_some_and(|next| !next.starts_with('-'))
+        {
+            iter.next();
+        }
+    }
+    false
 }
 
 /// What a person starting a card on an Antigravity CLI session is told: how
@@ -188,5 +300,73 @@ mod tests {
             "without trust_worktree, no worktree trust note: {notes:?}"
         );
         assert!(notes[1].contains("without agy asking"));
+    }
+
+    #[test]
+    fn prepare_arguments_adds_default_first_prompt_unless_told_not_to_or_given_one() {
+        let words = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        };
+        assert_eq!(
+            prepare_arguments(Vec::new(), 28_800, false, None),
+            words(&["-i", FIRST_PROMPT_STANDBY])
+        );
+        assert_eq!(
+            prepare_arguments(
+                words(&["--model", "gemini-example-high", "--sandbox"]),
+                28_800,
+                false,
+                Some("{\"permissions\":{}}".into())
+            ),
+            words(&[
+                "--settings",
+                "{\"permissions\":{}}",
+                "--model",
+                "gemini-example-high",
+                "--sandbox",
+                "-i",
+                FIRST_PROMPT_STANDBY
+            ])
+        );
+        assert_eq!(
+            prepare_arguments(Vec::new(), 0, false, None),
+            words(&["-i", FIRST_PROMPT_PLAIN])
+        );
+        assert!(
+            prepare_arguments(Vec::new(), 28_800, true, None).is_empty(),
+            "--no-prompt starts the CLI at an empty prompt"
+        );
+        assert_eq!(
+            prepare_arguments(words(&["--model", "m"]), 28_800, true, None),
+            words(&["--model", "m"])
+        );
+
+        for own in [
+            &["-i", "Review the open cards"][..],
+            &["--prompt-interactive", "Review the open cards"],
+            &["--prompt-interactive=Review the open cards"],
+            &["-prompt-interactive", "Review the open cards"],
+            &["-p", "Summarize"],
+            &["--print", "Summarize"],
+            &["--prompt=Summarize"],
+            &["-c"],
+            &["--continue"],
+            &["-r", "conv-123"],
+            &["--resume=conv-123"],
+            &["--conversation", "conv-123"],
+            &["models"],
+            &["help"],
+            &["--help"],
+            &["-h"],
+            &["--version"],
+            &["--model", "gemini-example-high", "Review the open cards"],
+            &["--", "Review the open cards"],
+        ] {
+            assert_eq!(
+                prepare_arguments(words(own), 28_800, false, None),
+                words(own),
+                "person's own prompt, conversation or command must be kept as given: {own:?}"
+            );
+        }
     }
 }

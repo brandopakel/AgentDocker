@@ -47,9 +47,10 @@ impl Readiness {
     pub(super) fn tone(self) -> Tone {
         match self {
             Self::Decided(State::Ready { .. } | State::StandingBy) => Tone::Positive,
-            // Armed, and no longer listening: the person meant it to be
-            // woken, so its having stopped is theirs to see.
-            Self::Decided(State::StandbyEnded) => Tone::Attention,
+            // Armed, and no longer listening, or an Antigravity session
+            // sitting at an empty first prompt before its hooks register:
+            // the person's action in its terminal is what starts it.
+            Self::Decided(State::StandbyEnded | State::AwaitsFirstPrompt) => Tone::Attention,
             Self::Sending
             | Self::Decided(State::HeldForTyping | State::WaitsForPrompt | State::AwaitsCheckIn) => {
                 Tone::Info
@@ -70,9 +71,9 @@ impl Readiness {
             }
             Self::Decided(State::ProviderBlocked(_)) => Some(Icon::Hourglass),
             Self::Decided(State::Paused) => Some(Icon::Pause),
-            Self::Decided(State::Silent | State::Unreachable | State::StandbyEnded) => {
-                Some(Icon::Alert)
-            }
+            Self::Decided(
+                State::Silent | State::Unreachable | State::StandbyEnded | State::AwaitsFirstPrompt,
+            ) => Some(Icon::Alert),
             Self::Decided(State::Ended) | Self::Unavailable => None,
         }
     }

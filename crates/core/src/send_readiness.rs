@@ -145,7 +145,9 @@ impl RecipientReadiness {
             State::Silent => SendIssue::ReceiverSilent,
             State::Unreachable => SendIssue::Unreachable,
             State::StandbyEnded => SendIssue::StandbyEnded,
-            State::AwaitsCheckIn | State::WaitsForPrompt => SendIssue::NoReceiver,
+            State::AwaitsCheckIn | State::AwaitsFirstPrompt | State::WaitsForPrompt => {
+                SendIssue::NoReceiver
+            }
             // Nothing for the sender to do: it goes in once the person
             // stops typing.
             State::Ready { .. } | State::HeldForTyping | State::StandingBy => return None,
@@ -161,8 +163,9 @@ impl RecipientReadiness {
     }
 
     /// The decided state this readiness reports. A session that waits for
-    /// its check-in and one that waits for its next prompt share the wire
-    /// kind `no_receiver`; the fix tells them apart.
+    /// its check-in, an Antigravity session waiting for its first prompt,
+    /// and a session that waits for its next prompt share the wire kind
+    /// `no_receiver`; the fix tells them apart.
     pub fn state(&self) -> Option<State> {
         Some(match self.issue {
             SendIssue::SessionEnded => State::Ended,
@@ -172,6 +175,9 @@ impl RecipientReadiness {
             SendIssue::Unreachable => State::Unreachable,
             SendIssue::StandbyEnded => State::StandbyEnded,
             SendIssue::NoReceiver if self.fix == Some(Fix::WaitForCheckIn) => State::AwaitsCheckIn,
+            SendIssue::NoReceiver if self.fix == Some(Fix::TypeFirstPrompt) => {
+                State::AwaitsFirstPrompt
+            }
             SendIssue::NoReceiver => State::WaitsForPrompt,
             SendIssue::UnknownSession | SendIssue::Unknown => return None,
         })
