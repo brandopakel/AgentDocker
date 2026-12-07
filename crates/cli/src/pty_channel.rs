@@ -55,6 +55,8 @@ mod unix {
     const DAEMON_RPC_TIMEOUT: Duration = Duration::from_millis(600);
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
     const SNAPSHOT_MAX_AGE_MS: i64 = 350;
+    /// How long a CLI told to end is given before it is killed.
+    const ENDING_GRACE: chrono::Duration = chrono::Duration::seconds(5);
     /// How many times a wake's start or its timeout is put to the daemon
     /// before the wrapper goes on without an answer.
     const WAKE_REPORT_ATTEMPTS: usize = 3;
@@ -417,14 +419,20 @@ mod unix {
                 born: child_born,
                 bound_secs: standby_secs,
             };
-            if tokio::time::timeout(DAEMON_RPC_TIMEOUT, client.call(&launch_req))
-                .await
-                .is_ok_and(|res| res.is_ok())
-            {
-                eprintln!(
+            // The channel does not depend on the fallback, so a refusal does
+            // not stop the session; it is said, since a paused channel then
+            // has nothing behind it.
+            match tokio::time::timeout(DAEMON_RPC_TIMEOUT, client.call(&launch_req)).await {
+                Ok(Ok(_)) => eprintln!(
                     "AgentDocker: live terminal channel active (with {} standby fallback).",
                     crate::format::span_secs(standby_secs)
-                );
+                ),
+                Ok(Err(err)) => eprintln!(
+                    "AgentDocker: live terminal channel active; its standby fallback was not armed: {err:#}"
+                ),
+                Err(_) => eprintln!(
+                    "AgentDocker: live terminal channel active; its standby fallback was not armed: the daemon did not answer in time"
+                ),
             }
         }
 
@@ -499,6 +507,14 @@ mod unix {
         let mut sigtstp = signal(SignalKind::from_raw(libc::SIGTSTP))?;
         let mut sigcont = signal(SignalKind::from_raw(libc::SIGCONT))?;
         let mut sigchld = signal(SignalKind::child())?;
+        // A signal that ends this wrapper must not leave the person's terminal
+        // in raw mode, nor the CLI running under nobody: it is passed to the
+        // CLI, and the wrapper leaves the ordinary way once the CLI has.
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        let mut sigquit = signal(SignalKind::quit())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut ending: Option<(i32, DateTime<Utc>)> = None;
 
         let mut tracker = ComposerTracker::new(initial_size.0, initial_size.1);
         let mut last_typed_at: Option<DateTime<Utc>> = None;
@@ -549,6 +565,23 @@ mod unix {
                         let _ = pty::set_window_size(master_raw, cols, rows);
                         tracker.resize(cols, rows);
                     }
+                }
+                _ = sigterm.recv() => {
+                    signal_child_group(child_pid, libc::SIGTERM);
+                    ending.get_or_insert((libc::SIGTERM, Utc::now()));
+                }
+                _ = sighup.recv() => {
+                    signal_child_group(child_pid, libc::SIGHUP);
+                    ending.get_or_insert((libc::SIGHUP, Utc::now()));
+                }
+                _ = sigquit.recv() => {
+                    signal_child_group(child_pid, libc::SIGTERM);
+                    ending.get_or_insert((libc::SIGQUIT, Utc::now()));
+                }
+                _ = sigint.recv() => {
+                    // An interrupt is the CLI's to read (it cancels a turn):
+                    // passed on, and the wrapper stays.
+                    signal_child_group(child_pid, libc::SIGINT);
                 }
                 _ = sigtstp.recv() => {
                     let _ = raw_guard.suspend_to_cooked();
@@ -660,6 +693,9 @@ mod unix {
                         continue;
                     }
                     let now = Utc::now();
+                    if ending.is_some() {
+                        continue;
+                    }
                     if (now - verified.fetched_at).num_milliseconds() > SNAPSHOT_MAX_AGE_MS {
                         continue;
                     }
@@ -701,6 +737,11 @@ mod unix {
                 }
                 _ = tick.tick() => {
                     let now = Utc::now();
+                    if let Some((_, since)) = ending
+                        && now - since >= ENDING_GRACE
+                    {
+                        signal_child_group(child_pid, libc::SIGKILL);
+                    }
                     let poller = status_rx.borrow().clone();
                     if ctrl_u_sent_at.is_none()
                         && wake_in_flight.is_some_and(|wake| {
@@ -856,7 +897,22 @@ mod unix {
             let _ = tokio::time::timeout(Duration::from_millis(350), &mut poller_fut).await;
         }
 
-        Ok(exit_code_of(exit_status))
+        Ok(match ending {
+            // Ended by a signal, as a shell reports it.
+            Some((signal, _)) => 128 + signal,
+            None => exit_code_of(exit_status),
+        })
+    }
+
+    /// Sends `signal` to the CLI and everything it started: the CLI leads its
+    /// own session on the inner terminal, so its group is its own.
+    fn signal_child_group(child_pid: u32, signal: libc::c_int) {
+        if let Ok(pgid) = libc::pid_t::try_from(child_pid) {
+            // SAFETY: signalling our own child's process group.
+            unsafe {
+                libc::kill(-pgid, signal);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1245,6 +1301,66 @@ mod unix {
 
             drop(guard);
             let after = termios_of(slave.as_raw_fd());
+            assert_eq!(
+                after.c_lflag & !libc::PENDIN,
+                before.c_lflag & !libc::PENDIN
+            );
+        }
+
+        /// A wrapper told to end passes the word to the CLI, waits for it to
+        /// leave, and gives the terminal back as it found it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_terminated_wrapper_ends_the_cli_and_restores_the_terminal() {
+            let mut outer = Pty::open().unwrap();
+            let _ = outer.resize(100, 28);
+            let outer_slave = outer.take_slave().unwrap();
+            let before = termios_of(outer_slave.as_raw_fd());
+
+            let (inner, mut child, pid, born) =
+                spawn_pty_child("trap 'exit 3' TERM; printf 'RDY'; while :; do sleep 0.05; done");
+            let raw_guard = SuspendableRawMode::enter(outer_slave.as_raw_fd()).unwrap();
+            let mut nb_in = NonblockingInput::open(outer_slave.as_fd()).unwrap();
+            let user_in = nb_in.take_file();
+            let user_out = File::from(outer_slave.try_clone().unwrap());
+            let master = inner.into_master();
+            set_nonblocking(master.as_raw_fd()).unwrap();
+
+            let mut host_master = File::from(outer.into_master());
+            let killer = std::thread::spawn(move || {
+                // `RDY` arrives through the relay, whose signal handlers are
+                // in place before its first byte moves.
+                let mut rdy = [0u8; 3];
+                host_master.read_exact(&mut rdy).unwrap();
+                // SAFETY: signalling this test's own process, which handles it.
+                unsafe {
+                    libc::kill(std::process::id() as i32, libc::SIGTERM);
+                }
+                host_master
+            });
+
+            let started = std::time::Instant::now();
+            let code = run_supervised_relay(
+                FailingBackend::default(),
+                &mut child,
+                pid,
+                born,
+                PathBuf::from("/tmp/profile"),
+                raw_guard,
+                outer_slave.as_raw_fd(),
+                user_in,
+                user_out,
+                File::from(master),
+                (100, 28),
+            )
+            .await
+            .unwrap();
+            let _keep_master_open = killer.join().unwrap();
+            assert_eq!(code, 128 + libc::SIGTERM);
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "the CLI ended on the signal, not on the kill after the grace"
+            );
+            let after = termios_of(outer_slave.as_raw_fd());
             assert_eq!(
                 after.c_lflag & !libc::PENDIN,
                 before.c_lflag & !libc::PENDIN
