@@ -499,7 +499,8 @@ fn antigravity_runtime(argv: &[String]) -> Option<&'static str> {
 /// child of an Electron program carries `--type=`; its main process is
 /// started from the program's own folder, which holds its `resources`
 /// beside the executable (and on macOS sits inside an application
-/// bundle); the CLI is one file with nothing beside it.
+/// bundle), or through a symbolic link to that executable; the CLI is one
+/// file with nothing beside it.
 fn antigravity_app(argv: &[String]) -> bool {
     if argv
         .iter()
@@ -511,11 +512,23 @@ fn antigravity_app(argv: &[String]) -> bool {
     let Some(executable) = argv.first() else {
         return false;
     };
-    let normalized = executable.replace('\\', "/");
-    if normalized.contains(".app/Contents/") {
+    // A launcher's link (a package's `/usr/local/bin/antigravity`) has
+    // nothing of the app beside it: what it points at does. A bare name
+    // or a relative path says nothing more than itself.
+    let path = Path::new(executable);
+    let resolved = if path.is_absolute() {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if [path, resolved.as_path()].iter().any(|path| {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .contains(".app/Contents/")
+    }) {
         return true;
     }
-    Path::new(executable)
+    resolved
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .is_some_and(|folder| folder.join("resources").is_dir())
@@ -1753,19 +1766,81 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app");
         std::fs::create_dir_all(app.join("resources")).unwrap();
-        let main = app.join("antigravity").display().to_string();
+        let app_bin = app.join("antigravity");
+        std::fs::write(&app_bin, b"").unwrap();
+        let main = app_bin.display().to_string();
         assert_eq!(runtime_of(std::slice::from_ref(&main)), None);
         assert_eq!(session_runtime_of(&[main.clone(), ".".into()]), None);
         assert_eq!(helper_of(&[main, "acp".into()]), None);
         // The CLI: one file with nothing of an app beside it.
         let cli = dir.path().join("bin");
         std::fs::create_dir_all(&cli).unwrap();
-        let cli = cli.join("antigravity").display().to_string();
+        let cli_bin = cli.join("antigravity");
+        std::fs::write(&cli_bin, b"").unwrap();
+        let cli = cli_bin.display().to_string();
         assert_eq!(runtime_of(std::slice::from_ref(&cli)), Some("antigravity"));
         assert_eq!(
             helper_of(&[cli, "acp".into()]).map(|helper| helper.runtime),
             Some("antigravity")
         );
+        // Through a link, as a package installs a launcher in a bin
+        // folder: the app (its own folder, or a bundle) is still the app,
+        // the CLI still a session, whatever the link is named.
+        #[cfg(unix)]
+        {
+            let bundle_bin = dir
+                .path()
+                .join("Antigravity.app/Contents/MacOS/antigravity");
+            std::fs::create_dir_all(bundle_bin.parent().unwrap()).unwrap();
+            std::fs::write(&bundle_bin, b"").unwrap();
+            let link = |target: &Path, folder: &str, name: &str| -> String {
+                let folder = dir.path().join(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                let link = folder.join(name);
+                std::os::unix::fs::symlink(target, &link).unwrap();
+                link.display().to_string()
+            };
+            for via_link in [
+                link(&app_bin, "links", "antigravity"),
+                link(&bundle_bin, "bundle-links", "antigravity"),
+            ] {
+                assert_eq!(
+                    runtime_of(std::slice::from_ref(&via_link)),
+                    None,
+                    "{via_link}"
+                );
+                assert_eq!(
+                    session_runtime_of(&[via_link.clone(), ".".into()]),
+                    None,
+                    "{via_link}"
+                );
+                assert_eq!(
+                    helper_of(&[via_link.clone(), "acp".into()]),
+                    None,
+                    "{via_link}"
+                );
+            }
+            for via_link in [
+                link(&cli_bin, "links", "agy"),
+                link(&cli_bin, "cli-links", "antigravity"),
+            ] {
+                assert_eq!(
+                    runtime_of(std::slice::from_ref(&via_link)),
+                    Some("antigravity"),
+                    "{via_link}"
+                );
+                assert_eq!(
+                    session_runtime_of(std::slice::from_ref(&via_link)),
+                    Some("antigravity"),
+                    "{via_link}"
+                );
+                assert_eq!(
+                    helper_of(&[via_link.clone(), "acp".into()]).map(|helper| helper.runtime),
+                    Some("antigravity"),
+                    "{via_link}"
+                );
+            }
+        }
         // A bare name, as a shell found it on the path, is the CLI.
         assert_eq!(runtime_of(&argv("antigravity")), Some("antigravity"));
         // A prompt that mentions the flag is not the flag.
