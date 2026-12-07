@@ -55,6 +55,9 @@ mod unix {
     const DAEMON_RPC_TIMEOUT: Duration = Duration::from_millis(600);
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
     const SNAPSHOT_MAX_AGE_MS: i64 = 350;
+    /// How many times a wake's start or its timeout is put to the daemon
+    /// before the wrapper goes on without an answer.
+    const WAKE_REPORT_ATTEMPTS: usize = 3;
 
     /// Fresh, daemon-verified gate and queue reading (`F6`: never synthesized
     /// from stale cache when the daemon is unreachable).
@@ -77,6 +80,32 @@ mod unix {
         paused: bool,
         lifecycle_allows_wake: bool,
         wake_in_flight_on_record: bool,
+        /// How many of this wrapper's `WakeInjected` reports the daemon has
+        /// answered `Ok`. A reading of `wake_in_flight_on_record` says nothing
+        /// about a wake whose report the daemon has not taken yet.
+        wake_reports_applied: u64,
+    }
+
+    /// The wrapper's own note of the wake line it last wrote.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct LocalWake {
+        pub injected_at: DateTime<Utc>,
+        /// This wake's number among the wrapper's injections, from 1.
+        pub seq: u64,
+    }
+
+    /// Whether the daemon's record says `wake` is over: it took the report of
+    /// this wake and no longer shows a wake in flight (a turn acknowledged
+    /// it, or it was settled). A record that does not show the wake *yet*,
+    /// because the daemon is slow to take the report, says nothing: forgetting
+    /// the wake then would drop its timeout and leave its line in the
+    /// composer, read as a draft, with nothing to clear it.
+    pub(super) fn wake_over_on_record(
+        wake: LocalWake,
+        reports_applied: u64,
+        in_flight_on_record: bool,
+    ) -> bool {
+        reports_applied >= wake.seq && !in_flight_on_record
     }
 
     /// Reversible raw-mode guard supporting temporary restoration of cooked
@@ -247,20 +276,28 @@ mod unix {
         rc > 0 && (pfd.revents & events) != 0
     }
 
-    fn write_atomic_nonblocking(fd: RawFd, bytes: &[u8]) -> io::Result<bool> {
+    /// One `write` of `bytes` to `fd` if it is ready, and how many bytes
+    /// went: 0 when it was not ready. A short write has put part of the line
+    /// on the terminal, so the caller owes the rest, ahead of anything else.
+    fn write_once_nonblocking(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
         if !poll_ready(fd, libc::POLLOUT) {
-            return Ok(false);
+            return Ok(0);
         }
         // SAFETY: `bytes` slice is valid for `bytes.len()`.
         let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
         if written < 0 {
             let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(false);
+            if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted {
+                return Ok(0);
             }
             return Err(err);
         }
-        Ok(written as usize == bytes.len())
+        Ok(written as usize)
+    }
+
+    /// The part of `bytes` a write of `written` bytes still owes.
+    pub(super) fn owed_after(bytes: &[u8], written: usize) -> &[u8] {
+        &bytes[written.min(bytes.len())..]
     }
 
     fn read_available_nonblocking(fd: RawFd, out: &mut Vec<u8>) -> io::Result<bool> {
@@ -438,8 +475,12 @@ mod unix {
         let mut last_reported_screen: Option<PtyScreenObservation> = None;
         let mut last_reported_typing: Option<DateTime<Utc>> = None;
         let mut last_report_at: Option<DateTime<Utc>> = None;
-        let mut wake_in_flight: Option<DateTime<Utc>> = None;
+        let mut wake_in_flight: Option<LocalWake> = None;
+        let mut wakes_injected: u64 = 0;
         let mut ctrl_u_sent_at: Option<DateTime<Utc>> = None;
+        // Since when the daemon's record has shown a wake in flight that this
+        // wrapper no longer holds (its timeout report got no answer).
+        let mut orphan_wake_since: Option<DateTime<Utc>> = None;
 
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -577,30 +618,35 @@ mod unix {
                         continue;
                     }
                     let now = Utc::now();
-                    if !verified.wake_in_flight_on_record && ctrl_u_sent_at.is_none() {
-                        // Sync completed turn acks before evaluating next wake.
-                        if wake_in_flight.is_some_and(|at| now - at >= chrono::Duration::milliseconds(500)) {
-                            wake_in_flight = None;
-                        }
-                    }
                     if (now - verified.fetched_at).num_milliseconds() > SNAPSHOT_MAX_AGE_MS {
                         continue;
                     }
-                    if matches!(
+                    if !matches!(
                         decide_wake(
                             &verified.lifecycle,
                             verified.turn_end,
                             &tracker,
                             last_typed_at,
-                            wake_in_flight.is_some(),
+                            wake_in_flight.is_some() || verified.wake_in_flight_on_record,
                             verified.paused,
                             !verified.deliverable_messages.is_empty(),
                             now,
                         ),
                         WakeDecision::InjectWake
-                    ) && write_atomic_nonblocking(master_raw, PTY_WAKE_BYTES)?
-                    {
-                        wake_in_flight = Some(now);
+                    ) {
+                        continue;
+                    }
+                    let written = write_once_nonblocking(master_raw, PTY_WAKE_BYTES)?;
+                    if written > 0 {
+                        // A short write has part of the line on the terminal:
+                        // the rest goes first in the one queue to the PTY, ahead
+                        // of any key pressed from here on, and the wake counts.
+                        pending_to_master.extend(owed_after(PTY_WAKE_BYTES, written));
+                        wakes_injected += 1;
+                        wake_in_flight = Some(LocalWake {
+                            injected_at: now,
+                            seq: wakes_injected,
+                        });
                         last_report_at = Some(now);
                         let _ = report_tx.try_send((
                             now,
@@ -614,9 +660,14 @@ mod unix {
                 _ = tick.tick() => {
                     let now = Utc::now();
                     let poller = status_rx.borrow().clone();
-                    if !poller.wake_in_flight_on_record
-                        && ctrl_u_sent_at.is_none()
-                        && wake_in_flight.is_some_and(|at| now - at >= chrono::Duration::seconds(1))
+                    if ctrl_u_sent_at.is_none()
+                        && wake_in_flight.is_some_and(|wake| {
+                            wake_over_on_record(
+                                wake,
+                                poller.wake_reports_applied,
+                                poller.wake_in_flight_on_record,
+                            )
+                        })
                     {
                         wake_in_flight = None;
                     }
@@ -641,13 +692,26 @@ mod unix {
                         continue;
                     }
 
-                    if let Some(injected_at) = wake_in_flight
-                        && now - injected_at >= WAKE_IN_FLIGHT_TIMEOUT
+                    if let Some(wake) = wake_in_flight
+                        && now - wake.injected_at >= WAKE_IN_FLIGHT_TIMEOUT
                     {
-                        if should_clear_timed_out_wake(&tracker, injected_at, last_typed_at, now)
-                            && write_atomic_nonblocking(master_raw, PTY_CTRL_U)?
+                        if pending_to_master.is_empty()
+                            && should_clear_timed_out_wake(
+                                &tracker,
+                                wake.injected_at,
+                                last_typed_at,
+                                now,
+                            )
+                            && write_once_nonblocking(master_raw, PTY_CTRL_U)? == PTY_CTRL_U.len()
                         {
                             ctrl_u_sent_at = Some(now);
+                        } else if poller.wake_reports_applied < wake.seq {
+                            // The daemon never took this wake's report, so it
+                            // holds nothing to settle and no sender was told a
+                            // wake was on its way: forget it here. A line of
+                            // ours the person has since typed over reads as
+                            // their draft from the next state report.
+                            wake_in_flight = None;
                         } else {
                             let cleared = matches!(
                                 tracker.settled_match(now),
@@ -664,6 +728,29 @@ mod unix {
                             ));
                         }
                         continue;
+                    }
+
+                    // A wake the record still holds and this wrapper does not: the
+                    // record lets no other wake go while it stands, so it is
+                    // settled as timed out once it has stood a wake's time.
+                    if wake_in_flight.is_none() && poller.wake_in_flight_on_record {
+                        let since = *orphan_wake_since.get_or_insert(now);
+                        if now - since >= WAKE_IN_FLIGHT_TIMEOUT {
+                            orphan_wake_since = None;
+                            last_report_at = Some(now);
+                            let _ = report_tx.try_send((
+                                now,
+                                PtyChannelReport::WakeTimedOut {
+                                    surface: PtyChannelSurface::TerminalWrapper,
+                                    cleared_to_idle: matches!(
+                                        tracker.settled_match(now),
+                                        Some(ScreenMatch::EmptyIdle { .. })
+                                    ),
+                                },
+                            ));
+                        }
+                    } else {
+                        orphan_wake_since = None;
                     }
 
                     if poller.bound {
@@ -752,6 +839,11 @@ mod unix {
         let profile = profile_dir.to_string_lossy().into_owned();
 
         let mut bound_agent: Option<String> = None;
+        // Wake reports sent, and how many of them the daemon is known to hold:
+        // answered `Ok`, or seen on its record afterwards (an answer lost to
+        // the deadline can still have been applied).
+        let mut wake_reports_sent: u64 = 0;
+        let mut wake_reports_applied: u64 = 0;
         let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -766,26 +858,60 @@ mod unix {
                     }
                 }
                 Some((observed_at, report)) = report_rx.recv() => {
+                    let injected = matches!(report, PtyChannelReport::WakeInjected { .. });
+                    if injected {
+                        wake_reports_sent += 1;
+                    }
                     if let Some(agent_id) = bound_agent.as_ref() {
-                        let req = Request::ReportPtyChannel {
-                            agent: agent_id.clone(),
-                            process_started_at: child_born,
-                            observed_at,
-                            report,
-                            token: Some(token.clone()),
+                        // A wake's start and its timeout change what the daemon
+                        // tells senders and whether it lets another wake go, so
+                        // they are asked again when no answer came; a state
+                        // report is repeated by the next one anyway.
+                        let attempts = if matches!(report, PtyChannelReport::State { .. }) {
+                            1
+                        } else {
+                            WAKE_REPORT_ATTEMPTS
                         };
-                        let _ = tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(req)).await;
+                        for _ in 0..attempts {
+                            let req = Request::ReportPtyChannel {
+                                agent: agent_id.clone(),
+                                process_started_at: child_born,
+                                observed_at,
+                                report: report.clone(),
+                                token: Some(token.clone()),
+                            };
+                            match tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(req)).await {
+                                Ok(Ok(Response::Ok)) => {
+                                    if injected {
+                                        wake_reports_applied = wake_reports_sent;
+                                        status_tx.send_modify(|status| {
+                                            status.wake_reports_applied = wake_reports_applied;
+                                            status.wake_in_flight_on_record = true;
+                                        });
+                                    }
+                                    break;
+                                }
+                                // Refused: asking again changes nothing.
+                                Ok(Ok(_)) => break,
+                                // No answer, or the daemon is away.
+                                Ok(Err(_)) | Err(_) => {}
+                            }
+                        }
                     }
                 }
                 Some(()) = check_req_rx.recv() => {
                     if let Some(agent_id) = bound_agent.as_ref()
                         && let Some(check) = fetch_verified_wake_check(&backend, agent_id, &token).await
                     {
+                        if check.wake_in_flight_on_record {
+                            wake_reports_applied = wake_reports_sent;
+                        }
                         let _ = status_tx.send(PollerStatus {
                             bound: true,
                             paused: check.paused,
                             lifecycle_allows_wake: check.lifecycle.allows_wake(),
                             wake_in_flight_on_record: check.wake_in_flight_on_record,
+                            wake_reports_applied,
                         });
                         if !check.deliverable_messages.is_empty()
                             && check.lifecycle.allows_wake()
@@ -827,17 +953,22 @@ mod unix {
                                     paused: false,
                                     lifecycle_allows_wake: true,
                                     wake_in_flight_on_record: false,
+                                    wake_reports_applied,
                                 });
                             }
                         }
                     } else if let Some(agent_id) = bound_agent.as_ref()
                         && let Some(check) = fetch_verified_wake_check(&backend, agent_id, &token).await
                     {
+                        if check.wake_in_flight_on_record {
+                            wake_reports_applied = wake_reports_sent;
+                        }
                         let _ = status_tx.send(PollerStatus {
                             bound: true,
                             paused: check.paused,
                             lifecycle_allows_wake: check.lifecycle.allows_wake(),
                             wake_in_flight_on_record: check.wake_in_flight_on_record,
+                            wake_reports_applied,
                         });
                     }
                 }
@@ -981,6 +1112,35 @@ mod unix {
             let pid = child.id();
             let born = agentdocker_host::procinfo::start_time(pid).unwrap_or_else(Utc::now);
             (inner, child, pid, born)
+        }
+
+        /// A wake is forgotten only on the daemon's word about that wake. A
+        /// record that does not show it yet, because the daemon has not taken
+        /// its report, is no word: the timeout and its clean-up must still run.
+        #[test]
+        fn a_wake_is_over_only_once_the_daemon_took_its_report_and_shows_it_gone() {
+            let wake = LocalWake {
+                injected_at: Utc::now(),
+                seq: 2,
+            };
+            // The daemon is slow: the earlier wake's report is all it has, and
+            // its record shows nothing in flight.
+            assert!(!wake_over_on_record(wake, 1, false));
+            // It took this wake's report and still holds it.
+            assert!(!wake_over_on_record(wake, 2, true));
+            // A turn acknowledged it, or it was settled.
+            assert!(wake_over_on_record(wake, 2, false));
+        }
+
+        /// A short write leaves the rest of the line owed, in order; a whole
+        /// write and a write past the end owe nothing.
+        #[test]
+        fn a_short_write_owes_the_rest_of_the_line() {
+            assert_eq!(owed_after(PTY_WAKE_BYTES, 0), PTY_WAKE_BYTES);
+            assert_eq!(owed_after(PTY_WAKE_BYTES, 7), &PTY_WAKE_BYTES[7..]);
+            assert!(owed_after(PTY_WAKE_BYTES, PTY_WAKE_BYTES.len()).is_empty());
+            assert!(owed_after(PTY_WAKE_BYTES, PTY_WAKE_BYTES.len() + 3).is_empty());
+            assert_eq!(owed_after(PTY_WAKE_BYTES, 7).last(), Some(&b'\r'));
         }
 
         #[test]
@@ -1186,8 +1346,9 @@ mod unix {
                     let _ = read_available_nonblocking(user_slave.as_raw_fd(), &mut buf);
                     assert_eq!(buf, b"k", "round {round}");
                     last_typed_at = Some(Utc::now());
-                    assert!(
-                        write_atomic_nonblocking(child_pty.master().as_raw_fd(), &buf).unwrap()
+                    assert_eq!(
+                        write_once_nonblocking(child_pty.master().as_raw_fd(), &buf).unwrap(),
+                        buf.len()
                     );
                 }
 
