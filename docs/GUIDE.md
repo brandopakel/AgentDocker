@@ -1154,7 +1154,11 @@ draft sits in its composer as *Waiting for an unsent draft in its composer*, and
 waiting ten seconds after Esc before waking a cancelled session again); if the
 composer screen is not recognised or a wake line is not taken, `ps` and the app
 say *Not receiving messages · …* with the reason and fall back automatically to
-turn-end standby. A plain `agy` started outside `agentdocker` sits idle until its
+turn-end standby. The wake is one fixed line that AgentDocker types into the empty
+composer and sends, `[AgentDocker wake] Read queued messages.`: it appears in the
+conversation, and in agy's own history when you press the up arrow, as a prompt
+you did not write. The messages themselves are never typed into the terminal; the
+session's hook hands them over at the start of that turn. A plain `agy` started outside `agentdocker` sits idle until its
 next prompt unless armed to stand by. Sessions already open load the hook when
 they start again.
 `agentdocker setup --remove antigravity` takes the entry out.
