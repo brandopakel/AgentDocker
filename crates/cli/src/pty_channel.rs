@@ -330,6 +330,36 @@ mod unix {
         Ok(eof)
     }
 
+    /// What a child's process is doing, asked without waiting.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum ChildState {
+        Running,
+        /// It stopped itself or was stopped (Ctrl-Z in its own terminal).
+        Stopped,
+        /// It ended; reading this reaped it.
+        Ended(std::process::ExitStatus),
+    }
+
+    /// Asks the kernel about `pid`, a child of this process, stops included:
+    /// the CLI is in raw mode on its own terminal, so Ctrl-Z reaches it as a
+    /// key and it stops itself, which no signal to this wrapper says.
+    pub(super) fn child_state(pid: u32) -> ChildState {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return ChildState::Running;
+        };
+        let mut status: libc::c_int = 0;
+        // SAFETY: `status` is a valid out-pointer; `WNOHANG` never blocks.
+        let got = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+        if got != pid {
+            return ChildState::Running;
+        }
+        if libc::WIFSTOPPED(status) {
+            ChildState::Stopped
+        } else {
+            ChildState::Ended(std::process::ExitStatus::from_raw(status))
+        }
+    }
+
     fn exit_code_of(status: std::process::ExitStatus) -> i32 {
         if let Some(code) = status.code() {
             code
@@ -498,8 +528,20 @@ mod unix {
             tokio::select! {
                 biased;
                 _ = sigchld.recv() => {
-                    if let Some(status) = child.try_wait()? {
-                        break status;
+                    match child_state(child_pid) {
+                        ChildState::Ended(status) => break status,
+                        ChildState::Stopped => {
+                            // The CLI stopped itself: give the person their
+                            // shell back, as it would have without a wrapper.
+                            // `fg` continues this process, and the SIGCONT
+                            // branch below continues the CLI.
+                            let _ = raw_guard.suspend_to_cooked();
+                            // SAFETY: stopping our own process after restoring termios.
+                            unsafe {
+                                libc::kill(std::process::id() as i32, libc::SIGSTOP);
+                            }
+                        }
+                        ChildState::Running => {}
                     }
                 }
                 _ = sigwinch.recv() => {
@@ -1130,6 +1172,44 @@ mod unix {
             assert!(!wake_over_on_record(wake, 2, true));
             // A turn acknowledged it, or it was settled.
             assert!(wake_over_on_record(wake, 2, false));
+        }
+
+        /// A child that stops itself reads as stopped, not as running and not
+        /// as ended, and as ended once it has been continued and has exited.
+        #[test]
+        fn a_child_that_stops_itself_reads_as_stopped_then_as_ended() {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "kill -STOP $$; exit 7"])
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match child_state(pid) {
+                    ChildState::Stopped => break,
+                    ChildState::Running => {
+                        assert!(std::time::Instant::now() < deadline, "never stopped");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    ChildState::Ended(status) => panic!("ended before stopping: {status:?}"),
+                }
+            }
+            // SAFETY: continuing our own child.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGCONT);
+            }
+            let status = loop {
+                match child_state(pid) {
+                    ChildState::Ended(status) => break status,
+                    _ => {
+                        assert!(std::time::Instant::now() < deadline, "never ended");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            };
+            assert_eq!(exit_code_of(status), 7);
+            // Reaped by the reading above: std has nothing left to wait for.
+            let _ = child.try_wait();
         }
 
         /// A short write leaves the rest of the line owed, in order; a whole
