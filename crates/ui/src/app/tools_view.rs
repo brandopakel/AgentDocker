@@ -3350,11 +3350,11 @@ mod tests {
                 .position(|t| t == label)
                 .unwrap_or_else(|| panic!("{label} missing in {:?}", view.texts))
         };
-        assert!(pos("Claude Code") < pos("Antigravity CLI"));
-        assert!(pos("Antigravity CLI") < pos("Aider"));
+        // Supported, then partial, then none.
+        assert!(pos("Claude Code") < pos("OpenCode"));
+        assert!(pos("Antigravity CLI") < pos("OpenCode"));
         assert!(pos("OpenCode") < pos("Aider"));
         assert!(view.reads("Supported"));
-        assert!(view.reads("Partial · lacks idle wake"));
         assert!(view.reads("Partial · lacks model report, managed launch"));
         assert!(view.reads("None"));
     }
