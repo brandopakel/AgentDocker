@@ -104,7 +104,9 @@ impl State {
             Readiness::Silent => Self::Silent,
             Readiness::Unreachable => Self::Unreachable,
             Readiness::AwaitsCheckIn => Self::WaitsForCheckIn,
-            Readiness::WaitsForPrompt | Readiness::StandbyEnded => Self::WaitingForPrompt,
+            Readiness::WaitsForPrompt | Readiness::AwaitsFirstPrompt | Readiness::StandbyEnded => {
+                Self::WaitingForPrompt
+            }
             Readiness::Ready { .. } | Readiness::StandingBy => Self::WaitingToTake,
             Readiness::HeldForTyping => Self::HeldForTyping,
             Readiness::HeldForDraft => Self::HeldForDraft,

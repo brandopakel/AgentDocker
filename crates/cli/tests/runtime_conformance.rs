@@ -3861,10 +3861,15 @@ mod unix_suite {
                 observed_at: now,
             },
         );
+        let expected_mcp_only = if runtime == "antigravity" {
+            State::AwaitsFirstPrompt
+        } else {
+            State::WaitsForPrompt
+        };
         assert_eq!(
             readiness::decide(&contacted, now, None).state,
-            State::WaitsForPrompt,
-            "{runtime} with MCP contact alone must read WaitsForPrompt"
+            expected_mcp_only,
+            "{runtime} with MCP contact alone must read {expected_mcp_only:?}"
         );
     }
 
@@ -3950,11 +3955,36 @@ mod unix_suite {
         agy.status = AgentStatus::Running;
         agy.process_started_at = Some(birth);
         agy.adapter_contacts.insert(
+            AdapterKind::Mcp,
+            AdapterContact {
+                process_started_at: birth,
+                observed_at: now,
+            },
+        );
+        let before_first_turn = readiness::decide(&agy, now, None);
+        assert_eq!(before_first_turn.state, State::AwaitsFirstPrompt);
+        assert!(
+            before_first_turn
+                .state
+                .words(&agy, now)
+                .contains("Waiting for its first prompt")
+                && before_first_turn
+                    .state
+                    .words(&agy, now)
+                    .contains("type \"ready\"")
+        );
+
+        agy.adapter_contacts.insert(
             AdapterKind::Hooks,
             AdapterContact {
                 process_started_at: birth,
                 observed_at: now,
             },
+        );
+        assert_eq!(
+            readiness::decide(&agy, now, None).state,
+            State::WaitsForPrompt,
+            "antigravity after a turn without standby must read WaitsForPrompt"
         );
         let until = now + ChronoDuration::minutes(25);
         agy.standby = Some(Standby {
