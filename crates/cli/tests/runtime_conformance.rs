@@ -3589,6 +3589,57 @@ mod unix_suite {
             std::thread::sleep(Duration::from_millis(100));
         }
 
+        // Leg 3: what the real CLI does when a turn is cancelled with Esc: it
+        // runs no hook at all, so the hooks' last word stays "in a turn". The
+        // empty composer, drawn after that word and standing since, is what
+        // tells; the wake waits out the cancel's quiet and then goes.
+        let _ = agy_tui_ctl(
+            &ctl_sock,
+            json!({
+                "kind": "hook",
+                "cwd": proj,
+                "event": {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": cid,
+                    "cwd": proj,
+                    "invocationNum": 0,
+                    "userPrompt": "work before an esc that no hook reports",
+                }
+            }),
+        );
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "active_turn"}));
+        std::thread::sleep(Duration::from_millis(450));
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "idle"}));
+        send_peer_message(env, &proj, &id, "wake-agy-after-silent-esc");
+        std::thread::sleep(Duration::from_millis(2000));
+        assert_eq!(
+            agy_tui_ctl(&ctl_sock, json!({"kind": "state"}))["wake_turns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "a cancel no hook reported still has a cancel's quiet"
+        );
+        let wake3_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let st = agy_tui_ctl(&ctl_sock, json!({"kind": "state"}));
+            let turns = st["wake_turns"].as_array().unwrap();
+            if turns.len() >= 3 {
+                assert!(
+                    turns[2]["injectSteps"]
+                        .to_string()
+                        .contains("wake-agy-after-silent-esc"),
+                    "the wake after a silent cancel must deliver the queued message: {turns:?}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < wake3_deadline,
+                "the channel stayed deaf after a cancel that no hook reported: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
         let _ = agy_tui_ctl(&ctl_sock, json!({"kind": "exit"}));
         let status = wrapper.wait().unwrap();
         assert_eq!(status.code(), Some(0), "wrapper must propagate clean exit");
@@ -3952,6 +4003,7 @@ mod unix_suite {
                 surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
                 screen: agentdocker_core::PtyScreenObservation::EmptyIdle,
                 typing_until: None,
+                idle_since: None,
             },
             now,
             true,
@@ -3968,6 +4020,7 @@ mod unix_suite {
                 surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
                 screen: agentdocker_core::PtyScreenObservation::DraftPresent,
                 typing_until: None,
+                idle_since: None,
             },
             now,
             true,
@@ -3986,6 +4039,7 @@ mod unix_suite {
                 surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
                 screen: agentdocker_core::PtyScreenObservation::Unrecognised,
                 typing_until: None,
+                idle_since: None,
             },
             now,
             true,
@@ -3997,6 +4051,7 @@ mod unix_suite {
                 surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
                 screen: agentdocker_core::PtyScreenObservation::Unrecognised,
                 typing_until: None,
+                idle_since: None,
             },
             paused_at,
             true,

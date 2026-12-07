@@ -172,6 +172,12 @@ pub struct PtyChannelRecord {
     pub unrecognised_since: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typing_until: Option<DateTime<Utc>>,
+    /// Since when the empty idle composer has stood with nothing drawn, as
+    /// its controller last reported it; `None` on any other screen. It is
+    /// what tells a turn the person cancelled, which the CLI ends with no
+    /// hook, from one still running ([`derive_hook_gates`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_in_flight: Option<PtyWakeRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +198,10 @@ pub enum PtyChannelReport {
         screen: PtyScreenObservation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         typing_until: Option<DateTime<Utc>>,
+        /// On an `empty_idle` screen, when the CLI last drew anything:
+        /// since when that composer has stood ([`ComposerTracker::idle_since`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_since: Option<DateTime<Utc>>,
     },
     WakeInjected {
         surface: PtyChannelSurface,
@@ -231,6 +241,7 @@ impl PtyChannelRecord {
             has_matched_idle: false,
             unrecognised_since: None,
             typing_until: None,
+            idle_since: None,
             wake_in_flight: None,
             late_wake: None,
             paused: None,
@@ -361,10 +372,12 @@ impl PtyChannelRecord {
                 surface,
                 screen,
                 typing_until,
+                idle_since,
             } => {
                 self.surface = surface;
                 self.screen = screen;
                 self.typing_until = typing_until;
+                self.idle_since = idle_since.filter(|_| screen == PtyScreenObservation::EmptyIdle);
                 match screen {
                     PtyScreenObservation::EmptyIdle => {
                         self.has_matched_idle = true;
@@ -549,6 +562,25 @@ pub fn derive_hook_gates(
     else {
         return (PtyLifecycle::Starting, PtyTurnEnd::Blocked);
     };
+    // A turn the person cancels with Esc ends with no hook at all: the last
+    // word of the hooks stays "in a turn" for good. The terminal says
+    // otherwise: the empty idle composer, drawn after that last word and
+    // standing since. A running turn never shows it (its composer row reads
+    // `esc to cancel`), so it is taken as a cancel, with a cancel's quiet.
+    if obs.activity != ReportedActivity::Idle
+        && let Some(stood_since) = idle_composer_since(agent, born, obs.observed_at)
+    {
+        if provider_blocked {
+            return (PtyLifecycle::Idle, PtyTurnEnd::Blocked);
+        }
+        let until = stood_since + CANCEL_QUIET;
+        let turn_end = if now < until {
+            PtyTurnEnd::CancelQuiet { until }
+        } else {
+            PtyTurnEnd::Allow
+        };
+        return (PtyLifecycle::Idle, turn_end);
+    }
     match obs.activity {
         ReportedActivity::Working => {
             let lifecycle = match &obs.tool {
@@ -579,6 +611,24 @@ pub fn derive_hook_gates(
             (PtyLifecycle::Idle, turn_end)
         }
     }
+}
+
+/// Since when this process's owned terminal has shown the empty idle composer
+/// with nothing drawn, if that began after `after`: what a controller's last
+/// state report says, for a record whose hooks have said nothing since.
+fn idle_composer_since(
+    agent: &AgentRecord,
+    born: DateTime<Utc>,
+    after: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let pty = agent
+        .pty_channel
+        .as_ref()
+        .filter(|pty| pty.for_generation(Some(born)))?;
+    if pty.screen != PtyScreenObservation::EmptyIdle {
+        return None;
+    }
+    pty.idle_since.filter(|since| *since > after)
 }
 
 /// Timestamp of the latest cleanly completed turn for this process generation,
@@ -871,6 +921,15 @@ impl ComposerTracker {
     }
 
     /// Project the settled screen onto [`PtyScreenObservation`] for reporting.
+    /// Since when the empty idle composer has stood: the time of the last
+    /// byte the CLI drew, while the settled screen is that composer.
+    pub fn idle_since(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self.settled_match(now)? {
+            ScreenMatch::EmptyIdle { .. } => self.last_output_at,
+            _ => None,
+        }
+    }
+
     pub fn observation_at(&self, now: DateTime<Utc>) -> Option<PtyScreenObservation> {
         Some(match self.settled_match(now)? {
             ScreenMatch::EmptyIdle { .. } => PtyScreenObservation::EmptyIdle,
@@ -1233,6 +1292,156 @@ mod tests {
         ));
     }
 
+    /// The CLI ends a turn the person cancels with Esc without running any
+    /// hook, so the hooks' last word stays "in a turn". The idle composer,
+    /// drawn after that word and standing since, is what says the turn is
+    /// over; one that stood before the turn began says nothing.
+    #[test]
+    fn a_turn_cancelled_with_no_hook_is_known_by_the_idle_composer_standing_after_it() {
+        let birth = t0();
+        let mut agent = AgentRecord::new(
+            AgentSpec {
+                name: "agy-1".into(),
+                runtime: "antigravity".into(),
+                ..Default::default()
+            },
+            false,
+            birth,
+        );
+        agent.status = AgentStatus::Running;
+        agent.process_started_at = Some(birth);
+        let turn_began = birth + Duration::seconds(60);
+        let in_turn = |activity| ActivityObservation {
+            activity,
+            observed_at: turn_began,
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: None,
+            turn_end: None,
+        };
+        agent.reported_activity = Some(in_turn(ReportedActivity::Working));
+        let state = |screen, idle_since| PtyChannelReport::State {
+            surface: PtyChannelSurface::TerminalWrapper,
+            screen,
+            typing_until: None,
+            idle_since,
+        };
+        let mut pty = PtyChannelRecord::new(birth, PtyChannelSurface::TerminalWrapper, birth);
+
+        // The composer as it stood before the turn: no word about the turn.
+        pty.apply_report(
+            state(
+                PtyScreenObservation::EmptyIdle,
+                Some(turn_began - Duration::seconds(5)),
+            ),
+            turn_began + Duration::seconds(1),
+            false,
+            None,
+        );
+        agent.pty_channel = Some(pty.clone());
+        assert_eq!(
+            derive_hook_gates(&agent, false, turn_began + Duration::seconds(30)),
+            (PtyLifecycle::InTurn, PtyTurnEnd::Blocked)
+        );
+
+        // The running turn's screen: any other screen forgets the standing.
+        pty.apply_report(
+            state(
+                PtyScreenObservation::Unrecognised,
+                Some(turn_began + Duration::seconds(2)),
+            ),
+            turn_began + Duration::seconds(2),
+            false,
+            None,
+        );
+        assert_eq!(pty.idle_since, None);
+
+        // Esc: the composer is drawn empty four seconds into the turn, and stands.
+        let drawn = turn_began + Duration::seconds(4);
+        pty.apply_report(
+            state(PtyScreenObservation::EmptyIdle, Some(drawn)),
+            drawn + Duration::milliseconds(200),
+            false,
+            None,
+        );
+        agent.pty_channel = Some(pty.clone());
+        assert_eq!(
+            derive_hook_gates(&agent, false, drawn + Duration::seconds(1)),
+            (
+                PtyLifecycle::Idle,
+                PtyTurnEnd::CancelQuiet {
+                    until: drawn + CANCEL_QUIET
+                }
+            ),
+            "a cancel's quiet runs from when the composer was drawn"
+        );
+        assert_eq!(
+            derive_hook_gates(&agent, false, drawn + CANCEL_QUIET),
+            (PtyLifecycle::Idle, PtyTurnEnd::Allow)
+        );
+        assert_eq!(
+            derive_hook_gates(&agent, true, drawn + CANCEL_QUIET),
+            (PtyLifecycle::Idle, PtyTurnEnd::Blocked),
+            "a provider block still closes the gate"
+        );
+
+        // The same for a tool the person was asked about and dismissed.
+        agent.reported_activity = Some(in_turn(ReportedActivity::Waiting));
+        assert_eq!(
+            derive_hook_gates(&agent, false, drawn + CANCEL_QUIET),
+            (PtyLifecycle::Idle, PtyTurnEnd::Allow)
+        );
+
+        // A later hook is a later word: the turn runs again.
+        let mut later = in_turn(ReportedActivity::Working);
+        later.observed_at = drawn + Duration::seconds(20);
+        agent.reported_activity = Some(later);
+        assert_eq!(
+            derive_hook_gates(&agent, false, drawn + Duration::seconds(40)),
+            (PtyLifecycle::InTurn, PtyTurnEnd::Blocked)
+        );
+
+        // Another process's channel record says nothing about this one.
+        agent.reported_activity = Some(in_turn(ReportedActivity::Working));
+        let mut other = pty.clone();
+        other.process_started_at = birth - Duration::seconds(1);
+        agent.pty_channel = Some(other);
+        assert_eq!(
+            derive_hook_gates(&agent, false, drawn + CANCEL_QUIET),
+            (PtyLifecycle::InTurn, PtyTurnEnd::Blocked)
+        );
+    }
+
+    /// The tracker says since when the empty idle composer has stood: the
+    /// last byte drawn, and nothing on any other screen or before it settles.
+    #[test]
+    fn the_tracker_says_since_when_the_idle_composer_has_stood() {
+        let (tracker, settled) = feed_settled(
+            100,
+            28,
+            include_bytes!("../tests/fixtures/agy_1_5_21/idle_100x28.bin"),
+        );
+        assert_eq!(
+            tracker.idle_since(settled - Duration::milliseconds(1)),
+            None
+        );
+        assert_eq!(tracker.idle_since(settled), Some(t0()));
+        assert_eq!(
+            tracker.idle_since(settled + Duration::seconds(30)),
+            Some(t0())
+        );
+        for other in [
+            include_bytes!("../tests/fixtures/agy_1_5_21/draft_100x28.bin").as_slice(),
+            include_bytes!("../tests/fixtures/agy_1_5_21/active_turn_100x28.bin").as_slice(),
+            include_bytes!("../tests/fixtures/agy_1_5_21/permission_100x28.bin").as_slice(),
+        ] {
+            let (tracker, settled) = feed_settled(100, 28, other);
+            assert_eq!(tracker.idle_since(settled), None);
+        }
+    }
+
     #[test]
     fn hook_gates_derive_every_lifecycle_and_turn_end_transition() {
         let birth = t0();
@@ -1367,6 +1576,7 @@ mod tests {
                 surface: PtyChannelSurface::TerminalWrapper,
                 screen: PtyScreenObservation::Unrecognised,
                 typing_until: None,
+                idle_since: None,
             },
             birth + Duration::seconds(1),
             true,
@@ -1378,6 +1588,7 @@ mod tests {
                 surface: PtyChannelSurface::TerminalWrapper,
                 screen: PtyScreenObservation::Unrecognised,
                 typing_until: None,
+                idle_since: None,
             },
             birth + Duration::seconds(4),
             true,
@@ -1395,6 +1606,7 @@ mod tests {
                 surface: PtyChannelSurface::TerminalWrapper,
                 screen: PtyScreenObservation::EmptyIdle,
                 typing_until: None,
+                idle_since: None,
             },
             birth + Duration::seconds(5),
             true,

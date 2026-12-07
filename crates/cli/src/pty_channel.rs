@@ -520,6 +520,7 @@ mod unix {
         let mut last_typed_at: Option<DateTime<Utc>> = None;
         let mut last_reported_screen: Option<PtyScreenObservation> = None;
         let mut last_reported_typing: Option<DateTime<Utc>> = None;
+        let mut last_reported_idle_since: Option<DateTime<Utc>> = None;
         let mut last_report_at: Option<DateTime<Utc>> = None;
         let mut wake_in_flight: Option<LocalWake> = None;
         let mut wakes_injected: u64 = 0;
@@ -538,28 +539,27 @@ mod unix {
         let mut user_in_open = true;
 
         let exit_status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
+            // Asked on every pass, a tick at the latest: the runtime's handler
+            // for SIGCHLD is told of a child that ended, not of one that
+            // stopped, so a stop is found by asking.
+            match child_state(child_pid) {
+                ChildState::Ended(status) => break status,
+                ChildState::Stopped => {
+                    // The CLI stopped itself (Ctrl-Z reaches it as a key): give
+                    // the person their shell back, as it would without a
+                    // wrapper. `fg` continues this process, and the SIGCONT
+                    // branch below continues the CLI.
+                    let _ = raw_guard.suspend_to_cooked();
+                    // SAFETY: stopping our own process after restoring termios.
+                    unsafe {
+                        libc::kill(std::process::id() as i32, libc::SIGSTOP);
+                    }
+                }
+                ChildState::Running => {}
             }
             tokio::select! {
                 biased;
-                _ = sigchld.recv() => {
-                    match child_state(child_pid) {
-                        ChildState::Ended(status) => break status,
-                        ChildState::Stopped => {
-                            // The CLI stopped itself: give the person their
-                            // shell back, as it would have without a wrapper.
-                            // `fg` continues this process, and the SIGCONT
-                            // branch below continues the CLI.
-                            let _ = raw_guard.suspend_to_cooked();
-                            // SAFETY: stopping our own process after restoring termios.
-                            unsafe {
-                                libc::kill(std::process::id() as i32, libc::SIGSTOP);
-                            }
-                        }
-                        ChildState::Running => {}
-                    }
-                }
+                _ = sigchld.recv() => {}
                 _ = sigwinch.recv() => {
                     if let Some((cols, rows)) = pty::window_size(size_fd) {
                         let _ = pty::set_window_size(master_raw, cols, rows);
@@ -847,13 +847,22 @@ mod unix {
                             let unrecognised_tick = screen == PtyScreenObservation::Unrecognised
                                 && !poller.paused
                                 && poller.lifecycle_allows_wake;
+                            // While the hooks say a turn runs, an idle composer
+                            // drawn anew is news: it is how a cancelled turn,
+                            // which ends with no hook, is known.
+                            let idle_since = tracker.idle_since(now);
+                            let stood_anew = !poller.lifecycle_allows_wake
+                                && idle_since.is_some()
+                                && idle_since != last_reported_idle_since;
                             if last_reported_screen != Some(screen)
                                 || last_reported_typing != typing_until
                                 || unrecognised_tick
+                                || stood_anew
                                 || heartbeat_due
                             {
                                 last_reported_screen = Some(screen);
                                 last_reported_typing = typing_until;
+                                last_reported_idle_since = idle_since;
                                 last_report_at = Some(now);
                                 let _ = report_tx.try_send((
                                     now,
@@ -861,6 +870,7 @@ mod unix {
                                         surface: PtyChannelSurface::TerminalWrapper,
                                         screen,
                                         typing_until,
+                                        idle_since,
                                     },
                                 ));
                             }

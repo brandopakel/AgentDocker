@@ -1048,6 +1048,7 @@ struct SupervisedPtyDriver {
     last_typed_at: Option<chrono::DateTime<Utc>>,
     last_reported_screen: Option<agentdocker_core::PtyScreenObservation>,
     last_reported_typing: Option<chrono::DateTime<Utc>>,
+    last_reported_idle_since: Option<chrono::DateTime<Utc>>,
     last_report_at: Option<chrono::DateTime<Utc>>,
     wake_in_flight: Option<chrono::DateTime<Utc>>,
     ctrl_u_sent_at: Option<chrono::DateTime<Utc>>,
@@ -1060,6 +1061,7 @@ impl SupervisedPtyDriver {
             last_typed_at: None,
             last_reported_screen: None,
             last_reported_typing: None,
+            last_reported_idle_since: None,
             last_report_at: None,
             wake_in_flight: None,
             ctrl_u_sent_at: None,
@@ -1288,13 +1290,22 @@ async fn relay_until_exit(
                         let unrecognised_tick = screen == PtyScreenObservation::Unrecognised
                             && !snap.paused
                             && snap.lifecycle.allows_wake();
+                        // While the hooks say a turn runs, an idle composer
+                        // drawn anew is news: how a cancelled turn, which
+                        // ends with no hook, is known.
+                        let idle_since = driver.tracker.idle_since(now);
+                        let stood_anew = !snap.lifecycle.allows_wake()
+                            && idle_since.is_some()
+                            && idle_since != driver.last_reported_idle_since;
                         if driver.last_reported_screen != Some(screen)
                             || driver.last_reported_typing != typing_until
                             || unrecognised_tick
+                            || stood_anew
                             || heartbeat_due
                         {
                             driver.last_reported_screen = Some(screen);
                             driver.last_reported_typing = typing_until;
+                            driver.last_reported_idle_since = idle_since;
                             driver.last_report_at = Some(now);
                             daemon.report_supervised_pty_channel(
                                 id,
@@ -1304,6 +1315,7 @@ async fn relay_until_exit(
                                     surface: PtyChannelSurface::Supervised,
                                     screen,
                                     typing_until,
+                                    idle_since,
                                 },
                             );
                         }

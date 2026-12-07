@@ -1151,7 +1151,9 @@ and Linux, a session started with `agentdocker agy` or launched by AgentDocker
 through its owned-PTY live channel whenever its composer is empty and idle (holding
 three seconds while you type, holding without touching your text while an unsent
 draft sits in its composer as *Waiting for an unsent draft in its composer*, and
-waiting ten seconds after Esc before waking a cancelled session again); if the
+waiting ten seconds after Esc before waking a cancelled session again: the CLI
+says nothing when you cancel, so `ps` goes on reading that turn as running until
+the session's next one, and the channel goes by the idle composer standing); if the
 composer screen is not recognised or a wake line is not taken, `ps` and the app
 say *Not receiving messages · …* with the reason and fall back automatically to
 turn-end standby. The wake is one fixed line that AgentDocker types into the empty

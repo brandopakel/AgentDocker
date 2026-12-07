@@ -2139,6 +2139,7 @@ mod tests {
                 surface: PtyChannelSurface::TerminalWrapper,
                 screen: PtyScreenObservation::EmptyIdle,
                 typing_until: None,
+                idle_since: None,
             },
         };
 
@@ -2340,6 +2341,7 @@ mod tests {
                 surface: PtyChannelSurface::TerminalWrapper,
                 screen: PtyScreenObservation::EmptyIdle,
                 typing_until: None,
+                idle_since: None,
             }))
             .await;
 

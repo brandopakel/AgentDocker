@@ -324,6 +324,17 @@ impl State {
                 "a hold for typing must end within one quiet window of its observation",
             );
         }
+        if let PtyChannelReport::State {
+            idle_since: Some(since),
+            ..
+        } = &report
+            && *since > observed_at
+        {
+            return Response::error(
+                ErrorCode::Invalid,
+                "an idle composer cannot have stood since after its own observation",
+            );
+        }
         let surface = match &report {
             PtyChannelReport::State { surface, .. }
             | PtyChannelReport::WakeInjected { surface, .. }
