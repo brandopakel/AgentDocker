@@ -1,10 +1,11 @@
 //! `agentdocker agy`: the Antigravity CLI started in this terminal, armed
 //! to stand by at the end of each turn its model finishes
 //! ([`agentdocker_core::agent::Standby`]) and given a first prompt of its own
-//! unless `--no-prompt` or an explicit prompt, conversation or command after
-//! `--` says otherwise. Because that CLI runs its hooks only during a turn,
-//! the first prompt registers the session through its hooks, reports its
-//! model and leaves it standing by for messages without the person typing.
+//! (for a fresh session or a resumed one) unless `--no-prompt` or an explicit
+//! prompt or command after `--` says otherwise. Because that CLI runs its
+//! hooks only during a turn, the first prompt registers the session through
+//! its hooks, reports its model and leaves it standing by for messages
+//! without the person typing.
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -16,13 +17,29 @@ use agentdocker_core::{HUMAN, Request};
 /// default is written: [`agentdocker_core::agent::STANDBY_LAUNCH_SECS`].
 pub(crate) const STANDBY_DEFAULT: &str = "8h";
 
-/// What a session started here is told as its first prompt when standby is
-/// armed, unless `--no-prompt` or `--` gives another.
-pub(crate) const FIRST_PROMPT_STANDBY: &str = "Read your role's profile and the project's plan in AgentDocker if any, say briefly that you are ready, and end your turn to stand by for messages.";
+// The first prompts. The session's hooks tell it at that turn's start who
+// it is, where the work stands, its project's memory and any messages
+// waiting, so the prompt asks for no tool: one would stop the turn at the
+// CLI's own permission prompt, and the session would not reach its standby
+// until the person answered. A waiting message that asks for work is taken
+// up at once.
 
-/// What a session started with `--standby off` is told as its first prompt
-/// unless `--no-prompt` or `--` gives another.
-pub(crate) const FIRST_PROMPT_PLAIN: &str = "Read your role's profile and the project's plan in AgentDocker if any, and say briefly that you are ready.";
+/// What a fresh session started here is told as its first prompt when standby
+/// is armed, unless `--no-prompt` or `--` gives another.
+pub(crate) const FIRST_PROMPT_STANDBY: &str = "AgentDocker started this session and has told you who you are, where the work stands and any messages waiting for you. Unless one of those messages asks you for work, call no tool now: answer with the one word ready and end your turn. You then stand by, and a message wakes you.";
+
+/// What a fresh session started with `--standby off` is told as its first
+/// prompt unless `--no-prompt` or `--` gives another.
+pub(crate) const FIRST_PROMPT_PLAIN: &str = "AgentDocker started this session and has told you who you are, where the work stands and any messages waiting for you. Unless one of those messages asks you for work, call no tool now: answer with the one word ready and end your turn.";
+
+/// What a resumed session (`--conversation`, `-r`, `--resume`, `-c`,
+/// `--continue`) started here is told as its first prompt when standby is
+/// armed, unless `--no-prompt` or `--` gives another.
+pub(crate) const RESUME_PROMPT_STANDBY: &str = "AgentDocker resumed this session and has told you who you are, where the work stands and any messages waiting for you. Unless one of those messages asks you for work, call no tool now: answer with the one word ready and end your turn. You then stand by, and a message wakes you.";
+
+/// What a resumed session started with `--standby off` is told as its first
+/// prompt unless `--no-prompt` or `--` gives another.
+pub(crate) const RESUME_PROMPT_PLAIN: &str = "AgentDocker resumed this session and has told you who you are, where the work stands and any messages waiting for you. Unless one of those messages asks you for work, call no tool now: answer with the one word ready and end your turn.";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -127,33 +144,36 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
 }
 
 /// The first prompt `agentdocker agy` passes when `--no-prompt` was not given
-/// and `--` carried none of the person's own.
-pub(crate) fn first_prompt(standby: u64) -> &'static str {
-    if standby > 0 {
-        FIRST_PROMPT_STANDBY
-    } else {
-        FIRST_PROMPT_PLAIN
+/// and `--` carried none of the person's own: a resume prompt when `resumed`
+/// is true, otherwise the fresh orientation prompt.
+pub(crate) fn first_prompt(standby: u64, resumed: bool) -> &'static str {
+    match (resumed, standby > 0) {
+        (false, true) => FIRST_PROMPT_STANDBY,
+        (false, false) => FIRST_PROMPT_PLAIN,
+        (true, true) => RESUME_PROMPT_STANDBY,
+        (true, false) => RESUME_PROMPT_PLAIN,
     }
 }
 
 /// Build the CLI's argv tail from the options after `--`, adding
 /// AgentDocker's first prompt unless `no_prompt` is set or `arguments`
-/// already names a prompt, a resumed conversation, help/version or a
-/// subcommand, and prepending any session-only `--settings`.
+/// already names a prompt, help/version or a subcommand, and prepending any
+/// session-only `--settings`.
 fn prepare_arguments(
     mut arguments: Vec<String>,
     standby: u64,
     no_prompt: bool,
     session_settings: Option<String>,
 ) -> Vec<String> {
-    if !no_prompt && !gives_own_prompt_or_command(&arguments) {
+    let (own_prompt_or_command, resumed) = inspect_arguments(&arguments);
+    if !no_prompt && !own_prompt_or_command {
         let insert_at = arguments
             .iter()
             .position(|word| word == "--")
             .unwrap_or(arguments.len());
         arguments.splice(
             insert_at..insert_at,
-            ["-i".to_owned(), first_prompt(standby).to_owned()],
+            ["-i".to_owned(), first_prompt(standby, resumed).to_owned()],
         );
     }
     if let Some(settings) = session_settings {
@@ -162,27 +182,27 @@ fn prepare_arguments(
     arguments
 }
 
-/// Whether `arguments` (what followed `--`) already chooses a prompt, a
-/// resumed conversation, a subcommand or help/version, so AgentDocker's
-/// default `-i` prompt must not be added.
-fn gives_own_prompt_or_command(arguments: &[String]) -> bool {
+/// Inspect `arguments` (what followed `--`) for `(own_prompt_or_command,
+/// resumed)`. `PROMPT_OR_MODE_FLAGS`, `RESUME_FLAGS` and `BOOLEAN_SWITCHES`
+/// come from `agy --help` on Antigravity CLI 1.5.21; there,
+/// `--conversation <id> -i <prompt>` resumes the conversation and runs the
+/// prompt in it.
+fn inspect_arguments(arguments: &[String]) -> (bool, bool) {
     const PROMPT_OR_MODE_FLAGS: &[&str] = &[
         "i",
         "prompt-interactive",
         "p",
         "print",
         "prompt",
-        "c",
-        "continue",
-        "r",
-        "resume",
-        "conversation",
         "h",
         "help",
         "v",
         "version",
     ];
+    const RESUME_FLAGS: &[&str] = &["c", "continue", "r", "resume", "conversation"];
     const BOOLEAN_SWITCHES: &[&str] = &[
+        "c",
+        "continue",
         "dangerously-skip-permissions",
         "disable-slash-commands",
         "new-project",
@@ -190,23 +210,27 @@ fn gives_own_prompt_or_command(arguments: &[String]) -> bool {
         "remote-control",
         "sandbox",
     ];
+    let mut resumed = false;
     let mut iter = arguments.iter().peekable();
     while let Some(word) = iter.next() {
         if word == "--" {
-            return iter.peek().is_some();
+            return (iter.peek().is_some(), resumed);
         }
         let Some(rest) = word.strip_prefix("--").or_else(|| word.strip_prefix('-')) else {
-            return true;
+            return (true, resumed);
         };
         if rest.is_empty() {
-            return true;
+            return (true, resumed);
         }
         let (flag, has_inline_value) = match rest.split_once('=') {
             Some((flag, _)) => (flag, true),
             None => (rest, false),
         };
         if PROMPT_OR_MODE_FLAGS.contains(&flag) {
-            return true;
+            return (true, resumed);
+        }
+        if RESUME_FLAGS.contains(&flag) {
+            resumed = true;
         }
         if !has_inline_value
             && !BOOLEAN_SWITCHES.contains(&flag)
@@ -215,7 +239,7 @@ fn gives_own_prompt_or_command(arguments: &[String]) -> bool {
             iter.next();
         }
     }
-    false
+    (false, resumed)
 }
 
 /// What a person starting a card on an Antigravity CLI session is told: how
@@ -340,32 +364,55 @@ mod tests {
             prepare_arguments(words(&["--model", "m"]), 28_800, true, None),
             words(&["--model", "m"])
         );
+        assert_eq!(
+            prepare_arguments(words(&["--conversation", "conv-123"]), 28_800, true, None),
+            words(&["--conversation", "conv-123"])
+        );
+
+        for resume in [
+            &["-c"][..],
+            &["--continue"],
+            &["-r", "conv-123"],
+            &["--resume=conv-123"],
+            &["--conversation", "conv-123"],
+            &["--conversation", "conv-123", "--model", "m"],
+        ] {
+            let mut expected = words(resume);
+            expected.extend(words(&["-i", RESUME_PROMPT_STANDBY]));
+            assert_eq!(
+                prepare_arguments(words(resume), 28_800, false, None),
+                expected,
+                "resumed conversation must get resume standby prompt: {resume:?}"
+            );
+        }
+        assert_eq!(
+            prepare_arguments(words(&["-c"]), 0, false, None),
+            words(&["-c", "-i", RESUME_PROMPT_PLAIN])
+        );
 
         for own in [
             &["-i", "Review the open cards"][..],
             &["--prompt-interactive", "Review the open cards"],
             &["--prompt-interactive=Review the open cards"],
             &["-prompt-interactive", "Review the open cards"],
+            &["--conversation", "conv-123", "-i", "Continue card"],
+            &["-c", "-i", "Continue card"],
             &["-p", "Summarize"],
             &["--print", "Summarize"],
             &["--prompt=Summarize"],
-            &["-c"],
-            &["--continue"],
-            &["-r", "conv-123"],
-            &["--resume=conv-123"],
-            &["--conversation", "conv-123"],
             &["models"],
             &["help"],
             &["--help"],
             &["-h"],
             &["--version"],
             &["--model", "gemini-example-high", "Review the open cards"],
+            &["-c", "Review the open cards"],
             &["--", "Review the open cards"],
         ] {
             assert_eq!(
                 prepare_arguments(words(own), 28_800, false, None),
                 words(own),
-                "person's own prompt, conversation or command must be kept as given: {own:?}"
+                "person's own prompt or command must be kept as given: {own:?}"
             );
         }
     }
