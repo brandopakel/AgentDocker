@@ -256,6 +256,114 @@ pub fn hooks_run(runtime: &str, document: &serde_json::Value, marker: &str) -> b
     hooks_configuration_matches_for(&hooks_document(runtime, document.clone()), marker, runtime)
 }
 
+/// The hooks files a project keeps for `runtime`, relative to the folder a
+/// session runs in: the runtime reads each of them beside its own file
+/// ([`hook_config_path`]) and runs the hooks of both (the Antigravity CLI
+/// once the person has trusted the folder). The first is the one `hook
+/// install` writes without `--user`. None for a runtime without a hooks
+/// adapter.
+pub fn project_hook_files(runtime: &str) -> Vec<PathBuf> {
+    match runtime {
+        "claude-code" => vec![
+            Path::new(".claude").join("settings.json"),
+            Path::new(".claude").join("settings.local.json"),
+        ],
+        "codex" => vec![Path::new(".codex").join("hooks.json")],
+        "antigravity" => vec![Path::new(".agents").join("hooks.json")],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a runtime's hooks file runs AgentDocker's adapter for any event,
+/// its hooks not switched off: one of our commands is enough, since that
+/// event then runs it once more beside any other file that runs it. A file
+/// that is absent, unreadable or not a hooks document runs none.
+pub fn hooks_file_runs_adapter(runtime: &str, file: &Path, marker: &str) -> bool {
+    let Ok(raw) = health::read_configuration(file) else {
+        return false;
+    };
+    let Some(value) = parsed_hooks(runtime, &raw) else {
+        return false;
+    };
+    value["disableAllHooks"] != true
+        && value["hooks"].as_object().is_some_and(|events| {
+            events
+                .values()
+                .filter_map(serde_json::Value::as_array)
+                .flatten()
+                .flat_map(|entry| entry["hooks"].as_array().into_iter().flatten())
+                .any(|hook| {
+                    hook["type"] == "command"
+                        && hook["command"].as_str().is_some_and(|command| {
+                            hook_command_matches_for(command, marker, runtime)
+                        })
+                })
+        })
+}
+
+/// The project hooks files ([`project_hook_files`]) in any of `folders` that
+/// run AgentDocker's adapter for `spec`, each once, the provider's own file
+/// never: a folder that is the provider's configuration root (Claude Code's
+/// in the home folder) holds that file, not a copy of it.
+pub fn project_hook_files_running(
+    spec: &RuntimeSpec,
+    roots: &Roots,
+    folders: &[PathBuf],
+    marker: &str,
+) -> Vec<PathBuf> {
+    if !hooks_supported(spec) {
+        return Vec::new();
+    }
+    let mut seen = std::collections::BTreeSet::from([crate::project::canonical(
+        &hook_config_path(spec, roots),
+    )]);
+    let mut running = Vec::new();
+    for folder in folders {
+        for file in project_hook_files(spec.name) {
+            let file = folder.join(file);
+            if seen.insert(crate::project::canonical(&file))
+                && hooks_file_runs_adapter(spec.name, &file, marker)
+            {
+                running.push(file);
+            }
+        }
+    }
+    running
+}
+
+/// How a project's copy of AgentDocker's hooks is taken out: `hook
+/// uninstall` in its folder for the file `hook install` writes there, by
+/// hand for another (Claude Code's local settings).
+pub fn project_copy_removal(runtime: &str, copy: &Path) -> String {
+    if project_hook_files(runtime)
+        .first()
+        .is_some_and(|file| copy.ends_with(file))
+    {
+        format!("`agentdocker hook uninstall {runtime}` in its folder")
+    } else {
+        "taking AgentDocker's entries out of it by hand".to_owned()
+    }
+}
+
+/// The project hooks files in `folders` that run AgentDocker's adapter while
+/// the provider's own file runs it too: a session in such a folder runs the
+/// adapter once from each file for every event they share, two
+/// registrations, two reports, two turn ends asking to stand by. Empty when
+/// the provider's file runs none of it.
+pub fn duplicate_hook_files(
+    spec: &RuntimeSpec,
+    roots: &Roots,
+    folders: &[PathBuf],
+    marker: &str,
+) -> Vec<PathBuf> {
+    if !hooks_supported(spec)
+        || !hooks_file_runs_adapter(spec.name, &hook_config_path(spec, roots), marker)
+    {
+        return Vec::new();
+    }
+    project_hook_files_running(spec, roots, folders, marker)
+}
+
 /// A runtime's hooks file, parsed and put into the common shape
 /// ([`hooks_document`]). A file with nothing in it holds no hooks: a
 /// provider that makes its configuration files empty has not broken them.
@@ -1600,5 +1708,137 @@ mod tests {
             assert!(hooks_supported_on(spec(name), true) && hooks_supported_on(spec(name), false));
         }
         assert!(!hooks_supported_on(spec("gemini-cli"), false));
+    }
+
+    /// A project's hooks file that runs our adapter beside the provider's
+    /// own file that runs it too is a copy: each event of a session there
+    /// runs the adapter once from each. One of our commands is enough to
+    /// count; hooks switched off, another tool's command, a missing file
+    /// and the provider's own file reached through the home folder are not.
+    #[test]
+    fn a_projects_hooks_file_beside_the_providers_own_is_a_copy() {
+        use serde_json::json;
+        let spec = |name| agentdocker_core::runtime::spec(name).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let home = temporary.path().join("home");
+        let project = temporary.path().join("project");
+        let roots = Roots::bare(&home);
+        let write = |file: &Path, document: &serde_json::Value| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, document.to_string()).unwrap();
+        };
+        let claude = spec("claude-code");
+        let command = claude_hook_command(Path::new("/opt/agentdocker")).unwrap();
+        let one_event =
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}});
+        let provider = hook_config_path(claude, &roots);
+        let shared = project.join(".claude/settings.json");
+        let local = project.join(".claude/settings.local.json");
+        let folders = [project.clone(), project.clone()];
+
+        // Nothing at the provider's: a project's own file is no copy.
+        write(&shared, &one_event);
+        assert!(hooks_file_runs_adapter(
+            "claude-code",
+            &shared,
+            "agentdocker"
+        ));
+        assert!(duplicate_hook_files(claude, &roots, &folders, "agentdocker").is_empty());
+        assert_eq!(
+            project_hook_files_running(claude, &roots, &folders, "agentdocker"),
+            std::slice::from_ref(&shared),
+            "a folder named twice is read once"
+        );
+
+        write(&provider, &one_event);
+        assert_eq!(
+            duplicate_hook_files(claude, &roots, &folders, "agentdocker"),
+            std::slice::from_ref(&shared)
+        );
+        write(&local, &one_event);
+        assert_eq!(
+            duplicate_hook_files(claude, &roots, &folders, "agentdocker"),
+            [shared.clone(), local.clone()],
+            "Claude Code's local settings run hooks too"
+        );
+        assert_eq!(
+            project_copy_removal("claude-code", &shared),
+            "`agentdocker hook uninstall claude-code` in its folder"
+        );
+        assert_eq!(
+            project_copy_removal("claude-code", &local),
+            "taking AgentDocker's entries out of it by hand"
+        );
+        std::fs::remove_file(&local).unwrap();
+
+        // Switched off, or somebody else's command, runs none of ours.
+        let mut off = one_event.clone();
+        off["disableAllHooks"] = true.into();
+        write(&shared, &off);
+        assert!(!hooks_file_runs_adapter(
+            "claude-code",
+            &shared,
+            "agentdocker"
+        ));
+        write(
+            &shared,
+            &json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./lint.sh"}]}]}}),
+        );
+        assert!(duplicate_hook_files(claude, &roots, &folders, "agentdocker").is_empty());
+        std::fs::write(&shared, "not json").unwrap();
+        assert!(!hooks_file_runs_adapter(
+            "claude-code",
+            &shared,
+            "agentdocker"
+        ));
+        assert!(!hooks_file_runs_adapter(
+            "claude-code",
+            &project.join("absent.json"),
+            "agentdocker"
+        ));
+
+        // Claude Code started in the home folder reads the provider's own
+        // file as the project's: it is not a copy of itself.
+        assert!(
+            duplicate_hook_files(claude, &roots, std::slice::from_ref(&home), "agentdocker")
+                .is_empty()
+        );
+
+        // The Antigravity CLI's file names its hooks; ours counts.
+        let antigravity = spec("antigravity");
+        if hooks_supported(antigravity) {
+            let named = json!({"agentdocker": {"Stop": [{"type": "command",
+                "command": "/opt/agentdocker hook antigravity || true", "timeout": 3600}]}});
+            let workspace = project.join(".agents/hooks.json");
+            write(&workspace, &named);
+            assert!(duplicate_hook_files(antigravity, &roots, &folders, "agentdocker").is_empty());
+            write(&hook_config_path(antigravity, &roots), &named);
+            assert_eq!(
+                duplicate_hook_files(antigravity, &roots, &folders, "agentdocker"),
+                std::slice::from_ref(&workspace)
+            );
+            let check = health::duplicated(antigravity, &roots, &folders, "agentdocker").unwrap();
+            assert_eq!(check.status, health::Status::Duplicated);
+            assert_eq!(
+                check.configuration.as_deref(),
+                Some(hook_config_path(antigravity, &roots).as_path())
+            );
+            assert!(
+                check.detail.contains(&workspace.display().to_string()),
+                "{}",
+                check.detail
+            );
+            assert!(
+                check
+                    .detail
+                    .contains("agentdocker hook uninstall antigravity"),
+                "{}",
+                check.detail
+            );
+            let mut off = named.clone();
+            off["agentdocker"]["enabled"] = false.into();
+            write(&workspace, &off);
+            assert!(health::duplicated(antigravity, &roots, &folders, "agentdocker").is_none());
+        }
     }
 }

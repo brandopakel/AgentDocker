@@ -267,7 +267,7 @@ MCP exposes voluntary coordination tools. Automatic denial requires the Claude C
 The MCP server gives the model tools it *may* call. Hooks make coordination happen whether or not it thinks to:
 
 ```sh
-agentdocker hook install claude-code          # writes ./.claude/settings.json (or --user for ~/.claude)
+agentdocker hook install claude-code          # writes ./.claude/settings.json (or --user for ~/.claude); nothing when ~/.claude already runs it
 agentdocker hook uninstall claude-code        # takes them out again; a file it made is deleted
 ```
 
