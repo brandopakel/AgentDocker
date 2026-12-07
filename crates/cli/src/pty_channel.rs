@@ -515,6 +515,9 @@ mod unix {
         let mut sigquit = signal(SignalKind::quit())?;
         let mut sigint = signal(SignalKind::interrupt())?;
         let mut ending: Option<(i32, DateTime<Utc>)> = None;
+        // When the person last pressed Ctrl-Z, for telling that the CLI then
+        // gave its terminal up to suspend.
+        let mut suspend_key_at: Option<DateTime<Utc>> = None;
 
         let mut tracker = ComposerTracker::new(initial_size.0, initial_size.1);
         let mut last_typed_at: Option<DateTime<Utc>> = None;
@@ -663,6 +666,9 @@ mod unix {
                         Ok(eof) => {
                             if !in_buf.is_empty() {
                                 last_typed_at = Some(Utc::now());
+                                if has_suspend_key(&in_buf) {
+                                    suspend_key_at = last_typed_at;
+                                }
                                 pending_to_master.extend(&in_buf);
                             }
                             if eof {
@@ -688,6 +694,9 @@ mod unix {
                         let _ = read_available_nonblocking(user_in_raw, &mut in_buf);
                         if !in_buf.is_empty() {
                             last_typed_at = Some(Utc::now());
+                            if has_suspend_key(&in_buf) {
+                                suspend_key_at = last_typed_at;
+                            }
                             pending_to_master.extend(&in_buf);
                         }
                         continue;
@@ -741,6 +750,32 @@ mod unix {
                         && now - since >= ENDING_GRACE
                     {
                         signal_child_group(child_pid, libc::SIGKILL);
+                    }
+                    // Ctrl-Z. The CLI answers the key by giving its terminal
+                    // back and stopping itself, then waits to be continued.
+                    // On the inner terminal that stop never takes: the CLI
+                    // leads a session whose parent is outside it, and a stop
+                    // from the keyboard is discarded for such a group. So the
+                    // CLI would wait for good, with keys echoed and unread.
+                    // The wrapper does the stopping: once the CLI has given
+                    // the terminal up it stops itself, and `fg` continues it
+                    // and, through the SIGCONT branch, the CLI.
+                    if cli_suspended_itself(suspend_key_at, now, is_canonical(master_raw)) {
+                        suspend_key_at = None;
+                        // What the CLI drew on its way out (it puts the
+                        // terminal's modes back) reaches the terminal first.
+                        out_buf.clear();
+                        if read_available_nonblocking(master_raw, &mut out_buf).is_ok()
+                            && !out_buf.is_empty()
+                        {
+                            tracker.feed(&out_buf, now);
+                            write_all_resilient(&mut user_out_file, &out_buf)?;
+                        }
+                        let _ = raw_guard.suspend_to_cooked();
+                        // SAFETY: stopping our own process after restoring termios.
+                        unsafe {
+                            libc::kill(std::process::id() as i32, libc::SIGSTOP);
+                        }
                     }
                     let poller = status_rx.borrow().clone();
                     if ctrl_u_sent_at.is_none()
@@ -912,6 +947,43 @@ mod unix {
             Some((signal, _)) => 128 + signal,
             None => exit_code_of(exit_status),
         })
+    }
+
+    /// How long after Ctrl-Z the CLI is given to hand its terminal back.
+    const SUSPEND_KEY_WINDOW: chrono::Duration = chrono::Duration::seconds(2);
+
+    /// Whether `keys` holds Ctrl-Z as a terminal sends it: the control byte,
+    /// or its escape sequence under the kitty keyboard protocol or xterm's
+    /// modifyOtherKeys, both of which the CLI switches on.
+    pub(super) fn has_suspend_key(keys: &[u8]) -> bool {
+        const FORMS: [&[u8]; 3] = [b"\x1a", b"\x1b[122;5u", b"\x1b[27;5;122~"];
+        FORMS
+            .iter()
+            .any(|form| keys.windows(form.len()).any(|window| window == *form))
+    }
+
+    /// Whether the CLI has answered a Ctrl-Z by giving its terminal up: the
+    /// key was pressed within [`SUSPEND_KEY_WINDOW`] and the inner terminal
+    /// is back in canonical mode. Canonical mode alone is not it (the CLI
+    /// also leaves raw mode to run an editor), nor is the key alone (the
+    /// CLI may not suspend on it, as at its trust dialog).
+    pub(super) fn cli_suspended_itself(
+        suspend_key_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        inner_canonical: bool,
+    ) -> bool {
+        inner_canonical
+            && suspend_key_at.is_some_and(|at| now >= at && now - at <= SUSPEND_KEY_WINDOW)
+    }
+
+    /// Whether the terminal behind `fd` (a PTY's master speaks for its
+    /// slave) is in canonical mode.
+    fn is_canonical(fd: RawFd) -> bool {
+        // SAFETY: `termios` is plain data; `tcgetattr` fills it or fails.
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            libc::tcgetattr(fd, &mut termios) == 0 && termios.c_lflag & libc::ICANON != 0
+        }
     }
 
     /// Sends `signal` to the CLI and everything it started: the CLI leads its
@@ -1276,6 +1348,38 @@ mod unix {
             assert_eq!(exit_code_of(status), 7);
             // Reaped by the reading above: std has nothing left to wait for.
             let _ = child.try_wait();
+        }
+
+        /// Ctrl-Z is known in each form a terminal sends it, and the CLI is
+        /// taken to have suspended only when it then gave the terminal up.
+        #[test]
+        fn ctrl_z_is_a_suspend_only_once_the_cli_gave_its_terminal_up() {
+            assert!(has_suspend_key(b"\x1a"));
+            assert!(has_suspend_key(b"ab\x1b[122;5u"));
+            assert!(has_suspend_key(b"\x1b[27;5;122~x"));
+            assert!(!has_suspend_key(b"z"));
+            assert!(!has_suspend_key(b"\x1b[122;2u"), "Shift-Z is not it");
+            assert!(!has_suspend_key(b""));
+
+            let pressed = Utc::now();
+            let soon = pressed + chrono::Duration::milliseconds(200);
+            assert!(cli_suspended_itself(Some(pressed), soon, true));
+            assert!(
+                !cli_suspended_itself(Some(pressed), soon, false),
+                "the key alone: the CLI kept its terminal"
+            );
+            assert!(
+                !cli_suspended_itself(None, soon, true),
+                "canonical mode alone: the CLI runs an editor"
+            );
+            assert!(
+                !cli_suspended_itself(
+                    Some(pressed),
+                    pressed + SUSPEND_KEY_WINDOW + chrono::Duration::milliseconds(1),
+                    true
+                ),
+                "a key long past says nothing of the terminal now"
+            );
         }
 
         /// A short write leaves the rest of the line owed, in order; a whole
