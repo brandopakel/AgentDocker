@@ -28,6 +28,11 @@ pub enum State {
     /// connector, or a session known by its key alone that nothing has been
     /// heard from for [`crate::agent::SESSION_PRESENCE`].
     AwaitsCheckIn,
+    /// An Antigravity CLI session whose process has had no turn yet: its
+    /// hooks run only during a turn, so until a first prompt runs in its
+    /// terminal its hooks have not registered and any armed standby is not
+    /// listening.
+    AwaitsFirstPrompt,
     /// In touch, but nothing wakes it while it is idle: it takes messages
     /// at its next prompt or turn, or its own read.
     WaitsForPrompt,
@@ -56,6 +61,7 @@ impl State {
             Self::Silent => "Not heard from recently",
             Self::Unreachable => "Can't receive messages",
             Self::AwaitsCheckIn => "Waits until it checks in",
+            Self::AwaitsFirstPrompt => "Waiting for its first prompt · type \"ready\"",
             Self::WaitsForPrompt => "Messages may wait for its next prompt",
             Self::Ready { receiving: false } => "Ready for messages",
             Self::Ready { receiving: true } => "Receiving messages",
@@ -116,6 +122,9 @@ pub enum Fix {
     ReadInbox,
     /// It takes them when it checks in; nothing to do.
     WaitForCheckIn,
+    /// Type a first line in the Antigravity CLI's terminal so its first
+    /// turn runs, its hooks register and its standby can listen.
+    TypeFirstPrompt,
     /// Nothing to do, or nothing here can do it.
     None,
     /// A fix from a newer daemon.
@@ -148,6 +157,7 @@ impl<'de> Deserialize<'de> for Fix {
                 Some("review_delivery") => Self::ReviewDelivery,
                 Some("read_inbox") => Self::ReadInbox,
                 Some("wait_for_check_in") => Self::WaitForCheckIn,
+                Some("type_first_prompt") => Self::TypeFirstPrompt,
                 Some("none") => Self::None,
                 _ => Self::Other,
             },
@@ -197,6 +207,32 @@ pub fn provider_issue<'a>(
         .map(|issue| issue.kind)
 }
 
+/// Whether `agent` is a live Antigravity CLI process that has had no turn
+/// yet: none of its turn-only observations (hook contact, reported model or
+/// a standby wait/end) has happened for its current `process_started_at`.
+fn antigravity_awaits_first_prompt(agent: &AgentRecord) -> bool {
+    let Some(born) = agent.process_started_at else {
+        return false;
+    };
+    agent.spec.runtime == "antigravity"
+        && agent.status.is_live()
+        && !agent
+            .adapter_contacts
+            .get(&crate::AdapterKind::Hooks)
+            .is_some_and(|contact| contact.process_started_at == born)
+        && !agent
+            .reported_model
+            .as_ref()
+            .is_some_and(|model| model.observed_at >= born)
+        && !agent.standby.as_ref().is_some_and(|standby| {
+            standby
+                .standing_by
+                .as_ref()
+                .is_some_and(|standing| standing.born == born)
+                || standby.ended.as_ref().is_some_and(|ended| ended.at >= born)
+        })
+}
+
 fn state(
     agent: &AgentRecord,
     now: DateTime<Utc>,
@@ -231,6 +267,9 @@ fn state(
             ) =>
         {
             State::StandbyEnded
+        }
+        InputReadiness::Unverified if antigravity_awaits_first_prompt(agent) => {
+            State::AwaitsFirstPrompt
         }
         InputReadiness::Unverified => State::WaitsForPrompt,
         // A ready receiver that is holding its input for the person's
@@ -287,6 +326,7 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         State::ProviderBlocked(_) => Fix::WaitForProvider,
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
+        State::AwaitsFirstPrompt => Fix::TypeFirstPrompt,
         // Back under its own record with its queue, or nothing here can.
         State::Ended => match runtime {
             "claude-code" => reconnect(),
@@ -346,6 +386,7 @@ impl Decision {
             (Fix::ReviewDelivery, _) => "Review its delivery before reconnecting it.",
             (Fix::ReadInbox, _) => "It takes messages when it reads its inbox.",
             (Fix::WaitForCheckIn, _) => "It takes messages when it checks in.",
+            (Fix::TypeFirstPrompt, _) => "Type \"ready\" in its terminal to start its first turn.",
             (Fix::None, State::Ended) => "Its messages wait until it is resumed.",
             (Fix::None, State::Ready { .. }) => "It takes messages now.",
             (Fix::None, State::HeldForTyping) => "It takes them once the person stops typing.",
@@ -399,6 +440,7 @@ impl Decision {
                 "It takes them when the agent reads its inbox: agentdocker inbox --as {id}, watch --as {id} or the MCP read_inbox tool."
             ),
             Fix::WaitForCheckIn => "It takes them the next time it is used.".into(),
+            Fix::TypeFirstPrompt => "Type \"ready\" in its terminal to run its first turn so its hooks register and its standby can listen.".into(),
             Fix::None => String::new(),
             Fix::Other => "This client does not know the fix the daemon named; agentdocker ps --input-details shows it.".into(),
         };
@@ -425,6 +467,9 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
         State::AwaitsCheckIn => {
             "It reads messages only when it checks in; they are kept until then.".into()
         }
+        State::AwaitsFirstPrompt => format!(
+            "This {name} session has had no turn yet, so its hooks have not registered and it is not listening; its messages are kept."
+        ),
         State::WaitsForPrompt => match runtime {
             "claude-code" | "codex" => format!(
                 "This {name} session takes messages at its next prompt; nothing wakes it while it is idle."
@@ -864,5 +909,85 @@ mod tests {
         assert!(guidance.contains("24h"), "{guidance}");
         let readiness = RecipientReadiness::for_agent(&agent, now, None).unwrap();
         assert_eq!(readiness.guidance(), guidance);
+    }
+
+    /// An Antigravity session whose process has had no turn yet (MCP
+    /// registered, no hook contact, with or without an armed launch standby)
+    /// reads as waiting for its first prompt and says what to type, until
+    /// its first turn's hooks run.
+    #[test]
+    fn antigravity_with_no_turn_yet_waits_for_first_prompt_and_says_what_to_type() {
+        let birth = born();
+        let now = birth + chrono::Duration::minutes(10);
+        let mut agent = AgentRecord::new(
+            AgentSpec {
+                name: "agy-fresh".into(),
+                runtime: "antigravity".into(),
+                ..Default::default()
+            },
+            false,
+            birth,
+        );
+        agent.status = AgentStatus::Running;
+        agent.started_at = Some(birth);
+        agent.process_started_at = Some(birth);
+        agent.adapter_contacts.insert(
+            AdapterKind::Mcp,
+            AdapterContact {
+                process_started_at: birth,
+                observed_at: now,
+            },
+        );
+        for armed in [false, true] {
+            agent.standby = armed.then(|| crate::agent::Standby {
+                bound_secs: 28_800,
+                set_by: "user".into(),
+                launched: true,
+                standing_by: None,
+                listening_until: None,
+                ended: None,
+            });
+            let decision = decide(&agent, now, None);
+            assert_eq!(
+                decision,
+                Decision {
+                    state: State::AwaitsFirstPrompt,
+                    fix: Fix::TypeFirstPrompt,
+                },
+                "armed={armed}"
+            );
+            assert_eq!(
+                decision.state.words(&agent, now),
+                "Waiting for its first prompt · type \"ready\""
+            );
+            let wire: RecipientReadiness = serde_json::from_value(
+                serde_json::to_value(RecipientReadiness::for_agent(&agent, now, None).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(wire.issue, SendIssue::NoReceiver);
+            assert_eq!(wire.decision(), Some(decision.clone()));
+            assert_eq!(wire.label(), decision.state.label());
+            assert_eq!(wire.hint(), decision.hint());
+            assert_eq!(wire.guidance(), decision.guidance("antigravity", &agent.id));
+            assert!(
+                wire.guidance().contains("type \"ready\"")
+                    || wire.guidance().contains("Type \"ready\""),
+                "{}",
+                wire.guidance()
+            );
+        }
+
+        // Once a turn's hook runs for this process, it is no longer waiting
+        // for its first prompt.
+        agent.standby = None;
+        agent.adapter_contacts.insert(
+            AdapterKind::Hooks,
+            AdapterContact {
+                process_started_at: birth,
+                observed_at: now,
+            },
+        );
+        assert_eq!(decide(&agent, now, None).state, State::WaitsForPrompt);
     }
 }
