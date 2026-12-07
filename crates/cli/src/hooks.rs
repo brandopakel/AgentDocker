@@ -676,6 +676,11 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             if observe_only_step {
                 observed = Some(Observed::from(agentdocker_core::ReportedActivity::Working));
             }
+            let report_at = if refreshed.is_some() {
+                chrono::Utc::now()
+            } else {
+                observed_at
+            };
             let deadline = refreshed.unwrap_or(deadline);
             let mut emitted_bytes = 0;
             if let Some(answer) = answer {
@@ -714,11 +719,11 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                             process_started_at: agent.process_started_at,
                             turn,
                             model,
-                            observed_at,
+                            observed_at: report_at,
                         };
                         let _ = Backend::call(&client, report).await;
                     }
-                    report_hook_completion(&client, &agent, observed, observed_at, emitted_bytes)
+                    report_hook_completion(&client, &agent, observed, report_at, emitted_bytes)
                         .await?;
                 }
                 Ok::<_, anyhow::Error>(())
@@ -1824,6 +1829,27 @@ where
     (answer, observed, refreshed_deadline)
 }
 
+#[derive(Clone, Copy)]
+struct StandbyTimings {
+    poll: std::time::Duration,
+    reconnect: std::time::Duration,
+    fetch_timeout: std::time::Duration,
+    fetch_retry: std::time::Duration,
+    fetch_attempts: usize,
+    post_timeout: std::time::Duration,
+}
+
+impl StandbyTimings {
+    const PRODUCTION: Self = Self {
+        poll: std::time::Duration::from_millis(500),
+        reconnect: std::time::Duration::from_secs(1),
+        fetch_timeout: std::time::Duration::from_secs(5),
+        fetch_retry: std::time::Duration::from_millis(250),
+        fetch_attempts: 3,
+        post_timeout: std::time::Duration::from_secs(5),
+    };
+}
+
 /// Stand by at the end of a finished turn of `record`'s, a session armed
 /// to: wait, up to its bound, for a message to it, and answer the CLI with
 /// one that keeps the session going with what came. `None`, and the turn
@@ -1840,30 +1866,58 @@ async fn stand_by(
     event: &antigravity::Event,
     record: &AgentRecord,
 ) -> Option<Value> {
-    use agentdocker_core::agent::{STANDBY_KEEP_MIN_SECS, STANDBY_WAKES, StandbyEnd};
-    let standby = record.standby.as_ref()?;
-    let soon = || tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-    if event.execution_num.unwrap_or(0) >= STANDBY_WAKES {
-        // Kept going as often as one turn may be: it stops listening here.
-        standby_stopped(client, record, soon()).await;
-        return None;
-    }
     // The person's own home, where the CLI keeps its history and hooks
     // (not AgentDocker's home).
     let home = std::env::home_dir()?;
     // The CLI kills the hook at its timeout, and its answer with it: the
     // room the file that ran this hook gave it, which is the file of the
     // folder the CLI runs it in.
-    let cap = std::env::current_dir()
+    let timeout = std::env::current_dir()
         .ok()
         .and_then(|folder| antigravity::stop_timeout_in(&folder))
-        .or_else(|| antigravity::installed_stop_timeout(&home))?
-        .saturating_sub(30);
+        .or_else(|| antigravity::installed_stop_timeout(&home))?;
+    let host = host_pid()?;
+    let host_born = agentdocker_host::procinfo::start_time(host)?;
+    let me = std::process::id();
+    let me_born = agentdocker_host::procinfo::start_time(me)?;
+    stand_by_with(
+        client,
+        event,
+        record,
+        &home,
+        timeout,
+        (host, host_born),
+        (me, me_born),
+        StandbyTimings::PRODUCTION,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stand_by_with<B: Backend>(
+    backend: &B,
+    event: &antigravity::Event,
+    record: &AgentRecord,
+    home: &Path,
+    stop_timeout_secs: u64,
+    (host, host_born): (u32, chrono::DateTime<chrono::Utc>),
+    (me, me_born): (u32, chrono::DateTime<chrono::Utc>),
+    timings: StandbyTimings,
+) -> Option<Value> {
+    use agentdocker_core::agent::{STANDBY_KEEP_MIN_SECS, STANDBY_WAKES, StandbyEnd};
+    let standby = record.standby.as_ref()?;
+    let post_deadline = || tokio::time::Instant::now() + timings.post_timeout;
+    if event.execution_num.unwrap_or(0) >= STANDBY_WAKES {
+        // Kept going as often as one turn may be: it stops listening here.
+        standby_stopped(backend, record, post_deadline()).await;
+        return None;
+    }
+    let cap = stop_timeout_secs.saturating_sub(30);
     let bound = standby.bound_secs.min(cap);
     if bound == 0 {
         return None;
     }
-    let history = antigravity::history_path(&home);
+    let history = antigravity::history_path(home);
     let conversation = event.conversation_id.as_str();
     // A line the person typed while the turn ran waits for the session:
     // no standby over it. The turn's own prompt is dated to its second.
@@ -1876,10 +1930,6 @@ async fn stand_by(
     if antigravity::typed_after(&history, conversation, after) {
         return None;
     }
-    let host = host_pid()?;
-    let host_born = agentdocker_host::procinfo::start_time(host)?;
-    let me = std::process::id();
-    let me_born = agentdocker_host::procinfo::start_time(me)?;
     let until = started + chrono::Duration::seconds(i64::try_from(bound).ok()?);
     // Until when the session listens, for the clock in its terminal's
     // title: the listening a wait before this one left unfinished, or a
@@ -1889,121 +1939,181 @@ async fn stand_by(
         .unwrap_or(started + chrono::Duration::seconds(i64::try_from(standby.bound_secs).ok()?));
     let mut clock = antigravity::TitleClock::new(listening);
     let agent = record.id.to_string();
-    let (ended, kept) = 'asked: loop {
-        let held = Backend::call(
-            client,
-            Request::Standby {
-                agent: agent.clone(),
-                until,
-                pid: me,
-                born: me_born,
-            },
-        );
-        tokio::pin!(held);
-        let answer = loop {
-            tokio::select! {
-                answer = &mut held => break answer,
-                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                    let typed = antigravity::typed_after(&history, conversation, after);
-                    let gone = agentdocker_host::procinfo::start_time(host) != Some(host_born);
-                    clock.tick();
-                    if typed || gone {
-                        clock.clear();
-                        let reason = if typed { StandbyEnd::Typed } else { StandbyEnd::ParentGone };
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(1),
-                            Backend::call(client, Request::StandbyEnd { agent: agent.clone(), reason }),
-                        )
-                        .await;
-                        return None;
+    'standby: loop {
+        let (ended, kept) = 'asked: loop {
+            let held = Backend::call(
+                backend,
+                Request::Standby {
+                    agent: agent.clone(),
+                    until,
+                    pid: me,
+                    born: me_born,
+                },
+            );
+            tokio::pin!(held);
+            let answer = loop {
+                tokio::select! {
+                    answer = &mut held => break answer,
+                    () = tokio::time::sleep(timings.poll) => {
+                        let typed = antigravity::typed_after(&history, conversation, after);
+                        let gone = agentdocker_host::procinfo::start_time(host) != Some(host_born);
+                        clock.tick();
+                        if typed || gone {
+                            clock.clear();
+                            let reason = if typed { StandbyEnd::Typed } else { StandbyEnd::ParentGone };
+                            let _ = tokio::time::timeout_at(
+                                post_deadline(),
+                                Backend::call(backend, Request::StandbyEnd { agent: agent.clone(), reason }),
+                            )
+                            .await;
+                            return None;
+                        }
                     }
+                }
+            };
+            match answer {
+                Ok(Response::Standby {
+                    ended,
+                    listening_until,
+                }) => break 'asked (ended, listening_until),
+                // The daemon went away mid-standby (an install): ask again once
+                // it is back, while the bound lasts.
+                _ if chrono::Utc::now() < until => {
+                    tokio::time::sleep(timings.reconnect).await;
+                }
+                _ => {
+                    clock.ended();
+                    return None;
                 }
             }
         };
-        match answer {
-            Ok(Response::Standby {
-                ended,
-                listening_until,
-            }) => break 'asked (ended, listening_until),
-            // The daemon went away mid-standby (an install): ask again once
-            // it is back, while the bound lasts.
-            _ if chrono::Utc::now() < until => {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            _ => {
-                clock.ended();
+        // A wait that ran out with listening left goes on to another: the
+        // session is kept going with a line that asks nothing of it, and its
+        // next turn's end waits again. Only after a wait long enough that this
+        // is rare (each one is a call to the model), and inside the turn's cap.
+        if ended == StandbyEnd::Bound {
+            let now = chrono::Utc::now();
+            let waited = (now - started).num_seconds();
+            if let Some(until) = kept.filter(|until| *until > now) {
+                if waited >= i64::try_from(STANDBY_KEEP_MIN_SECS).unwrap_or(i64::MAX)
+                    && event.execution_num.unwrap_or(0) + 1 < STANDBY_WAKES
+                {
+                    clock.listen_until(until);
+                    return Some(json!({
+                        "decision": "continue",
+                        "reason": antigravity::standby_keep(until - now),
+                    }));
+                }
+                // Listening is left and this wait does not carry it on (too
+                // short a wait, or the turn's cap): it is over, said now and
+                // not when the time between two waits has passed.
+                standby_stopped(backend, record, post_deadline()).await;
                 return None;
             }
-        }
-    };
-    // A wait that ran out with listening left goes on to another: the
-    // session is kept going with a line that asks nothing of it, and its
-    // next turn's end waits again. Only after a wait long enough that this
-    // is rare (each one is a call to the model), and inside the turn's cap.
-    if ended == StandbyEnd::Bound {
-        let now = chrono::Utc::now();
-        let waited = (now - started).num_seconds();
-        if let Some(until) = kept.filter(|until| *until > now) {
-            if waited >= i64::try_from(STANDBY_KEEP_MIN_SECS).unwrap_or(i64::MAX)
-                && event.execution_num.unwrap_or(0) + 1 < STANDBY_WAKES
-            {
-                clock.listen_until(until);
-                return Some(json!({
-                    "decision": "continue",
-                    "reason": antigravity::standby_keep(until - now),
-                }));
-            }
-            // Listening is left and this wait does not carry it on (too
-            // short a wait, or the turn's cap): it is over, said now and
-            // not when the time between two waits has passed.
-            standby_stopped(client, record, soon()).await;
+            clock.ended();
             return None;
         }
-        clock.ended();
-        return None;
-    }
-    if ended != StandbyEnd::Woke {
-        match ended {
-            StandbyEnd::Closed | StandbyEnd::Unknown => clock.ended(),
-            _ => clock.clear(),
+        if ended != StandbyEnd::Woke {
+            match ended {
+                StandbyEnd::Closed | StandbyEnd::Unknown => clock.ended(),
+                _ => clock.clear(),
+            }
+            return None;
         }
+        let attempts = timings.fetch_attempts.max(1);
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                let typed = antigravity::typed_after(&history, conversation, after);
+                let gone = agentdocker_host::procinfo::start_time(host) != Some(host_born);
+                if typed || gone {
+                    clock.clear();
+                    let reason = if typed {
+                        StandbyEnd::Typed
+                    } else {
+                        StandbyEnd::ParentGone
+                    };
+                    let _ = tokio::time::timeout_at(
+                        post_deadline(),
+                        Backend::call(
+                            backend,
+                            Request::StandbyEnd {
+                                agent: agent.clone(),
+                                reason,
+                            },
+                        ),
+                    )
+                    .await;
+                    return None;
+                }
+                tokio::time::sleep(timings.fetch_retry).await;
+            }
+            let fetched = tokio::time::timeout(
+                timings.fetch_timeout,
+                Backend::call(
+                    backend,
+                    Request::DeliveryQueue {
+                        agent: agent.clone(),
+                    },
+                ),
+            )
+            .await;
+            match fetched {
+                Ok(Ok(Response::Messages { messages })) if messages.is_empty() => {
+                    if chrono::Utc::now() < until {
+                        clock.tick();
+                        continue 'standby;
+                    }
+                    eprintln!(
+                        "agentdocker hook antigravity: standby woke with empty queue at bound; ending standby"
+                    );
+                    standby_stopped(backend, record, post_deadline()).await;
+                    return None;
+                }
+                Ok(Ok(Response::Messages { messages })) => {
+                    clock.clear();
+                    let agents = tokio::time::timeout(timings.post_timeout, all_agents(backend))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    let told = Backend::call(
+                        backend,
+                        Request::StandbyTold {
+                            agent: agent.clone(),
+                            messages: messages.iter().map(|message| message.id.clone()).collect(),
+                        },
+                    );
+                    // Unkept, the messages are told again by the continuation's own
+                    // delivery: told twice, never lost, so the wake goes ahead either way.
+                    let _ = tokio::time::timeout_at(post_deadline(), told).await;
+                    return Some(json!({
+                        "decision": "continue",
+                        "reason": antigravity::standby_wake(
+                            messages.len(),
+                            &messages_text(&messages, &agents),
+                        ),
+                    }));
+                }
+                Ok(Ok(Response::InputWaiting { availability, .. })) => {
+                    let kind = availability
+                        .issue
+                        .as_ref()
+                        .map_or("unavailable", |issue| issue.kind.label());
+                    eprintln!(
+                        "agentdocker hook antigravity: standby woke while delivery waits ({kind}); ending standby"
+                    );
+                    standby_stopped(backend, record, post_deadline()).await;
+                    return None;
+                }
+                _ => continue,
+            }
+        }
+        eprintln!(
+            "agentdocker hook antigravity: standby woke but delivery_queue timed out after {attempts} attempt(s); ending standby"
+        );
+        standby_stopped(backend, record, post_deadline()).await;
         return None;
     }
-    clock.clear();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-    let (messages, agents) = tokio::time::timeout_at(deadline, async {
-        let messages = match Backend::call(
-            client,
-            Request::DeliveryQueue {
-                agent: agent.clone(),
-            },
-        )
-        .await
-        {
-            Ok(Response::Messages { messages }) => messages,
-            _ => Vec::new(),
-        };
-        (messages, all_agents(client).await.unwrap_or_default())
-    })
-    .await
-    .ok()?;
-    if messages.is_empty() {
-        return None;
-    }
-    let told = Backend::call(
-        client,
-        Request::StandbyTold {
-            agent: agent.clone(),
-            messages: messages.iter().map(|message| message.id.clone()).collect(),
-        },
-    );
-    // Unkept, the messages are told again by the continuation's own
-    // delivery: told twice, never lost, so the wake goes ahead either way.
-    let _ = tokio::time::timeout_at(deadline, told).await;
-    Some(json!({
-        "decision": "continue",
-        "reason": antigravity::standby_wake(messages.len(), &messages_text(&messages, &agents)),
-    }))
 }
 
 /// A turn of `record`'s, a session armed to stand by, ended and no standby
@@ -8531,5 +8641,254 @@ mod tests {
         assert_eq!(observed, Some(Observed::from(Working)));
         assert!(refreshed.is_none());
         assert!(backend.standby_ends().is_empty());
+    }
+
+    #[tokio::test]
+    async fn antigravity_standby_wake_fetch_handles_slow_daemon_timeout_empty_and_input_waiting() {
+        use agentdocker_core::agent::{Standby, StandbyEnd};
+        use std::collections::VecDeque;
+
+        enum Plan {
+            Standby(StandbyEnd),
+            Queue(Response),
+            SlowQueue(std::time::Duration, Response),
+            HangQueue,
+        }
+
+        struct ScriptedStandby {
+            plans: RefCell<VecDeque<Plan>>,
+            requests: RefCell<Vec<Request>>,
+        }
+
+        impl ScriptedStandby {
+            fn new(plans: impl IntoIterator<Item = Plan>) -> Self {
+                Self {
+                    plans: RefCell::new(plans.into_iter().collect()),
+                    requests: RefCell::new(Vec::new()),
+                }
+            }
+
+            fn requests(&self) -> Vec<Request> {
+                self.requests.borrow().clone()
+            }
+
+            fn standby_ends(&self) -> Vec<StandbyEnd> {
+                self.requests
+                    .borrow()
+                    .iter()
+                    .filter_map(|req| match req {
+                        Request::StandbyEnd { reason, .. } => Some(*reason),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        impl Backend for ScriptedStandby {
+            async fn call(&self, request: Request) -> Result<Response> {
+                self.requests.borrow_mut().push(request.clone());
+                match request {
+                    Request::Standby { .. } => {
+                        let Some(Plan::Standby(ended)) = self.plans.borrow_mut().pop_front() else {
+                            panic!("unexpected Request::Standby");
+                        };
+                        Ok(Response::Standby {
+                            ended,
+                            listening_until: None,
+                        })
+                    }
+                    Request::DeliveryQueue { .. } => {
+                        let plan = self.plans.borrow_mut().pop_front();
+                        match plan {
+                            Some(Plan::Queue(resp)) => Ok(resp),
+                            Some(Plan::SlowQueue(delay, resp)) => {
+                                tokio::time::sleep(delay).await;
+                                Ok(resp)
+                            }
+                            Some(Plan::HangQueue) => {
+                                std::future::pending::<Result<Response>>().await
+                            }
+                            _ => panic!("unexpected Request::DeliveryQueue"),
+                        }
+                    }
+                    Request::List { .. } => Ok(Response::Agents {
+                        agents: Vec::new(),
+                        aliases: std::collections::BTreeMap::new(),
+                    }),
+                    Request::StandbyTold { .. } | Request::StandbyEnd { .. } => Ok(Response::Ok),
+                    other => panic!("unexpected request in stand_by_with: {other:?}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let born = agentdocker_host::procinfo::start_time(pid).unwrap();
+        let timings = StandbyTimings {
+            poll: std::time::Duration::from_millis(20),
+            reconnect: std::time::Duration::from_millis(10),
+            fetch_timeout: std::time::Duration::from_millis(40),
+            fetch_retry: std::time::Duration::from_millis(10),
+            fetch_attempts: 3,
+            post_timeout: std::time::Duration::from_millis(100),
+        };
+        let mut armed = agent("agy-standby", true);
+        armed.spec.runtime = antigravity::RUNTIME.to_owned();
+        armed.standby = Some(Standby {
+            bound_secs: 3600,
+            set_by: "user".into(),
+            launched: true,
+            standing_by: None,
+            listening_until: None,
+            ended: None,
+        });
+        let event = antigravity::Event {
+            hook_event_name: "Stop".into(),
+            conversation_id: "conv-wake".into(),
+            execution_num: Some(0),
+            ..Default::default()
+        };
+        let sample_message = || {
+            Envelope::new(
+                "peer-1",
+                Destination::Agent(armed.id.clone()),
+                "chat",
+                json!({ "text": "assignment ready" }),
+                None,
+                Utc::now(),
+            )
+        };
+
+        // 1. Slow/timed-out first fetch followed by a responsive retry still
+        //    hands the message over instead of giving up.
+        let msg = sample_message();
+        let msg_id = msg.id.clone();
+        let slow_then_ok = ScriptedStandby::new([
+            Plan::Standby(StandbyEnd::Woke),
+            Plan::HangQueue,
+            Plan::SlowQueue(
+                std::time::Duration::from_millis(15),
+                Response::Messages {
+                    messages: vec![msg],
+                },
+            ),
+        ]);
+        let out = stand_by_with(
+            &slow_then_ok,
+            &event,
+            &armed,
+            dir.path(),
+            1800,
+            (pid, born),
+            (pid, born),
+            timings,
+        )
+        .await
+        .expect("retry after slow fetch must hand over message");
+        assert_eq!(out["decision"], "continue");
+        assert!(
+            out["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("assignment ready")),
+            "{out}"
+        );
+        assert!(slow_then_ok.standby_ends().is_empty());
+        assert!(slow_then_ok.requests().iter().any(|req| matches!(
+            req,
+            Request::StandbyTold { messages, .. } if messages == &vec![msg_id.clone()]
+        )));
+
+        // 2. Fetch timing out across every retry records `StandbyEnd::Stopped`
+        //    instead of leaving the session as `woke` with no turn.
+        let timed_out = ScriptedStandby::new([
+            Plan::Standby(StandbyEnd::Woke),
+            Plan::HangQueue,
+            Plan::HangQueue,
+            Plan::HangQueue,
+        ]);
+        let out = stand_by_with(
+            &timed_out,
+            &event,
+            &armed,
+            dir.path(),
+            1800,
+            (pid, born),
+            (pid, born),
+            timings,
+        )
+        .await;
+        assert_eq!(out, None);
+        assert_eq!(timed_out.standby_ends(), vec![StandbyEnd::Stopped]);
+
+        // 3. Fetch answering with no messages (`messages: []`) goes back to
+        //    standing by while the bound lasts, and delivers the next wake.
+        let msg2 = sample_message();
+        let empty_then_woke = ScriptedStandby::new([
+            Plan::Standby(StandbyEnd::Woke),
+            Plan::Queue(Response::Messages {
+                messages: Vec::new(),
+            }),
+            Plan::Standby(StandbyEnd::Woke),
+            Plan::Queue(Response::Messages {
+                messages: vec![msg2],
+            }),
+        ]);
+        let out = stand_by_with(
+            &empty_then_woke,
+            &event,
+            &armed,
+            dir.path(),
+            1800,
+            (pid, born),
+            (pid, born),
+            timings,
+        )
+        .await
+        .expect("empty queue must re-enter standby and deliver next wake");
+        assert_eq!(out["decision"], "continue");
+        assert_eq!(
+            empty_then_woke
+                .requests()
+                .iter()
+                .filter(|req| matches!(req, Request::Standby { .. }))
+                .count(),
+            2,
+            "hook must re-enter Request::Standby after an empty DeliveryQueue"
+        );
+        assert!(empty_then_woke.standby_ends().is_empty());
+
+        // 4. Fetch answering `InputWaiting` ends standby (`StandbyEnd::Stopped`)
+        //    and returns `None`.
+        let input_waiting = ScriptedStandby::new([
+            Plan::Standby(StandbyEnd::Woke),
+            Plan::Queue(Response::InputWaiting {
+                agent: armed.id.clone(),
+                blocked_by: armed.id.clone(),
+                availability: agentdocker_core::ProviderAvailability {
+                    process_started_at: born,
+                    observed_at: Utc::now(),
+                    issue: Some(agentdocker_core::ProviderIssue::local(
+                        agentdocker_core::ProviderIssueKind::Rate,
+                    )),
+                    cleared_observation: None,
+                    retries: 0,
+                    cleared_by: None,
+                },
+                queued: 1,
+            }),
+        ]);
+        let out = stand_by_with(
+            &input_waiting,
+            &event,
+            &armed,
+            dir.path(),
+            1800,
+            (pid, born),
+            (pid, born),
+            timings,
+        )
+        .await;
+        assert_eq!(out, None);
+        assert_eq!(input_waiting.standby_ends(), vec![StandbyEnd::Stopped]);
     }
 }

@@ -121,6 +121,7 @@ impl State {
                         }
                     });
                 }
+                state.note_waking_messages_read(&id, &messages);
             },
         );
         self.write_failure().unwrap_or(Response::Ok)

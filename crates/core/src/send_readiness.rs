@@ -38,6 +38,8 @@ pub enum SendIssue {
     /// Nothing of the session has reached AgentDocker: it cannot take this.
     Unreachable,
     NoReceiver,
+    /// Armed to stand by, and its standby ended with none begun since.
+    StandbyEnded,
     ReceiverSilent,
     DeliveryPaused,
     ProviderBlocked(ProviderIssueKind),
@@ -56,6 +58,7 @@ impl<'de> Deserialize<'de> for SendIssue {
             SessionEnded,
             Unreachable,
             NoReceiver,
+            StandbyEnded,
             ReceiverSilent,
             DeliveryPaused,
             ProviderBlocked {
@@ -69,6 +72,7 @@ impl<'de> Deserialize<'de> for SendIssue {
             Wire::SessionEnded => Self::SessionEnded,
             Wire::Unreachable => Self::Unreachable,
             Wire::NoReceiver => Self::NoReceiver,
+            Wire::StandbyEnded => Self::StandbyEnded,
             Wire::ReceiverSilent => Self::ReceiverSilent,
             Wire::DeliveryPaused => Self::DeliveryPaused,
             Wire::ProviderBlocked { detail } => Self::ProviderBlocked(detail),
@@ -84,6 +88,7 @@ impl SendIssue {
             Self::SessionEnded => "Session ended",
             Self::Unreachable => "Can't receive messages",
             Self::NoReceiver => "Messages may wait for its next prompt",
+            Self::StandbyEnded => "Standby ended: not listening",
             Self::ReceiverSilent => "Not heard from recently",
             Self::DeliveryPaused => "Not receiving messages",
             Self::ProviderBlocked(kind) => kind.label(),
@@ -139,9 +144,8 @@ impl RecipientReadiness {
             State::Paused => SendIssue::DeliveryPaused,
             State::Silent => SendIssue::ReceiverSilent,
             State::Unreachable => SendIssue::Unreachable,
-            State::AwaitsCheckIn | State::WaitsForPrompt | State::StandbyEnded => {
-                SendIssue::NoReceiver
-            }
+            State::StandbyEnded => SendIssue::StandbyEnded,
+            State::AwaitsCheckIn | State::WaitsForPrompt => SendIssue::NoReceiver,
             // Nothing for the sender to do: it goes in once the person
             // stops typing.
             State::Ready { .. } | State::HeldForTyping | State::StandingBy => return None,
@@ -166,6 +170,7 @@ impl RecipientReadiness {
             SendIssue::DeliveryPaused => State::Paused,
             SendIssue::ReceiverSilent => State::Silent,
             SendIssue::Unreachable => State::Unreachable,
+            SendIssue::StandbyEnded => State::StandbyEnded,
             SendIssue::NoReceiver if self.fix == Some(Fix::WaitForCheckIn) => State::AwaitsCheckIn,
             SendIssue::NoReceiver => State::WaitsForPrompt,
             SendIssue::UnknownSession | SendIssue::Unknown => return None,
@@ -362,6 +367,7 @@ mod tests {
                 SendIssue::UnknownSession,
                 SendIssue::SessionEnded,
                 SendIssue::NoReceiver,
+                SendIssue::StandbyEnded,
                 SendIssue::ReceiverSilent,
                 SendIssue::Unreachable,
                 SendIssue::DeliveryPaused,
@@ -664,5 +670,42 @@ mod tests {
         assert_eq!(summary.omitted(), 968);
         assert_eq!(summary.details[0].issue, SendIssue::UnknownSession);
         assert!(serde_json::to_vec(&summary).unwrap().len() < 10_000);
+    }
+
+    #[test]
+    fn ended_standby_round_trips_as_not_listening_on_sender_readiness() {
+        let mut antigravity = agent("antigravity");
+        let now = antigravity.created_at + chrono::Duration::minutes(10);
+        antigravity.adapter_contacts.insert(
+            crate::AdapterKind::Hooks,
+            crate::AdapterContact {
+                process_started_at: antigravity.created_at,
+                observed_at: antigravity.created_at,
+            },
+        );
+        antigravity.standby = Some(crate::agent::Standby {
+            bound_secs: 28_800,
+            set_by: crate::HUMAN.into(),
+            launched: false,
+            standing_by: None,
+            listening_until: None,
+            ended: Some(crate::agent::StandbyEnded {
+                at: now - chrono::Duration::minutes(6),
+                reason: crate::agent::StandbyEnd::Woke,
+            }),
+        });
+        let readiness = RecipientReadiness::for_agent(&antigravity, now, None).unwrap();
+        assert_eq!(readiness.issue, SendIssue::StandbyEnded);
+        assert_eq!(readiness.label(), "Standby ended: not listening");
+        let wire = serde_json::to_value(&readiness).unwrap();
+        assert_eq!(wire["issue"]["kind"], "standby_ended");
+        let decoded: RecipientReadiness = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.state(), Some(State::StandbyEnded));
+        assert_eq!(decoded.label(), "Standby ended: not listening");
+        assert!(
+            decoded.guidance().contains("not listening"),
+            "{}",
+            decoded.guidance()
+        );
     }
 }
