@@ -562,9 +562,10 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 plain(&event);
                 return Ok(());
             };
-            let (mut input, observe_only_step) = match step {
-                antigravity::Step::Engine(input) => (input, false),
-                antigravity::Step::Observe(input) => (input, true),
+            let (mut input, observe_only_step, activity_only_step) = match step {
+                antigravity::Step::Engine(input) => (input, false, false),
+                antigravity::Step::Observe(input) => (input, true, false),
+                antigravity::Step::Activity(input) => (input, false, true),
             };
             // The session is the process, not the conversation it is in:
             // where the process already has a record, the event is that
@@ -591,13 +592,37 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // A session armed to stand by at the end of its turns. What a
             // woken standby told is settled for any session of this runtime:
             // one turned off since its wake keeps a told set all the same.
+            // Where a live PTY channel actively wakes this session, `Stop`-hook
+            // standby yields to it (`D1`); if the PTY channel is absent, stale,
+            // or paused, `Stop`-hook standby runs automatically (`F5`).
             let record = found;
-            let armed = record.clone().filter(|record| {
-                record
-                    .standby
-                    .as_ref()
-                    .is_some_and(|standby| standby.bound_secs > 0)
+            let pty_active = record.as_ref().is_some_and(|record| {
+                agentdocker_core::pty_channel::record_suppresses_standby(record, observed_at)
             });
+            let armed = record.clone().filter(|record| {
+                !pty_active
+                    && record
+                        .standby
+                        .as_ref()
+                        .is_some_and(|standby| standby.bound_secs > 0)
+            });
+            // On a PTY-injected wake prompt (timely or within `LATE_WAKE_WINDOW`),
+            // omit the synthetic wake string from user-prompt memory recall while
+            // still delivering queued messages (`S1`, `F4`).
+            if event.hook_event_name == "PreInvocation"
+                && event.invocation_num.unwrap_or(0) == 0
+                && event
+                    .last_user_input
+                    .as_deref()
+                    .is_some_and(agentdocker_core::pty_channel::is_wake_prompt)
+                && record.as_ref().is_some_and(|r| {
+                    r.pty_channel
+                        .as_ref()
+                        .is_some_and(|pty| pty.accepts_wake_turn(r.process_started_at, observed_at))
+                })
+            {
+                input.prompt = None;
+            }
             // A new conversation in the same process (a /clear, a switch)
             // is what a relaunch resumes: the record learns it.
             if let Some(report) = record
@@ -643,7 +668,9 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
             };
-            let ran = if observe_only_step {
+            let ran = if activity_only_step {
+                Ok(None)
+            } else if observe_only_step {
                 tokio::time::timeout_at(deadline, observe_only(&delivery, &input))
                     .await
                     .context("coordination exceeded the one-second hook budget")
@@ -673,8 +700,15 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 |record| stand_by(&client, &event, record),
             )
             .await;
-            if observe_only_step {
-                observed = Some(Observed::from(agentdocker_core::ReportedActivity::Working));
+            if observe_only_step || activity_only_step {
+                observed = Some(Observed {
+                    activity: agentdocker_core::ReportedActivity::Working,
+                    reason: None,
+                    detail: None,
+                    evidence: None,
+                    tool: event.active_tool(),
+                    turn_end: None,
+                });
             }
             let report_at = if refreshed.is_some() {
                 chrono::Utc::now()
@@ -857,6 +891,8 @@ struct Observed {
     /// Set only for the one report that is an inference rather than the
     /// provider's own lifecycle event: the idle timer, weak.
     evidence: Option<agentdocker_core::status::Evidence>,
+    tool: Option<String>,
+    turn_end: Option<agentdocker_core::TurnEndKind>,
 }
 
 impl From<agentdocker_core::ReportedActivity> for Observed {
@@ -866,6 +902,8 @@ impl From<agentdocker_core::ReportedActivity> for Observed {
             reason: None,
             detail: None,
             evidence: None,
+            tool: None,
+            turn_end: None,
         }
     }
 }
@@ -901,6 +939,8 @@ fn observation(input: &HookInput, output: Option<&Value>) -> Option<Observed> {
                 reason: None,
                 detail: None,
                 evidence: Some(agentdocker_core::status::Evidence::Weak),
+                tool: None,
+                turn_end: None,
             });
         }
         "Notification" => {
@@ -909,6 +949,8 @@ fn observation(input: &HookInput, output: Option<&Value>) -> Option<Observed> {
                 reason: Some(wait_for_person(input)?),
                 detail: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             });
         }
         "PermissionRequest" => {
@@ -917,6 +959,8 @@ fn observation(input: &HookInput, output: Option<&Value>) -> Option<Observed> {
                 reason: Some(agentdocker_core::WaitReason::Permission),
                 detail: permission_detail(input),
                 evidence: None,
+                tool: None,
+                turn_end: None,
             });
         }
         _ => return None,
@@ -1007,6 +1051,8 @@ async fn report_hook_completion<B: Backend>(
         reason,
         detail,
         evidence,
+        tool,
+        turn_end,
     }) = observed
     {
         backend
@@ -1019,6 +1065,8 @@ async fn report_hook_completion<B: Backend>(
                     detail,
                     source: None,
                     evidence,
+                    tool,
+                    turn_end,
                 },
             })
             .await
@@ -1793,7 +1841,26 @@ where
 {
     // Read from the engine's own answer, before it is put into the CLI's
     // words: a turn kept going or with background work running is still working.
-    let mut observed = observation(input, output);
+    let mut observed = if event.hook_event_name == "SessionStart" {
+        Some(Observed {
+            activity: agentdocker_core::ReportedActivity::Idle,
+            reason: None,
+            detail: None,
+            evidence: None,
+            tool: None,
+            turn_end: event.turn_end(),
+        })
+    } else {
+        let mut obs = observation(input, output);
+        if let Some(obs) = obs.as_mut() {
+            if obs.activity == agentdocker_core::ReportedActivity::Working {
+                obs.tool = event.active_tool();
+            } else if obs.activity == agentdocker_core::ReportedActivity::Idle {
+                obs.turn_end = event.turn_end();
+            }
+        }
+        obs
+    };
     let mut answer = event.answer(output);
     let mut refreshed_deadline = None;
     // A turn the model finished with nothing to tell and nothing still running
@@ -4371,6 +4438,8 @@ mod tests {
                 reason: Some(WaitReason::Permission),
                 detail: Some("Bash: cargo test".into()),
                 evidence: None,
+                tool: None,
+                turn_end: None,
             })
         );
         // Inside a subagent the dialog is still the session's to answer.
@@ -4407,6 +4476,8 @@ mod tests {
                 reason: None,
                 detail: None,
                 evidence: Some(agentdocker_core::status::Evidence::Weak),
+                tool: None,
+                turn_end: None,
             })
         );
         idle.notification_type = Some("auth_success".into());
@@ -4419,6 +4490,8 @@ mod tests {
                 reason: Some(WaitReason::Permission),
                 detail: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             })
         );
         idle.notification_type = Some("agent_needs_input".into());
@@ -8474,7 +8547,9 @@ mod tests {
             let event: antigravity::Event = serde_json::from_value(body).unwrap();
             let input = match event.step().expect("Stop maps to engine step") {
                 antigravity::Step::Engine(input) => input,
-                antigravity::Step::Observe(_) => panic!("Stop must not be observe-only"),
+                antigravity::Step::Observe(_) | antigravity::Step::Activity(_) => {
+                    panic!("Stop must not be observe/activity-only")
+                }
             };
             (event, input)
         };

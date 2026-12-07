@@ -208,6 +208,7 @@ dependencies = [
  "thiserror 2.0.20",
  "toml",
  "uuid",
+ "vt100",
  "yaml-rust2",
 ]
 

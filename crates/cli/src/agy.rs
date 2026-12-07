@@ -81,6 +81,27 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
             arguments.splice(0..0, ["--settings".to_owned(), settings.to_string()]);
         }
     }
+    if args.allow_agentdocker_tools {
+        eprintln!(
+            "AgentDocker: its own tools run without agy asking in this session, as you allowed; agy's own settings are not changed."
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::io::IsTerminal as _;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            let profile_dir = roots.home.join(".gemini").join("antigravity-cli");
+            let code = crate::pty_channel::run_owned(
+                client,
+                &program,
+                &arguments,
+                &profile_dir,
+                args.standby,
+            )
+            .await?;
+            std::process::exit(code);
+        }
+    }
     if args.standby > 0 {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
@@ -96,11 +117,6 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
         eprintln!(
             "AgentDocker: this session stands by for messages for up to {} at the end of each turn. Press Esc to have the prompt back at once; a line you type ends a standby too.",
             crate::format::span_secs(args.standby)
-        );
-    }
-    if args.allow_agentdocker_tools {
-        eprintln!(
-            "AgentDocker: its own tools run without agy asking in this session, as you allowed; agy's own settings are not changed."
         );
     }
     exec(&program, &arguments)

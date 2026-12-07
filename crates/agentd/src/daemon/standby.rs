@@ -32,6 +32,9 @@ pub(super) struct Standbys {
     told: HashMap<AgentId, Vec<MessageId>>,
     /// Woken standbys whose continuation turn has not checked in yet.
     waking: HashMap<AgentId, PendingWake>,
+    /// Senders of messages involved in a PTY wake (`agent -> (message -> from)`),
+    /// retained across timeout so a late wake can notify them as read (`F4`).
+    pub(super) pty_senders: HashMap<AgentId, HashMap<MessageId, String>>,
     /// Launches to stand by whose session has not registered yet.
     launches: Vec<Launch>,
 }
@@ -150,6 +153,9 @@ impl State {
         let Some(record) = self.registry.get(agent) else {
             return;
         };
+        if agentdocker_core::pty_channel::record_suppresses_standby(record, Utc::now()) {
+            return;
+        }
         let Some(standby) = record.standby.as_ref().filter(|standby| {
             standby.bound_secs > 0
                 && record.status.is_live()
@@ -328,6 +334,13 @@ impl State {
         let Some(record) = self.registry.get(agent).cloned() else {
             return;
         };
+        if record
+            .standby
+            .as_ref()
+            .is_some_and(|standby| standby.launched)
+        {
+            return;
+        }
         let mut updated = record;
         updated.standby = Some(Standby {
             bound_secs,
@@ -524,6 +537,8 @@ impl State {
                     detail: None,
                     source: None,
                     evidence: None,
+                    tool: None,
+                    turn_end: None,
                 },
                 now,
             );
@@ -645,6 +660,193 @@ impl State {
         for agent in due {
             self.settle_unanswered_wake(&agent);
         }
+        let pty_due: Vec<(AgentId, DateTime<Utc>, agentdocker_core::PtyChannelSurface)> = self
+            .registry
+            .all()
+            .filter_map(|record| {
+                let born = record.process_started_at?;
+                let pty = record.pty_channel.as_ref()?;
+                let in_flight = pty.wake_in_flight.as_ref()?;
+                (record.status.is_live()
+                    && pty.for_generation(Some(born))
+                    && now - in_flight.injected_at >= STANDBY_WAKE_SETTLES)
+                    .then_some((record.id.clone(), born, pty.surface))
+            })
+            .collect();
+        for (agent, born, surface) in pty_due {
+            let _ = self.apply_pty_channel_report(
+                &agent,
+                born,
+                now,
+                agentdocker_core::PtyChannelReport::WakeTimedOut {
+                    surface,
+                    cleared_to_idle: false,
+                },
+                now,
+            );
+        }
+    }
+
+    pub(super) fn remember_pty_wake_senders(&mut self, agent: &AgentId, messages: &[MessageId]) {
+        if messages.is_empty() {
+            return;
+        }
+        let queued: HashMap<MessageId, String> = self
+            .inboxes
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .filter(|m| messages.contains(&m.id))
+            .map(|m| (m.id.clone(), m.from.clone()))
+            .collect();
+        if !queued.is_empty() {
+            self.standbys
+                .pty_senders
+                .entry(agent.clone())
+                .or_default()
+                .extend(queued);
+        }
+    }
+
+    pub(super) fn notify_pty_wake_unread(
+        &mut self,
+        agent: &AgentId,
+        woken_messages: &[MessageId],
+        now: DateTime<Utc>,
+    ) {
+        let Some(record) = self.registry.get(agent).cloned() else {
+            return;
+        };
+        let Some(known_senders) = self.standbys.pty_senders.get(agent).cloned() else {
+            return;
+        };
+        let still_queued: HashSet<MessageId> = self
+            .inboxes
+            .get(agent)
+            .into_iter()
+            .flatten()
+            .map(|m| m.id.clone())
+            .collect();
+        let mut by_sender: BTreeMap<String, Vec<MessageId>> = BTreeMap::new();
+        for msg_id in woken_messages {
+            if still_queued.contains(msg_id)
+                && let Some(from) = known_senders.get(msg_id)
+                && from != agentdocker_core::conversation::DAEMON
+                && from != agent.as_str()
+            {
+                let list = by_sender.entry(from.clone()).or_default();
+                if !list.contains(msg_id) {
+                    list.push(msg_id.clone());
+                }
+            }
+        }
+        self.dispatch_pty_wake_notices(&record, by_sender, now, false);
+    }
+
+    pub(super) fn notify_pty_wake_read_late(
+        &mut self,
+        agent: &AgentId,
+        read_messages: &[MessageId],
+        now: DateTime<Utc>,
+    ) {
+        let Some(record) = self.registry.get(agent).cloned() else {
+            return;
+        };
+        let mut by_sender: BTreeMap<String, Vec<MessageId>> = BTreeMap::new();
+        if let Some(known_senders) = self.standbys.pty_senders.get_mut(agent) {
+            for msg_id in read_messages {
+                if let Some(from) = known_senders.remove(msg_id)
+                    && from != agentdocker_core::conversation::DAEMON
+                    && from != agent.as_str()
+                {
+                    let list = by_sender.entry(from).or_default();
+                    if !list.contains(msg_id) {
+                        list.push(msg_id.clone());
+                    }
+                }
+            }
+            if known_senders.is_empty() {
+                self.standbys.pty_senders.remove(agent);
+            }
+        }
+        self.dispatch_pty_wake_notices(&record, by_sender, now, true);
+    }
+
+    fn dispatch_pty_wake_notices(
+        &mut self,
+        record: &AgentRecord,
+        by_sender: BTreeMap<String, Vec<MessageId>>,
+        now: DateTime<Utc>,
+        read_late: bool,
+    ) {
+        for (from, ids) in by_sender {
+            let sender_id = match self.registry.resolve(&from) {
+                Ok(id) => id,
+                Err(RegistryError::NotFound(_)) if from == HUMAN => {
+                    let mut human = AgentRecord::new(
+                        AgentSpec {
+                            name: HUMAN.to_owned(),
+                            runtime: agentdocker_core::HUMAN_RUNTIME.to_owned(),
+                            ..AgentSpec::default()
+                        },
+                        false,
+                        now,
+                    );
+                    human.status = AgentStatus::Running;
+                    human.started_at = Some(now);
+                    match self.insert_record(human) {
+                        Response::Agent { agent } => agent.id,
+                        _ => continue,
+                    }
+                }
+                Err(_) => continue,
+            };
+            if self
+                .registry
+                .get(&sender_id)
+                .is_none_or(|sender| !sender.status.is_live())
+            {
+                continue;
+            }
+            let reply_to = ids.first().cloned();
+            let listed = ids
+                .iter()
+                .map(MessageId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let payload = if read_late {
+                let text = format!(
+                    "{}'s delayed terminal wake ran and your message ({listed}) has now been read.",
+                    record.spec.name
+                );
+                serde_json::json!({
+                    "text": text,
+                    "agent": record.id,
+                    "name": record.spec.name,
+                    "read_messages": ids,
+                    "reason": "pty_wake_read_late",
+                })
+            } else {
+                let text = format!(
+                    "{}'s terminal channel tried to wake it for your message ({listed}), but no turn started: delivery paused and your message was not read and remains queued.",
+                    record.spec.name
+                );
+                serde_json::json!({
+                    "text": text,
+                    "agent": record.id,
+                    "name": record.spec.name,
+                    "unread_messages": ids,
+                    "reason": "pty_wake_unread",
+                })
+            };
+            let _ = self.send(
+                agentdocker_core::conversation::DAEMON.to_owned(),
+                Destination::Agent(sender_id),
+                "notice".to_owned(),
+                payload,
+                reply_to,
+            );
+        }
     }
 }
 
@@ -683,6 +885,12 @@ impl Daemon {
                 };
             };
             let now = Utc::now();
+            if agentdocker_core::pty_channel::record_suppresses_standby(&record, now) {
+                return Response::Standby {
+                    ended: StandbyEnd::Off,
+                    listening_until: None,
+                };
+            }
             // The listening this wait belongs to: the one a wait before it
             // carried to it, or a new one of the standby's bound.
             let listening = standby
@@ -772,6 +980,13 @@ impl Daemon {
             let now = Utc::now();
             let ended = match current {
                 None => StandbyEnd::Off,
+                Some(_)
+                    if record.as_ref().is_some_and(|r| {
+                        agentdocker_core::pty_channel::record_suppresses_standby(r, now)
+                    }) =>
+                {
+                    StandbyEnd::Off
+                }
                 Some(_) if state.standby_has_mail(&id) => StandbyEnd::Woke,
                 Some(standing) if standing.until <= now => StandbyEnd::Bound,
                 Some(_) => continue,
@@ -1887,5 +2102,386 @@ mod tests {
             none.is_empty(),
             "read wake must not send unread notice: {none:?}"
         );
+    }
+
+    /// `F2`: `ReportPtyChannel` and `ProviderInbox` require a live bound
+    /// controller token (rejecting `None`, wrong tokens, and unbound tokens),
+    /// while Antigravity hooks and MCP keep pull-mode `DeliveryQueue` and
+    /// `AckInbox` access (`State::input_owner == None`).
+    #[tokio::test]
+    async fn pty_channel_controller_fencing_rejects_unbound_or_stale_tokens_while_hooks_keep_pull_delivery()
+     {
+        use agentdocker_core::{
+            ProcessIdentity, ProviderGeneration, PtyChannelReport, PtyChannelSurface,
+            PtyScreenObservation,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let worker = lead(&daemon).await;
+        let sender = other(&daemon).await;
+        let pid = worker.pid.expect("pid");
+        let born = worker.process_started_at.expect("born");
+        let session = worker
+            .spec
+            .labels
+            .get("session_id")
+            .cloned()
+            .unwrap_or_else(|| "conv-1".into());
+        send(&daemon, &sender, &worker, "fenced message").await;
+
+        let heartbeat = |token: Option<String>| Request::ReportPtyChannel {
+            agent: worker.id.to_string(),
+            process_started_at: born,
+            observed_at: Utc::now(),
+            token,
+            report: PtyChannelReport::State {
+                surface: PtyChannelSurface::TerminalWrapper,
+                screen: PtyScreenObservation::EmptyIdle,
+                typing_until: None,
+            },
+        };
+
+        // 1. Without a bound controller, `ReportPtyChannel` and tokened `ProviderInbox`
+        //    are `Forbidden`, and untokened `ProviderInbox` is `Invalid`.
+        assert_eq!(
+            code(daemon.handle(heartbeat(None)).await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(
+                daemon
+                    .handle(Request::ProviderInbox {
+                        agent: worker.id.to_string(),
+                        acknowledge: Vec::new(),
+                        token: None,
+                    })
+                    .await
+            ),
+            ErrorCode::Invalid
+        );
+
+        // 2. Bind controller (`agentdocker agy` wrapper); wrong/missing token is refused, bound token succeeds.
+        let token = "00000000-0000-4000-8000-000000000001".to_owned();
+        let wrong = "00000000-0000-4000-8000-ffffffffffff".to_owned();
+        let bound_resp = daemon
+            .handle(Request::BindInput {
+                agent: worker.id.to_string(),
+                provider: ProviderGeneration {
+                    process: ProcessIdentity {
+                        pid,
+                        started_at: born,
+                    },
+                    session,
+                    profile: dir.path().display().to_string(),
+                },
+                controller: ProcessIdentity {
+                    pid,
+                    started_at: born,
+                },
+                token: token.clone(),
+                launch: None,
+            })
+            .await;
+        assert!(
+            matches!(bound_resp, Response::InputBound { .. }),
+            "expected InputBound, got {bound_resp:?}"
+        );
+        assert_eq!(
+            code(daemon.handle(heartbeat(Some(wrong.clone()))).await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(
+                daemon
+                    .handle(Request::ProviderInbox {
+                        agent: worker.id.to_string(),
+                        acknowledge: Vec::new(),
+                        token: None,
+                    })
+                    .await
+            ),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(
+                daemon
+                    .handle(Request::ProviderInbox {
+                        agent: worker.id.to_string(),
+                        acknowledge: Vec::new(),
+                        token: Some(wrong),
+                    })
+                    .await
+            ),
+            ErrorCode::Forbidden
+        );
+        assert!(matches!(
+            daemon.handle(heartbeat(Some(token.clone()))).await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            daemon
+                .handle(Request::ProviderInbox {
+                    agent: worker.id.to_string(),
+                    acknowledge: Vec::new(),
+                    token: Some(token.clone()),
+                })
+                .await,
+            Response::InputBatch { messages, .. } if messages.len() == 1
+        ));
+
+        // 3. Meanwhile Antigravity hooks/MCP still pull and ack the queue.
+        let pulled = daemon
+            .handle(Request::DeliveryQueue {
+                agent: worker.id.to_string(),
+            })
+            .await;
+        let Response::Messages { messages } = pulled else {
+            panic!("expected pull-mode DeliveryQueue messages, got {pulled:?}");
+        };
+        assert_eq!(messages.len(), 1);
+        let msg_id = messages[0].id.clone();
+        assert!(matches!(
+            daemon
+                .handle(Request::AckInbox {
+                    agent: worker.id.to_string(),
+                    messages: vec![msg_id],
+                })
+                .await,
+            Response::Ok
+        ));
+
+        // 4. After `UnbindInput`, the former token is refused.
+        assert!(matches!(
+            daemon
+                .handle(Request::UnbindInput {
+                    agent: worker.id.to_string(),
+                    token: Some(token.clone()),
+                    force: false,
+                })
+                .await,
+            Response::Ok
+        ));
+        assert_eq!(
+            code(daemon.handle(heartbeat(Some(token.clone()))).await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(
+                daemon
+                    .handle(Request::ProviderInbox {
+                        agent: worker.id.to_string(),
+                        acknowledge: Vec::new(),
+                        token: Some(token),
+                    })
+                    .await
+            ),
+            ErrorCode::Forbidden
+        );
+    }
+
+    /// `D1` + `F4`: A timed-out PTY wake notifies live senders with
+    /// `pty_wake_unread` and pauses the channel (`WakeNotTaken`); if the hook
+    /// acknowledges that message within `LATE_WAKE_WINDOW`, the pause clears,
+    /// receipt is verified, and the sender receives `pty_wake_read_late`.
+    #[tokio::test]
+    async fn pty_wake_timeout_notifies_sender_unread_and_late_ack_recovers_and_notifies_read_late()
+    {
+        use agentdocker_core::{
+            InputReadiness, ProcessIdentity, ProviderGeneration, PtyChannelReport,
+            PtyChannelSurface, PtyPauseKind, PtyScreenObservation,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let worker = lead(&daemon).await;
+        let sender = other(&daemon).await;
+        let pid = worker.pid.expect("pid");
+        let born = worker.process_started_at.expect("born");
+        let session = worker
+            .spec
+            .labels
+            .get("session_id")
+            .cloned()
+            .unwrap_or_else(|| "conv-1".into());
+
+        let token = "00000000-0000-4000-8000-000000000002".to_owned();
+        let bound_resp = daemon
+            .handle(Request::BindInput {
+                agent: worker.id.to_string(),
+                provider: ProviderGeneration {
+                    process: ProcessIdentity {
+                        pid,
+                        started_at: born,
+                    },
+                    session,
+                    profile: dir.path().display().to_string(),
+                },
+                controller: ProcessIdentity {
+                    pid,
+                    started_at: born,
+                },
+                token: token.clone(),
+                launch: None,
+            })
+            .await;
+        assert!(matches!(bound_resp, Response::InputBound { .. }));
+
+        let report = |r: PtyChannelReport| Request::ReportPtyChannel {
+            agent: worker.id.to_string(),
+            process_started_at: born,
+            observed_at: Utc::now(),
+            token: Some(token.clone()),
+            report: r,
+        };
+
+        daemon
+            .handle(report(PtyChannelReport::State {
+                surface: PtyChannelSurface::TerminalWrapper,
+                screen: PtyScreenObservation::EmptyIdle,
+                typing_until: None,
+            }))
+            .await;
+
+        send(&daemon, &sender, &worker, "urgent review").await;
+        let msg_id = queued(&daemon, &worker.id)[0].clone();
+
+        daemon
+            .handle(report(PtyChannelReport::WakeInjected {
+                surface: PtyChannelSurface::TerminalWrapper,
+                messages: vec![msg_id.clone()],
+            }))
+            .await;
+        daemon
+            .handle(report(PtyChannelReport::WakeTimedOut {
+                surface: PtyChannelSurface::TerminalWrapper,
+                cleared_to_idle: true,
+            }))
+            .await;
+
+        let timed_out = record(&daemon, &worker.id);
+        assert_eq!(
+            timed_out
+                .pty_channel
+                .as_ref()
+                .and_then(|p| p.paused.as_ref())
+                .map(|p| p.kind),
+            Some(PtyPauseKind::WakeNotTaken)
+        );
+        assert_eq!(
+            InputReadiness::for_agent(&timed_out, Utc::now()),
+            InputReadiness::Paused
+        );
+
+        let Response::Messages { messages: unread } = daemon
+            .handle(Request::Inbox {
+                agent: sender.id.to_string(),
+                drain: true,
+            })
+            .await
+        else {
+            panic!("expected sender inbox");
+        };
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert_eq!(unread[0].kind, "notice");
+        assert_eq!(unread[0].reply_to, Some(msg_id.clone()));
+        assert_eq!(unread[0].payload["reason"], "pty_wake_unread");
+
+        // Late submission within LATE_WAKE_WINDOW acknowledges the message:
+        // clears `WakeNotTaken`, marks `Verified`, and sends `pty_wake_read_late`.
+        assert!(matches!(
+            daemon
+                .handle(Request::AckInbox {
+                    agent: worker.id.to_string(),
+                    messages: vec![msg_id.clone()],
+                })
+                .await,
+            Response::Ok
+        ));
+        let recovered = record(&daemon, &worker.id);
+        assert!(
+            recovered
+                .pty_channel
+                .as_ref()
+                .and_then(|p| p.paused.as_ref())
+                .is_none(),
+            "late ack must clear WakeNotTaken pause"
+        );
+        assert_eq!(
+            InputReadiness::for_agent(&recovered, Utc::now()),
+            InputReadiness::Verified
+        );
+
+        let Response::Messages { messages: late } = daemon
+            .handle(Request::Inbox {
+                agent: sender.id.to_string(),
+                drain: true,
+            })
+            .await
+        else {
+            panic!("expected sender inbox");
+        };
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert_eq!(late[0].kind, "notice");
+        assert_eq!(late[0].reply_to, Some(msg_id));
+        assert_eq!(late[0].payload["reason"], "pty_wake_read_late");
+    }
+
+    /// `F5`: Every managed `antigravity` launch (`Daemon::run`, covering
+    /// `run --tty`, crews, `Agentfile`, and card starts) arms `Standby`
+    /// (`STANDBY_MAX_SECS`, `launched: true`) so `Stop`-hook standby is always
+    /// ready if the PTY channel ever pauses.
+    #[tokio::test]
+    async fn managed_antigravity_launch_arms_standby_fallback() {
+        let dir = tempfile::Builder::new()
+            .prefix("ad-agy-f5-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let daemon = open(&dir);
+        let workdir = dir.path().join("proj");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let home = daemon.runtime_roots().home;
+        let settings = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(
+            settings.join("settings.json"),
+            serde_json::to_vec(&json!({
+                "trustedWorkspaces": [std::fs::canonicalize(&workdir).unwrap()]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let launched = match daemon
+            .handle(Request::Run {
+                spec: AgentSpec {
+                    name: "agy-run-tty".into(),
+                    runtime: "antigravity".into(),
+                    command: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+                    workdir: Some(workdir),
+                    tty: true,
+                    ..AgentSpec::default()
+                },
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected launched agent, got {other:?}"),
+        };
+        let standby = launched
+            .standby
+            .as_ref()
+            .expect("managed antigravity launch must arm standby fallback");
+        assert_eq!(
+            standby.bound_secs,
+            agentdocker_core::agent::STANDBY_MAX_SECS
+        );
+        assert!(standby.launched);
+        let _ = daemon
+            .handle(Request::Stop {
+                agent: launched.id.to_string(),
+                force: true,
+            })
+            .await;
     }
 }

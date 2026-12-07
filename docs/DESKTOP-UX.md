@@ -1063,14 +1063,16 @@ its row reads *Set up per agent file* rather than *Integration unavailable*,
 and it offers no Set up of its own, since the app does not name an agent file. **Other tools (n)** expands
 the inventory. Delivery, a session's readiness chip, says the same words as `ps`
 and a send's warning: **Ready for messages** (nothing taken
-yet), **Receiving messages**, **Not receiving messages**, **Not heard from
+yet), **Receiving messages**, **Not receiving messages** (naming the cause when an owned-PTY channel pauses, such as *Not receiving messages · composer screen not recognised*), **Not heard from
 recently**, **Messages may wait for its next prompt**, **Standing by for
 messages** (an Antigravity CLI session whose turn-end hook waits for one),
 **Waits until it checks
 in** (a browser agent, or a session away for hours), **Waiting for the person
-to stop typing** (a live Codex whose terminal you are typing a line in holds
+to stop typing** (a live Codex or Antigravity CLI terminal you are typing in holds
 another sender's message until you have stopped for three seconds or pressed
-Enter; nothing is typed over your line), **Can't receive
+Enter; nothing is typed over your line), **Waiting for an unsent draft in its
+composer** (an Antigravity CLI terminal with unsubmitted text in its composer
+holds incoming wakes without touching your draft until you send or clear it), **Can't receive
 messages**, **Session ended** or the provider's limit, in a tone that follows
 the state (positive while it takes them, the accent while words or the
 session wait, amber when something stands in the way, quiet once ended); with words queued behind current delivery that no receipt names it

@@ -1,0 +1,1538 @@
+//! Owned-PTY live input channel: positive idle-composer recognition, the
+//! three safety gates, and the wake-in-flight / fallback state machine.
+//!
+//! Unlike an out-of-band MCP channel or JSON-RPC server, an owned PTY shares
+//! one input stream with the person's terminal composer. An injected carriage
+//! return at the wrong moment could confirm a tool permission prompt, accept
+//! an untrusted workspace dialog, or interleave with the person's keystrokes.
+//!
+//! Nothing here ever injects raw peer message text onto the terminal (which
+//! could start with a slash command such as `/quit` or `/clear`), and nothing
+//! ever injects the fixed wake line unless **all three** gates hold at the
+//! instant of the write:
+//!
+//! 1. **Lifecycle gate (`PtyLifecycle`)** — derived from the session's hook
+//!    activity observations: neither pre-`SessionStart` (`Starting`), nor
+//!    inside a turn (`InTurn`), nor inside or awaiting confirmation of a tool
+//!    call (`InToolCall`), nor waiting on a prompt (`Waiting`).
+//! 2. **Turn-end gate (`PtyTurnEnd`)** — derived from how the session last
+//!    became idle: `SessionStart` before any prompt (`SessionReady`), a turn
+//!    the model finished cleanly with `fully_idle: true` (`Completed`), or a
+//!    user-cancelled turn (`UserCanceled`) after [`CANCEL_QUIET`] has passed,
+//!    with no provider block holding the queue.
+//! 3. **Positive composer gate (`ComposerTracker` + `typing::decide`)** — pure
+//!    allow-list recognition of an empty, settled idle composer on the
+//!    rendered `vt100::Screen` (never a deny-list of dialog words), with zero
+//!    incomplete escape/synchronized-output framing, settled for at least
+//!    [`COMPOSER_SETTLE`], and `typing::decide == Hold::Deliver`.
+//!
+//! Pure: no clock, no I/O, no async.
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::typing::{self, Hold};
+use crate::wait::{ReportedActivity, TurnEndKind};
+use crate::{AgentRecord, MessageId};
+
+/// The fixed, slash-free prompt line the PTY channel writes to wake an idle
+/// session so its `PreInvocation(0)` hook delivers queued messages.
+pub const PTY_WAKE_LINE: &str = "[AgentDocker wake] Read queued messages.";
+
+/// [`PTY_WAKE_LINE`] terminated with carriage return for PTY submission.
+pub const PTY_WAKE_BYTES: &[u8] = b"[AgentDocker wake] Read queued messages.\r";
+
+/// Single `Ctrl-U` byte sent at most once when a timed-out wake line is still
+/// sitting unsubmitted in the idle composer with zero user keystrokes since.
+pub const PTY_CTRL_U: &[u8] = b"\x15";
+
+/// Minimum quiet after the last PTY output chunk before a composer screen can
+/// count as settled.
+pub const COMPOSER_SETTLE: Duration = Duration::milliseconds(150);
+
+/// Quiet required after `Stop(USER_CANCELED)` before an idle wake may fire,
+/// giving the person room to type a correction after pressing `Esc`.
+pub const CANCEL_QUIET: Duration = Duration::seconds(10);
+
+/// How long an idle unrecognised screen may stand after Gates (a) and (b)
+/// open before the PTY channel marks itself `Paused(ComposerUnrecognised)`.
+pub const UNRECOGNISED_PAUSE_AFTER: Duration = Duration::seconds(3);
+
+/// How long a wake line in flight waits for `PreInvocation` before timing out.
+pub const WAKE_IN_FLIGHT_TIMEOUT: Duration = Duration::seconds(15);
+
+/// Bounded window after a timed-out wake during which a late submission of
+/// [`PTY_WAKE_LINE`] is still recognised as the channel's turn (`F4`).
+pub const LATE_WAKE_WINDOW: Duration = Duration::minutes(5);
+
+/// How fresh a controller's report must be to count as current.
+pub const CHANNEL_CURRENT_FOR: Duration = Duration::seconds(90);
+
+/// Smallest terminal width at which `"? for shortcuts"` and the `'─'` box
+/// render intact.
+pub const MIN_COMPOSER_COLS: u16 = 20;
+
+/// Smallest terminal height at which the composer box and footer fit cleanly.
+pub const MIN_COMPOSER_ROWS: u16 = 6;
+
+const COMPOSER_FOOTER_PREFIX: &str = "? for shortcuts";
+
+/// Whether `prompt` is the channel's fixed wake line.
+pub fn is_wake_prompt(prompt: &str) -> bool {
+    prompt.trim() == PTY_WAKE_LINE
+}
+
+/// Which PTY ownership surface drives the channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtyChannelSurface {
+    /// Daemon-owned PTY (`owner.rs` / `supervisor.rs`: card start, crews,
+    /// `Agentfile`, `run --tty`).
+    Supervised,
+    /// Interactive terminal wrapper (`agentdocker agy`, guided start), fenced
+    /// by an `InputBinding` token.
+    TerminalWrapper,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a PTY channel paused wake injection and fell back to `Stop`-hook
+/// standby.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtyPauseKind {
+    /// Gates (a) and (b) are idle, but the settled screen does not match the
+    /// known composer allow-list (e.g. an unrecognised CLI version or layout).
+    ComposerUnrecognised,
+    /// An injected wake line produced no `PreInvocation` within
+    /// [`WAKE_IN_FLIGHT_TIMEOUT`].
+    WakeNotTaken,
+    /// The bound terminal wrapper process exited while the session lived on.
+    ControllerEnded,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PtyPauseKind {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::ComposerUnrecognised => "composer screen not recognised",
+            Self::WakeNotTaken => "wake line was not taken",
+            Self::ControllerEnded => "the bound controller ended",
+            Self::Unknown => "delivery paused",
+        }
+    }
+}
+
+/// A standing pause on a PTY channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyChannelPause {
+    pub kind: PtyPauseKind,
+    pub at: DateTime<Utc>,
+}
+
+/// What the composer allow-list saw on the PTY screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtyScreenObservation {
+    /// No settled observation yet.
+    Unseen,
+    /// Empty, focused idle composer positively recognised.
+    EmptyIdle,
+    /// Recognised composer box holding unsent user text past typing quiet.
+    DraftPresent,
+    /// Screen does not match the composer allow-list.
+    Unrecognised,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One wake injection awaiting its `PreInvocation` turn (or remembered
+/// briefly after a timeout so a late submission still follows channel rules).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyWakeRecord {
+    pub injected_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<MessageId>,
+}
+
+/// Durable PTY channel state stored on [`AgentRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyChannelRecord {
+    pub process_started_at: DateTime<Utc>,
+    pub surface: PtyChannelSurface,
+    pub screen: PtyScreenObservation,
+    /// Set once Gate (c) positively matches `EmptyIdle` at least once for
+    /// this process generation; prevents claiming `Ready` on an unrecognised
+    /// CLI version before the 3 s unrecognised pause fires.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_matched_idle: bool,
+    /// When an idle unrecognised screen began standing, for the 3 s pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecognised_since: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typing_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_in_flight: Option<PtyWakeRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_wake: Option<PtyWakeRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<PtyChannelPause>,
+    pub reported_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<DateTime<Utc>>,
+}
+
+/// What a PTY controller reports to the daemon (`Request::ReportPtyChannel`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PtyChannelReport {
+    State {
+        surface: PtyChannelSurface,
+        screen: PtyScreenObservation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typing_until: Option<DateTime<Utc>>,
+    },
+    WakeInjected {
+        surface: PtyChannelSurface,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        messages: Vec<MessageId>,
+    },
+    WakeTimedOut {
+        surface: PtyChannelSurface,
+        /// Whether a single `^U` restored `EmptyIdle` (`F3`); when `false`,
+        /// pauses with `ComposerUnrecognised` and never sends another `^U`.
+        cleared_to_idle: bool,
+    },
+}
+
+/// Outcome of acknowledging messages on a turn when a PTY channel is present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeAckOutcome {
+    /// Ordinary turn acknowledgement (or no wake was pending).
+    Ordinary,
+    /// Completed an in-flight PTY wake within [`WAKE_IN_FLIGHT_TIMEOUT`].
+    CompletedInFlight,
+    /// Completed a late PTY wake after its sender had already been told
+    /// `"not read"` (`F4`); carries the message IDs to notify as read now.
+    CompletedLate { messages: Vec<MessageId> },
+}
+
+impl PtyChannelRecord {
+    pub fn new(
+        process_started_at: DateTime<Utc>,
+        surface: PtyChannelSurface,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            process_started_at,
+            surface,
+            screen: PtyScreenObservation::Unseen,
+            has_matched_idle: false,
+            unrecognised_since: None,
+            typing_until: None,
+            wake_in_flight: None,
+            late_wake: None,
+            paused: None,
+            reported_at: now,
+            received_at: None,
+        }
+    }
+
+    pub fn for_generation(&self, generation: Option<DateTime<Utc>>) -> bool {
+        generation == Some(self.process_started_at)
+    }
+
+    pub fn paused_for(&self, generation: Option<DateTime<Utc>>) -> Option<&PtyChannelPause> {
+        self.paused
+            .as_ref()
+            .filter(|_| self.for_generation(generation))
+    }
+
+    pub fn held_for_typing(
+        &self,
+        generation: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        self.typing_until
+            .filter(|until| now < *until)
+            .filter(|_| self.paused.is_none() && self.for_generation(generation))
+    }
+
+    pub fn current_for(&self, generation: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        self.paused.is_none()
+            && self.for_generation(generation)
+            && self.reported_at >= self.process_started_at
+            && self.reported_at <= now
+            && now - self.reported_at < CHANNEL_CURRENT_FOR
+    }
+
+    pub fn received_for(&self, generation: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        self.for_generation(generation)
+            && self
+                .received_at
+                .is_some_and(|at| at >= self.process_started_at && at <= now)
+    }
+
+    /// Whether this PTY channel actively wakes the session now (current,
+    /// unpaused, and having positively recognised the composer at least once),
+    /// so `Stop`-hook standby may yield to it. When `false` (paused, stale,
+    /// or not yet recognised), `Stop`-hook standby runs as the fallback.
+    pub fn suppresses_standby(
+        &self,
+        generation: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.has_matched_idle && self.current_for(generation, now)
+    }
+}
+
+/// Whether `record` has an active, unpaused owned-PTY channel that should
+/// suppress `Stop`-hook standby now (`D1`, `F5`).
+///
+/// Includes the initial `-i` turn bootstrap window before `agy` has painted its
+/// first idle screen (`!has_matched_idle` with `paused.is_none()` and
+/// `unrecognised_since.is_none()` while an `InputBinding` or supervised PTY
+/// owns this generation), because `agy` keeps its `Working...` spinner up until
+/// the first `Stop` hook exits. Once the first idle screen renders, either
+/// Gate (c) matches `EmptyIdle` (`has_matched_idle = true`) or, on an
+/// unrecognised layout, `UNRECOGNISED_PAUSE_AFTER` (`3s`) sets `paused` so
+/// subsequent turns fall back automatically to `Stop`-hook standby.
+pub fn record_suppresses_standby(record: &AgentRecord, now: DateTime<Utc>) -> bool {
+    if !record.status.is_live() || record.spec.runtime != "antigravity" {
+        return false;
+    }
+    let Some(born) = record.process_started_at else {
+        return false;
+    };
+    let pty = record
+        .pty_channel
+        .as_ref()
+        .filter(|pty| pty.for_generation(Some(born)));
+    if pty.is_some_and(|pty| pty.paused.is_some()) {
+        return false;
+    }
+    if pty.is_some_and(|pty| pty.suppresses_standby(Some(born), now)) {
+        return true;
+    }
+    let has_live_pty_owner = record
+        .input_binding
+        .as_ref()
+        .is_some_and(|b| b.provider.process.started_at == born)
+        || (record.managed && record.spec.tty && record.owner.is_some());
+    has_live_pty_owner
+        && pty.is_none_or(|pty| !pty.has_matched_idle && pty.unrecognised_since.is_none())
+}
+
+impl PtyChannelRecord {
+    /// Whether `PreInvocation(0)` with [`PTY_WAKE_LINE`] at `now` belongs to
+    /// an active or recently timed-out wake (`S1` + `F4`).
+    pub fn accepts_wake_turn(&self, generation: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        if !self.for_generation(generation) {
+            return false;
+        }
+        if self.wake_in_flight.is_some() {
+            return true;
+        }
+        self.late_wake.as_ref().is_some_and(|late| {
+            now >= late.injected_at && now - late.injected_at <= LATE_WAKE_WINDOW
+        })
+    }
+
+    /// Apply a controller report under the funnel rules (`D1`, `D4`, `F3`, `F4`).
+    /// `idle_gates_open` is `true` when Gates (a) and (b) currently allow
+    /// waking (or `CancelQuiet`), and `clean_turn_after` is the timestamp of
+    /// the latest completed turn (`TurnEndKind::Completed`), if any.
+    pub fn apply_report(
+        &mut self,
+        report: PtyChannelReport,
+        observed_at: DateTime<Utc>,
+        idle_gates_open: bool,
+        clean_turn_after: Option<DateTime<Utc>>,
+    ) {
+        self.reported_at = observed_at;
+        if let Some(late) = &self.late_wake
+            && observed_at - late.injected_at > LATE_WAKE_WINDOW
+        {
+            self.late_wake = None;
+        }
+        match report {
+            PtyChannelReport::State {
+                surface,
+                screen,
+                typing_until,
+            } => {
+                self.surface = surface;
+                self.screen = screen;
+                self.typing_until = typing_until;
+                match screen {
+                    PtyScreenObservation::EmptyIdle => {
+                        self.has_matched_idle = true;
+                        self.unrecognised_since = None;
+                        if let Some(pause) = &self.paused {
+                            let clear = match pause.kind {
+                                PtyPauseKind::ComposerUnrecognised => true,
+                                PtyPauseKind::WakeNotTaken => {
+                                    clean_turn_after.is_some_and(|turn_at| turn_at > pause.at)
+                                }
+                                PtyPauseKind::ControllerEnded | PtyPauseKind::Unknown => false,
+                            };
+                            if clear {
+                                self.paused = None;
+                            }
+                        }
+                    }
+                    PtyScreenObservation::DraftPresent => {
+                        self.has_matched_idle = true;
+                        self.unrecognised_since = None;
+                    }
+                    PtyScreenObservation::Unrecognised => {
+                        if idle_gates_open && self.wake_in_flight.is_none() {
+                            let since = *self.unrecognised_since.get_or_insert(observed_at);
+                            if self.paused.is_none()
+                                && observed_at - since >= UNRECOGNISED_PAUSE_AFTER
+                            {
+                                self.paused = Some(PtyChannelPause {
+                                    kind: PtyPauseKind::ComposerUnrecognised,
+                                    at: observed_at,
+                                });
+                            }
+                        } else {
+                            self.unrecognised_since = None;
+                        }
+                    }
+                    PtyScreenObservation::Unseen | PtyScreenObservation::Unknown => {}
+                }
+            }
+            PtyChannelReport::WakeInjected { surface, messages } => {
+                self.surface = surface;
+                self.unrecognised_since = None;
+                self.typing_until = None;
+                self.wake_in_flight = Some(PtyWakeRecord {
+                    injected_at: observed_at,
+                    messages,
+                });
+            }
+            PtyChannelReport::WakeTimedOut {
+                surface,
+                cleared_to_idle,
+            } => {
+                self.surface = surface;
+                if let Some(in_flight) = self.wake_in_flight.take() {
+                    self.late_wake = Some(in_flight);
+                }
+                self.screen = if cleared_to_idle {
+                    PtyScreenObservation::EmptyIdle
+                } else {
+                    PtyScreenObservation::Unrecognised
+                };
+                self.paused = Some(PtyChannelPause {
+                    kind: if cleared_to_idle {
+                        PtyPauseKind::WakeNotTaken
+                    } else {
+                        PtyPauseKind::ComposerUnrecognised
+                    },
+                    at: observed_at,
+                });
+            }
+        }
+    }
+
+    /// Note that the bound wrapper process ended (`tend_controllers`).
+    pub fn note_controller_ended(&mut self, now: DateTime<Utc>) {
+        self.paused = Some(PtyChannelPause {
+            kind: PtyPauseKind::ControllerEnded,
+            at: now,
+        });
+        self.typing_until = None;
+        self.reported_at = now;
+    }
+
+    /// Settle queue acknowledgements made during a turn (`D1`, `F4`).
+    pub fn note_acknowledged(
+        &mut self,
+        acknowledged: &[MessageId],
+        now: DateTime<Utc>,
+    ) -> WakeAckOutcome {
+        if acknowledged.is_empty() {
+            return WakeAckOutcome::Ordinary;
+        }
+        if self.wake_in_flight.take().is_some() {
+            self.paused = None;
+            self.typing_until = None;
+            self.received_at = Some(now);
+            self.reported_at = self.reported_at.max(now);
+            return WakeAckOutcome::CompletedInFlight;
+        }
+        if let Some(late) = self.late_wake.take()
+            && now >= late.injected_at
+            && now - late.injected_at <= LATE_WAKE_WINDOW
+        {
+            let matched: Vec<MessageId> = late
+                .messages
+                .into_iter()
+                .filter(|id| acknowledged.contains(id))
+                .collect();
+            self.paused = None;
+            self.typing_until = None;
+            self.received_at = Some(now);
+            self.reported_at = self.reported_at.max(now);
+            if !matched.is_empty() {
+                return WakeAckOutcome::CompletedLate { messages: matched };
+            }
+            return WakeAckOutcome::CompletedInFlight;
+        }
+        WakeAckOutcome::Ordinary
+    }
+}
+
+/// Gate (a): session lifecycle derived from the hook adapter's `ReportActivity`
+/// observations (`F1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PtyLifecycle {
+    /// Process started, no hook activity reported yet for this generation.
+    Starting,
+    /// Session is between turns (`SessionStart` or `Stop`).
+    Idle,
+    /// Model turn is running (`PreInvocation` or `PostToolUse`).
+    InTurn,
+    /// A tool call began (`PreToolUse`) and has not yet finished or been
+    /// superseded by the next `PreInvocation` / `Stop`.
+    InToolCall { tool: String },
+    /// Waiting on the person (`PermissionRequest` / `Notification`).
+    Waiting,
+}
+
+impl PtyLifecycle {
+    pub fn allows_wake(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
+/// Gate (b): turn-end readiness derived from the hook adapter's `ReportActivity`
+/// observations (`F1`) plus provider availability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyTurnEnd {
+    /// Positive idle state (`SessionReady`, `Completed`, or `UserCanceled`
+    /// past [`CANCEL_QUIET`]) with no provider block.
+    Allow,
+    /// Inside the [`CANCEL_QUIET`] hold after `Stop(USER_CANCELED)`.
+    CancelQuiet { until: DateTime<Utc> },
+    /// Inside a turn, stopped on an error/limit, `fully_idle: false`, or
+    /// blocked by a provider limit.
+    Blocked,
+}
+
+impl PtyTurnEnd {
+    pub fn allows_wake(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// Derive Gate (a) and Gate (b) from `agent`'s recorded observations and
+/// `provider_blocked` (`F1` — zero extra RPCs on hooks).
+pub fn derive_hook_gates(
+    agent: &AgentRecord,
+    provider_blocked: bool,
+    now: DateTime<Utc>,
+) -> (PtyLifecycle, PtyTurnEnd) {
+    if !agent.status.is_live() {
+        return (PtyLifecycle::Starting, PtyTurnEnd::Blocked);
+    }
+    let Some(born) = agent.process_started_at else {
+        return (PtyLifecycle::Starting, PtyTurnEnd::Blocked);
+    };
+    let Some(obs) = agent
+        .reported_activity
+        .as_ref()
+        .filter(|obs| obs.source.is_none() && obs.observed_at >= born)
+    else {
+        return (PtyLifecycle::Starting, PtyTurnEnd::Blocked);
+    };
+    match obs.activity {
+        ReportedActivity::Working => {
+            let lifecycle = match &obs.tool {
+                Some(tool) if !tool.is_empty() => PtyLifecycle::InToolCall { tool: tool.clone() },
+                _ => PtyLifecycle::InTurn,
+            };
+            (lifecycle, PtyTurnEnd::Blocked)
+        }
+        ReportedActivity::Waiting => (PtyLifecycle::Waiting, PtyTurnEnd::Blocked),
+        ReportedActivity::Idle => {
+            if provider_blocked {
+                return (PtyLifecycle::Idle, PtyTurnEnd::Blocked);
+            }
+            let turn_end = match obs.turn_end {
+                Some(TurnEndKind::SessionReady | TurnEndKind::Completed) => PtyTurnEnd::Allow,
+                Some(TurnEndKind::UserCanceled) => {
+                    let until = obs.observed_at + CANCEL_QUIET;
+                    if now < until {
+                        PtyTurnEnd::CancelQuiet { until }
+                    } else {
+                        PtyTurnEnd::Allow
+                    }
+                }
+                Some(TurnEndKind::StoppedOrError | TurnEndKind::Unknown) | None => {
+                    PtyTurnEnd::Blocked
+                }
+            };
+            (PtyLifecycle::Idle, turn_end)
+        }
+    }
+}
+
+/// Timestamp of the latest cleanly completed turn for this process generation,
+/// used to lift a `WakeNotTaken` pause once a turn succeeds (`D1`).
+pub fn latest_completed_turn(agent: &AgentRecord) -> Option<DateTime<Utc>> {
+    let born = agent.process_started_at?;
+    let obs = agent.reported_activity.as_ref()?;
+    (obs.source.is_none()
+        && obs.observed_at >= born
+        && obs.activity == ReportedActivity::Idle
+        && obs.turn_end == Some(TurnEndKind::Completed))
+    .then_some(obs.observed_at)
+}
+
+/// Classification of a rendered `vt100::Screen` under Gate (c)'s positive
+/// allow-list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenMatch {
+    /// Empty, focused idle composer at `prompt_row`, cursor at `(prompt_row, 2)`.
+    EmptyIdle { prompt_row: u16 },
+    /// Exact composer box holding [`PTY_WAKE_LINE`] unsubmitted at the end of
+    /// the line (`D1` / `F3`).
+    OurUnsubmittedWakeLine { prompt_row: u16 },
+    /// Recognised composer box holding unsent user draft text (`D4`).
+    DraftPresent,
+    /// Anything else: active turn, permission prompt, workspace trust dialog,
+    /// slash-command modal, alternate screen, hidden cursor, or unknown UI.
+    Unrecognised,
+}
+
+fn cell_text(screen: &vt100::Screen, row: u16, col: u16) -> &str {
+    screen.cell(row, col).map_or("", vt100::Cell::contents)
+}
+
+fn is_blank_cell(screen: &vt100::Screen, row: u16, col: u16) -> bool {
+    let text = cell_text(screen, row, col);
+    text.is_empty() || text == " "
+}
+
+fn is_full_horizontal_rule(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
+    (0..cols).all(|col| cell_text(screen, row, col) == "─")
+}
+
+fn is_blank_row(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
+    (0..cols).all(|col| is_blank_cell(screen, row, col))
+}
+
+fn row_starts_with_ascii(screen: &vt100::Screen, row: u16, cols: u16, prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    if usize::from(cols) < bytes.len() {
+        return false;
+    }
+    for (idx, expected) in bytes.iter().copied().enumerate() {
+        let col = idx as u16;
+        let text = cell_text(screen, row, col);
+        let actual = if text.is_empty() {
+            b" "
+        } else {
+            text.as_bytes()
+        };
+        if actual != [expected] {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_shortcuts_footer(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
+    if !row_starts_with_ascii(screen, row, cols, COMPOSER_FOOTER_PREFIX) {
+        return false;
+    }
+    let after = COMPOSER_FOOTER_PREFIX.len() as u16;
+    after >= cols || is_blank_cell(screen, row, after)
+}
+
+/// When the person types into the idle composer, `agy` erases the left-side
+/// `"? for shortcuts"` hint (`\x1b[1K`), leaving leading spaces before any
+/// right-aligned mode/model badge (whereas an active turn writes `"esc to cancel"`
+/// starting at column 0). `EmptyIdle` still strictly requires
+/// [`has_shortcuts_footer`]; non-empty drafts and unsubmitted wake lines accept
+/// either the shortcuts hint or the erased blank left margin.
+fn has_non_empty_composer_footer(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
+    has_shortcuts_footer(screen, row, cols)
+        || (0..(COMPOSER_FOOTER_PREFIX.len() as u16).min(cols))
+            .all(|col| is_blank_cell(screen, row, col))
+}
+
+/// Under `NO_COLOR=1` or `TERM=dumb`, Lipgloss omits the grey RGB foreground on
+/// `agy`'s mode placeholder (`"Auto mode: ... (shift+tab to cycle)"` or its
+/// narrow `"..."` truncation). Recognise that exact placeholder shape when the
+/// cursor is at column 2 and `"? for shortcuts"` is visible below (a real user
+/// draft erases `"? for shortcuts"` on `agy`).
+fn is_uncolored_mode_placeholder(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
+    let mut text = String::with_capacity(usize::from(cols));
+    for col in 2..cols {
+        let cell = cell_text(screen, row, col);
+        text.push_str(if cell.is_empty() { " " } else { cell });
+    }
+    let trimmed = text.trim_end();
+    (trimmed.starts_with("Auto mode: ")
+        || trimmed.starts_with("Ask mode: ")
+        || trimmed.starts_with("Plan mode: "))
+        && (trimmed.ends_with("(shift+tab to cycle)") || trimmed.ends_with("..."))
+}
+
+/// Evaluate Gate (c)'s positive allow-list against `screen`.
+pub fn recognise_screen(screen: &vt100::Screen) -> ScreenMatch {
+    let (rows, cols) = screen.size();
+    if cols < MIN_COMPOSER_COLS || rows < MIN_COMPOSER_ROWS {
+        return ScreenMatch::Unrecognised;
+    }
+    if screen.alternate_screen() || screen.hide_cursor() {
+        return ScreenMatch::Unrecognised;
+    }
+    let (cur_row, cur_col) = screen.cursor_position();
+
+    // Fast path: check single-line composer centred on `cur_row`.
+    if cur_row >= 1
+        && cur_row + 2 < rows
+        && is_full_horizontal_rule(screen, cur_row - 1, cols)
+        && is_full_horizontal_rule(screen, cur_row + 1, cols)
+        && row_starts_with_ascii(screen, cur_row, cols, "> ")
+        && ((cur_row + 3)..rows).all(|rr| is_blank_row(screen, rr, cols))
+    {
+        if cur_col == 2 {
+            let all_placeholder_or_blank =
+                (2..cols).all(|col| {
+                    is_blank_cell(screen, cur_row, col)
+                        || screen
+                            .cell(screen.cursor_position().0, col)
+                            .is_some_and(|cell| cell.fgcolor() != vt100::Color::Default)
+                }) || is_uncolored_mode_placeholder(screen, cur_row, cols);
+            if all_placeholder_or_blank {
+                if has_shortcuts_footer(screen, cur_row + 2, cols) {
+                    return ScreenMatch::EmptyIdle {
+                        prompt_row: cur_row,
+                    };
+                }
+                return ScreenMatch::Unrecognised;
+            }
+            if has_non_empty_composer_footer(screen, cur_row + 2, cols) {
+                return ScreenMatch::DraftPresent;
+            }
+            return ScreenMatch::Unrecognised;
+        }
+
+        if !has_non_empty_composer_footer(screen, cur_row + 2, cols) {
+            return ScreenMatch::Unrecognised;
+        }
+
+        // Check if the single-line composer holds our exact unsubmitted wake line.
+        let wake_end = 2usize + PTY_WAKE_LINE.len();
+        if usize::from(cols) > wake_end
+            && usize::from(cur_col) == wake_end
+            && row_starts_with_ascii(screen, cur_row, cols, &format!("> {PTY_WAKE_LINE}"))
+            && ((wake_end as u16)..cols).all(|col| is_blank_cell(screen, cur_row, col))
+        {
+            return ScreenMatch::OurUnsubmittedWakeLine {
+                prompt_row: cur_row,
+            };
+        }
+
+        return ScreenMatch::DraftPresent;
+    }
+
+    // Check for a multi-line (wrapped) user draft inside a recognised composer box:
+    // top `'─'` rule at `top`, `"> "` at `top + 1`, bottom `'─'` rule at `bot` (`bot > top + 2`),
+    // composer footer at `bot + 1`, blank rows below `bot + 1`, and cursor inside `(top + 1)..bot`.
+    for bot in (2..(rows - 1)).rev() {
+        if !is_full_horizontal_rule(screen, bot, cols) {
+            continue;
+        }
+        if !has_non_empty_composer_footer(screen, bot + 1, cols) {
+            break;
+        }
+        if !((bot + 2)..rows).all(|rr| is_blank_row(screen, rr, cols)) {
+            break;
+        }
+        for top in (0..=(bot - 2)).rev() {
+            if is_full_horizontal_rule(screen, top, cols) {
+                if row_starts_with_ascii(screen, top + 1, cols, "> ")
+                    && cur_row > top
+                    && cur_row < bot
+                {
+                    return ScreenMatch::DraftPresent;
+                }
+                break;
+            }
+        }
+        break;
+    }
+
+    ScreenMatch::Unrecognised
+}
+
+/// Tracks ANSI framing state that `vt100::Screen` does not expose directly:
+/// incomplete trailing escape sequences and DEC `?2026` synchronized updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+/// Stateful PTY screen tracker shared by Surface A (`supervisor.rs`) and
+/// Surface B (`cli/src/pty_channel.rs`).
+pub struct ComposerTracker {
+    parser: vt100::Parser,
+    size: (u16, u16),
+    escape: EscapeState,
+    csi_buf: Vec<u8>,
+    sync_output_open: bool,
+    awaiting_resize_repaint: bool,
+    last_output_at: Option<DateTime<Utc>>,
+}
+
+impl ComposerTracker {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        Self {
+            parser: vt100::Parser::new(rows, cols, 0),
+            size: (cols, rows),
+            escape: EscapeState::Ground,
+            csi_buf: Vec::with_capacity(32),
+            sync_output_open: false,
+            awaiting_resize_repaint: false,
+            last_output_at: None,
+        }
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    pub fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
+
+    pub fn last_output_at(&self) -> Option<DateTime<Utc>> {
+        self.last_output_at
+    }
+
+    /// Feed a chunk of PTY output observed at `now`.
+    pub fn feed(&mut self, bytes: &[u8], now: DateTime<Utc>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.parser.process(bytes);
+        self.scan_framing(bytes);
+        self.awaiting_resize_repaint = false;
+        self.last_output_at = Some(now);
+    }
+
+    /// Record a `TIOCSWINSZ` / `AttachResize` change: fails closed until at
+    /// least one post-resize repaint chunk arrives and settles.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if self.size != (cols, rows) {
+            self.size = (cols, rows);
+            self.parser.screen_mut().set_size(rows, cols);
+            self.awaiting_resize_repaint = true;
+        }
+    }
+
+    /// True while a `read()` split left an unfinished ESC/CSI/OSC sequence,
+    /// DEC `?2026h` synchronized output is open, or a resize has not repainted.
+    pub fn mid_frame(&self) -> bool {
+        self.escape != EscapeState::Ground || self.sync_output_open || self.awaiting_resize_repaint
+    }
+
+    /// Whether output has arrived and settled for at least [`COMPOSER_SETTLE`]
+    /// with no mid-frame sequence open.
+    pub fn settled_at(&self, now: DateTime<Utc>) -> bool {
+        !self.mid_frame()
+            && self
+                .last_output_at
+                .is_some_and(|last| now >= last && now - last >= COMPOSER_SETTLE)
+    }
+
+    /// Evaluate the current screen at `now`, returning `None` if output has
+    /// not yet settled or is caught mid-frame.
+    pub fn settled_match(&self, now: DateTime<Utc>) -> Option<ScreenMatch> {
+        self.settled_at(now)
+            .then(|| recognise_screen(self.parser.screen()))
+    }
+
+    /// Project the settled screen onto [`PtyScreenObservation`] for reporting.
+    pub fn observation_at(&self, now: DateTime<Utc>) -> Option<PtyScreenObservation> {
+        Some(match self.settled_match(now)? {
+            ScreenMatch::EmptyIdle { .. } => PtyScreenObservation::EmptyIdle,
+            ScreenMatch::DraftPresent | ScreenMatch::OurUnsubmittedWakeLine { .. } => {
+                PtyScreenObservation::DraftPresent
+            }
+            ScreenMatch::Unrecognised => PtyScreenObservation::Unrecognised,
+        })
+    }
+
+    fn scan_framing(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.escape {
+                EscapeState::Ground => {
+                    if b == 0x1b {
+                        self.escape = EscapeState::Esc;
+                    }
+                }
+                EscapeState::Esc => match b {
+                    b'[' => {
+                        self.csi_buf.clear();
+                        self.escape = EscapeState::Csi;
+                    }
+                    b']' => {
+                        self.escape = EscapeState::Osc;
+                    }
+                    0x20..=0x2f => {}
+                    _ => {
+                        self.escape = EscapeState::Ground;
+                    }
+                },
+                EscapeState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        if (b == b'h' || b == b'l') && self.csi_buf.starts_with(b"?") {
+                            for param in self.csi_buf[1..].split(|&c| c == b';') {
+                                if param == b"2026" {
+                                    self.sync_output_open = b == b'h';
+                                }
+                            }
+                        }
+                        self.csi_buf.clear();
+                        self.escape = EscapeState::Ground;
+                    } else if self.csi_buf.len() < 64 {
+                        self.csi_buf.push(b);
+                    }
+                }
+                EscapeState::Osc => {
+                    if b == 0x07 {
+                        self.escape = EscapeState::Ground;
+                    } else if b == 0x1b {
+                        self.escape = EscapeState::OscEsc;
+                    }
+                }
+                EscapeState::OscEsc => {
+                    self.escape = if b == b'\\' {
+                        EscapeState::Ground
+                    } else {
+                        EscapeState::Osc
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Combined decision for whether a controller may inject [`PTY_WAKE_BYTES`] on
+/// the current tick (`D1`–`D4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeDecision {
+    /// All three gates, typing quiet, no wake in flight, and deliverable mail
+    /// hold: write [`PTY_WAKE_BYTES`] now.
+    InjectWake,
+    /// Person typed within [`typing::QUIET`]: hold until `until`.
+    HoldForTyping { until: DateTime<Utc> },
+    /// Do not inject (gates closed, no mail, draft present, paused, or wake
+    /// already in flight).
+    Hold,
+}
+
+/// Pure three-gate wake check. Every caller re-runs this immediately before
+/// writing to the PTY with zero `.await` gap (`D2`).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_wake(
+    lifecycle: &PtyLifecycle,
+    turn_end: PtyTurnEnd,
+    tracker: &ComposerTracker,
+    last_typed_at: Option<DateTime<Utc>>,
+    wake_in_flight: bool,
+    paused: bool,
+    has_deliverable_mail: bool,
+    now: DateTime<Utc>,
+) -> WakeDecision {
+    if let Hold::Until(until) = typing::decide(last_typed_at, now) {
+        return WakeDecision::HoldForTyping { until };
+    }
+    if paused || wake_in_flight || !has_deliverable_mail {
+        return WakeDecision::Hold;
+    }
+    if !lifecycle.allows_wake() || !turn_end.allows_wake() {
+        return WakeDecision::Hold;
+    }
+    match tracker.settled_match(now) {
+        Some(ScreenMatch::EmptyIdle { .. }) => WakeDecision::InjectWake,
+        _ => WakeDecision::Hold,
+    }
+}
+
+/// Whether `tracker` at `now` shows our own unsubmitted [`PTY_WAKE_LINE`] with
+/// zero user keystrokes since `injected_at`, making a single `Ctrl-U` safe (`D1`, `F3`).
+pub fn should_clear_timed_out_wake(
+    tracker: &ComposerTracker,
+    injected_at: DateTime<Utc>,
+    last_typed_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    if last_typed_at.is_some_and(|typed| typed > injected_at) {
+        return false;
+    }
+    matches!(
+        tracker.settled_match(now),
+        Some(ScreenMatch::OurUnsubmittedWakeLine { .. })
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wait::ActivityObservation;
+    use crate::{AgentSpec, AgentStatus};
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    fn feed_settled(cols: u16, rows: u16, bytes: &[u8]) -> (ComposerTracker, DateTime<Utc>) {
+        let start = t0();
+        let mut tracker = ComposerTracker::new(cols, rows);
+        tracker.feed(bytes, start);
+        let settled = start + COMPOSER_SETTLE;
+        (tracker, settled)
+    }
+
+    #[test]
+    fn real_agy_1_5_21_idle_fixtures_match_across_all_sizes_and_sigwinch() {
+        for (cols, rows, bytes) in [
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/idle_100x28.bin").as_slice(),
+            ),
+            (
+                80,
+                24,
+                include_bytes!("../tests/fixtures/agy_1_5_21/idle_80x24.bin").as_slice(),
+            ),
+            (
+                50,
+                22,
+                include_bytes!("../tests/fixtures/agy_1_5_21/idle_50x22.bin").as_slice(),
+            ),
+            (
+                36,
+                18,
+                include_bytes!("../tests/fixtures/agy_1_5_21/idle_36x18.bin").as_slice(),
+            ),
+        ] {
+            let (tracker, now) = feed_settled(cols, rows, bytes);
+            assert!(
+                matches!(
+                    tracker.settled_match(now),
+                    Some(ScreenMatch::EmptyIdle { .. })
+                ),
+                "expected EmptyIdle at {cols}x{rows}, got {:?}",
+                tracker.settled_match(now)
+            );
+        }
+
+        // Replay live SIGWINCH shrink (50x22 -> 36x18) and grow (36x18 -> 90x26).
+        let start = t0();
+        let mut tracker = ComposerTracker::new(50, 22);
+        tracker.feed(
+            include_bytes!("../tests/fixtures/agy_1_5_21/idle_50x22.bin"),
+            start,
+        );
+        tracker.resize(36, 18);
+        assert!(
+            tracker
+                .settled_match(start + Duration::seconds(1))
+                .is_none(),
+            "resize must fail closed until post-resize repaint arrives"
+        );
+        let r1 = start + Duration::seconds(1);
+        tracker.feed(
+            include_bytes!("../tests/fixtures/agy_1_5_21/sigwinch_50x22_to_36x18_delta.bin"),
+            r1,
+        );
+        assert!(matches!(
+            tracker.settled_match(r1 + COMPOSER_SETTLE),
+            Some(ScreenMatch::EmptyIdle { .. })
+        ));
+
+        tracker.resize(90, 26);
+        assert!(tracker.settled_match(r1 + Duration::seconds(1)).is_none());
+        let r2 = r1 + Duration::seconds(1);
+        tracker.feed(
+            include_bytes!("../tests/fixtures/agy_1_5_21/sigwinch_36x18_to_90x26_delta.bin"),
+            r2,
+        );
+        assert!(matches!(
+            tracker.settled_match(r2 + COMPOSER_SETTLE),
+            Some(ScreenMatch::EmptyIdle { .. })
+        ));
+    }
+
+    #[test]
+    fn real_agy_1_5_21_non_idle_screens_are_rejected_by_gate_c_alone() {
+        // Active turns (100x28 and 50x22): type-ahead `> ` is visible, footer is `esc to cancel`.
+        for (cols, rows, bytes) in [
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/active_turn_100x28.bin").as_slice(),
+            ),
+            (
+                50,
+                22,
+                include_bytes!("../tests/fixtures/agy_1_5_21/active_turn_50x22.bin").as_slice(),
+            ),
+            // Inline tool permission prompts (100x28 and 50x22).
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/permission_100x28.bin").as_slice(),
+            ),
+            (
+                50,
+                22,
+                include_bytes!("../tests/fixtures/agy_1_5_21/permission_50x22.bin").as_slice(),
+            ),
+            // Workspace trust dialog (alternate screen).
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/untrusted_100x28.bin").as_slice(),
+            ),
+            // Interactive `/model` picker modal.
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/modal_model_100x28.bin").as_slice(),
+            ),
+        ] {
+            let (tracker, now) = feed_settled(cols, rows, bytes);
+            assert_eq!(
+                tracker.settled_match(now),
+                Some(ScreenMatch::Unrecognised),
+                "Gate (c) must reject non-idle screen at {cols}x{rows}"
+            );
+        }
+
+        // Unsent user draft is recognised as DraftPresent (never EmptyIdle),
+        // even if the person moves the cursor back to column 2 (`Home` / `\x1b[3G`).
+        let (mut draft_tracker, now) = feed_settled(
+            100,
+            28,
+            include_bytes!("../tests/fixtures/agy_1_5_21/draft_100x28.bin"),
+        );
+        assert_eq!(
+            draft_tracker.settled_match(now),
+            Some(ScreenMatch::DraftPresent)
+        );
+        let moved = now + Duration::seconds(1);
+        draft_tracker.feed(b"\x1b[3G", moved);
+        assert_eq!(
+            draft_tracker.screen().cursor_position().1,
+            2,
+            "cursor moved back to col 2"
+        );
+        assert_eq!(
+            draft_tracker.settled_match(moved + COMPOSER_SETTLE),
+            Some(ScreenMatch::DraftPresent),
+            "default-foreground draft text at col >= 2 must still read DraftPresent"
+        );
+    }
+
+    #[test]
+    fn real_agy_1_5_21_ctrl_u_clears_unsubmitted_wake_line_to_empty_idle() {
+        let start = t0();
+        let (typed_tracker, settled) = feed_settled(
+            100,
+            28,
+            include_bytes!("../tests/fixtures/agy_1_5_21/wake_typed_100x28.bin"),
+        );
+        assert!(matches!(
+            typed_tracker.settled_match(settled),
+            Some(ScreenMatch::OurUnsubmittedWakeLine { .. })
+        ));
+        assert!(should_clear_timed_out_wake(
+            &typed_tracker,
+            start,
+            None,
+            settled
+        ));
+        assert!(
+            !should_clear_timed_out_wake(
+                &typed_tracker,
+                start,
+                Some(start + Duration::seconds(1)),
+                settled
+            ),
+            "never send ^U if the person typed after injection"
+        );
+
+        let (cleared_tracker, settled_clear) = feed_settled(
+            100,
+            28,
+            include_bytes!("../tests/fixtures/agy_1_5_21/wake_ctrl_u_100x28.bin"),
+        );
+        assert!(matches!(
+            cleared_tracker.settled_match(settled_clear),
+            Some(ScreenMatch::EmptyIdle { .. })
+        ));
+    }
+
+    #[test]
+    fn split_frames_and_unsettled_output_fail_closed() {
+        let raw = include_bytes!("../tests/fixtures/agy_1_5_21/idle_100x28.bin");
+        let start = t0();
+        let mut tracker = ComposerTracker::new(100, 28);
+        tracker.feed(raw, start);
+        // Before 150ms settle: blocked.
+        assert!(
+            tracker
+                .settled_match(start + Duration::milliseconds(149))
+                .is_none()
+        );
+
+        // Every byte prefix where cursor is hidden (`?25l`) or mid-escape fails closed.
+        for cut in (1..raw.len()).step_by(17) {
+            let mut partial = ComposerTracker::new(100, 28);
+            partial.feed(&raw[..cut], start);
+            let m = partial.settled_match(start + COMPOSER_SETTLE);
+            if partial.mid_frame() || partial.screen().hide_cursor() {
+                assert!(
+                    !matches!(m, Some(ScreenMatch::EmptyIdle { .. })),
+                    "mid-repaint split at byte {cut} must never match EmptyIdle"
+                );
+            }
+        }
+
+        // Open `?2026h` synchronized update blocks until `?2026l`.
+        let t2 = start + Duration::seconds(2);
+        tracker.feed(b"\x1b[?2026h", t2);
+        assert!(tracker.settled_match(t2 + Duration::seconds(1)).is_none());
+        let t3 = t2 + Duration::seconds(1);
+        tracker.feed(b"\x1b[?2026l", t3);
+        assert!(matches!(
+            tracker.settled_match(t3 + COMPOSER_SETTLE),
+            Some(ScreenMatch::EmptyIdle { .. })
+        ));
+    }
+
+    #[test]
+    fn hook_gates_derive_every_lifecycle_and_turn_end_transition() {
+        let birth = t0();
+        let mut agent = AgentRecord::new(
+            AgentSpec {
+                name: "agy-1".into(),
+                runtime: "antigravity".into(),
+                ..Default::default()
+            },
+            false,
+            birth,
+        );
+        agent.status = AgentStatus::Running;
+        agent.process_started_at = Some(birth);
+
+        // 1. Pre-SessionStart -> Starting / Blocked.
+        assert_eq!(
+            derive_hook_gates(&agent, false, birth),
+            (PtyLifecycle::Starting, PtyTurnEnd::Blocked)
+        );
+
+        // 2. SessionStart -> Idle / Allow.
+        agent.reported_activity = Some(ActivityObservation {
+            activity: ReportedActivity::Idle,
+            observed_at: birth + Duration::seconds(1),
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: None,
+            turn_end: Some(TurnEndKind::SessionReady),
+        });
+        assert_eq!(
+            derive_hook_gates(&agent, false, birth + Duration::seconds(2)),
+            (PtyLifecycle::Idle, PtyTurnEnd::Allow)
+        );
+        assert_eq!(
+            derive_hook_gates(&agent, true, birth + Duration::seconds(2)),
+            (PtyLifecycle::Idle, PtyTurnEnd::Blocked),
+            "provider block closes Gate (b)"
+        );
+
+        // 3. PreToolUse -> InToolCall / Blocked.
+        agent.reported_activity = Some(ActivityObservation {
+            activity: ReportedActivity::Working,
+            observed_at: birth + Duration::seconds(3),
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: Some("run_command".into()),
+            turn_end: None,
+        });
+        assert_eq!(
+            derive_hook_gates(&agent, false, birth + Duration::seconds(3)),
+            (
+                PtyLifecycle::InToolCall {
+                    tool: "run_command".into()
+                },
+                PtyTurnEnd::Blocked
+            )
+        );
+
+        // 4. Denied tool (no PostToolUse) followed by PreInvocation -> InTurn (clears InToolCall!).
+        agent.reported_activity = Some(ActivityObservation {
+            activity: ReportedActivity::Working,
+            observed_at: birth + Duration::seconds(4),
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: None,
+            turn_end: None,
+        });
+        assert_eq!(
+            derive_hook_gates(&agent, false, birth + Duration::seconds(4)),
+            (PtyLifecycle::InTurn, PtyTurnEnd::Blocked)
+        );
+
+        // 5. Stop(USER_CANCELED) -> CancelQuiet for 10s, then Allow.
+        let cancel_at = birth + Duration::seconds(10);
+        agent.reported_activity = Some(ActivityObservation {
+            activity: ReportedActivity::Idle,
+            observed_at: cancel_at,
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: None,
+            turn_end: Some(TurnEndKind::UserCanceled),
+        });
+        assert_eq!(
+            derive_hook_gates(&agent, false, cancel_at + Duration::seconds(9)),
+            (
+                PtyLifecycle::Idle,
+                PtyTurnEnd::CancelQuiet {
+                    until: cancel_at + CANCEL_QUIET
+                }
+            )
+        );
+        assert_eq!(
+            derive_hook_gates(&agent, false, cancel_at + CANCEL_QUIET),
+            (PtyLifecycle::Idle, PtyTurnEnd::Allow)
+        );
+
+        // 6. Stop(ERROR) -> Blocked.
+        agent.reported_activity = Some(ActivityObservation {
+            activity: ReportedActivity::Idle,
+            observed_at: cancel_at + Duration::seconds(20),
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: None,
+            turn_end: Some(TurnEndKind::StoppedOrError),
+        });
+        assert_eq!(
+            derive_hook_gates(&agent, false, cancel_at + Duration::seconds(30)),
+            (PtyLifecycle::Idle, PtyTurnEnd::Blocked)
+        );
+    }
+
+    #[test]
+    fn channel_record_funnel_covers_unrecognised_pause_timeout_late_wake_and_recovery() {
+        let birth = t0();
+        let mut rec = PtyChannelRecord::new(birth, PtyChannelSurface::TerminalWrapper, birth);
+        assert!(!rec.suppresses_standby(Some(birth), birth));
+
+        // Unrecognised idle screen pauses after 3s without ever claiming has_matched_idle.
+        rec.apply_report(
+            PtyChannelReport::State {
+                surface: PtyChannelSurface::TerminalWrapper,
+                screen: PtyScreenObservation::Unrecognised,
+                typing_until: None,
+            },
+            birth + Duration::seconds(1),
+            true,
+            None,
+        );
+        assert!(rec.paused.is_none());
+        rec.apply_report(
+            PtyChannelReport::State {
+                surface: PtyChannelSurface::TerminalWrapper,
+                screen: PtyScreenObservation::Unrecognised,
+                typing_until: None,
+            },
+            birth + Duration::seconds(4),
+            true,
+            None,
+        );
+        assert_eq!(
+            rec.paused.as_ref().map(|p| p.kind),
+            Some(PtyPauseKind::ComposerUnrecognised)
+        );
+        assert!(!rec.suppresses_standby(Some(birth), birth + Duration::seconds(4)));
+
+        // Matching EmptyIdle clears ComposerUnrecognised immediately.
+        rec.apply_report(
+            PtyChannelReport::State {
+                surface: PtyChannelSurface::TerminalWrapper,
+                screen: PtyScreenObservation::EmptyIdle,
+                typing_until: None,
+            },
+            birth + Duration::seconds(5),
+            true,
+            None,
+        );
+        assert!(rec.paused.is_none());
+        assert!(rec.has_matched_idle);
+        assert!(rec.suppresses_standby(Some(birth), birth + Duration::seconds(5)));
+
+        // Wake injected -> times out after 15s (cleared_to_idle: true) -> WakeNotTaken + late_wake.
+        let m1 = MessageId::from("msg-1".to_owned());
+        rec.apply_report(
+            PtyChannelReport::WakeInjected {
+                surface: PtyChannelSurface::TerminalWrapper,
+                messages: vec![m1.clone()],
+            },
+            birth + Duration::seconds(10),
+            true,
+            None,
+        );
+        assert!(rec.accepts_wake_turn(Some(birth), birth + Duration::seconds(12)));
+        rec.apply_report(
+            PtyChannelReport::WakeTimedOut {
+                surface: PtyChannelSurface::TerminalWrapper,
+                cleared_to_idle: true,
+            },
+            birth + Duration::seconds(25),
+            true,
+            None,
+        );
+        assert_eq!(
+            rec.paused.as_ref().map(|p| p.kind),
+            Some(PtyPauseKind::WakeNotTaken)
+        );
+        assert!(!rec.suppresses_standby(Some(birth), birth + Duration::seconds(25)));
+        // Late wake submission at +30s is still accepted as channel's turn and notifies sender!
+        assert!(rec.accepts_wake_turn(Some(birth), birth + Duration::seconds(30)));
+        assert_eq!(
+            rec.note_acknowledged(std::slice::from_ref(&m1), birth + Duration::seconds(30)),
+            WakeAckOutcome::CompletedLate { messages: vec![m1] }
+        );
+        assert!(rec.paused.is_none());
+        assert!(rec.received_for(Some(birth), birth + Duration::seconds(30)));
+    }
+
+    #[test]
+    fn live_trial_edge_cases_no_color_placeholder_bootstrap_standby_and_idle_turn_end_carry() {
+        use crate::{InputBinding, ProcessIdentity, ProviderGeneration};
+
+        // 1. NO_COLOR / TERM=dumb mode placeholder at col 2 with `? for shortcuts` matches EmptyIdle.
+        let rule = "─".repeat(80);
+        let frame = format!(
+            "\x1b[H\x1b[2J\n{rule}\r\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n{rule}\r\n? for shortcuts\r\x1b[2A\x1b[2C\x1b[?25h"
+        );
+        let (tracker, settled) = feed_settled(80, 24, frame.as_bytes());
+        assert!(matches!(
+            tracker.settled_match(settled),
+            Some(ScreenMatch::EmptyIdle { .. })
+        ));
+
+        // 2. First-turn `-i` bootstrap: bound controller suppresses Stop-hook standby
+        //    before the first idle screen renders, and yields back to standby once paused.
+        let birth = t0();
+        let mut agent = AgentRecord::new(
+            AgentSpec {
+                name: "agy-bootstrap".into(),
+                runtime: "antigravity".into(),
+                ..Default::default()
+            },
+            false,
+            birth,
+        );
+        agent.status = AgentStatus::Running;
+        agent.process_started_at = Some(birth);
+        assert!(
+            !record_suppresses_standby(&agent, birth),
+            "plain agy without PTY controller must not suppress standby"
+        );
+        agent.input_binding = Some(InputBinding {
+            provider: ProviderGeneration {
+                process: ProcessIdentity {
+                    pid: 100,
+                    started_at: birth,
+                },
+                session: "conv-1".into(),
+                profile: "/tmp/profile".into(),
+            },
+            controller: ProcessIdentity {
+                pid: 99,
+                started_at: birth,
+            },
+            controller_since: birth,
+            token_sha256: "0".repeat(64),
+            bound_at: birth,
+            controller_generations: 1,
+            uncertain: Default::default(),
+            launch: None,
+            restart: Default::default(),
+        });
+        assert!(
+            record_suppresses_standby(&agent, birth),
+            "bound wrapper must suppress first-turn Stop standby so agy can render idle composer"
+        );
+        let mut paused_pty =
+            PtyChannelRecord::new(birth, PtyChannelSurface::TerminalWrapper, birth);
+        paused_pty.paused = Some(PtyChannelPause {
+            kind: PtyPauseKind::ComposerUnrecognised,
+            at: birth + Duration::seconds(3),
+        });
+        agent.pty_channel = Some(paused_pty);
+        assert!(
+            !record_suppresses_standby(&agent, birth + Duration::seconds(3)),
+            "paused PTY channel must fall back to Stop-hook standby"
+        );
+
+        // 3. Repeated untyped Idle report within the same idle span preserves turn_end.
+        let first_idle = ActivityObservation {
+            activity: ReportedActivity::Idle,
+            observed_at: birth + Duration::seconds(5),
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: None,
+            turn_end: Some(TurnEndKind::Completed),
+        }
+        .settled(None);
+        let repeat_idle = ActivityObservation {
+            activity: ReportedActivity::Idle,
+            observed_at: birth + Duration::seconds(6),
+            reason: None,
+            detail: None,
+            source: None,
+            evidence: None,
+            tool: None,
+            turn_end: None,
+        }
+        .settled(Some(&first_idle));
+        assert_eq!(repeat_idle.turn_end, Some(TurnEndKind::Completed));
+    }
+}

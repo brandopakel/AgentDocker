@@ -370,6 +370,8 @@ mod tests {
             detail: None,
             source,
             evidence,
+            tool: None,
+            turn_end: None,
         }
     }
 

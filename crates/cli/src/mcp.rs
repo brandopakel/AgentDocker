@@ -1174,6 +1174,8 @@ impl<B: Backend> McpServer<B> {
                         detail: None,
                         source: None,
                         evidence: None,
+                        tool: None,
+                        turn_end: None,
                     },
                 })
                 .await

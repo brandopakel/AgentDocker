@@ -73,6 +73,8 @@ impl Keyed {
                 detail: None,
                 source: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             },
             at,
         );
@@ -90,6 +92,8 @@ impl Keyed {
                 detail: None,
                 source: Some(source),
                 evidence: None,
+                tool: None,
+                turn_end: None,
             },
             at,
         );

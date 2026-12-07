@@ -586,6 +586,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
+    /// Owned-PTY live channel state or wake transition, bound to the exact
+    /// live process generation and fenced by the bound controller's token.
+    /// Answers `ok`.
+    ReportPtyChannel {
+        agent: String,
+        process_started_at: chrono::DateTime<chrono::Utc>,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        report: crate::PtyChannelReport,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
     /// Make one external controller process the sole consumer of an agent's
     /// queued input, bound to one exact provider generation. The token is
     /// the caller's, generated and kept before the first bind, so a lost

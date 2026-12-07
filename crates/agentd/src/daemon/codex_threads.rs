@@ -528,6 +528,8 @@ impl State {
             detail: None,
             source: SOURCE,
             evidence: None,
+            tool: None,
+            turn_end: None,
         };
         if !matches!(self.record_activity(id, observation, now), Response::Ok) {
             return false;
@@ -574,6 +576,8 @@ impl State {
                     detail: None,
                     source: SOURCE,
                     evidence: None,
+                    tool: None,
+                    turn_end: None,
                 },
                 after,
             );

@@ -2081,6 +2081,8 @@ mod tests {
                 detail: None,
                 source: Some(agentdocker_core::ActivitySource::Herdr),
                 evidence: None,
+                tool: None,
+                turn_end: None,
             };
             let mut state = lock(&daemon.state);
             assert!(matches!(

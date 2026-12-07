@@ -1,0 +1,1286 @@
+//! Owned-PTY terminal wrapper (`Surface B`) for `agentdocker agy`.
+//!
+//! Spawns `agy` on a pseudo-terminal owned by this wrapper process, relays
+//! terminal I/O, window resizes (`SIGWINCH`), and job-control signals
+//! (`SIGTSTP` / `SIGCONT`) without blocking on the daemon (`F6`), binds to the
+//! registered session via `Request::BindInput` (`F2`), and injects
+//! [`agentdocker_core::pty_channel::PTY_WAKE_BYTES`] only when all three gates
+//! hold with zero `.await` gap between checking `stdin` readiness and writing
+//! to the PTY master (`D2`).
+
+#[cfg(not(unix))]
+pub async fn run_owned(
+    _client: crate::client::Client,
+    _program: &std::path::Path,
+    _arguments: &[String],
+    _profile_dir: &std::path::Path,
+    _standby_secs: u64,
+) -> anyhow::Result<i32> {
+    anyhow::bail!("the Antigravity CLI owned-PTY wrapper runs only on macOS and Linux")
+}
+
+#[cfg(unix)]
+pub use unix::run_owned;
+
+#[cfg(unix)]
+mod unix {
+    use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::io::{self, IsTerminal, Write};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use agentdocker_core::pty_channel::{
+        ComposerTracker, PTY_CTRL_U, PTY_WAKE_BYTES, PtyChannelReport, PtyChannelSurface,
+        PtyLifecycle, PtyScreenObservation, PtyTurnEnd, ScreenMatch, WAKE_IN_FLIGHT_TIMEOUT,
+        WakeDecision, decide_wake, derive_hook_gates, should_clear_timed_out_wake,
+    };
+    use agentdocker_core::{
+        AgentRecord, HUMAN, MessageId, ProcessIdentity, ProviderGeneration, Request, Response,
+    };
+    use agentdocker_host::pty::{self, Pty};
+    use anyhow::{Context, Result};
+    use chrono::{DateTime, Utc};
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+    use tokio::signal::unix::{SignalKind, signal};
+    use tokio::sync::{mpsc, watch};
+
+    use crate::client::{Backend, Client};
+    use crate::hooks::antigravity;
+
+    const DAEMON_RPC_TIMEOUT: Duration = Duration::from_millis(600);
+    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+    const SNAPSHOT_MAX_AGE_MS: i64 = 350;
+
+    /// Fresh, daemon-verified gate and queue reading (`F6`: never synthesized
+    /// from stale cache when the daemon is unreachable).
+    #[derive(Clone, Debug)]
+    pub(super) struct VerifiedWakeCheck {
+        pub fetched_at: DateTime<Utc>,
+        pub lifecycle: PtyLifecycle,
+        pub turn_end: PtyTurnEnd,
+        pub paused: bool,
+        pub wake_in_flight_on_record: bool,
+        pub deliverable_messages: Vec<MessageId>,
+    }
+
+    /// Latest daemon status observed by the background poller, used to sync
+    /// `wake_in_flight` completion and `unrecognised` pause state without
+    /// blocking the terminal relay (`F6`).
+    #[derive(Clone, Debug, Default)]
+    struct PollerStatus {
+        bound: bool,
+        paused: bool,
+        lifecycle_allows_wake: bool,
+        wake_in_flight_on_record: bool,
+    }
+
+    /// Reversible raw-mode guard supporting temporary restoration of cooked
+    /// settings across `SIGTSTP` / `SIGCONT` (`S4`).
+    pub(super) struct SuspendableRawMode {
+        fd: RawFd,
+        saved: libc::termios,
+        raw: libc::termios,
+        is_raw: bool,
+    }
+
+    impl SuspendableRawMode {
+        pub fn enter(fd: RawFd) -> io::Result<Self> {
+            // SAFETY: `saved` is populated by `tcgetattr` before reading.
+            unsafe {
+                let mut saved: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(fd, &mut saved) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut raw = saved;
+                libc::cfmakeraw(&mut raw);
+                if libc::tcsetattr(fd, libc::TCSANOW, &raw) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self {
+                    fd,
+                    saved,
+                    raw,
+                    is_raw: true,
+                })
+            }
+        }
+
+        pub fn suspend_to_cooked(&mut self) -> io::Result<()> {
+            if !self.is_raw {
+                return Ok(());
+            }
+            // SAFETY: `self.saved` came from `tcgetattr` on `self.fd`.
+            let rc = unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.is_raw = false;
+            Ok(())
+        }
+
+        pub fn resume_to_raw(&mut self) -> io::Result<()> {
+            if self.is_raw {
+                return Ok(());
+            }
+            // SAFETY: `self.raw` was derived from `self.saved` on `self.fd`.
+            let rc = unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.raw) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.is_raw = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for SuspendableRawMode {
+        fn drop(&mut self) {
+            if self.is_raw {
+                // SAFETY: restoring original termios on `self.fd`.
+                unsafe {
+                    libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+                }
+                self.is_raw = false;
+            }
+        }
+    }
+
+    /// Opens `fd` for non-blocking `AsyncFd` reads: prefers an independent
+    /// terminal description via [`pty::nonblocking_input`], falling back when
+    /// `/dev` enumeration is restricted (e.g. sandboxes or minimal containers)
+    /// to a duplicated descriptor whose original status flags are restored on
+    /// drop.
+    pub(super) struct NonblockingInput {
+        file: Option<File>,
+        restore_flags_on: Option<(RawFd, libc::c_int)>,
+    }
+
+    impl NonblockingInput {
+        pub fn open(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Self> {
+            if let Ok(reopened) = pty::nonblocking_input(fd) {
+                return Ok(Self {
+                    file: Some(reopened),
+                    restore_flags_on: None,
+                });
+            }
+            let dup = File::from(fd.try_clone_to_owned()?);
+            let raw = dup.as_raw_fd();
+            // SAFETY: `raw` is a valid open descriptor we just duplicated.
+            let orig_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+            if orig_flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            set_nonblocking(raw)?;
+            Ok(Self {
+                file: Some(dup),
+                restore_flags_on: Some((fd.as_raw_fd(), orig_flags)),
+            })
+        }
+
+        pub fn take_file(&mut self) -> File {
+            self.file
+                .take()
+                .expect("NonblockingInput::take_file called once")
+        }
+    }
+
+    impl Drop for NonblockingInput {
+        fn drop(&mut self) {
+            drop(self.file.take());
+            if let Some((fd, flags)) = self.restore_flags_on.take() {
+                // SAFETY: restoring original file status flags on caller's fd.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFL, flags);
+                }
+            }
+        }
+    }
+
+    fn write_all_resilient(file: &mut File, mut data: &[u8]) -> io::Result<()> {
+        let fd = file.as_raw_fd();
+        while !data.is_empty() {
+            match file.write(data) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "stdout write 0")),
+                Ok(n) => data = &data[n..],
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: valid stack `pollfd`, short bounded wait for terminal drain.
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 50);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        file.flush()
+    }
+    fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+        // SAFETY: `fd` is a valid open descriptor owned by caller.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: preserving existing flags and adding `O_NONBLOCK`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_ready(fd: RawFd, events: libc::c_short) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: single stack `pollfd`, zero timeout (`0` ms, never blocks).
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & events) != 0
+    }
+
+    fn write_atomic_nonblocking(fd: RawFd, bytes: &[u8]) -> io::Result<bool> {
+        if !poll_ready(fd, libc::POLLOUT) {
+            return Ok(false);
+        }
+        // SAFETY: `bytes` slice is valid for `bytes.len()`.
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if written < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(written as usize == bytes.len())
+    }
+
+    fn read_available_nonblocking(fd: RawFd, out: &mut Vec<u8>) -> io::Result<bool> {
+        let mut buf = [0u8; 8192];
+        let mut eof = false;
+        loop {
+            // SAFETY: `buf` is valid writable stack memory.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                out.extend_from_slice(&buf[..n as usize]);
+            } else if n == 0 {
+                eof = true;
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                // On Linux, reading a PTY master after the slave closes yields EIO.
+                if err.raw_os_error() == Some(libc::EIO) {
+                    eof = true;
+                    break;
+                }
+                return Err(err);
+            }
+        }
+        Ok(eof)
+    }
+
+    fn exit_code_of(status: std::process::ExitStatus) -> i32 {
+        if let Some(code) = status.code() {
+            code
+        } else if let Some(sig) = status.signal() {
+            128 + sig
+        } else {
+            1
+        }
+    }
+
+    pub async fn run_owned(
+        client: Client,
+        program: &Path,
+        arguments: &[String],
+        profile_dir: &Path,
+        standby_secs: u64,
+    ) -> Result<i32> {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        if !stdin.is_terminal() || !stdout.is_terminal() {
+            use std::os::unix::process::CommandExt as _;
+            let error = Command::new(program).args(arguments).exec();
+            anyhow::bail!("cannot start {}: {error}", program.display());
+        }
+
+        let stdin_fd = stdin.as_raw_fd();
+        let stdout_fd = stdout.as_raw_fd();
+        let (cols, rows) = pty::window_size(stdin_fd)
+            .or_else(|| pty::window_size(stdout_fd))
+            .unwrap_or((80, 24));
+
+        let mut pty = Pty::open().context("cannot open terminal pair for Antigravity CLI")?;
+        let _ = pty.resize(cols, rows);
+        let slave = pty.take_slave().context("missing PTY slave")?;
+
+        let mut cmd = Command::new(program);
+        cmd.args(arguments)
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+        // SAFETY: `take_controlling_terminal` uses only async-signal-safe calls.
+        unsafe {
+            cmd.pre_exec(|| pty::take_controlling_terminal());
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("cannot start {}", program.display()))?;
+        let child_pid = child.id();
+        let child_born = agentdocker_host::procinfo::start_time(child_pid).unwrap_or_else(Utc::now);
+
+        if standby_secs > 0 {
+            let launch_req = Request::StandbyLaunch {
+                agent: HUMAN.into(),
+                pid: child_pid,
+                born: child_born,
+                bound_secs: standby_secs,
+            };
+            if tokio::time::timeout(DAEMON_RPC_TIMEOUT, client.call(&launch_req))
+                .await
+                .is_ok_and(|res| res.is_ok())
+            {
+                eprintln!(
+                    "AgentDocker: live terminal channel active (with {} standby fallback).",
+                    crate::format::span_secs(standby_secs)
+                );
+            }
+        }
+
+        let raw_guard =
+            SuspendableRawMode::enter(stdin_fd).context("cannot put terminal into raw mode")?;
+        let mut nb_in = NonblockingInput::open(stdin.as_fd())
+            .context("cannot open non-blocking terminal input")?;
+        let user_in_file = nb_in.take_file();
+        let master_owned = pty.into_master();
+        set_nonblocking(master_owned.as_raw_fd())?;
+
+        let stdout_dup = File::from(stdout.as_fd().try_clone_to_owned()?);
+        let code = run_supervised_relay(
+            client,
+            &mut child,
+            child_pid,
+            child_born,
+            profile_dir.to_path_buf(),
+            raw_guard,
+            stdin_fd,
+            user_in_file,
+            stdout_dup,
+            File::from(master_owned),
+            (cols, rows),
+        )
+        .await;
+        drop(nb_in);
+        code
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_supervised_relay<B: Backend + Clone>(
+        backend: B,
+        child: &mut std::process::Child,
+        child_pid: u32,
+        child_born: DateTime<Utc>,
+        profile_dir: PathBuf,
+        mut raw_guard: SuspendableRawMode,
+        size_fd: RawFd,
+        user_in_file: File,
+        mut user_out_file: File,
+        master_file: File,
+        initial_size: (u16, u16),
+    ) -> Result<i32> {
+        let user_in = AsyncFd::with_interest(user_in_file, Interest::READABLE)?;
+        let master = AsyncFd::new(master_file)?;
+        let user_in_raw = user_in.as_raw_fd();
+        let master_raw = master.as_raw_fd();
+
+        let (report_tx, report_rx) = mpsc::channel::<(DateTime<Utc>, PtyChannelReport)>(64);
+        let (check_req_tx, check_req_rx) = mpsc::channel::<()>(1);
+        let (verified_tx, mut verified_rx) = mpsc::channel::<VerifiedWakeCheck>(4);
+        let (status_tx, status_rx) = watch::channel(PollerStatus::default());
+        let (stop_poller_tx, stop_poller_rx) = watch::channel(false);
+
+        let poller_backend = backend.clone();
+        let poller_fut = daemon_poller(
+            poller_backend,
+            child_pid,
+            child_born,
+            profile_dir,
+            report_rx,
+            check_req_rx,
+            verified_tx,
+            status_tx,
+            stop_poller_rx,
+        );
+        tokio::pin!(poller_fut);
+        let mut poller_done = false;
+
+        let mut sigwinch = signal(SignalKind::window_change())?;
+        let mut sigtstp = signal(SignalKind::from_raw(libc::SIGTSTP))?;
+        let mut sigcont = signal(SignalKind::from_raw(libc::SIGCONT))?;
+        let mut sigchld = signal(SignalKind::child())?;
+
+        let mut tracker = ComposerTracker::new(initial_size.0, initial_size.1);
+        let mut last_typed_at: Option<DateTime<Utc>> = None;
+        let mut last_reported_screen: Option<PtyScreenObservation> = None;
+        let mut last_reported_typing: Option<DateTime<Utc>> = None;
+        let mut last_report_at: Option<DateTime<Utc>> = None;
+        let mut wake_in_flight: Option<DateTime<Utc>> = None;
+        let mut ctrl_u_sent_at: Option<DateTime<Utc>> = None;
+
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut in_buf = Vec::with_capacity(4096);
+        let mut pending_to_master: std::collections::VecDeque<u8> =
+            std::collections::VecDeque::with_capacity(8192);
+        let mut out_buf = Vec::with_capacity(8192);
+        let mut user_in_open = true;
+
+        let exit_status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            tokio::select! {
+                biased;
+                _ = sigchld.recv() => {
+                    if let Some(status) = child.try_wait()? {
+                        break status;
+                    }
+                }
+                _ = sigwinch.recv() => {
+                    if let Some((cols, rows)) = pty::window_size(size_fd) {
+                        let _ = pty::set_window_size(master_raw, cols, rows);
+                        tracker.resize(cols, rows);
+                    }
+                }
+                _ = sigtstp.recv() => {
+                    let _ = raw_guard.suspend_to_cooked();
+                    if let Ok(pgid) = i32::try_from(child_pid) {
+                        // SAFETY: forwarding terminal stop to child's process group.
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGTSTP);
+                        }
+                    }
+                    // SAFETY: stopping our own process after restoring termios.
+                    unsafe {
+                        libc::kill(std::process::id() as i32, libc::SIGSTOP);
+                    }
+                }
+                _ = sigcont.recv() => {
+                    let _ = raw_guard.resume_to_raw();
+                    if let Some((cols, rows)) = pty::window_size(size_fd) {
+                        let _ = pty::set_window_size(master_raw, cols, rows);
+                        tracker.resize(cols, rows);
+                    }
+                    if let Ok(pgid) = i32::try_from(child_pid) {
+                        // SAFETY: resuming child's process group.
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGCONT);
+                        }
+                    }
+                }
+                ready = master.readable() => {
+                    let mut guard = ready?;
+                    out_buf.clear();
+                    match read_available_nonblocking(master_raw, &mut out_buf) {
+                        Ok(eof) => {
+                            if !out_buf.is_empty() {
+                                let now = Utc::now();
+                                tracker.feed(&out_buf, now);
+                                write_all_resilient(&mut user_out_file, &out_buf)?;
+                            }
+                            if eof {
+                                let status = tokio::task::block_in_place(|| child.wait())?;
+                                break status;
+                            }
+                            guard.clear_ready();
+                        }
+                        Err(_) => {
+                            guard.clear_ready();
+                        }
+                    }
+                }
+                ready = master.writable(), if !pending_to_master.is_empty() => {
+                    let mut guard = ready?;
+                    let (front, _) = pending_to_master.as_slices();
+                    match guard.try_io(|inner| {
+                        let fd = inner.as_raw_fd();
+                        // SAFETY: `front` is a valid contiguous byte slice.
+                        let n = unsafe { libc::write(fd, front.as_ptr().cast(), front.len()) };
+                        if n < 0 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(n as usize)
+                        }
+                    }) {
+                        Ok(Ok(0)) => {
+                            pending_to_master.clear();
+                        }
+                        Ok(Ok(n)) => {
+                            pending_to_master.drain(..n);
+                        }
+                        Ok(Err(err)) if err.raw_os_error() == Some(libc::EIO) => {
+                            pending_to_master.clear();
+                        }
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(_would_block) => {}
+                    }
+                }
+                ready = user_in.readable(), if user_in_open && pending_to_master.len() < 65_536 => {
+                    let mut guard = ready?;
+                    in_buf.clear();
+                    match read_available_nonblocking(user_in_raw, &mut in_buf) {
+                        Ok(eof) => {
+                            if !in_buf.is_empty() {
+                                last_typed_at = Some(Utc::now());
+                                pending_to_master.extend(&in_buf);
+                            }
+                            if eof {
+                                user_in_open = false;
+                            } else {
+                                guard.clear_ready();
+                            }
+                        }
+                        Err(_) => {
+                            guard.clear_ready();
+                        }
+                    }
+                }
+                Some(verified) = verified_rx.recv() => {
+                    // `D2` + `F6`: zero `.await` between polling `user_in_raw` for
+                    // arriving keystrokes, checking freshness & all 3 gates, and
+                    // writing `PTY_WAKE_BYTES` atomically onto `master_raw`.
+                    if !pending_to_master.is_empty() {
+                        continue;
+                    }
+                    if user_in_open && poll_ready(user_in_raw, libc::POLLIN) {
+                        in_buf.clear();
+                        let _ = read_available_nonblocking(user_in_raw, &mut in_buf);
+                        if !in_buf.is_empty() {
+                            last_typed_at = Some(Utc::now());
+                            pending_to_master.extend(&in_buf);
+                        }
+                        continue;
+                    }
+                    let now = Utc::now();
+                    if !verified.wake_in_flight_on_record && ctrl_u_sent_at.is_none() {
+                        // Sync completed turn acks before evaluating next wake.
+                        if wake_in_flight.is_some_and(|at| now - at >= chrono::Duration::milliseconds(500)) {
+                            wake_in_flight = None;
+                        }
+                    }
+                    if (now - verified.fetched_at).num_milliseconds() > SNAPSHOT_MAX_AGE_MS {
+                        continue;
+                    }
+                    if matches!(
+                        decide_wake(
+                            &verified.lifecycle,
+                            verified.turn_end,
+                            &tracker,
+                            last_typed_at,
+                            wake_in_flight.is_some(),
+                            verified.paused,
+                            !verified.deliverable_messages.is_empty(),
+                            now,
+                        ),
+                        WakeDecision::InjectWake
+                    ) && write_atomic_nonblocking(master_raw, PTY_WAKE_BYTES)?
+                    {
+                        wake_in_flight = Some(now);
+                        last_report_at = Some(now);
+                        let _ = report_tx.try_send((
+                            now,
+                            PtyChannelReport::WakeInjected {
+                                surface: PtyChannelSurface::TerminalWrapper,
+                                messages: verified.deliverable_messages,
+                            },
+                        ));
+                    }
+                }
+                _ = tick.tick() => {
+                    let now = Utc::now();
+                    let poller = status_rx.borrow().clone();
+                    if !poller.wake_in_flight_on_record
+                        && ctrl_u_sent_at.is_none()
+                        && wake_in_flight.is_some_and(|at| now - at >= chrono::Duration::seconds(1))
+                    {
+                        wake_in_flight = None;
+                    }
+
+                    if let Some(sent_at) = ctrl_u_sent_at {
+                        if now - sent_at >= chrono::Duration::milliseconds(200) {
+                            let cleared = matches!(
+                                tracker.settled_match(now),
+                                Some(ScreenMatch::EmptyIdle { .. })
+                            );
+                            wake_in_flight = None;
+                            ctrl_u_sent_at = None;
+                            last_report_at = Some(now);
+                            let _ = report_tx.try_send((
+                                now,
+                                PtyChannelReport::WakeTimedOut {
+                                    surface: PtyChannelSurface::TerminalWrapper,
+                                    cleared_to_idle: cleared,
+                                },
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if let Some(injected_at) = wake_in_flight
+                        && now - injected_at >= WAKE_IN_FLIGHT_TIMEOUT
+                    {
+                        if should_clear_timed_out_wake(&tracker, injected_at, last_typed_at, now)
+                            && write_atomic_nonblocking(master_raw, PTY_CTRL_U)?
+                        {
+                            ctrl_u_sent_at = Some(now);
+                        } else {
+                            let cleared = matches!(
+                                tracker.settled_match(now),
+                                Some(ScreenMatch::EmptyIdle { .. })
+                            );
+                            wake_in_flight = None;
+                            last_report_at = Some(now);
+                            let _ = report_tx.try_send((
+                                now,
+                                PtyChannelReport::WakeTimedOut {
+                                    surface: PtyChannelSurface::TerminalWrapper,
+                                    cleared_to_idle: cleared,
+                                },
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if poller.bound {
+                        let typing_until = match agentdocker_core::typing::decide(last_typed_at, now) {
+                            agentdocker_core::typing::Hold::Until(until) => Some(until),
+                            agentdocker_core::typing::Hold::Deliver => None,
+                        };
+                        if let Some(screen) = tracker.observation_at(now) {
+                            let heartbeat_due = last_report_at
+                                .is_none_or(|at| now - at >= chrono::Duration::seconds(30));
+                            let unrecognised_tick = screen == PtyScreenObservation::Unrecognised
+                                && !poller.paused
+                                && poller.lifecycle_allows_wake;
+                            if last_reported_screen != Some(screen)
+                                || last_reported_typing != typing_until
+                                || unrecognised_tick
+                                || heartbeat_due
+                            {
+                                last_reported_screen = Some(screen);
+                                last_reported_typing = typing_until;
+                                last_report_at = Some(now);
+                                let _ = report_tx.try_send((
+                                    now,
+                                    PtyChannelReport::State {
+                                        surface: PtyChannelSurface::TerminalWrapper,
+                                        screen,
+                                        typing_until,
+                                    },
+                                ));
+                            }
+                        }
+
+                        // Ask the background poller for a fresh daemon check whenever
+                        // our local composer screen is EmptyIdle and typing is quiet.
+                        if wake_in_flight.is_none()
+                            && typing_until.is_none()
+                            && matches!(
+                                tracker.settled_match(now),
+                                Some(ScreenMatch::EmptyIdle { .. })
+                            )
+                        {
+                            let _ = check_req_tx.try_send(());
+                        }
+                    }
+                }
+                () = &mut poller_fut, if !poller_done => {
+                    poller_done = true;
+                }
+            }
+        };
+
+        // Drain any trailing bytes left in the PTY master buffer after child exit.
+        out_buf.clear();
+        if read_available_nonblocking(master_raw, &mut out_buf).is_ok() && !out_buf.is_empty() {
+            let _ = write_all_resilient(&mut user_out_file, &out_buf);
+        }
+        drop(raw_guard);
+
+        let _ = stop_poller_tx.send(true);
+        if !poller_done {
+            let _ = tokio::time::timeout(Duration::from_millis(350), &mut poller_fut).await;
+        }
+
+        Ok(exit_code_of(exit_status))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn daemon_poller<B: Backend>(
+        backend: B,
+        child_pid: u32,
+        child_born: DateTime<Utc>,
+        profile_dir: PathBuf,
+        mut report_rx: mpsc::Receiver<(DateTime<Utc>, PtyChannelReport)>,
+        mut check_req_rx: mpsc::Receiver<()>,
+        verified_tx: mpsc::Sender<VerifiedWakeCheck>,
+        status_tx: watch::Sender<PollerStatus>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let me_pid = std::process::id();
+        let me_born = agentdocker_host::procinfo::start_time(me_pid).unwrap_or_else(Utc::now);
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let profile = profile_dir.to_string_lossy().into_owned();
+
+        let mut bound_agent: Option<String> = None;
+        let mut poll_tick = tokio::time::interval(POLL_INTERVAL);
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                Some((observed_at, report)) = report_rx.recv() => {
+                    if let Some(agent_id) = bound_agent.as_ref() {
+                        let req = Request::ReportPtyChannel {
+                            agent: agent_id.clone(),
+                            process_started_at: child_born,
+                            observed_at,
+                            report,
+                            token: Some(token.clone()),
+                        };
+                        let _ = tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(req)).await;
+                    }
+                }
+                Some(()) = check_req_rx.recv() => {
+                    if let Some(agent_id) = bound_agent.as_ref()
+                        && let Some(check) = fetch_verified_wake_check(&backend, agent_id, &token).await
+                    {
+                        let _ = status_tx.send(PollerStatus {
+                            bound: true,
+                            paused: check.paused,
+                            lifecycle_allows_wake: check.lifecycle.allows_wake(),
+                            wake_in_flight_on_record: check.wake_in_flight_on_record,
+                        });
+                        if !check.deliverable_messages.is_empty()
+                            && check.lifecycle.allows_wake()
+                            && check.turn_end.allows_wake()
+                            && !check.paused
+                        {
+                            let _ = verified_tx.try_send(check);
+                        }
+                    }
+                }
+                _ = poll_tick.tick() => {
+                    if bound_agent.is_none() {
+                        if let Some(record) = find_child_record(&backend, child_pid, child_born).await
+                            && let Some(session_id) = record.spec.labels.get("session_id").cloned()
+                        {
+                            let bind_req = Request::BindInput {
+                                agent: record.id.to_string(),
+                                provider: ProviderGeneration {
+                                    process: ProcessIdentity {
+                                        pid: child_pid,
+                                        started_at: child_born,
+                                    },
+                                    session: session_id,
+                                    profile: profile.clone(),
+                                },
+                                controller: ProcessIdentity {
+                                    pid: me_pid,
+                                    started_at: me_born,
+                                },
+                                token: token.clone(),
+                                launch: None,
+                            };
+                            if let Ok(Ok(Response::InputBound { .. })) =
+                                tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(bind_req)).await
+                            {
+                                bound_agent = Some(record.id.to_string());
+                                let _ = status_tx.send(PollerStatus {
+                                    bound: true,
+                                    paused: false,
+                                    lifecycle_allows_wake: true,
+                                    wake_in_flight_on_record: false,
+                                });
+                            }
+                        }
+                    } else if let Some(agent_id) = bound_agent.as_ref()
+                        && let Some(check) = fetch_verified_wake_check(&backend, agent_id, &token).await
+                    {
+                        let _ = status_tx.send(PollerStatus {
+                            bound: true,
+                            paused: check.paused,
+                            lifecycle_allows_wake: check.lifecycle.allows_wake(),
+                            wake_in_flight_on_record: check.wake_in_flight_on_record,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Flush any queued reports and unbind cleanly on exit (`F2`).
+        while let Ok((observed_at, report)) = report_rx.try_recv() {
+            if let Some(agent_id) = bound_agent.as_ref() {
+                let req = Request::ReportPtyChannel {
+                    agent: agent_id.clone(),
+                    process_started_at: child_born,
+                    observed_at,
+                    report,
+                    token: Some(token.clone()),
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(150), backend.call(req)).await;
+            }
+        }
+        if let Some(agent_id) = bound_agent {
+            let unbind = Request::UnbindInput {
+                agent: agent_id,
+                token: Some(token),
+                force: false,
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(200), backend.call(unbind)).await;
+        }
+    }
+
+    async fn find_child_record<B: Backend>(
+        backend: &B,
+        child_pid: u32,
+        child_born: DateTime<Utc>,
+    ) -> Option<AgentRecord> {
+        let req = Request::List {
+            all: false,
+            project: None,
+            labels: BTreeMap::new(),
+        };
+        let Ok(Ok(Response::Agents { agents, .. })) =
+            tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(req)).await
+        else {
+            return None;
+        };
+        antigravity::record_of(&agents, child_pid, child_born).cloned()
+    }
+
+    async fn fetch_verified_wake_check<B: Backend>(
+        backend: &B,
+        agent_id: &str,
+        token: &str,
+    ) -> Option<VerifiedWakeCheck> {
+        let inspect = Request::Inspect {
+            agent: agent_id.to_owned(),
+        };
+        let Ok(Ok(Response::Agent { agent })) =
+            tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(inspect)).await
+        else {
+            return None;
+        };
+        let inbox_req = Request::ProviderInbox {
+            agent: agent_id.to_owned(),
+            acknowledge: Vec::new(),
+            token: Some(token.to_owned()),
+        };
+        let Ok(Ok(Response::InputBatch { messages, .. })) =
+            tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(inbox_req)).await
+        else {
+            return None;
+        };
+        let now = Utc::now();
+        let blocked = agent
+            .provider_availability
+            .as_ref()
+            .is_some_and(|avail| avail.issue.is_some());
+        let (lifecycle, turn_end) = derive_hook_gates(&agent, blocked, now);
+        let pty = agent
+            .pty_channel
+            .as_ref()
+            .filter(|pty| pty.for_generation(agent.process_started_at));
+        let paused = pty.is_some_and(|pty| pty.paused.is_some());
+        let wake_in_flight_on_record = pty.is_some_and(|pty| pty.wake_in_flight.is_some());
+        let deliverable_messages = if blocked {
+            Vec::new()
+        } else {
+            messages
+                .into_iter()
+                .filter(|m| m.kind != "stale")
+                .map(|m| m.id)
+                .collect()
+        };
+        Some(VerifiedWakeCheck {
+            fetched_at: now,
+            lifecycle,
+            turn_end,
+            paused,
+            wake_in_flight_on_record,
+            deliverable_messages,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Read;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct FailingBackend {
+            calls: Arc<Mutex<usize>>,
+        }
+
+        impl Backend for FailingBackend {
+            async fn call(&self, _request: Request) -> Result<Response> {
+                *self.calls.lock().unwrap() += 1;
+                anyhow::bail!("daemon unreachable")
+            }
+        }
+
+        fn termios_of(fd: RawFd) -> libc::termios {
+            unsafe {
+                let mut t: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(fd, &mut t), 0);
+                t
+            }
+        }
+
+        fn spawn_pty_child(script: &str) -> (Pty, std::process::Child, u32, DateTime<Utc>) {
+            let mut inner = Pty::open().unwrap();
+            let _ = inner.resize(100, 28);
+            let slave = inner.take_slave().unwrap();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script])
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave));
+            unsafe {
+                cmd.pre_exec(|| pty::take_controlling_terminal());
+            }
+            let child = cmd.spawn().unwrap();
+            let pid = child.id();
+            let born = agentdocker_host::procinfo::start_time(pid).unwrap_or_else(Utc::now);
+            (inner, child, pid, born)
+        }
+
+        #[test]
+        fn s4_suspend_and_resume_restores_cooked_then_raw_termios() {
+            let mut outer = Pty::open().unwrap();
+            let slave = outer.take_slave().unwrap();
+            let before = termios_of(slave.as_raw_fd());
+            let mut guard = SuspendableRawMode::enter(slave.as_raw_fd()).unwrap();
+            let in_raw = termios_of(slave.as_raw_fd());
+            assert_eq!(in_raw.c_lflag & (libc::ICANON | libc::ECHO), 0);
+
+            guard.suspend_to_cooked().unwrap();
+            let suspended = termios_of(slave.as_raw_fd());
+            assert_eq!(
+                suspended.c_lflag & !libc::PENDIN,
+                before.c_lflag & !libc::PENDIN
+            );
+
+            guard.resume_to_raw().unwrap();
+            let resumed = termios_of(slave.as_raw_fd());
+            assert_eq!(resumed.c_lflag & (libc::ICANON | libc::ECHO), 0);
+
+            drop(guard);
+            let after = termios_of(slave.as_raw_fd());
+            assert_eq!(
+                after.c_lflag & !libc::PENDIN,
+                before.c_lflag & !libc::PENDIN
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn s4_raw_mode_and_exit_code_propagate_and_restore_termios() {
+            let mut outer = Pty::open().unwrap();
+            let _ = outer.resize(100, 28);
+            let outer_slave = outer.take_slave().unwrap();
+            let before = termios_of(outer_slave.as_raw_fd());
+
+            let (inner, mut child, pid, born) =
+                spawn_pty_child("IFS= read -r line; printf 'GOT:%s\\n' \"$line\"; exit 42");
+            let raw_guard = SuspendableRawMode::enter(outer_slave.as_raw_fd()).unwrap();
+            let mut nb_in = NonblockingInput::open(outer_slave.as_fd()).unwrap();
+            let user_in = nb_in.take_file();
+            let user_out = File::from(outer_slave.try_clone().unwrap());
+            let master = inner.into_master();
+            set_nonblocking(master.as_raw_fd()).unwrap();
+
+            let mut host_master = File::from(outer.into_master());
+            let writer = std::thread::spawn(move || {
+                host_master.write_all(b"hello-s4\n").unwrap();
+                host_master.flush().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match host_master.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if String::from_utf8_lossy(&buf).contains("GOT:hello-s4") {
+                                break;
+                            }
+                        }
+                        Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                        Err(e) => panic!("read outer master: {e}"),
+                    }
+                }
+                (buf, host_master)
+            });
+
+            let code = run_supervised_relay(
+                FailingBackend::default(),
+                &mut child,
+                pid,
+                born,
+                PathBuf::from("/tmp/profile"),
+                raw_guard,
+                outer_slave.as_raw_fd(),
+                user_in,
+                user_out,
+                File::from(master),
+                (100, 28),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 42);
+            let (output, _keep_master_open) = writer.join().unwrap();
+            assert!(
+                String::from_utf8_lossy(&output).contains("GOT:hello-s4"),
+                "got {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            let after = termios_of(outer_slave.as_raw_fd());
+            assert_eq!(
+                after.c_lflag & !libc::PENDIN,
+                before.c_lflag & !libc::PENDIN
+            );
+        }
+
+        #[test]
+        fn s4_sigwinch_forwards_window_size_to_child_pty_and_tracker() {
+            let mut outer = Pty::open().unwrap();
+            let outer_slave = outer.take_slave().unwrap();
+            let mut inner = Pty::open().unwrap();
+            let inner_slave = inner.take_slave().unwrap();
+            let mut tracker = ComposerTracker::new(80, 24);
+
+            outer.resize(112, 34).unwrap();
+            let (cols, rows) = pty::window_size(outer_slave.as_raw_fd()).unwrap();
+            assert_eq!((cols, rows), (112, 34));
+            inner.resize(cols, rows).unwrap();
+            tracker.resize(cols, rows);
+            assert_eq!(pty::window_size(inner_slave.as_raw_fd()), Some((112, 34)));
+            assert_eq!(tracker.size(), (112, 34));
+            assert!(tracker.mid_frame(), "resize must await post-resize repaint");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn s4_large_paste_relays_cleanly_without_interleaving_or_truncation() {
+            let mut outer = Pty::open().unwrap();
+            let outer_slave = outer.take_slave().unwrap();
+            let (inner, mut child, pid, born) =
+                spawn_pty_child("stty raw -echo; printf 'RDY'; head -c 16384; exit 0");
+            let raw_guard = SuspendableRawMode::enter(outer_slave.as_raw_fd()).unwrap();
+            let mut nb_in = NonblockingInput::open(outer_slave.as_fd()).unwrap();
+            let user_in = nb_in.take_file();
+            let user_out = File::from(outer_slave.try_clone().unwrap());
+            let master = inner.into_master();
+            set_nonblocking(master.as_raw_fd()).unwrap();
+
+            let payload: Vec<u8> = (0..16_384).map(|i| b'a' + (i % 26) as u8).collect();
+            let expected = payload.clone();
+            let mut host_master = File::from(outer.into_master());
+            let io_thread = std::thread::spawn(move || {
+                let mut rdy = [0u8; 3];
+                host_master.read_exact(&mut rdy).unwrap();
+                assert_eq!(&rdy, b"RDY");
+
+                let mut read_clone = host_master.try_clone().unwrap();
+                let reader = std::thread::spawn(move || {
+                    let mut got = Vec::with_capacity(16_384);
+                    let mut tmp = [0u8; 4096];
+                    while got.len() < 16_384 {
+                        match read_clone.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => got.extend_from_slice(&tmp[..n]),
+                            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                            Err(e) => panic!("read: {e}"),
+                        }
+                    }
+                    got
+                });
+                host_master.write_all(&payload).unwrap();
+                host_master.flush().unwrap();
+                reader.join().unwrap()
+            });
+
+            let code = run_supervised_relay(
+                FailingBackend::default(),
+                &mut child,
+                pid,
+                born,
+                PathBuf::from("/tmp/profile"),
+                raw_guard,
+                outer_slave.as_raw_fd(),
+                user_in,
+                user_out,
+                File::from(master),
+                (100, 28),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            let echoed = io_thread.join().unwrap();
+            assert_eq!(echoed, expected);
+        }
+
+        #[test]
+        fn d2_200_rounds_concurrent_keystroke_preempts_wake_injection() {
+            let idle_bytes = include_bytes!("../../core/tests/fixtures/agy_1_5_21/idle_100x28.bin");
+            for round in 0..200 {
+                let mut user_pty = Pty::open().unwrap();
+                let user_slave = user_pty.take_slave().unwrap();
+                let _user_raw = SuspendableRawMode::enter(user_slave.as_raw_fd()).unwrap();
+                set_nonblocking(user_slave.as_raw_fd()).unwrap();
+
+                let mut child_pty = Pty::open().unwrap();
+                let child_slave = File::from(child_pty.take_slave().unwrap());
+                let _child_raw = SuspendableRawMode::enter(child_slave.as_raw_fd()).unwrap();
+                set_nonblocking(child_slave.as_raw_fd()).unwrap();
+                set_nonblocking(child_pty.master().as_raw_fd()).unwrap();
+
+                let start = Utc::now() - chrono::Duration::seconds(2);
+                let mut tracker = ComposerTracker::new(100, 28);
+                tracker.feed(idle_bytes, start);
+
+                // User presses a single keystroke right before the wake check fires.
+                let mut user_master = File::from(user_pty.into_master());
+                user_master.write_all(b"k").unwrap();
+                user_master.flush().unwrap();
+
+                let mut last_typed_at = None;
+                if poll_ready(user_slave.as_raw_fd(), libc::POLLIN) {
+                    let mut buf = Vec::new();
+                    let _ = read_available_nonblocking(user_slave.as_raw_fd(), &mut buf);
+                    assert_eq!(buf, b"k", "round {round}");
+                    last_typed_at = Some(Utc::now());
+                    assert!(
+                        write_atomic_nonblocking(child_pty.master().as_raw_fd(), &buf).unwrap()
+                    );
+                }
+
+                let decision = decide_wake(
+                    &PtyLifecycle::Idle,
+                    PtyTurnEnd::Allow,
+                    &tracker,
+                    last_typed_at,
+                    false,
+                    false,
+                    true,
+                    Utc::now(),
+                );
+                assert!(
+                    matches!(decision, WakeDecision::HoldForTyping { .. }),
+                    "round {round}: user keystroke must preempt wake injection, got {decision:?}"
+                );
+
+                let mut received_by_child = Vec::new();
+                let _ = read_available_nonblocking(child_slave.as_raw_fd(), &mut received_by_child);
+                assert_eq!(
+                    received_by_child, b"k",
+                    "round {round}: child must see only the user's keystroke, never wake bytes"
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn f6_daemon_unreachable_keeps_pty_relay_fast_and_never_injects_wake() {
+            let mut outer = Pty::open().unwrap();
+            let _ = outer.resize(100, 28);
+            let outer_slave = outer.take_slave().unwrap();
+            let (inner, mut child, pid, born) =
+                spawn_pty_child("IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"; exit 0");
+            let raw_guard = SuspendableRawMode::enter(outer_slave.as_raw_fd()).unwrap();
+            let mut nb_in = NonblockingInput::open(outer_slave.as_fd()).unwrap();
+            let user_in = nb_in.take_file();
+            let user_out = File::from(outer_slave.try_clone().unwrap());
+            let master = inner.into_master();
+            set_nonblocking(master.as_raw_fd()).unwrap();
+
+            let mut host_master = File::from(outer.into_master());
+            let start = std::time::Instant::now();
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                host_master.write_all(b"ping-f6\n").unwrap();
+                host_master.flush().unwrap();
+                let mut got = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match host_master.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            got.extend_from_slice(&tmp[..n]);
+                            if String::from_utf8_lossy(&got).contains("ECHO:ping-f6") {
+                                break;
+                            }
+                        }
+                        Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                        Err(e) => panic!("read: {e}"),
+                    }
+                }
+                got
+            });
+
+            let failing = FailingBackend::default();
+            let code = run_supervised_relay(
+                failing.clone(),
+                &mut child,
+                pid,
+                born,
+                PathBuf::from("/tmp/profile"),
+                raw_guard,
+                outer_slave.as_raw_fd(),
+                user_in,
+                user_out,
+                File::from(master),
+                (100, 28),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            let text = String::from_utf8_lossy(&writer.join().unwrap()).into_owned();
+            assert!(text.contains("ECHO:ping-f6"), "{text}");
+            assert!(
+                !text.contains("[AgentDocker wake]"),
+                "must never inject wake when daemon is unreachable: {text}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "relay must never stall on unreachable daemon"
+            );
+            assert!(*failing.calls.lock().unwrap() >= 1);
+        }
+    }
+}

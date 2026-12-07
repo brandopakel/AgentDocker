@@ -43,6 +43,7 @@ pub mod permissions;
 pub mod project;
 pub mod protocol;
 pub mod provider;
+pub mod pty_channel;
 pub mod task;
 pub mod team;
 pub mod timing;
@@ -50,6 +51,10 @@ pub mod tone;
 pub use provider::{
     ClearedBy, ProviderAvailability, ProviderIssue, ProviderIssueKind, ProviderReport,
     ProviderStanding, provider_block,
+};
+pub use pty_channel::{
+    PtyChannelPause, PtyChannelRecord, PtyChannelReport, PtyChannelSurface, PtyPauseKind,
+    PtyScreenObservation,
 };
 pub use team::{Team, TeamMembership, TeamRole, Teammate};
 pub use tone::Tone;
@@ -120,7 +125,7 @@ pub use contest::{Contest, ContestId, Entry, Measure, Metric, Standing};
 pub mod wait;
 pub use wait::{
     Activity, ActivityObservation, ActivitySource, AgentActivity, Blocked, Judged,
-    ReportedActivity, WaitQueue, WaitReason, Waiter,
+    ReportedActivity, TurnEndKind, WaitQueue, WaitReason, Waiter,
 };
 
 pub mod standing;

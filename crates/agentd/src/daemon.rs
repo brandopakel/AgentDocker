@@ -2800,6 +2800,7 @@ impl Daemon {
             | Request::Rename { .. }
             | Request::ReportAdapter { .. }
             | Request::ReportInput { .. }
+            | Request::ReportPtyChannel { .. }
             | Request::ReportProvider { .. }
             | Request::ResumeProvider { .. }
             | Request::BindInput { .. }
@@ -3278,6 +3279,20 @@ impl Daemon {
                 report,
                 token,
             } => lock(&self.state).report_input(
+                &agent,
+                process_started_at,
+                observed_at,
+                report,
+                token.as_deref(),
+                Utc::now(),
+            ),
+            Request::ReportPtyChannel {
+                agent,
+                process_started_at,
+                observed_at,
+                report,
+                token,
+            } => lock(&self.state).report_pty_channel(
                 &agent,
                 process_started_at,
                 observed_at,
@@ -4077,6 +4092,12 @@ impl Daemon {
                     return Response::error(
                         ErrorCode::Forbidden,
                         "this agent's input is bound to a controller; a token is required",
+                    );
+                }
+                if token.is_some() {
+                    return Response::error(
+                        ErrorCode::Forbidden,
+                        "this agent has no bound input controller",
                     );
                 }
                 match state.input_consumer(&agent, true) {

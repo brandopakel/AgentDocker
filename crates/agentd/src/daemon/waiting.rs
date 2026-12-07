@@ -248,6 +248,204 @@ impl State {
         self.write_failure().unwrap_or(Response::Ok)
     }
 
+    pub(super) fn report_pty_channel(
+        &mut self,
+        reference: &str,
+        process_started_at: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        report: agentdocker_core::PtyChannelReport,
+        token: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Response {
+        let id = match self.resolve(reference) {
+            Ok(id) => id,
+            Err(response) => return *response,
+        };
+        // External PTY channel reports (Surface B) must always authenticate
+        // with the bound controller's token (`F2`); Surface A calls
+        // `apply_pty_channel_report` internally from `supervisor.rs`.
+        match self.binding_for(&id, token) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Response::error(
+                    ErrorCode::Forbidden,
+                    "this agent has no bound input controller; a bound controller token is required",
+                );
+            }
+            Err(refusal) => return *refusal,
+        }
+        self.apply_pty_channel_report(&id, process_started_at, observed_at, report, now)
+    }
+
+    pub(super) fn apply_pty_channel_report(
+        &mut self,
+        id: &AgentId,
+        process_started_at: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        mut report: agentdocker_core::PtyChannelReport,
+        now: DateTime<Utc>,
+    ) -> Response {
+        use agentdocker_core::pty_channel::{
+            PtyChannelRecord, PtyChannelReport, PtyTurnEnd, derive_hook_gates,
+            latest_completed_turn,
+        };
+        let Some(mut record) = self.registry.get(id).cloned() else {
+            return Response::error(ErrorCode::NotFound, "agent vanished");
+        };
+        if !record.status.is_live()
+            || record.process_started_at != Some(process_started_at)
+            || record.spec.runtime != "antigravity"
+        {
+            return Response::error(
+                ErrorCode::Invalid,
+                "pty channel report has no matching live Antigravity process",
+            );
+        }
+        if observed_at > now + Duration::seconds(5)
+            || now - observed_at >= Duration::minutes(5)
+            || record
+                .pty_channel
+                .as_ref()
+                .is_some_and(|pty| observed_at < pty.reported_at)
+        {
+            return Response::error(
+                ErrorCode::Invalid,
+                "pty channel report is stale or in the future",
+            );
+        }
+        if let PtyChannelReport::State {
+            typing_until: Some(until),
+            ..
+        } = &report
+            && !agentdocker_core::typing::plausible(*until, observed_at)
+        {
+            return Response::error(
+                ErrorCode::Invalid,
+                "a hold for typing must end within one quiet window of its observation",
+            );
+        }
+        let surface = match &report {
+            PtyChannelReport::State { surface, .. }
+            | PtyChannelReport::WakeInjected { surface, .. }
+            | PtyChannelReport::WakeTimedOut { surface, .. } => *surface,
+        };
+        let mut woken_for_timeout: Option<Vec<MessageId>> = None;
+        if let PtyChannelReport::WakeInjected { messages, .. } = &mut report {
+            let queued = self.inboxes.get(id);
+            messages.retain(|msg_id| {
+                queued.is_some_and(|queue| {
+                    queue
+                        .iter()
+                        .any(|envelope| &envelope.id == msg_id && envelope.kind != "stale")
+                })
+            });
+            self.remember_pty_wake_senders(id, messages);
+        } else if matches!(report, PtyChannelReport::WakeTimedOut { .. }) {
+            woken_for_timeout = record
+                .pty_channel
+                .as_ref()
+                .and_then(|pty| pty.wake_in_flight.as_ref())
+                .map(|wake| wake.messages.clone());
+        }
+
+        let blocked = agentdocker_core::provider_block(&record, self.registry.all()).is_some();
+        let (lifecycle, turn_end) = derive_hook_gates(&record, blocked, observed_at);
+        let idle_gates_open = lifecycle.allows_wake()
+            && matches!(turn_end, PtyTurnEnd::Allow | PtyTurnEnd::CancelQuiet { .. });
+        let clean_turn_after = latest_completed_turn(&record);
+
+        let mut pty = record
+            .pty_channel
+            .clone()
+            .filter(|pty| pty.for_generation(Some(process_started_at)))
+            .unwrap_or_else(|| PtyChannelRecord::new(process_started_at, surface, observed_at));
+        pty.apply_report(report, observed_at, idle_gates_open, clean_turn_after);
+        if record.pty_channel.as_ref() == Some(&pty) {
+            return Response::Ok;
+        }
+        record.pty_channel = Some(pty.clone());
+        let event = Event::new(
+            EventKind::AgentPtyChannelUpdated {
+                agent: id.clone(),
+                pty_channel: pty,
+            },
+            now,
+        );
+        let committed = self.transition(
+            "pty channel report",
+            event,
+            |store, event| store.agent_transition(&record, event),
+            |state| {
+                *state.registry.get_mut(id).expect("resolved agent") = record.clone();
+            },
+        );
+        if committed == Persisted::Committed
+            && let Some(unread) = woken_for_timeout
+            && !unread.is_empty()
+        {
+            self.notify_pty_wake_unread(id, &unread, now);
+        }
+        self.write_failure().unwrap_or(Response::Ok)
+    }
+
+    pub(super) fn settle_pty_wake_ack(
+        &mut self,
+        id: &AgentId,
+        acknowledged: &[MessageId],
+        now: DateTime<Utc>,
+    ) {
+        use agentdocker_core::pty_channel::WakeAckOutcome;
+        let Some(mut record) = self.registry.get(id).cloned() else {
+            return;
+        };
+        let Some(mut pty) = record
+            .pty_channel
+            .clone()
+            .filter(|pty| pty.for_generation(record.process_started_at))
+        else {
+            return;
+        };
+        let outcome = pty.note_acknowledged(acknowledged, now);
+        if outcome == WakeAckOutcome::Ordinary {
+            return;
+        }
+        record.pty_channel = Some(pty.clone());
+        let event = Event::new(
+            EventKind::AgentPtyChannelUpdated {
+                agent: id.clone(),
+                pty_channel: pty,
+            },
+            now,
+        );
+        let committed = self.transition(
+            "pty wake acknowledgement",
+            event,
+            |store, event| store.agent_transition(&record, event),
+            |state| {
+                *state.registry.get_mut(id).expect("resolved agent") = record.clone();
+            },
+        );
+        if committed != Persisted::Committed {
+            return;
+        }
+        match outcome {
+            WakeAckOutcome::Ordinary => {}
+            WakeAckOutcome::CompletedInFlight => {
+                if let Some(known) = self.standbys.pty_senders.get_mut(id) {
+                    for msg_id in acknowledged {
+                        known.remove(msg_id);
+                    }
+                    if known.is_empty() {
+                        self.standbys.pty_senders.remove(id);
+                    }
+                }
+            }
+            WakeAckOutcome::CompletedLate { messages } => {
+                self.notify_pty_wake_read_late(id, &messages, now);
+            }
+        }
+    }
+
     pub(super) fn report_input(
         &mut self,
         reference: &str,
@@ -866,11 +1064,19 @@ impl Daemon {
                     .and_then(|d| d.received.as_ref())
                     .map(|r| r.messages.as_slice())
                     .unwrap_or(&[]);
+                let current_act = state.activity_of(record, now);
+                let tool = matches!(current_act, Activity::Working { .. })
+                    .then(|| {
+                        counting_observation(record, now)
+                            .filter(|obs| obs.current(now).is_some())
+                            .and_then(|obs| obs.tool.clone())
+                    })
+                    .flatten();
                 let activity = AgentActivity {
                     agent: record.id.clone(),
                     name: record.spec.name.clone(),
                     project: record.project.as_ref().map(ProjectRef::id),
-                    activity: state.activity_of(record, now),
+                    activity: current_act,
                     queued_inputs: Some(queue.map_or(0, |queue| queue.len())),
                     awaiting_receipt: Some(queue.map_or(0, |queue| {
                         queue.iter().filter(|m| !receipted.contains(&m.id)).count()
@@ -879,6 +1085,7 @@ impl Daemon {
                     status: None,
                     waiting_for: None,
                     evidence: None,
+                    tool,
                 };
                 match state.identity_status_of(record, now, &asking) {
                     Some(identity) => activity.with_identity(identity),
@@ -910,4 +1117,95 @@ impl Daemon {
             waiting: lock(&self.state).waiting.all().to_vec(),
         }
     }
+
+    /// Snapshot of hook gates and deliverable messages for a supervised TTY
+    /// Antigravity session (`Surface A` in `supervisor.rs`).
+    pub(crate) fn supervised_pty_snapshot(
+        &self,
+        id: &AgentId,
+        process_started_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<SupervisedPtySnapshot> {
+        use agentdocker_core::pty_channel::derive_hook_gates;
+        let state = lock(&self.state);
+        if state.fenced() || state.storage_error.is_some() {
+            return None;
+        }
+        let record = state.registry.get(id)?;
+        if !record.status.is_live()
+            || record.process_started_at != Some(process_started_at)
+            || record.spec.runtime != "antigravity"
+        {
+            return None;
+        }
+        let blocked = agentdocker_core::provider_block(record, state.registry.all()).is_some();
+        let (lifecycle, turn_end) = derive_hook_gates(record, blocked, now);
+        let pty = record
+            .pty_channel
+            .as_ref()
+            .filter(|pty| pty.for_generation(Some(process_started_at)));
+        let paused = pty.is_some_and(|pty| pty.paused.is_some());
+        let wake_in_flight = pty
+            .and_then(|pty| pty.wake_in_flight.as_ref())
+            .map(|w| w.injected_at);
+        let deliverable_messages = if blocked {
+            Vec::new()
+        } else {
+            state
+                .inboxes
+                .get(id)
+                .map(|queue| {
+                    queue
+                        .iter()
+                        .take_while(|m| !state.held_answers.contains_key(&m.id))
+                        .filter(|m| m.kind != "stale")
+                        .map(|m| m.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(SupervisedPtySnapshot {
+            lifecycle,
+            turn_end,
+            paused,
+            wake_in_flight,
+            deliverable_messages,
+        })
+    }
+
+    pub(crate) fn is_supervised_antigravity(
+        &self,
+        id: &AgentId,
+        process_started_at: DateTime<Utc>,
+    ) -> bool {
+        let state = lock(&self.state);
+        state.registry.get(id).is_some_and(|record| {
+            record.status.is_live()
+                && record.process_started_at == Some(process_started_at)
+                && record.spec.runtime == "antigravity"
+        })
+    }
+
+    pub(crate) fn report_supervised_pty_channel(
+        &self,
+        id: &AgentId,
+        process_started_at: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        report: agentdocker_core::PtyChannelReport,
+    ) {
+        let mut state = lock(&self.state);
+        if state.fenced() || state.storage_error.is_some() {
+            return;
+        }
+        let _ =
+            state.apply_pty_channel_report(id, process_started_at, observed_at, report, Utc::now());
+    }
+}
+
+pub(crate) struct SupervisedPtySnapshot {
+    pub lifecycle: agentdocker_core::pty_channel::PtyLifecycle,
+    pub turn_end: agentdocker_core::pty_channel::PtyTurnEnd,
+    pub paused: bool,
+    pub wake_in_flight: Option<DateTime<Utc>>,
+    pub deliverable_messages: Vec<MessageId>,
 }

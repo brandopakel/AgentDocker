@@ -591,6 +591,10 @@ pub struct AgentRecord {
     /// trust on the checkout it isolated from, never by a client launch spec.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trust_worktree: bool,
+    /// Owned-PTY live channel state for this process generation, when
+    /// supervised on a PTY or wrapped by `agentdocker agy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_channel: Option<crate::pty_channel::PtyChannelRecord>,
 }
 
 /// A session's standby at the end of each turn the model finished: its
@@ -1328,6 +1332,7 @@ impl AgentRecord {
         self.ending = None;
         self.model_of_run = true;
         self.reported_model = None;
+        self.pty_channel = None;
     }
 
     /// Its current run states this provider and model, replacing both: one
@@ -1483,6 +1488,7 @@ impl AgentRecord {
             standby: None,
             conversation: None,
             trust_worktree: false,
+            pty_channel: None,
         }
     }
 }

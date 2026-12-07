@@ -348,6 +348,17 @@ impl Daemon {
                         );
                         if committed == Persisted::Committed {
                             state.written(&supervising);
+                            if running.spec.runtime == "antigravity"
+                                && standby::stands_by("antigravity")
+                            {
+                                state.arm_own_launch(
+                                    &record.id,
+                                    agentdocker_core::agent::STANDBY_MAX_SECS,
+                                );
+                                if let Some(armed) = state.registry.get(&record.id).cloned() {
+                                    running = armed;
+                                }
+                            }
                             Some(running)
                         } else {
                             None

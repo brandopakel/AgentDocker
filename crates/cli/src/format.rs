@@ -258,6 +258,12 @@ pub fn activity_cell(activity: &AgentActivity) -> String {
             if identity.waiting_for != agentdocker_core::status::WaitingFor::None {
                 cell.push_str(" · ");
                 cell.push_str(identity.waiting_for.word());
+            } else if let Some(tool) = activity.tool.as_deref()
+                && !tool.is_empty()
+                && matches!(activity.activity, Activity::Working { .. })
+            {
+                cell.push_str(" · tool: ");
+                cell.push_str(tool);
             }
             cell.push_str(&on);
             cell
@@ -358,6 +364,14 @@ pub fn event_line(event: &Event) -> String {
                 agent.short(),
                 if delivery.paused { "paused" } else { "updated" }
             )
+        }
+        EventKind::AgentPtyChannelUpdated { agent, pty_channel } => {
+            let detail = match &pty_channel.paused {
+                Some(pause) => format!("paused ({})", pause.kind.words()),
+                None if pty_channel.wake_in_flight.is_some() => "wake injected".to_owned(),
+                None => format!("{:?}", pty_channel.screen).to_ascii_lowercase(),
+            };
+            format!("pty channel      {} {detail}", agent.short())
         }
         EventKind::InputHeldForTyping { agent, until } => format!(
             "input held       {} while the person types, until {}",
@@ -2560,6 +2574,8 @@ mod tests {
                         detail: None,
                         source,
                         evidence: None,
+                        tool: None,
+                        turn_end: None,
                     },
                 },
                 chrono::Utc::now(),

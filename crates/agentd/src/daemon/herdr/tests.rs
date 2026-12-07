@@ -315,6 +315,8 @@ async fn a_client_report_cannot_name_a_source() {
                 detail: None,
                 source: Some(ActivitySource::Herdr),
                 evidence: None,
+                tool: None,
+                turn_end: None,
             },
         })
         .await;

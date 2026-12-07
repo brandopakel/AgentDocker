@@ -39,6 +39,25 @@ impl InputReadiness {
         {
             return Self::StandingBy;
         }
+        if let Some(pty) = agent
+            .pty_channel
+            .as_ref()
+            .filter(|pty| pty.for_generation(agent.process_started_at))
+        {
+            if pty.paused.is_some() {
+                return Self::Paused;
+            }
+            if pty.has_matched_idle {
+                if !pty.current_for(agent.process_started_at, now) {
+                    return Self::Stale;
+                }
+                return if pty.received_for(agent.process_started_at, now) {
+                    Self::Verified
+                } else {
+                    Self::AwaitingFirstReceipt
+                };
+            }
+        }
         let Some(delivery) = agent.input_delivery.as_ref() else {
             return if unreachable(agent, now) {
                 Self::Unreachable
@@ -93,6 +112,10 @@ pub fn unreachable(agent: &crate::AgentRecord, now: DateTime<Utc>) -> bool {
         && agent.spec.runtime != crate::HUMAN_RUNTIME
         && !agent.via_connector()
         && agent.input_delivery.is_none()
+        && agent
+            .pty_channel
+            .as_ref()
+            .is_none_or(|pty| !pty.for_generation(Some(born)))
         && !agent
             .adapter_contacts
             .values()

@@ -1,0 +1,9 @@
+# Antigravity CLI 1.5.21 PTY Captures
+
+Raw ANSI terminal byte streams captured from `agy` 1.5.21 across normal idle composer
+sizes (`100x28`, `80x24`, `50x22`, `36x18`), `SIGWINCH` resizes (`50x22 -> 36x18 -> 90x26`),
+active model turns (`100x28`, `50x22`), inline tool permission prompts (`100x28`, `50x22`),
+the untrusted-workspace prompt, an interactive `/model` picker, an unsent user draft,
+and `Ctrl-U` clearing an unsubmitted wake line (`wake_typed_100x28.bin` -> `wake_ctrl_u_100x28.bin`).
+Account and path strings are replaced byte-for-byte with placeholders (`person@example.invalid`,
+`/Users/me/...`) so column widths, tab stops, and cursor positions match the live TUI.

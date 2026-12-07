@@ -207,6 +207,11 @@ pub enum EventKind {
         agent: AgentId,
         delivery: crate::InputDelivery,
     },
+    /// Owned-PTY live channel state or wake transition recorded on `agent`.
+    AgentPtyChannelUpdated {
+        agent: AgentId,
+        pty_channel: crate::PtyChannelRecord,
+    },
     /// The agent's receiver is holding its next input while the person
     /// types in its terminal, and decides again at `until`
     /// ([`crate::typing`]). The hold ends with a receipt, a pause or the
@@ -1272,6 +1277,7 @@ impl EventKind {
         "role_set",
         "adapter_contact_reported",
         "input_delivery_reported",
+        "agent_pty_channel_updated",
         "input_held_for_typing",
         "input_bound",
         "input_unbound",

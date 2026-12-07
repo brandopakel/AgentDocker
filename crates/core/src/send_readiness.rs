@@ -40,6 +40,8 @@ pub enum SendIssue {
     NoReceiver,
     /// Armed to stand by, and its standby ended with none begun since.
     StandbyEnded,
+    /// An unsent draft stands in its terminal composer past typing quiet.
+    HeldForDraft,
     ReceiverSilent,
     DeliveryPaused,
     ProviderBlocked(ProviderIssueKind),
@@ -59,6 +61,7 @@ impl<'de> Deserialize<'de> for SendIssue {
             Unreachable,
             NoReceiver,
             StandbyEnded,
+            HeldForDraft,
             ReceiverSilent,
             DeliveryPaused,
             ProviderBlocked {
@@ -73,6 +76,7 @@ impl<'de> Deserialize<'de> for SendIssue {
             Wire::Unreachable => Self::Unreachable,
             Wire::NoReceiver => Self::NoReceiver,
             Wire::StandbyEnded => Self::StandbyEnded,
+            Wire::HeldForDraft => Self::HeldForDraft,
             Wire::ReceiverSilent => Self::ReceiverSilent,
             Wire::DeliveryPaused => Self::DeliveryPaused,
             Wire::ProviderBlocked { detail } => Self::ProviderBlocked(detail),
@@ -89,6 +93,7 @@ impl SendIssue {
             Self::Unreachable => "Can't receive messages",
             Self::NoReceiver => "Messages may wait for its next prompt",
             Self::StandbyEnded => "Standby ended: not listening",
+            Self::HeldForDraft => "Waiting for an unsent draft in its composer",
             Self::ReceiverSilent => "Not heard from recently",
             Self::DeliveryPaused => "Not receiving messages",
             Self::ProviderBlocked(kind) => kind.label(),
@@ -145,6 +150,7 @@ impl RecipientReadiness {
             State::Silent => SendIssue::ReceiverSilent,
             State::Unreachable => SendIssue::Unreachable,
             State::StandbyEnded => SendIssue::StandbyEnded,
+            State::HeldForDraft => SendIssue::HeldForDraft,
             State::AwaitsCheckIn | State::WaitsForPrompt => SendIssue::NoReceiver,
             // Nothing for the sender to do: it goes in once the person
             // stops typing.
@@ -171,6 +177,7 @@ impl RecipientReadiness {
             SendIssue::ReceiverSilent => State::Silent,
             SendIssue::Unreachable => State::Unreachable,
             SendIssue::StandbyEnded => State::StandbyEnded,
+            SendIssue::HeldForDraft => State::HeldForDraft,
             SendIssue::NoReceiver if self.fix == Some(Fix::WaitForCheckIn) => State::AwaitsCheckIn,
             SendIssue::NoReceiver => State::WaitsForPrompt,
             SendIssue::UnknownSession | SendIssue::Unknown => return None,
@@ -368,6 +375,7 @@ mod tests {
                 SendIssue::SessionEnded,
                 SendIssue::NoReceiver,
                 SendIssue::StandbyEnded,
+                SendIssue::HeldForDraft,
                 SendIssue::ReceiverSilent,
                 SendIssue::Unreachable,
                 SendIssue::DeliveryPaused,
