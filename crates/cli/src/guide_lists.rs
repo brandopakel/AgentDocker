@@ -316,31 +316,41 @@ fn the_guide_documents_every_visible_command_and_no_other() {
     });
 }
 
+/// Hidden commands whose CLI surface is currently gated off and absent from
+/// `docs/GUIDE.md` (neither in `## Command reference` nor in the working
+/// hidden-command bullet). Checked below to stay hidden, undocumented, and
+/// refused so no exemption can outlive its gate.
+const GATED_HIDDEN: &[&str] = &["team"];
+
+fn hidden_bullet_names(guide: &str) -> BTreeSet<String> {
+    let bullet = guide
+        .lines()
+        .skip_while(|l| !l.contains("lists the commands a person types"))
+        .take_while(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !bullet.is_empty(),
+        "docs/GUIDE.md lacks the bullet on hidden commands"
+    );
+    let mut named = BTreeSet::new();
+    let mut rest = bullet.as_str();
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else { break };
+        named.insert(after[..close].to_owned());
+        rest = &after[close + 1..];
+    }
+    named
+}
+
 /// The hidden commands the guide's bullet names are hidden in the parser,
-/// and every hidden command is named there (the `codex-*` controllers as
-/// a group).
+/// and every working hidden command is named there (the `codex-*` controllers
+/// as a group; gated commands in `GATED_HIDDEN` are checked separately).
 #[test]
 fn the_guide_bullet_names_the_hidden_commands() {
     with_cli(|cli| {
-        let guide = guide();
-        let bullet = guide
-            .lines()
-            .skip_while(|l| !l.contains("lists the commands a person types"))
-            .take_while(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            !bullet.is_empty(),
-            "docs/GUIDE.md lacks the bullet on hidden commands"
-        );
-        let mut named = BTreeSet::new();
-        let mut rest = bullet.as_str();
-        while let Some(open) = rest.find('`') {
-            let after = &rest[open + 1..];
-            let Some(close) = after.find('`') else { break };
-            named.insert(after[..close].to_owned());
-            rest = &after[close + 1..];
-        }
+        let named = hidden_bullet_names(&guide());
         let hidden: BTreeSet<String> = cli
             .get_subcommands()
             .filter(|c| c.is_hide_set())
@@ -353,13 +363,56 @@ fn the_guide_bullet_names_the_hidden_commands() {
         let hidden_unnamed: Vec<&String> = hidden
             .iter()
             .filter(|h| {
-                !named.contains(*h) && !(h.starts_with("codex-") && named.contains("codex-*"))
+                !named.contains(*h)
+                    && !(h.starts_with("codex-") && named.contains("codex-*"))
+                    && !GATED_HIDDEN.contains(&h.as_str())
             })
             .collect();
         assert!(
             visible_but_named.is_empty() && hidden_unnamed.is_empty(),
             "docs/GUIDE.md's hidden-command bullet names {visible_but_named:?}, which are not hidden; the hidden commands {hidden_unnamed:?} are not named"
         );
+    });
+}
+
+/// Every command listed in `GATED_HIDDEN` must stay hidden in clap, absent from
+/// both `docs/GUIDE.md`'s command reference and its working-hidden bullet, and
+/// refused at runtime so the exemption cannot outlive the gate.
+#[test]
+fn gated_hidden_commands_are_hidden_undocumented_and_refused() {
+    with_cli(|cli| {
+        let guide = guide();
+        let documented = documented_commands(&guide, cli);
+        let bullet_named = hidden_bullet_names(&guide);
+        for &name in GATED_HIDDEN {
+            let sub = cli
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("GATED_HIDDEN names `{name}`, which does not exist"));
+            assert!(
+                sub.is_hide_set(),
+                "GATED_HIDDEN command `{name}` is no longer hidden in clap; remove it from GATED_HIDDEN"
+            );
+            assert!(
+                !documented.contains(name),
+                "GATED_HIDDEN command `{name}` is documented in docs/GUIDE.md `## Command reference`"
+            );
+            assert!(
+                !bullet_named.contains(name),
+                "GATED_HIDDEN command `{name}` is listed in docs/GUIDE.md's working hidden-command bullet"
+            );
+            match name {
+                "team" => {
+                    let err = crate::crew::refuse_gated()
+                        .expect_err("gated `team` command must return an error")
+                        .to_string();
+                    assert!(
+                        err.contains("Agentfile.toml") && err.contains("agentdocker up"),
+                        "gated `team` refusal must point to Agentfile.toml and `agentdocker up`: {err}"
+                    );
+                }
+                other => panic!("GATED_HIDDEN entry `{other}` needs a refusal check here"),
+            }
+        }
     });
 }
 
