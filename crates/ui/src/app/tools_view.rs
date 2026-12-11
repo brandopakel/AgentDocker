@@ -978,38 +978,56 @@ impl App {
                 },
             ),
         ];
-        if runtime.name == "claude-code" {
+        if let Some(spec) = agentdocker_core::runtime::spec(&runtime.name)
+            && spec.launch_binding.is_some()
+        {
+            let cli_name = spec.clis.first().copied().unwrap_or(spec.name);
             let (word, tone, why) = match runtime.shell {
                 Wiring::Wired => (
                     "Wake on messages",
                     c.green,
-                    "Your shell startup file carries the channel flag, so a `claude` started in a terminal wakes when a message arrives.",
+                    if runtime.name == "claude-code" {
+                        "Your shell startup file wraps `claude` for guided terminal start and keeps the channel flag on plain launches so sessions wake when a message arrives.".to_owned()
+                    } else {
+                        format!(
+                            "Your shell startup file wraps `{cli_name}` so interactive project launches open guided terminal start with live idle wake."
+                        )
+                    },
                 ),
                 Wiring::Missing => (
                     "At their next prompt",
                     c.amber,
-                    "A `claude` started in a terminal sees messages at its next prompt. Wake terminal sessions adds the channel flag to every `claude`.",
+                    if runtime.name == "claude-code" {
+                        "A `claude` started in a terminal sees messages at its next prompt. Wake terminal sessions wraps `claude`, `codex`, and `agy` for guided terminal start and adds the channel flag to `claude`.".to_owned()
+                    } else {
+                        format!(
+                            "A `{cli_name}` started directly in a terminal runs outside AgentDocker's launcher. Wake terminal sessions wraps `claude`, `codex`, and `agy` for guided terminal start and idle wake."
+                        )
+                    },
                 ),
                 Wiring::Unverified => (
                     "Older setup",
                     c.amber,
-                    "An older AgentDocker block is in your shell startup file. Wake terminal sessions replaces it.",
+                    "An older or modified AgentDocker block is in your shell startup file. Wake terminal sessions replaces it.".to_owned(),
                 ),
                 Wiring::Unsupported => (
                     "Shell not supported",
                     c.faint,
-                    "Setup knows zsh, bash and fish. Start claude with --dangerously-load-development-channels server:agentdocker yourself.",
+                    if runtime.name == "claude-code" {
+                        "Setup knows zsh, bash and fish. Use `agentdocker start` in a project, or start claude with --dangerously-load-development-channels server:agentdocker yourself.".to_owned()
+                    } else {
+                        format!(
+                            "Setup knows zsh, bash and fish. Use `agentdocker` or `agentdocker start` in a project folder to launch `{cli_name}` with guided role and idle wake."
+                        )
+                    },
                 ),
             };
             let mut value =
                 column![super::view::tip(status_word(word, tone, c), why, c)].spacing(4);
-            // A `claude` typed in a terminal only sees messages at its next
-            // prompt unless the shell adds the channel flag; one reviewed
-            // change does that, and this is where the person looks for it.
             if state.installed && matches!(runtime.shell, Wiring::Missing | Wiring::Unverified) {
                 value = value.push(
                     container(action(
-                        "setup-shell",
+                        format!("setup-shell-{}", runtime.name),
                         "Wake terminal sessions",
                         (!self.setup_busy)
                             .then_some(Message::Setup(vec!["--shell".into(), "--preview".into()])),

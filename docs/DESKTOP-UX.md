@@ -360,12 +360,14 @@ makes a session of it. The bridge the browser launches for a command-line
 tool is that tool's helper; **Connect** never
 offers it and adopting it by pid is refused with what it is.
 
-The Claude Code row offers **Wake terminal sessions** while the shell's startup
-file lacks the channel flag: it previews `agentdocker setup --shell`, one
-reviewable change (a `claude` function that adds the flag) applied with
-**Connect** and taken back with **Undo**, and the Shell line in its **Details**
-says what terminal launches do (*At their next prompt*, *Wake on
-messages*), with the reason on the pointer.
+Each guided terminal tool row (`Claude Code`, `Codex`, and `Antigravity CLI`)
+offers **Wake terminal sessions** while the shell's startup file lacks its
+guided wrapper: it previews `agentdocker setup --shell`, one reviewable change
+(wrapping `claude`, `codex`, and `agy` for guided terminal start while keeping
+Claude's channel flag on plain launches) applied with **Connect** and taken
+back with **Undo**, and the Shell line in its **Details** says what terminal
+launches do (*At their next prompt*, *Wake on messages*), with the reason on
+the pointer.
 
 The sidebar remembers projects found through agents and folders you add yourself.
 **Add project…** lets you browse or enter an existing folder. It pins the project

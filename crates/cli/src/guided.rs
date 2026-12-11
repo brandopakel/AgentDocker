@@ -585,12 +585,8 @@ pub(crate) fn claude_launch_args(user_args: &[String]) -> Vec<String> {
             || arg.starts_with("--dangerously-load-development-channels=")
     });
     if !has_channel {
-        let insert_at = out
-            .iter()
-            .position(|word| word == "--")
-            .unwrap_or(out.len());
         out.splice(
-            insert_at..insert_at,
+            0..0,
             [
                 "--dangerously-load-development-channels".to_owned(),
                 "server:agentdocker".to_owned(),
@@ -1050,13 +1046,26 @@ mod unix {
     }
 
     struct PlainFallback<'a> {
+        runtime: &'a str,
         cli_name: &'a str,
         program: &'a Path,
         args: &'a [String],
     }
 
-    fn exec_plain(program: &Path, user_args: &[String]) -> Result<()> {
-        let error = std::process::Command::new(program).args(user_args).exec();
+    /// Plain tool launch for `--from-shell` pass-throughs, Esc, muted projects,
+    /// and pre-launch fail-open. Preserves `AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1`
+    /// and `--dangerously-load-development-channels server:agentdocker` for
+    /// Claude Code so upgrading `setup --shell` never loses idle terminal wake
+    /// when the guided picker is skipped.
+    fn exec_plain(runtime: Option<&str>, program: &Path, user_args: &[String]) -> Result<()> {
+        let mut cmd = std::process::Command::new(program);
+        if runtime == Some("claude-code") {
+            cmd.env("AGENTDOCKER_CLAUDE_CHANNEL_INPUT", "1")
+                .args(claude_launch_args(user_args));
+        } else {
+            cmd.args(user_args);
+        }
+        let error = cmd.exec();
         bail!("cannot start {}: {error}", program.display())
     }
 
@@ -1081,36 +1090,38 @@ mod unix {
             Err(_) => (None, shell_tool.clone(), PathBuf::from(&shell_tool)),
         };
         let Some(spec) = spec else {
-            return exec_plain(&program, &args.arguments);
+            return exec_plain(None, &program, &args.arguments);
         };
+        let runtime = Some(spec.name);
         if !is_person_interactive(args.no_guide)
             || !should_prompt_from_shell(spec.name, &args.arguments)
         {
-            return exec_plain(&program, &args.arguments);
+            return exec_plain(runtime, &program, &args.arguments);
         }
         let cwd = match std::env::current_dir() {
             Ok(cwd) => cwd,
-            Err(_) => return exec_plain(&program, &args.arguments),
+            Err(_) => return exec_plain(runtime, &program, &args.arguments),
         };
         let found = project::discover(&cwd);
         if matches!(found.source, ProjectSource::Directory) {
-            return exec_plain(&program, &args.arguments);
+            return exec_plain(runtime, &program, &args.arguments);
         }
         let home = dirs::home();
         if is_project_muted(&home, &found.root) {
-            return exec_plain(&program, &args.arguments);
+            return exec_plain(runtime, &program, &args.arguments);
         }
         let plain_args = args.arguments.clone();
         args.tool = Some(spec.name.to_owned());
         args.from_shell = None;
         match run_start_flow(&client, args, true).await {
             Ok(StartDecision::Done) => Ok(()),
-            Ok(StartDecision::StartPlain) => exec_plain(&program, &plain_args),
+            Ok(StartDecision::StartPlain) => exec_plain(runtime, &program, &plain_args),
             Ok(StartDecision::Launch(pending)) => {
                 launch_selected_tool(
                     client,
                     *pending,
                     Some(PlainFallback {
+                        runtime: spec.name,
                         cli_name: &cli_name,
                         program: &program,
                         args: &plain_args,
@@ -1122,7 +1133,7 @@ mod unix {
                 eprintln!(
                     "AgentDocker: guided start unavailable ({err:#}); starting {cli_name} plain."
                 );
-                exec_plain(&program, &plain_args)
+                exec_plain(runtime, &program, &plain_args)
             }
         }
     }
@@ -1588,18 +1599,52 @@ mod unix {
         match (tool.spec.name, tool.spec.launch_binding) {
             ("antigravity", Some(LaunchBinding::ExecPid)) => {
                 let bound = standby_secs.unwrap_or(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
+                let prepared = match crate::agy::prepare_guided(
+                    bound,
+                    user_args,
+                    Some(project_root),
+                    role,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        if let Some(fallback) = fail_open {
+                            eprintln!(
+                                "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
+                                fallback.cli_name
+                            );
+                            return exec_plain(
+                                Some(fallback.runtime),
+                                fallback.program,
+                                fallback.args,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
                 eprintln!(
                     "AgentDocker: starting Antigravity CLI{role_note} with live terminal channel."
                 );
-                crate::agy::run_guided(client, bound, user_args, Some(project_root), role).await
+                crate::agy::run_prepared_guided(client, prepared).await
             }
             ("claude-code", Some(LaunchBinding::ExecPid)) => {
-                let program = tool
-                    .info
-                    .cli
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .context("Claude Code CLI path unavailable")?;
+                let program = match tool.info.cli.as_deref().map(PathBuf::from) {
+                    Some(program) => program,
+                    None => {
+                        let err = anyhow::anyhow!("Claude Code CLI path unavailable");
+                        if let Some(fallback) = fail_open {
+                            eprintln!(
+                                "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
+                                fallback.cli_name
+                            );
+                            return exec_plain(
+                                Some(fallback.runtime),
+                                fallback.program,
+                                fallback.args,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
                 let launch_args = claude_launch_args(&user_args);
                 if let Some(launch_role) = role {
                     let prepare_result: Result<()> = async {
@@ -1625,7 +1670,11 @@ mod unix {
                                 "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
                                 fallback.cli_name
                             );
-                            return exec_plain(fallback.program, fallback.args);
+                            return exec_plain(
+                                Some(fallback.runtime),
+                                fallback.program,
+                                fallback.args,
+                            );
                         }
                         return Err(err);
                     }
@@ -1650,7 +1699,11 @@ mod unix {
                                     "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
                                     fallback.cli_name
                                 );
-                                return exec_plain(fallback.program, fallback.args);
+                                return exec_plain(
+                                    Some(fallback.runtime),
+                                    fallback.program,
+                                    fallback.args,
+                                );
                             }
                             return Err(err);
                         }
@@ -2208,6 +2261,14 @@ mod tests {
             vec![
                 "--dangerously-load-development-channels",
                 "server:agentdocker"
+            ]
+        );
+        assert_eq!(
+            claude_launch_args(&["doctor".into()]),
+            vec![
+                "--dangerously-load-development-channels",
+                "server:agentdocker",
+                "doctor",
             ]
         );
         assert_eq!(

@@ -272,14 +272,24 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
             ("codex", "codex", ["resume"]),
             ("antigravity", "agy", ["acp"]),
         ]:
+            invocations.write_text("", encoding="utf-8")
             pid, fd = spawn_pty([str(bin_dir / "agentdocker"), "start", "--from-shell", rt, "--", *args])
             txt = wait_text(fd, f"STUB_OK:{tool}:")
             _, st = os.waitpid(pid, 0)
             os.close(fd)
             assert os.waitstatus_to_exitcode(st) == 0
             assert "Step 1: Role" not in txt, f"unexpected menu on {rt} {args}: {txt}"
+            call = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
+            if rt == "claude-code":
+                assert call["channel_env"] == "1"
+                assert "--dangerously-load-development-channels" in call["args"]
+                assert call["args"][-len(args):] == args
+            else:
+                assert call["channel_env"] is None
+                assert call["args"] == args
 
-        # 2. Unreachable daemon fail-open
+        # 2. Unreachable daemon fail-open (preserves channel flag + env on Claude)
+        invocations.write_text("", encoding="utf-8")
         dead_env = {**env, "AGENTDOCKER_SOCKET": str(base / "dead.sock"), "AGENTDOCKER_NO_AUTOSTART": "1"}
         pid, fd = spawn_pty(
             [str(bin_dir / "agentdocker"), "start", "--from-shell", "claude-code", "--", "fix the bug"],
@@ -291,8 +301,11 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         assert os.waitstatus_to_exitcode(st) == 0
         assert "guided start unavailable" in txt
         assert "fix the bug" in txt
+        dead_call = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
+        assert dead_call["channel_env"] == "1"
+        assert "--dangerously-load-development-channels" in dead_call["args"]
 
-        # 3. Esc on Step 1 ("Esc start plain") runs plain binary without channel flag
+        # 3. Esc on Step 1 ("Esc start plain") keeps Claude channel flag + env so idle wake is preserved
         invocations.write_text("", encoding="utf-8")
         pid, fd = spawn_pty([str(bin_dir / "agentdocker"), "start", "--from-shell", "claude-code", "--", "fix the bug"])
         wait_text(fd, "Esc start plain")
@@ -302,8 +315,12 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         os.close(fd)
         assert os.waitstatus_to_exitcode(st) == 0
         last_call = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
-        assert last_call["args"] == ["fix the bug"]
-        assert last_call["channel_env"] is None
+        assert last_call["channel_env"] == "1"
+        assert last_call["args"] == [
+            "--dangerously-load-development-channels",
+            "server:agentdocker",
+            "fix the bug",
+        ]
 
         # 4. Ctrl-C on Step 1 restores cooked termios and exits 130 starting nothing
         invocations.write_text("", encoding="utf-8")
@@ -334,12 +351,16 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         assert (prefs_path.stat().st_mode & 0o777) == 0o600
         assert json.loads(prefs_path.read_text(encoding="utf-8"))["format"] == 1
 
-        # Next call skips menu while muted
+        # Next call skips menu while muted (and still keeps Claude's channel flag + env)
+        invocations.write_text("", encoding="utf-8")
         pid, fd = spawn_pty([str(bin_dir / "agentdocker"), "start", "--from-shell", "claude-code", "--", "fix the bug"])
         txt = wait_text(fd, "STUB_OK:claude:")
         os.waitpid(pid, 0)
         os.close(fd)
         assert "Step 1: Role" not in txt
+        muted_call = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
+        assert muted_call["channel_env"] == "1"
+        assert "--dangerously-load-development-channels" in muted_call["args"]
 
         # `--unmute` re-enables
         unm = subprocess.run(
@@ -390,6 +411,45 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         assert last_call["channel_env"] == "1"
         assert "--dangerously-load-development-channels" in last_call["args"]
         assert "fix the bug" in last_call["args"]
+
+        # 7. Antigravity pre-spawn fail-open (`agy::prepare_guided`): wire antigravity,
+        # open the guided menu, degrade Stop hook timeout below `ANTIGRAVITY_STOP_TIMEOUT_SECONDS`
+        # before confirming 8h standby, and verify `--from-shell` warns once and runs plain `agy`.
+        subprocess.run(
+            [str(bin_dir / "agentdocker"), "setup", "antigravity"],
+            cwd=repo_dir,
+            env={**env, "AGENTDOCKER_NO_AUTOSTART": "1"},
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        invocations.write_text("", encoding="utf-8")
+        agy_pid, agy_fd = spawn_pty(
+            [str(bin_dir / "agentdocker"), "start", "--from-shell", "antigravity", "--", "investigate the crash"]
+        )
+        wait_text(agy_fd, "Step 1: Role")
+        os.write(agy_fd, b"\r")
+        wait_text(agy_fd, "Step 3: Idle wake")
+
+        agy_hooks_path = user_home / ".gemini" / "config" / "hooks.json"
+        agy_hooks = json.loads(agy_hooks_path.read_text(encoding="utf-8"))
+        for group in agy_hooks.values():
+            if isinstance(group, dict) and isinstance(group.get("Stop"), list):
+                for h in group["Stop"]:
+                    if isinstance(h, dict) and "timeout" in h:
+                        h["timeout"] = 5
+        agy_hooks_path.write_text(json.dumps(agy_hooks), encoding="utf-8")
+
+        os.write(agy_fd, b"\r")  # Confirm 8h standby -> triggers pre-spawn hooks-room error -> fail-open plain `agy`
+        agy_txt = wait_text(agy_fd, "STUB_OK:agy:")
+        _, agy_st = os.waitpid(agy_pid, 0)
+        os.close(agy_fd)
+        assert os.waitstatus_to_exitcode(agy_st) == 0
+        assert "guided start unavailable" in agy_txt
+        assert "not set up with room for a standby" in agy_txt
+        agy_call = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
+        assert agy_call["tool"] == "agy"
+        assert agy_call["args"] == ["investigate the crash"]
 
         subprocess.run(
             [str(bin_dir / "agentdocker"), "daemon", "stop"],
