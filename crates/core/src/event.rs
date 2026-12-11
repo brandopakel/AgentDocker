@@ -1372,6 +1372,7 @@ impl EventKind {
         "agent_standby_set",
         "agent_standing_by",
         "agent_standby_ended",
+        "launch_grant_expired",
         "agent_thread_learned",
         "agent_reconciled",
         "contest_opened",
@@ -1550,6 +1551,12 @@ mod tests {
             EventKind::InputHeldForTyping {
                 agent: AgentId::from("a1b2c3"),
                 until: DateTime::from_timestamp(1_700_000_003, 0).unwrap(),
+            },
+            EventKind::LaunchGrantExpired {
+                project: Some(ProjectId::from("p1")),
+                role: Some("reviewer".to_owned()),
+                pid: 4242,
+                reason: LaunchGrantExpiry::Timeout,
             },
         ] {
             let text = serde_json::to_string(&kind).unwrap();
