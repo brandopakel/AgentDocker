@@ -87,6 +87,8 @@ fn base_env(home: &Path, socket: &Path, extra: &[(&str, &str)]) -> Vec<(String, 
                 key.as_str(),
                 "CLAUDECODE"
                     | "CLAUDE_CODE_SESSION_ID"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "CODEX_HOME"
                     | "CODEX_THREAD_ID"
                     | "ANTIGRAVITY_CONVERSATION_ID"
             )
@@ -95,6 +97,10 @@ fn base_env(home: &Path, socket: &Path, extra: &[(&str, &str)]) -> Vec<(String, 
         }
         env.insert(key, val);
     }
+    env.insert(
+        "HOME".into(),
+        home.with_file_name("user-home").display().to_string(),
+    );
     env.insert("AGENTDOCKER_HOME".into(), home.display().to_string());
     env.insert("AGENTDOCKER_SOCKET".into(), socket.display().to_string());
     env.insert("AGENTDOCKER_NO_AUTOSTART".into(), "1".into());

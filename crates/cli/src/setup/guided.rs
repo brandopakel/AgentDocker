@@ -2411,6 +2411,18 @@ pub fn before_uninstall(preview: bool, keep: bool) -> Result<()> {
     Ok(())
 }
 
+/// The folders a session started here reads a project's hooks files from
+/// ([`runtimes::project_hook_files`]): this one and its checkout's root.
+/// None when the current folder is gone.
+pub fn session_folders() -> Vec<PathBuf> {
+    let Ok(here) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let project = project::discover(&here);
+    let checkout = project.worktree.unwrap_or(project.root);
+    vec![here, checkout]
+}
+
 /// `agentdocker hook install` and `hook uninstall`: AgentDocker's hooks
 /// in one hooks file, a project's own or the provider's, added or taken
 /// out as a one-change plan with a receipt like any other, so that `setup
@@ -2613,15 +2625,14 @@ fn plan_repo_setup_removal(
         }
     }
 
-    for (runtime, rel) in [
-        ("claude-code", Path::new(".claude").join("settings.json")),
-        (
-            "claude-code",
-            Path::new(".claude").join("settings.local.json"),
-        ),
-        ("codex", Path::new(".codex").join("hooks.json")),
-        ("antigravity", Path::new(".agents").join("hooks.json")),
-    ] {
+    for (runtime, rel) in ["claude-code", "codex", "antigravity"]
+        .into_iter()
+        .flat_map(|runtime| {
+            runtimes::project_hook_files(runtime)
+                .into_iter()
+                .map(move |rel| (runtime, rel))
+        })
+    {
         let path = canon_root.join(rel);
         let Ok(target) = project::try_canonical(&path) else {
             continue;
@@ -2904,6 +2915,17 @@ pub async fn run(
                 "unknown runtime `{name}`"
             );
         }
+        let folders = session_folders();
+        let checks = |spec: &RuntimeSpec| {
+            let mut checks = runtimes::health::inspect(spec, &roots, "agentdocker");
+            checks.extend(runtimes::health::duplicated(
+                spec,
+                &roots,
+                &folders,
+                "agentdocker",
+            ));
+            checks
+        };
         json!({"daemon_reachable": reachable, "daemon": diagnostic,
             "runtimes": inventory.iter().filter(|runtime| names.is_empty() || names.contains(&runtime.name)).map(|runtime| json!({
                 "name":runtime.name, "installed":runtime.installed(), "mcp_configuration":runtime.mcp,
@@ -2911,7 +2933,7 @@ pub async fn run(
                 "hooks_missing":runtime.hooks_missing, "provider_round_trip":"not_tested"
                 , "checks":agentdocker_core::runtime::RUNTIMES.iter()
                     .find(|spec| spec.name == runtime.name)
-                    .map(|spec| runtimes::health::inspect(spec, &roots, "agentdocker"))
+                    .map(checks)
             })).collect::<Vec<_>>(),
             "notes":["Configuration detection and daemon connectivity are separate checks. A fresh provider session must prove tool/message consumption."]})
     } else {

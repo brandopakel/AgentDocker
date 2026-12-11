@@ -1102,6 +1102,12 @@ when its conversation ends, giving back its leases — and `SubagentStart` and
 Hooks an earlier version installed are *outdated*: `agentdocker runtimes` shows
 `outdated (…)` with the events they lack, the Tools card says *Hooks outdated*,
 and `agentdocker setup claude-code` (or `codex`) adds them. Codex runs a hook only once you trust it in its `/hooks`, and trust ends when the hook's definition changes: setup leaves AgentDocker's Codex hooks exactly as they are once they are current, says so when it must change one you may have trusted, and `agentdocker setup --health` says *Never run: trust them in Codex's /hooks* until Codex has run one of them (which one is not recorded, so a hook setup changed is flagged only by setup itself).
+A tool runs the hooks of its own file and of a project's together, so
+AgentDocker's hook belongs in one of them: in a project whose tool already
+runs it from its own file, `agentdocker hook install <tool>` writes nothing
+and says which file runs it, and `agentdocker setup --health` run in a
+folder that has a copy of its own says *duplicated* and names both files,
+since each event of a session there would run the hook twice.
 An edit refused for
 another agent's lease names that agent and, when it is a teammate of a
 Claude Code agent team, the name its lead gave it — a teammate running

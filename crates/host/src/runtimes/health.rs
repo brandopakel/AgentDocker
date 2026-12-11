@@ -59,6 +59,9 @@ pub enum Status {
     /// Installed by an earlier version: our command is wired for some of
     /// the events this version expects and not for the rest.
     Outdated,
+    /// Run from the provider's own file and from a project's as well, so
+    /// that each event of a session in that project runs it twice.
+    Duplicated,
     ExecutableMissing,
     ExecutableAvailable,
 }
@@ -120,6 +123,42 @@ pub fn inspect(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> Vec<Check> {
     let mut checks = mcp(spec, roots, marker);
     checks.extend(hooks(spec, roots, marker));
     checks
+}
+
+/// The hooks check for the folders a session would run in (the current
+/// folder and its checkout's root): `None` unless the provider's own file
+/// and a project's file there both run AgentDocker's adapter
+/// ([`super::duplicate_hook_files`]). It names both, and how to keep one.
+pub fn duplicated(
+    spec: &RuntimeSpec,
+    roots: &Roots,
+    folders: &[PathBuf],
+    marker: &str,
+) -> Option<Check> {
+    let copies = super::duplicate_hook_files(spec, roots, folders, marker);
+    if copies.is_empty() {
+        return None;
+    }
+    let provider = super::hook_config_path(spec, roots);
+    let named = copies
+        .iter()
+        .map(|copy| {
+            format!(
+                "{} (taken out by {})",
+                copy.display(),
+                super::project_copy_removal(spec.name, copy)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Check::new(
+        "hooks",
+        Some(&provider),
+        Status::Duplicated,
+        &format!(
+            "AgentDocker's hook runs from this file and from {named}: each event of a session there runs it twice; keep one"
+        ),
+    ))
 }
 
 pub(super) fn configuration(

@@ -3590,7 +3590,65 @@ fn orientation(me: &AgentRecord, agents: &[AgentRecord]) -> String {
 
 pub(crate) fn install_hooks(args: &InstallArgs, remove: bool) -> Result<()> {
     let (runtime, path) = hook_install_target(args);
-    crate::setup::guided::hooks_file(runtime, &path, remove)
+    let roots = agentdocker_host::runtimes::Roots::from_env();
+    if !remove
+        && !args.user
+        && let Some(provider) = provider_hooks_running(runtime, &path, &roots)
+    {
+        let shown = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+        eprintln!("{}", provider_runs_already(&shown, &provider));
+        return Ok(());
+    }
+    crate::setup::guided::hooks_file(runtime, &path, remove)?;
+    if !remove && args.user {
+        let spec = agentdocker_core::runtime::spec(runtime).expect("supported hook runtime");
+        let folders = crate::setup::guided::session_folders();
+        for copy in agentdocker_host::runtimes::project_hook_files_running(
+            spec,
+            &roots,
+            &folders,
+            "agentdocker",
+        ) {
+            eprintln!("{}", project_runs_too(runtime, &copy));
+        }
+    }
+    Ok(())
+}
+
+/// The provider's own hooks file, when it runs AgentDocker's adapter and
+/// is not `project_file` itself: a project's copy beside it would run the
+/// adapter a second time for every event they share.
+fn provider_hooks_running(
+    runtime: &str,
+    project_file: &Path,
+    roots: &agentdocker_host::runtimes::Roots,
+) -> Option<PathBuf> {
+    let spec = agentdocker_core::runtime::spec(runtime)?;
+    let provider = agentdocker_host::runtimes::hook_config_path(spec, roots);
+    let canonical = agentdocker_host::project::canonical;
+    (canonical(&provider) != canonical(project_file)
+        && agentdocker_host::runtimes::hooks_file_runs_adapter(runtime, &provider, "agentdocker"))
+    .then_some(provider)
+}
+
+/// What `hook install` says when it writes nothing because the provider's
+/// own file runs the adapter already.
+fn provider_runs_already(project_file: &Path, provider: &Path) -> String {
+    format!(
+        "{}: not written; {} already runs AgentDocker's hook for every folder, and a copy here would run it a second time for each event (if that file's hooks are outdated, `agentdocker setup` brings them up to date)",
+        project_file.display(),
+        provider.display()
+    )
+}
+
+/// What `hook install --user` says of a project's own file that runs the
+/// adapter as well.
+fn project_runs_too(runtime: &str, copy: &Path) -> String {
+    format!(
+        "{} runs AgentDocker's hook too: each event of a session there runs it twice until one is taken out, this one by {}",
+        copy.display(),
+        agentdocker_host::runtimes::project_copy_removal(runtime, copy)
+    )
 }
 
 fn hook_install_target(args: &InstallArgs) -> (&'static str, PathBuf) {
@@ -3605,13 +3663,7 @@ fn hook_install_target(args: &InstallArgs) -> (&'static str, PathBuf) {
             &agentdocker_host::runtimes::Roots::from_env(),
         )
     } else {
-        match args.host {
-            Host::Codex => PathBuf::from(".codex/hooks.json"),
-            // A workspace's own customizations, which the CLI reads once
-            // the workspace is trusted.
-            Host::Antigravity => PathBuf::from(".agents").join("hooks.json"),
-            Host::ClaudeCode => PathBuf::from(".claude").join("settings.json"),
-        }
+        agentdocker_host::runtimes::project_hook_files(runtime).swap_remove(0)
     };
     (runtime, path)
 }
@@ -7061,6 +7113,56 @@ mod tests {
         assert_eq!(
             merge_hooks(&mut settings, "agentdocker hook codex", "codex").unwrap(),
             0
+        );
+    }
+
+    /// `hook install` in a project writes nothing beside the provider's
+    /// own file when that file runs the adapter, and says which file does.
+    /// Another runtime's file, a provider file without our hook, and the
+    /// provider's own file reached as the project's (Claude Code started in
+    /// the home folder) are no reason to stand down.
+    #[test]
+    fn a_project_install_stands_down_for_the_providers_own_hooks() {
+        let temporary = tempfile::tempdir().unwrap();
+        let home = temporary.path().join("home");
+        let roots = agentdocker_host::runtimes::Roots::bare(&home);
+        let project_file = temporary.path().join("project/.claude/settings.json");
+        let provider = home.join(".claude").join("settings.json");
+        std::fs::create_dir_all(provider.parent().unwrap()).unwrap();
+        std::fs::write(&provider, r#"{"hooks": {}}"#).unwrap();
+        assert_eq!(
+            provider_hooks_running("claude-code", &project_file, &roots),
+            None
+        );
+        let (wired, _, _) = hooks_file_with(None, "claude-code", Path::new("/opt/agentdocker"))
+            .unwrap()
+            .unwrap();
+        std::fs::write(&provider, wired).unwrap();
+        assert_eq!(
+            provider_hooks_running("claude-code", &project_file, &roots),
+            Some(provider.clone())
+        );
+        assert_eq!(
+            provider_hooks_running("claude-code", &provider, &roots),
+            None,
+            "the provider's own file is not a copy of itself"
+        );
+        assert_eq!(
+            provider_hooks_running("codex", &project_file, &roots),
+            None,
+            "another runtime's file"
+        );
+        let said = provider_runs_already(&project_file, &provider);
+        assert!(
+            said.starts_with(&format!("{}: not written;", project_file.display()))
+                && said.contains(&provider.display().to_string()),
+            "{said}"
+        );
+        let said = project_runs_too("claude-code", &project_file);
+        assert!(
+            said.contains(&project_file.display().to_string())
+                && said.contains("`agentdocker hook uninstall claude-code` in its folder"),
+            "{said}"
         );
     }
 
