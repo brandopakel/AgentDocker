@@ -837,12 +837,12 @@ impl State {
         };
         // Different daemon sockets can have independent desktop windows even
         // under one state root. Never restore or overwrite another's drafts.
-        let draft_home = home
-            .join("drafts")
-            .join(agentdocker_host::notify::instance_key(
+        let draft_home = home.join(agentdocker_core::paths::DRAFTS_DIR).join(
+            agentdocker_host::notify::instance_key(
                 home,
                 &agentdocker_host::dirs::socket_path(home),
-            ));
+            ),
+        );
         let (saved, drafts) = match crate::drafts::Snapshot::load(&draft_home) {
             Ok(saved) => (saved, crate::drafts::Persistence::loaded()),
             Err(error) => (

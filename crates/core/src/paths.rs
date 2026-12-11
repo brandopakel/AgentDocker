@@ -22,6 +22,91 @@ pub const SOCKET_PATH_MAX: usize = 103;
 pub const HOST_SOCKET: &str = "agentd.sock";
 /// The restricted, authenticated endpoint's file name.
 pub const CONTAINER_SOCKET: &str = "container.sock";
+/// The daemon's SQLite database and companion files inside `$AGENTDOCKER_HOME`.
+pub const STATE_DB_FILE: &str = "state.db";
+pub const STATE_DB_WAL: &str = "state.db-wal";
+pub const STATE_DB_SHM: &str = "state.db-shm";
+pub const STATE_DB_JOURNAL: &str = "state.db-journal";
+/// Default daemon lock file beside `agentd.sock`.
+pub const DAEMON_LOCK_FILE: &str = "agentd.lock";
+/// Default daemon log and its rotated predecessor.
+pub const DAEMON_LOG_FILE: &str = "agentd.log";
+pub const DAEMON_LOG_ROTATED_FILE: &str = "agentd.log.1";
+/// Global admission/action policy file inside `$AGENTDOCKER_HOME`.
+pub const POLICY_FILE: &str = "policy.toml";
+/// Desktop UI preference, workspace, draft, viewing, and uncoordinated-project files.
+pub const UI_PREFS_FILE: &str = "ui.json";
+pub const WORKSPACE_FILE: &str = "workspace.json";
+pub const DRAFTS_FILE: &str = "drafts.json";
+pub const VIEWING_FILE: &str = "viewing.json";
+pub const UNCOORDINATED_FILE: &str = "uncoordinated.json";
+/// Marker written inside an AgentDocker state home on store open.
+pub const HOME_MARKER_FILE: &str = ".agentdocker-home";
+
+/// Top-level AgentDocker-owned directories inside `$AGENTDOCKER_HOME`
+/// (excluding git worktree checkouts).
+pub const SETUP_DIR: &str = "setup";
+pub const REPOS_DIR: &str = "repos";
+pub const CONNECTOR_DIR: &str = "connector";
+pub const HOOKS_DIR: &str = "hooks";
+pub const CHANNEL_INPUT_DIR: &str = "channel-input";
+pub const CHANNEL_RECEIPTS_DIR: &str = "channel-receipts";
+pub const CODEX_INPUT_DIR: &str = "codex-input";
+pub const CODEX_QUEUE_DIR: &str = "codex-queue";
+pub const CODEX_NATIVE_DIR: &str = "codex-native";
+pub const LOGS_DIR: &str = "logs";
+pub const MOUNTS_DIR: &str = "mounts";
+pub const SESSIONS_DIR: &str = "s";
+pub const UI_DIR: &str = "ui";
+pub const DRAFTS_DIR: &str = "drafts";
+
+/// Historical `<home>/worktrees/` folder created by earlier `run --isolate`
+/// releases. Never listed in [`STATE_HOME_DIRS`] because purge never deletes
+/// linked git checkouts recursively.
+pub const LEGACY_HOME_WORKTREES_DIR: &str = "worktrees";
+
+/// Every file/socket name AgentDocker writes directly inside `$AGENTDOCKER_HOME`.
+/// Keep this list in sync with writers (enforced by tests).
+pub const STATE_HOME_FILES: &[&str] = &[
+    STATE_DB_FILE,
+    STATE_DB_WAL,
+    STATE_DB_SHM,
+    STATE_DB_JOURNAL,
+    HOST_SOCKET,
+    CONTAINER_SOCKET,
+    DAEMON_LOCK_FILE,
+    DAEMON_LOG_FILE,
+    DAEMON_LOG_ROTATED_FILE,
+    crate::config::FILE_NAME,
+    POLICY_FILE,
+    UI_PREFS_FILE,
+    WORKSPACE_FILE,
+    DRAFTS_FILE,
+    VIEWING_FILE,
+    UNCOORDINATED_FILE,
+    HOME_MARKER_FILE,
+];
+
+/// Every directory name AgentDocker writes directly inside `$AGENTDOCKER_HOME`
+/// that contains only AgentDocker-owned runtime state (never user git checkouts).
+/// Keep this list in sync with writers (enforced by tests).
+pub const STATE_HOME_DIRS: &[&str] = &[
+    SETUP_DIR,
+    REPOS_DIR,
+    CONNECTOR_DIR,
+    HOOKS_DIR,
+    CHANNEL_INPUT_DIR,
+    CHANNEL_RECEIPTS_DIR,
+    CODEX_INPUT_DIR,
+    CODEX_QUEUE_DIR,
+    CODEX_NATIVE_DIR,
+    LOGS_DIR,
+    MOUNTS_DIR,
+    SESSIONS_DIR,
+    #[cfg(windows)]
+    UI_DIR,
+    DRAFTS_DIR,
+];
 
 /// The state directory's name under a user's home on Unix
 /// (`~/.agentdocker`); under `%LOCALAPPDATA%` on Windows it is `agentdocker`.
@@ -105,7 +190,7 @@ pub fn short_socket_dir(home: &Path) -> PathBuf {
 /// OpenSSH's temporary control-socket suffix). Keep credentials private per home.
 pub fn workspace_dir(home: &Path) -> PathBuf {
     #[cfg(windows)]
-    return home.join("mounts");
+    return home.join(MOUNTS_DIR);
     #[cfg(unix)]
     workspace_dir_in(home, &runtime_dir())
 }
@@ -122,7 +207,7 @@ fn workspace_fits(root: &Path) -> bool {
 }
 #[cfg(unix)]
 fn workspace_dir_in(home: &Path, runtime: &Path) -> PathBuf {
-    let candidate = home.join("mounts");
+    let candidate = home.join(MOUNTS_DIR);
     if workspace_fits(&candidate) {
         return candidate;
     }
@@ -234,9 +319,21 @@ pub fn lock_path(socket: &Path) -> PathBuf {
     socket.with_extension("lock")
 }
 
+/// Historical sibling worktrees folder (`<home>.worktrees`) used by earlier
+/// releases before checkouts moved inside each repository. Trailing slashes on
+/// `home` are ignored so `/path/state/` yields `/path/state.worktrees`.
+pub fn legacy_sibling_worktrees(home: &Path) -> PathBuf {
+    let mut name = home
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new("agentdocker"))
+        .to_os_string();
+    name.push(".worktrees");
+    home.with_file_name(name)
+}
+
 /// Where a daemon started by a client writes its output.
 pub fn daemon_log(home: &Path) -> PathBuf {
-    home.join("agentd.log")
+    home.join(DAEMON_LOG_FILE)
 }
 
 /// The earlier half of a captured log: `<name>.log.1` beside `<name>.log`,

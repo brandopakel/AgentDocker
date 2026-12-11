@@ -291,7 +291,7 @@ impl Settings {
     }
 
     fn path(home: &std::path::Path) -> std::path::PathBuf {
-        home.join("ui.json")
+        home.join(agentdocker_core::paths::UI_PREFS_FILE)
     }
 
     /// Read what was chosen last time. Anything unreadable is the

@@ -120,22 +120,64 @@ which is never removed: a download's folder that holds any file but the ones an
 update writes is kept whole, and so is anything put into one of these folders
 while it is being removed. An install, an update and a rollback make the same
 sweep when they finish and report its count as `retention.swept`; the record
-the pointer just left stays until the next one. `desktop uninstall --preview` reports launcher removal; omit `--preview` to
-apply. Both preserve settings, running versions and unrecognized files. An
+the pointer just left stays until the next one. `desktop uninstall --preview` reports launcher and command-link removal; omit `--preview` to
+apply. Both classify each entry on its own: owned links (including dangling links
+to binaries dropped by a newer build, scanned up to a bounded limit) and owned
+launchers go, while unrecognized or edited files stay and are listed in `retained`
+with the reason rather than refusing the whole uninstall. An
 uninstall deactivates first and removes the commands and the launcher after.
 One that fails part-way says where it stopped and prints the command that
 finishes it; one that is stopped any other way leaves the same thing, nothing
 active and some of its pieces, which `desktop status` reports as `interrupted`
 and running the uninstall again removes.
-Uninstall leaves the tools' configuration alone, and is refused while any tool
-is still wired: run `agentdocker setup --remove` first, or Claude Code, Codex
-and the rest would keep MCP entries and hooks that point at the removed binary
-with nothing left to take them out. `--keep-setup` uninstalls and leaves them. Loaded
+Uninstall leaves the tools' configuration and repositories alone, and is refused
+while any tool is still wired or any known repository holds AgentDocker footprints:
+run `agentdocker setup --remove` and `agentdocker repo clean` first, or Claude Code,
+Codex, the rest and repository hooks would keep entries pointing at the removed
+binary with nothing left to take them out. `--keep-setup` leaves tool wiring and
+`--keep-repos` leaves repository footprints. Loaded
 launchers move into a private retirement directory until they close; a later
 activation, prune or uninstall removes their verified files. Retirement is capped
-at eight directories and 256 MiB. Uninstall
+at eight directories and 256 MiB. Plain uninstall
 refuses while a service references the installation, even if stopped: run
-`daemon uninstall` for that service first. Use `desktop --prefix <directory>` for
+`daemon uninstall` or `connector uninstall` for that service first.
+
+On macOS and Linux, `desktop uninstall --purge` removes everything AgentDocker
+installed on the machine when asked: owned daemon and connector user services
+(clearing any recorded Tailscale Funnel still pointing at its target), the desktop
+store (`versions/`, `generations/`, `downloads/`, `retired/`, `pins/`,
+`launcher.json` and locks), all owned command links and launchers, temporary files
+(`$TMPDIR/agentdocker-files`, config lock files, and distinct socket or workspace
+directories), and the verified state home (`$AGENTDOCKER_HOME`, removing AgentDocker's
+own files and folders — `state.db` and its SQLite sidecars, daemon socket and lock,
+logs, config, connector state, setup receipts, repository ledgers, hook stamps, and
+runtime session, channel and draft folders; see [ARCHITECTURE.md](ARCHITECTURE.md)
+for the exact inventory — only after verifying `state.db`, `.agentdocker-home` or
+verified receipts, ledgers or connector records; an unverified custom home, any
+foreign files, and legacy git checkouts under `<home>/worktrees/` or sibling
+`<home>.worktrees` stay and are named with `git worktree remove` /
+`agentdocker repo clean` hints). Purge is always previewed first:
+
+```sh
+agentdocker desktop uninstall --purge --preview
+agentdocker desktop uninstall --purge --expect-plan <plan-id>
+```
+
+The preview reads `state.db` read-only to show how many cards, memories and plans
+would be removed alongside a backup command, lists any live AgentDocker processes
+that must stop first, lists everything to remove and everything retained with the
+reason (including external items AgentDocker cannot remove: OS notification or
+Automation permissions, provider transcripts and approvals, and Homebrew packages),
+and prints a plan id that `--expect-plan` binds to the full removal list. Purge
+refuses while any non-service AgentDocker process is running or the daemon lock is
+held; after stopping owned user services it takes the daemon lock (acquiring an
+existing lock file without creating one when the home is unverified, and reporting
+in the result whether the lock was held) and re-checks for live processes before
+changing the installation or state home. On startup, the desktop app also sweeps
+its own temporary viewer copies under `$TMPDIR/agentdocker-files` whose newest
+modification time inside each copy folder is older than 24 hours; `--purge` sweeps
+all of them.
+Use `desktop --prefix <directory>` for
 an isolated installation. Start menu shortcuts and PATH changes are not installed.
 Windows pruning keeps the exact versions referenced by recognized services,
 including their working directories and explicitly selected files. An unknown
@@ -151,6 +193,12 @@ agentdocker daemon status     # what is running, and where
 ```
 
 Linux service definitions preserve spaces, dollar signs and percent characters in selected paths.
+On macOS and Linux, `daemon install`, `daemon uninstall`, `connector install` and
+`connector uninstall` verify that any existing launchd plist or systemd user unit
+matches an exact definition template emitted by AgentDocker (including earlier
+releases' formats with their recorded paths and arguments) before replacing or
+removing it; symlinks and hand-edited or foreign files are refused and left
+untouched.
 
 On macOS, installation registers the launchd definition and explicitly requests
 an immediate start, just as `daemon start` does. A GUI domain in on-demand-only
@@ -165,7 +213,11 @@ On Linux, `daemon uninstall` stops and disables the user service before
 removing its definition, then reloads systemd. If stopping or disabling an
 installed service fails, its definition remains available for diagnosis and
 retry. If the definition was already missing, those failures are tolerated.
-The browser connector follows the same order with `connector uninstall`.
+The browser connector follows the same order with `connector uninstall`, and on
+both macOS and Linux also checks `connector/funnel.json` after stopping the
+service, clearing a recorded Tailscale Funnel only when it still points at that
+connector's target (sparing a live process or a Funnel pointed elsewhere) and
+removing a stale `serve.json`.
 
 On Windows, installation creates a Task Scheduler task for the current user
 and starts it immediately. It runs with limited privileges at login without

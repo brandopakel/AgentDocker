@@ -157,8 +157,12 @@ application carries `agentdocker` and `agentd` inside its bundle, and the cask
 links those into Homebrew's bin as `binary` stanzas. It therefore
 `conflicts_with` the formula rather than depending on it — the formula is the
 commands-only route, the cask is the app route, and nobody ends up with two
-copies of the commands. Uninstalling the cask stops the `dev.agentdocker.agentd`
-login service first; `zap` also removes `~/.agentdocker`. Homebrew owns that
+copies of the commands. Uninstalling the cask stops both the `dev.agentdocker.agentd` and
+`dev.agentdocker.connector` login services first; `zap` removes both default
+state homes (`~/.agentdocker` and `~/.local/share/agentdocker`), both
+LaunchAgent plists and the app's saved state. Caveats note running
+`agentdocker connector uninstall` first if Tailscale Funnel was configured, and
+removing any custom `AGENTDOCKER_HOME` separately. Homebrew owns that
 copy: `agentdocker desktop update` reports a Homebrew installation and points
 at `brew upgrade --cask agentdocker-app` rather than installing a second copy
 beside it.

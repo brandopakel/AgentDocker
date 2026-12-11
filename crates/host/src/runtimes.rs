@@ -53,7 +53,7 @@ pub fn hook_stamp(stamps: &Path, runtime: &str) -> PathBuf {
 
 /// Where hooks leave word that they ran, beneath AgentDocker's home.
 pub fn hook_stamps() -> PathBuf {
-    crate::dirs::home().join("hooks")
+    crate::dirs::home().join(agentdocker_core::paths::HOOKS_DIR)
 }
 
 /// Leave word that one of `runtime`'s hooks ran, now. Only where
@@ -68,7 +68,7 @@ pub fn hook_ran_in(home: &Path, runtime: &str) {
     if !home.is_dir() {
         return;
     }
-    let stamps = home.join("hooks");
+    let stamps = home.join(agentdocker_core::paths::HOOKS_DIR);
     let _ = std::fs::create_dir_all(&stamps)
         .and_then(|()| std::fs::write(hook_stamp(&stamps, runtime), b""));
 }

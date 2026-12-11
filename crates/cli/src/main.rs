@@ -2622,7 +2622,7 @@ fn daemon_arguments(mut arguments: Vec<std::ffi::OsString>) -> Option<Vec<std::f
 
 async fn run() -> Result<()> {
     agentdocker_host::installation::redirect_managed_launcher()?;
-    let _installation_pin = agentdocker_host::installation::pin_current_executable()?;
+    let mut installation_pin = agentdocker_host::installation::pin_current_executable()?;
     let cli = Cli::parse();
     let socket = cli.socket.clone();
     let client = Client::new(cli.socket);
@@ -4952,7 +4952,7 @@ async fn run() -> Result<()> {
                 .spawn()
                 .with_context(|| format!("cannot start {}", app.display()))?;
         }
-        Command::Desktop(args) => desktop::run(args, socket)?,
+        Command::Desktop(args) => desktop::run(args, socket, &mut installation_pin).await?,
         Command::Setup {
             runtimes,
             dry_run,

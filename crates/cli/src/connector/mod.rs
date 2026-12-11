@@ -239,7 +239,7 @@ pub async fn run(client: Client, args: ConnectorArgs) -> Result<()> {
             serve.service_socket = cfg!(windows).then(|| client.socket_path().to_owned());
             service::enable(&serve, args.dry_run)
         }
-        ConnectorCommand::Uninstall { dry_run } => service::uninstall(dry_run),
+        ConnectorCommand::Uninstall { dry_run } => service::uninstall(dry_run).await,
         ConnectorCommand::Grants => grants(&client).await,
         ConnectorCommand::Revoke { agent } => revoke(&client, &agent).await,
     }
@@ -248,7 +248,7 @@ pub async fn run(client: Client, args: ConnectorArgs) -> Result<()> {
 /// Where clients and grants live between runs.
 fn state_path() -> PathBuf {
     agentdocker_host::dirs::home()
-        .join("connector")
+        .join(agentdocker_core::paths::CONNECTOR_DIR)
         .join("state.json")
 }
 
@@ -1840,7 +1840,7 @@ async fn serve(
 /// OAuth state, its status file and its Funnel record are single files, and
 /// a second connector would write over the first's.
 fn claim_home(home: &Path) -> Result<agentdocker_host::lock::Lock> {
-    let dir = home.join("connector");
+    let dir = home.join(agentdocker_core::paths::CONNECTOR_DIR);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let lock = agentdocker_host::lock::try_exclusive(&agentdocker_host::connector::lock_path(home))
         .with_context(|| format!("cannot lock {}", dir.display()))?
@@ -1870,7 +1870,7 @@ fn stale_funnel(home: &Path) -> Option<agentdocker_host::connector::FunnelRecord
 /// somebody else's and is left alone. One that cannot be checked or
 /// cleared stops this start and keeps its record, so it is never forgotten
 /// while it may still be open.
-async fn clear_stale_funnel(home: &Path, explicit: Option<&Path>) -> Result<()> {
+pub(crate) async fn clear_stale_funnel(home: &Path, explicit: Option<&Path>) -> Result<()> {
     let Some(record) = stale_funnel(home) else {
         return Ok(());
     };
@@ -1899,6 +1899,56 @@ async fn clear_stale_funnel(home: &Path, explicit: Option<&Path>) -> Result<()> 
         Err(error) => return Err(unconfirmed(format!("it cannot be read ({error})"))),
     }
     agentdocker_host::connector::clear_funnel(home, record.pid);
+    Ok(())
+}
+
+/// Clear any recorded Tailscale Funnel after `connector uninstall` stops the
+/// service (or left behind by a crashed connector). On `--dry-run`, prints the
+/// check without touching tailscaled or disk. A Funnel whose process is still
+/// alive after the bounded exit wait (e.g. a separate foreground `connector
+/// serve`) is left untouched and reported.
+pub(crate) async fn teardown_funnel_after_uninstall(
+    home: &Path,
+    explicit: Option<&Path>,
+    dry_run: bool,
+) -> Result<()> {
+    if let Some(record) = agentdocker_host::connector::read_funnel(home) {
+        if dry_run {
+            println!(
+                "# would check Tailscale Funnel on port {} (target {}) and clear if still serving it, then remove {}",
+                record.https_port,
+                record.target,
+                agentdocker_host::connector::funnel_path(home).display()
+            );
+            return Ok(());
+        }
+        // A service process stopped by bootout/systemctl may take a moment to
+        // finish its own graceful teardown and exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while agentdocker_host::connector::read_funnel(home).is_some_and(|r| r.alive())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if let Some(still) = agentdocker_host::connector::read_funnel(home) {
+            if still.alive() {
+                eprintln!(
+                    "agentdocker connector: a live connector (pid {}) still owns the Tailscale Funnel on port {}; leaving its Funnel and {} untouched",
+                    still.pid,
+                    still.https_port,
+                    agentdocker_host::connector::funnel_path(home).display()
+                );
+            } else {
+                clear_stale_funnel(home, explicit).await?;
+            }
+        }
+    }
+    if !dry_run
+        && let Some(serving) = agentdocker_host::connector::read_status(home)
+        && !serving.alive()
+    {
+        agentdocker_host::connector::clear_status(home, serving.pid);
+    }
     Ok(())
 }
 
@@ -4760,5 +4810,135 @@ mod tests {
             assert!(said.starts_with("agent (a1): access revoked; "), "{said}");
             assert_eq!(exit_code_for(&failed), class, "{said}");
         }
+    }
+
+    #[cfg(unix)]
+    fn fake_tailscale_for_uninstall(dir: &Path, serving: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let state = dir.join("serving");
+        std::fs::write(&state, serving).unwrap();
+        let script = r#"#!/bin/sh
+echo "$*" >> @LOG@
+case "$1" in
+serve)
+  t=$(cat @STATE@)
+  if [ -n "$t" ]; then
+    printf '{"Web":{"mac.tail1.ts.net:%s":{"Handlers":{"/":{"Proxy":"%s"}}}}}\n' "${t%% *}" "${t#* }"
+  else
+    echo '{}'
+  fi ;;
+funnel)
+  if [ "$3" = off ]; then
+    : > @STATE@
+  fi ;;
+esac
+exit 0
+"#
+        .replace("@LOG@", &dir.join("calls.log").display().to_string())
+        .replace("@STATE@", &state.display().to_string());
+        let bin = dir.join("tailscale");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_funnel_after_uninstall_clears_matching_stale_and_spares_foreign_or_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let dead_pid = 999_999_001;
+
+        // 1. Dry run previews without calling tailscale or deleting funnel.json.
+        let ts1_dir = dir.path().join("ts1");
+        std::fs::create_dir_all(&ts1_dir).unwrap();
+        let ts1 = fake_tailscale_for_uninstall(&ts1_dir, "443 http://127.0.0.1:41234");
+        agentdocker_host::connector::write_funnel(
+            &home,
+            &agentdocker_host::connector::FunnelRecord {
+                pid: dead_pid,
+                https_port: 443,
+                target: "127.0.0.1:41234".into(),
+                process_started_at: None,
+            },
+        )
+        .unwrap();
+        teardown_funnel_after_uninstall(&home, Some(&ts1), true)
+            .await
+            .unwrap();
+        assert!(agentdocker_host::connector::read_funnel(&home).is_some());
+        assert!(!ts1_dir.join("calls.log").exists());
+
+        // 2. Real teardown clears matching Funnel, removes funnel.json AND stale serve.json.
+        agentdocker_host::connector::write_status(
+            &home,
+            &service::Serving {
+                pid: dead_pid,
+                public_url: "https://mac.tail1.ts.net".into(),
+                authorize_url: None,
+                bind: "127.0.0.1:41234".into(),
+                default_project: None,
+                pairing_code: "ABCDE-FGHJK".into(),
+                started_at: Utc::now(),
+                tunnel: None,
+                allowlist_prefixes: 0,
+                process_started_at: None,
+            },
+        )
+        .unwrap();
+        teardown_funnel_after_uninstall(&home, Some(&ts1), false)
+            .await
+            .unwrap();
+        let log1 = std::fs::read_to_string(ts1_dir.join("calls.log")).unwrap();
+        assert!(log1.contains("funnel --https=443 off"), "{log1}");
+        assert!(agentdocker_host::connector::read_funnel(&home).is_none());
+        assert!(agentdocker_host::connector::read_status(&home).is_none());
+
+        // 3. Foreign target on the same port is NOT turned off (spared), while our stale record goes.
+        let ts2_dir = dir.path().join("ts2");
+        std::fs::create_dir_all(&ts2_dir).unwrap();
+        let ts2 = fake_tailscale_for_uninstall(&ts2_dir, "443 http://127.0.0.1:9999");
+        agentdocker_host::connector::write_funnel(
+            &home,
+            &agentdocker_host::connector::FunnelRecord {
+                pid: dead_pid,
+                https_port: 443,
+                target: "127.0.0.1:41234".into(),
+                process_started_at: None,
+            },
+        )
+        .unwrap();
+        teardown_funnel_after_uninstall(&home, Some(&ts2), false)
+            .await
+            .unwrap();
+        let log2 = std::fs::read_to_string(ts2_dir.join("calls.log")).unwrap();
+        assert!(!log2.contains("funnel --https=443 off"), "{log2}");
+        assert_eq!(
+            std::fs::read_to_string(ts2_dir.join("serving")).unwrap(),
+            "443 http://127.0.0.1:9999"
+        );
+        assert!(agentdocker_host::connector::read_funnel(&home).is_none());
+
+        // 4. Live connector PID (current process) is left untouched with its funnel.json intact.
+        let ts3_dir = dir.path().join("ts3");
+        std::fs::create_dir_all(&ts3_dir).unwrap();
+        let ts3 = fake_tailscale_for_uninstall(&ts3_dir, "443 http://127.0.0.1:41234");
+        let live_pid = std::process::id();
+        agentdocker_host::connector::write_funnel(
+            &home,
+            &agentdocker_host::connector::FunnelRecord {
+                pid: live_pid,
+                https_port: 443,
+                target: "127.0.0.1:41234".into(),
+                process_started_at: agentdocker_host::procinfo::start_time(live_pid),
+            },
+        )
+        .unwrap();
+        teardown_funnel_after_uninstall(&home, Some(&ts3), false)
+            .await
+            .unwrap();
+        assert!(!ts3_dir.join("calls.log").exists());
+        assert!(agentdocker_host::connector::read_funnel(&home).is_some());
     }
 }

@@ -174,15 +174,21 @@ enum DesktopCommand {
         #[arg(long)]
         expect_current: Option<String>,
     },
-    /// Remove owned launchers and deactivate this installation; preserve running sessions and settings. Refused while a tool is still wired to AgentDocker: `agentdocker setup --remove` takes the wiring out first, while there is still an AgentDocker to take it out.
+    /// Remove owned launchers and deactivate this installation; preserve running sessions and settings unless `--purge` is given. Refused while a tool is still wired (`setup --remove`) or repositories still hold footprints (`repo clean`).
     Uninstall {
         /// Print the removal plan without changing the installation.
         #[arg(long)]
         preview: bool,
+        /// Remove the entire desktop store, all owned links and services, temporary files, and verified AgentDocker state home. Requires `--preview` first, then `--expect-plan <plan_id>`.
+        #[arg(long)]
+        purge: bool,
         /// Uninstall with the tools still wired: their hooks and MCP entries then name a program that is gone, until this is installed again or they are taken out by hand.
         #[arg(long)]
         keep_setup: bool,
-        /// Refuse changes since the reviewed maintenance plan.
+        /// Uninstall while repositories still hold AgentDocker footprints (witness hooks, info/exclude rules, worktrees). Under `--purge`, the `<home>/repos/` ledgers are still removed so kept footprints must be removed by hand later.
+        #[arg(long)]
+        keep_repos: bool,
+        /// Refuse changes since the reviewed maintenance plan (required for `--purge` without `--preview`).
         #[arg(long)]
         expect_plan: Option<String>,
     },
@@ -240,6 +246,74 @@ struct Activation {
     format: u32,
     current: Release,
     previous: Option<Release>,
+}
+
+/// Result of scanning `Layout::bin` (`~/.local/bin`) for links owned by this
+/// desktop installation.
+#[derive(Default, Debug)]
+pub(crate) struct BinScan {
+    pub(crate) owned: Vec<PathBuf>,
+    pub(crate) preserved: Vec<(PathBuf, &'static str)>,
+    pub(crate) truncated: bool,
+}
+
+/// Recognize a Linux `.desktop` launcher file created by this or an earlier
+/// release of AgentDocker (even if descriptive wording like `Comment=` or
+/// `Categories=` changed across builds), while rejecting hand-edited entries
+/// that add keys, change `Name=`, or point `Exec=`/`Icon=` outside `root`.
+pub(crate) fn is_owned_linux_desktop_entry(text: &str, root: &Path) -> bool {
+    if text.len() > 8192 || text.contains('\0') {
+        return false;
+    }
+    let Some(root_str) = root.to_str() else {
+        return false;
+    };
+    let expected_exe = root.join("current/payload/bin/agentdocker-ui");
+    let Some(exe_str) = expected_exe.to_str() else {
+        return false;
+    };
+    let encoded_exe = exe_str
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('`', "\\`")
+        .replace('$', "\\$")
+        .replace('%', "%%")
+        .replace('\\', "\\\\");
+    let expected_exec = format!("\"{encoded_exe}\"");
+    let encoded_root = root_str.replace('\\', "\\\\");
+
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    if lines.next() != Some("[Desktop Entry]") {
+        return false;
+    }
+    let mut keys = BTreeMap::new();
+    for line in lines {
+        if line.starts_with('[') || line.starts_with('#') {
+            return false;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return false;
+        };
+        if !matches!(
+            k,
+            "Type" | "Name" | "Comment" | "Exec" | "Icon" | "Terminal" | "Categories"
+        ) {
+            return false;
+        }
+        if keys.insert(k, v).is_some() {
+            return false;
+        }
+    }
+    keys.get("Type") == Some(&"Application")
+        && keys.get("Name") == Some(&"AgentDocker")
+        && keys.get("Terminal") == Some(&"false")
+        && keys
+            .get("Exec")
+            .map(|s| *s == expected_exec)
+            .unwrap_or(false)
+        && keys
+            .get("Icon")
+            .is_some_and(|icon| icon.starts_with(&encoded_root))
 }
 
 struct Layout {
@@ -693,7 +767,10 @@ impl Layout {
         ))
     }
 
-    fn preflight(&self) -> Result<()> {
+    /// Structural path safety: the installation's own directories may not escape
+    /// their prefix through symlinks, and `/Applications` must stay canonical.
+    /// Always enforced before any read or mutation (including uninstall/purge).
+    fn preflight_paths(&self) -> Result<()> {
         for path in [&self.root, &self.bin, &self.application] {
             let allowed_outside = self.legacy_application.is_some() && path == &self.application;
             if allowed_outside {
@@ -713,6 +790,182 @@ impl Layout {
                 path.display()
             );
         }
+        Ok(())
+    }
+
+    /// Scan `self.bin` (`~/.local/bin`) for every symlink pointing inside
+    /// `self.root` (including binaries dropped by later builds or dangling
+    /// links), plus any `BINARIES` entry that is foreign/edited. Bounded so a
+    /// huge bin folder never stalls; `truncated` says when the scan hit its cap.
+    fn scan_bin_links(&self) -> Result<BinScan> {
+        const MAX_BIN_ENTRIES: usize = 1000;
+        let mut scan = BinScan::default();
+        let mut seen = std::collections::BTreeSet::new();
+        match std::fs::read_dir(&self.bin) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(scan),
+            Err(error) => return Err(error.into()),
+            Ok(entries) => {
+                let mut paths: Vec<PathBuf> = entries
+                    .take(MAX_BIN_ENTRIES + 1)
+                    .map(|entry| entry.map(|e| e.path()))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                if paths.len() > MAX_BIN_ENTRIES {
+                    scan.truncated = true;
+                    paths.truncate(MAX_BIN_ENTRIES);
+                }
+                paths.sort();
+                for path in paths {
+                    seen.insert(path.clone());
+                    self.classify_bin_entry(&path, &mut scan)?;
+                }
+            }
+        }
+        // Always check known BINARIES names even if the directory scan hit MAX_BIN_ENTRIES.
+        for (path, _) in self.links() {
+            if seen.insert(path.clone()) {
+                self.classify_bin_entry(&path, &mut scan)?;
+            }
+        }
+        // Keep known BINARIES first in canonical order (matching `self.links()`),
+        // then any extra dropped-binary/dangling links sorted alphabetically.
+        let mut ordered = Vec::with_capacity(scan.owned.len());
+        for (known, _) in self.links() {
+            if scan.owned.iter().any(|p| p == &known) && !ordered.contains(&known) {
+                ordered.push(known);
+            }
+        }
+        let mut extras: Vec<PathBuf> = scan
+            .owned
+            .into_iter()
+            .filter(|p| !ordered.contains(p))
+            .collect();
+        extras.sort();
+        extras.dedup();
+        ordered.extend(extras);
+        scan.owned = ordered;
+        scan.preserved.sort_by(|a, b| a.0.cmp(&b.0));
+        scan.preserved.dedup_by(|a, b| a.0 == b.0);
+        Ok(scan)
+    }
+
+    fn classify_bin_entry(&self, path: &Path, scan: &mut BinScan) -> Result<()> {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let is_known_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| BINARIES.contains(&n));
+        if meta.file_type().is_symlink() {
+            if self.is_owned_link(path)? {
+                scan.owned.push(path.to_path_buf());
+            } else if is_known_name {
+                scan.preserved.push((
+                    path.to_path_buf(),
+                    "not a link into this installation; preserved",
+                ));
+            }
+        } else if is_known_name {
+            scan.preserved.push((
+                path.to_path_buf(),
+                "not a link into this installation; preserved",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `path` is a symlink inside `self.bin` whose target points inside
+    /// `self.root` (even if dangling or for a binary dropped from `BINARIES`).
+    fn is_owned_link(&self, path: &Path) -> Result<bool> {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let raw = path.read_link()?;
+        let target = if raw.is_absolute() {
+            raw
+        } else {
+            self.bin.join(raw)
+        };
+        Ok(target.starts_with(&self.root))
+    }
+
+    /// Whether `self.application` exists and is owned by this installation.
+    /// Returns `Ok(None)` when absent, `Ok(Some(true))` when owned, and
+    /// `Ok(Some(false))` when foreign or edited.
+    fn classify_application(&self) -> Result<Option<bool>> {
+        match self.application.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(metadata) => {
+                if cfg!(target_os = "macos") {
+                    Ok(Some(self.application_is_replaceable()?))
+                } else {
+                    if !metadata.is_file() {
+                        return Ok(Some(false));
+                    }
+                    let Ok(text) = std::fs::read_to_string(&self.application) else {
+                        return Ok(Some(false));
+                    };
+                    Ok(Some(
+                        text == self.launcher()? || is_owned_linux_desktop_entry(&text, &self.root),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Recognize `.AgentDocker.app.*` staging directories left beside
+    /// `self.application` by an interrupted macOS launcher publication.
+    fn staging_bundles(&self) -> Vec<PathBuf> {
+        if !cfg!(target_os = "macos") {
+            return Vec::new();
+        }
+        let Some(parent) = self.application.parent() else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.take(1000).flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(".AgentDocker.app.") {
+                continue;
+            }
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                continue;
+            }
+            let bundle = path.join("AgentDocker.app");
+            let meta = bundle.join("Contents/Resources/build.json");
+            let ours = agentdocker_host::files::open_regular(&meta)
+                .ok()
+                .and_then(|f| {
+                    serde_json::from_reader::<_, serde_json::Value>(f.take(64 * 1024)).ok()
+                })
+                .is_some_and(|v| v["format"] == 1 && v["product"] == "agentdocker");
+            if ours {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn preflight(&self) -> Result<()> {
+        self.preflight_paths()?;
         if let Some(legacy) = &self.legacy_application {
             ensure!(
                 self.path_is_replaceable(legacy)?,
@@ -742,13 +995,19 @@ impl Layout {
             );
         } else {
             match self.application.symlink_metadata() {
-                Ok(metadata) => ensure!(
-                    metadata.is_file()
-                        && std::fs::read_to_string(&self.application)? == self.launcher()?,
-                    "{} is an existing or edited launcher; preserved: {}",
-                    self.application.display(),
-                    condition::PRESERVED
-                ),
+                Ok(metadata) => {
+                    let owned = metadata.is_file()
+                        && std::fs::read_to_string(&self.application).is_ok_and(|text| {
+                            self.launcher().is_ok_and(|expected| text == expected)
+                                || is_owned_linux_desktop_entry(&text, &self.root)
+                        });
+                    ensure!(
+                        owned,
+                        "{} is an existing or edited launcher; preserved: {}",
+                        self.application.display(),
+                        condition::PRESERVED
+                    );
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error.into()),
             }
@@ -1356,19 +1615,28 @@ fn executable_bits(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
-pub fn run(args: DesktopArgs, socket: Option<PathBuf>) -> Result<()> {
+pub async fn run(
+    args: DesktopArgs,
+    socket: Option<PathBuf>,
+    own_pin: &mut Option<agentdocker_host::lock::Lock>,
+) -> Result<()> {
     #[cfg(windows)]
     {
+        let _ = own_pin;
         windows::run(args, socket)
     }
     #[cfg(unix)]
     {
-        run_unix(args, socket)
+        run_unix(args, socket, own_pin).await
     }
 }
 
 #[cfg(unix)]
-fn run_unix(args: DesktopArgs, socket: Option<PathBuf>) -> Result<()> {
+async fn run_unix(
+    args: DesktopArgs,
+    socket: Option<PathBuf>,
+    own_pin: &mut Option<agentdocker_host::lock::Lock>,
+) -> Result<()> {
     let prefix = args
         .prefix
         .or_else(std::env::home_dir)
@@ -1380,10 +1648,33 @@ fn run_unix(args: DesktopArgs, socket: Option<PathBuf>) -> Result<()> {
     {
         DesktopCommand::Uninstall {
             preview,
+            purge,
             keep_setup,
+            keep_repos,
             expect_plan,
         } => {
+            let state_home = dirs::home();
             crate::setup::guided::before_uninstall(preview, keep_setup)?;
+            let repo_leftovers = crate::repo::before_uninstall_repos(
+                &state_home,
+                preview,
+                keep_repos,
+                purge,
+                socket.clone(),
+            )
+            .await?;
+            if purge {
+                return maintenance::run_purge(
+                    &layout,
+                    &state_home,
+                    socket.as_deref(),
+                    preview,
+                    expect_plan.as_deref(),
+                    repo_leftovers,
+                    own_pin,
+                )
+                .await;
+            }
             return maintenance::run(&layout, None, preview, expect_plan.as_deref());
         }
         DesktopCommand::Prune {

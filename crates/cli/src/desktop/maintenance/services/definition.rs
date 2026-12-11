@@ -86,8 +86,9 @@ impl Definition {
             .chain(environment.values())
             .all(|s| !s.contains(['%', '$']) && !s.chars().any(char::is_control));
         let old_quote = |s: &str| {
+            let allowed = if connector { "/-._=:@" } else { "/-._=:" };
             if s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/-._=:".contains(c))
+                .all(|c| c.is_ascii_alphanumeric() || allowed.contains(c))
             {
                 s.to_owned()
             } else {

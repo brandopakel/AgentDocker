@@ -64,7 +64,7 @@ pub struct Viewing {
 pub const VIEWING_FRESH: chrono::TimeDelta = chrono::TimeDelta::seconds(90);
 
 pub fn viewing_path(home: &Path) -> PathBuf {
-    home.join("viewing.json")
+    home.join(agentdocker_core::paths::VIEWING_FILE)
 }
 
 impl Viewing {

@@ -103,7 +103,7 @@ impl Snapshot {
     }
 
     pub fn load(home: &Path) -> anyhow::Result<Self> {
-        let path = home.join("drafts.json");
+        let path = home.join(agentdocker_core::paths::DRAFTS_FILE);
         // symlink_metadata also sees a dangling symlink, which must be refused.
         match path.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -129,7 +129,7 @@ impl Snapshot {
     pub fn save(&self, home: &Path) -> anyhow::Result<()> {
         self.validate()?;
         agentdocker_host::dirs::secure_state_dir(home)?;
-        let target = home.join("drafts.json");
+        let target = home.join(agentdocker_core::paths::DRAFTS_FILE);
         match target.symlink_metadata() {
             Ok(_) => {
                 agentdocker_host::dirs::private_file(&target, false, false)?;

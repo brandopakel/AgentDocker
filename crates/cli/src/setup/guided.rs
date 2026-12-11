@@ -2014,7 +2014,7 @@ fn backups_of(path: &Path) -> Vec<PathBuf> {
 /// Prepare private receipt storage beneath the selected AgentDocker home.
 fn directory(home: &Path) -> Result<PathBuf> {
     dirs::secure_state_dir(home)?;
-    let directory = home.join("setup");
+    let directory = home.join(agentdocker_core::paths::SETUP_DIR);
     dirs::secure_state_dir(&directory)?;
     Ok(directory)
 }
@@ -2343,7 +2343,7 @@ fn list_plans(directory: &Path) -> Result<Value> {
 /// is the removal's own plan, made and not saved, so the two cannot
 /// disagree about what there is.
 fn leftovers(roots: &Roots, names: &[String]) -> Result<Value> {
-    let history = History::read(&dirs::home().join("setup"));
+    let history = History::read(&dirs::home().join(agentdocker_core::paths::SETUP_DIR));
     let plan = prepare_remove_for(roots, names, None, None, &history)?;
     let view = plan.view();
     Ok(json!({"left": view["changes"], "kept": view["kept"]}))
@@ -2693,7 +2693,7 @@ pub fn repo_setup_entries(
 
     let canon_root = project::canonical(project_root);
     let canon_common = project::canonical(common_git);
-    let history = History::read(&dirs::home().join("setup"));
+    let history = History::read(&dirs::home().join(agentdocker_core::paths::SETUP_DIR));
     let plan = plan_repo_setup_removal(
         &canon_root,
         &canon_common,

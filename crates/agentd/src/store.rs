@@ -17,6 +17,78 @@ use agentdocker_core::{
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 
+/// Summary of an existing AgentDocker `state.db` read without creating or
+/// modifying any database files (used by `desktop uninstall --purge --preview`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StateDbSummary {
+    pub schema_version: i64,
+    pub cards: u64,
+    pub memories: u64,
+    pub plans: u64,
+}
+
+/// Read-only inspection of `home/state.db` to confirm it holds AgentDocker's
+/// schema and count what a purge would destroy (board cards, memories, plans).
+/// Returns `Ok(None)` when `state.db` does not exist; returns `Err` when the
+/// file is present but unreadable or does not hold AgentDocker's schema.
+pub fn inspect_state_db(home: &Path) -> Result<Option<StateDbSummary>> {
+    let path = home.join(agentdocker_core::paths::STATE_DB_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+        Ok(meta) => anyhow::ensure!(
+            meta.file_type().is_file(),
+            "{} is not a regular file",
+            path.display()
+        ),
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("cannot open {} read-only", path.display()))?;
+    for table in ["meta", "documents", "agents"] {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            params![table],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            present,
+            "{} does not have AgentDocker's `{table}` table",
+            path.display()
+        );
+    }
+    let raw_version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("state database has no AgentDocker schema_version")?;
+    let schema_version: i64 = raw_version
+        .parse()
+        .with_context(|| format!("invalid AgentDocker schema_version {raw_version:?}"))?;
+    anyhow::ensure!(schema_version >= 1, "invalid AgentDocker schema_version");
+    let count = |kind: &str| -> Result<u64> {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM documents WHERE kind = ?1",
+            params![kind],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    };
+    Ok(Some(StateDbSummary {
+        schema_version,
+        cards: count("task")?,
+        memories: count("memory")?,
+        plans: count("plan")?,
+    }))
+}
+
 /// One recipient of a followed message: who, when it was queued for them,
 /// and when they took it.
 pub type Delivery = (AgentId, DateTime<Utc>, Option<DateTime<Utc>>);
@@ -1117,7 +1189,11 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("cannot open state database {}", path.display()))?;
         crate::startup_checkpoint("sqlite_connection_ready");
-        Self::init(conn, bump_version)
+        let store = Self::init(conn, bump_version)?;
+        if let Some(parent) = path.parent() {
+            agentdocker_host::dirs::mark_state_home(parent);
+        }
+        Ok(store)
     }
 
     /// A throwaway database for tests.
@@ -5255,5 +5331,43 @@ mod tests {
         let oldest = page(Some(older[0]), 2);
         assert_eq!(oldest.len(), 1);
         assert!(page(Some(oldest[0]), 2).is_empty());
+    }
+
+    #[test]
+    fn inspect_state_db_reads_counts_writes_marker_and_rejects_foreign_sqlite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ad-home");
+        agentdocker_host::dirs::secure_state_dir(&home).unwrap();
+        let store = Store::open(&home.join("state.db")).unwrap();
+        assert!(agentdocker_host::dirs::has_state_home_marker(&home));
+        store.put_document("task", "t1", "{}").unwrap();
+        store.put_document("task", "t2", "{}").unwrap();
+        store.put_document("memory", "m1", "{}").unwrap();
+        store.put_document("plan", "p1", "{}").unwrap();
+        drop(store);
+
+        let summary = inspect_state_db(&home).unwrap().expect("summary");
+        assert_eq!(summary.schema_version, SCHEMA_VERSION);
+        assert_eq!(summary.cards, 2);
+        assert_eq!(summary.memories, 1);
+        assert_eq!(summary.plans, 1);
+
+        // Foreign SQLite DB without AgentDocker schema must be rejected.
+        let foreign = tmp.path().join("foreign-home");
+        agentdocker_host::dirs::secure_state_dir(&foreign).unwrap();
+        let conn = crate::sqlite_fixture::open(foreign.join("state.db")).unwrap();
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        drop(conn);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                foreign.join("state.db"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        assert!(inspect_state_db(&foreign).is_err());
     }
 }

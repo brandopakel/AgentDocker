@@ -536,8 +536,11 @@ impl Daemon {
             Err(e) => return Response::internal(e),
         };
         let id = MessageId::generate().to_string();
-        let log = self.home.join("logs").join(format!("validation-{id}.log"));
-        if let Err(e) = std::fs::create_dir_all(self.home.join("logs")) {
+        let log = self
+            .home
+            .join(agentdocker_core::paths::LOGS_DIR)
+            .join(format!("validation-{id}.log"));
+        if let Err(e) = std::fs::create_dir_all(self.home.join(agentdocker_core::paths::LOGS_DIR)) {
             return storage(e);
         }
         let output = match std::fs::OpenOptions::new()

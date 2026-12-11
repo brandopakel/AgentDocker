@@ -776,6 +776,11 @@ impl App {
     }
 
     pub fn new() -> Self {
+        // Clean up temporary copies of project files opened more than 24h ago.
+        agentdocker_host::dirs::clean_app_temp_files(
+            &agentdocker_host::dirs::app_temp_files_dir(),
+            Some(Duration::from_secs(24 * 60 * 60)),
+        );
         let wake = Wake::default();
         let client = Arc::new(Client::from_env());
         // The same directory the daemon uses, so a throwaway
@@ -4360,7 +4365,7 @@ fn run(client: &Client, cmd: Cmd, asked: link::Connection) -> anyhow::Result<Opt
                 };
                 // A private folder per file, named for the file: what the
                 // system app opens is a copy, never the project's.
-                let parent = std::env::temp_dir().join("agentdocker-files");
+                let parent = agentdocker_host::dirs::app_temp_files_dir();
                 let dir = parent.join(&file.id);
                 #[cfg(unix)]
                 {

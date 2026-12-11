@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-const FILE: &str = "uncoordinated.json";
+const FILE: &str = agentdocker_core::paths::UNCOORDINATED_FILE;
 /// A list larger than this is not one the desktop wrote; it is ignored.
 const MAX_BYTES: u64 = 1 << 20;
 

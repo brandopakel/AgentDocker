@@ -129,7 +129,7 @@ fn nameable(id: &str) -> bool {
 }
 
 fn directory(home: &std::path::Path) -> Result<std::path::PathBuf> {
-    let directory = home.join("channel-input");
+    let directory = home.join(agentdocker_core::paths::CHANNEL_INPUT_DIR);
     dirs::ensure_private_dir(&directory)?;
     Ok(directory)
 }

@@ -35,7 +35,7 @@ impl Daemon {
     /// the controller log of a relaunched input receiver. Validation logs
     /// are named for their validation record and stay with it.
     pub fn prune_logs(&self) {
-        let Ok(entries) = std::fs::read_dir(self.home.join("logs")) else {
+        let Ok(entries) = std::fs::read_dir(self.home.join(paths::LOGS_DIR)) else {
             return;
         };
         let known: HashSet<String> = lock(&self.state)
@@ -78,7 +78,7 @@ impl Daemon {
     /// evidence, and a session's captured output is not trimmed this way.
     pub fn trim_diagnostic_logs(&self) {
         trim_in_place(&paths::daemon_log(&self.home), "the daemon log");
-        if let Ok(entries) = std::fs::read_dir(self.home.join("logs")) {
+        if let Ok(entries) = std::fs::read_dir(self.home.join(paths::LOGS_DIR)) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path

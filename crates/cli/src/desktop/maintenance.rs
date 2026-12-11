@@ -6,13 +6,16 @@
 use super::*;
 use agentdocker_host::{installation, lock};
 
+mod purge;
 mod services;
 mod sweep;
 
-#[derive(Serialize)]
-struct Entry {
-    path: PathBuf,
-    reason: &'static str,
+pub(super) use purge::run_purge;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct Entry {
+    pub(super) path: PathBuf,
+    pub(super) reason: &'static str,
 }
 
 #[derive(Serialize)]
@@ -30,6 +33,30 @@ struct Plan {
     /// What is in the swept places and stays, each with why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unswept: Vec<Entry>,
+    /// Owned user services removed by `--purge`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    services: Vec<purge::PurgeService>,
+    /// Owned temporary files/dirs removed by `--purge`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    temp_files: Vec<PathBuf>,
+    /// Known AgentDocker entries inside `$AGENTDOCKER_HOME` removed by `--purge`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    state_home: Vec<PathBuf>,
+    /// Read-only `state.db` counts surfaced on `--purge --preview`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_db: Option<agentd::StateDbSummary>,
+    /// Repositories with AgentDocker footprints surfaced before uninstall/purge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repo_leftovers: Vec<crate::repo::RepoLeftoverSummary>,
+    /// Blocking live AgentDocker processes detected before purge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    live_processes: Vec<purge::LiveProcess>,
+    /// True when the bounded scan of `layout.bin` hit its entry cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bin_scan_truncated: Option<bool>,
+    /// External OS/provider items AgentDocker cannot remove itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    external_preserved: Vec<&'static str>,
 }
 
 impl Plan {
@@ -112,7 +139,11 @@ fn plan_keeping<T: Into<services::References>>(
     replaced: Option<&Path>,
     inspect_services: impl FnOnce() -> Result<T>,
 ) -> Result<(Plan, installation::VersionInventoryGuard)> {
-    layout.preflight()?;
+    if keep.is_some() {
+        layout.preflight()?;
+    } else {
+        layout.preflight_paths()?;
+    }
     let active = layout.active()?;
     let mut plan = Plan {
         operation: if keep.is_some() { "prune" } else { "uninstall" },
@@ -122,6 +153,14 @@ fn plan_keeping<T: Into<services::References>>(
         keep,
         sweep: Vec::new(),
         unswept: Vec::new(),
+        services: Vec::new(),
+        temp_files: Vec::new(),
+        state_home: Vec::new(),
+        state_db: None,
+        repo_leftovers: Vec::new(),
+        live_processes: Vec::new(),
+        bin_scan_truncated: None,
+        external_preserved: Vec::new(),
     };
     let pins = installation::VersionInventoryGuard::default();
     let Some(keep) = keep else {
@@ -138,21 +177,46 @@ fn plan_keeping<T: Into<services::References>>(
         if active.is_some() {
             plan.remove.push(layout.root.join("current"));
         }
-        for (path, _) in layout.links() {
-            if path.symlink_metadata().is_ok() {
-                plan.remove.push(path);
-            }
+        // Scan ~/.local/bin for every owned symlink (including binaries
+        // dropped by later builds / dangling links); edited or foreign files
+        // are preserved with a reason rather than refusing the whole uninstall.
+        let bin_scan = layout.scan_bin_links()?;
+        plan.remove.extend(bin_scan.owned);
+        for (path, reason) in bin_scan.preserved {
+            plan.retained.push(Entry { path, reason });
         }
-        // The Linux launcher file, or the macOS launcher bundle (or the
-        // symlink earlier releases installed); preflight has already
-        // refused anything at that path that is not ours.
-        if layout.application.symlink_metadata().is_ok() {
-            plan.remove.push(layout.application.clone());
+        if bin_scan.truncated {
+            plan.bin_scan_truncated = Some(true);
+            plan.retained.push(Entry {
+                path: layout.bin.clone(),
+                reason: "bin directory exceeded 1000-entry scan cap; check for remaining symlinks",
+            });
+        }
+        // Classify the launcher independently: an edited or foreign app/entry
+        // stays in `retained` instead of blocking removal of the rest.
+        match layout.classify_application()? {
+            None => {}
+            Some(true) => plan.remove.push(layout.application.clone()),
+            Some(false) => plan.retained.push(Entry {
+                path: layout.application.clone(),
+                reason: if cfg!(target_os = "macos") {
+                    "edited or foreign application bundle; preserved"
+                } else {
+                    "edited or foreign desktop entry; preserved"
+                },
+            }),
         }
         if let Some(legacy) = &layout.legacy_application
             && legacy.symlink_metadata().is_ok()
         {
-            plan.remove.push(legacy.clone());
+            if layout.path_is_replaceable(legacy)? {
+                plan.remove.push(legacy.clone());
+            } else {
+                plan.retained.push(Entry {
+                    path: legacy.clone(),
+                    reason: "edited or foreign legacy launcher; preserved",
+                });
+            }
         }
         return Ok((plan, pins));
     };
@@ -234,8 +298,8 @@ fn plan_keeping<T: Into<services::References>>(
 /// bundle is forgotten as it goes, and after an uninstall every retained
 /// build too, since none is active; the command reports what was told.
 fn apply(layout: &Layout, plan: &Plan) -> Result<()> {
-    layout.preflight()?;
     if plan.operation == "uninstall" {
+        layout.preflight_paths()?;
         // Read before the pointer goes: a program started through the
         // command in the bin folder is found through the pointer, and
         // the release it is in is kept.
@@ -243,11 +307,13 @@ fn apply(layout: &Layout, plan: &Plan) -> Result<()> {
             .ok()
             .and_then(|path| path.canonicalize().ok());
         for path in &plan.remove {
-            remove_owned(layout, path)
+            let removed = remove_owned(layout, path)
                 .with_context(|| stopped(layout, path, program.as_deref()))?;
+            ensure!(removed, "{}", stopped(layout, path, program.as_deref()));
         }
         layout.settle_launch_services();
     } else {
+        layout.preflight()?;
         dirs::secure_state_dir(&layout.root.join("retired"))?;
         for path in &plan.remove {
             checked_version(layout, path)?;
@@ -272,20 +338,38 @@ fn apply(layout: &Layout, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// Remove one thing an uninstall plan lists.
-fn remove_owned(layout: &Layout, path: &Path) -> Result<()> {
-    // preflight verifies every owned link and the exact Linux launcher.
-    // Recheck while each path is still present before unlinking it.
-    layout.preflight()?;
+/// Remove one thing an uninstall plan lists, re-verifying ownership of that
+/// specific path right before unlinking it (never failing for an unrelated
+/// edited/foreign entry elsewhere). Returns `Ok(true)` if removed (or already
+/// gone) and `Ok(false)` if the entry changed since preview and was preserved.
+pub(super) fn remove_owned(layout: &Layout, path: &Path) -> Result<bool> {
+    layout.preflight_paths()?;
+    if path.symlink_metadata().is_err() {
+        return Ok(true);
+    }
+    let owned = if path == layout.root.join("current") {
+        path.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    } else if path.parent() == Some(layout.bin.as_path()) {
+        layout.is_owned_link(path)?
+    } else if path == layout.application {
+        layout.classify_application()? == Some(true)
+    } else if layout.legacy_application.as_deref() == Some(path) {
+        layout.path_is_replaceable(path)?
+    } else {
+        false
+    };
+    if !owned {
+        return Ok(false);
+    }
     if path.symlink_metadata()?.is_dir() {
-        // Only our own launcher bundle reaches here (preflight).
         layout.launch_services(Registration::Unregister, path);
         std::fs::remove_dir_all(path)?;
     } else {
         std::fs::remove_file(path)?;
     }
     std::fs::File::open(path.parent().context("launcher has no parent")?)?.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 /// What an uninstall says when it stops at `path`. The pointer is the
@@ -420,7 +504,11 @@ fn run_with<T: Into<services::References>>(
     inspect_services: impl FnOnce() -> Result<T>,
 ) -> Result<()> {
     // Refuse redirected or foreign installation paths before creating a lock.
-    layout.preflight()?;
+    if keep.is_some() {
+        layout.preflight()?;
+    } else {
+        layout.preflight_paths()?;
+    }
     let _install_lock = if !preview {
         layout.ensure_root()?;
         dirs::private_file(&layout.root.join("install.lock"), true, false)?;
@@ -431,7 +519,11 @@ fn run_with<T: Into<services::References>>(
     } else {
         None
     };
-    layout.preflight()?;
+    if keep.is_some() {
+        layout.preflight()?;
+    } else {
+        layout.preflight_paths()?;
+    }
     let _services = installation::service_inventory_guard(&layout.root, !preview)?;
     let (plan, _pins) = plan(layout, keep, !preview, inspect_services)?;
     let id = plan.id()?;
@@ -505,6 +597,14 @@ mod tests {
             keep,
             sweep: Vec::new(),
             unswept: Vec::new(),
+            services: Vec::new(),
+            temp_files: Vec::new(),
+            state_home: Vec::new(),
+            state_db: None,
+            repo_leftovers: Vec::new(),
+            live_processes: Vec::new(),
+            bin_scan_truncated: None,
+            external_preserved: Vec::new(),
         };
         let mut prune = plan(
             "prune",
@@ -1137,16 +1237,55 @@ mod tests {
     fn changed_payload_or_foreign_launcher_is_preserved() {
         let (_temp, layout) = fixture();
         let release = retained(&layout, "changed", 1);
-        std::fs::write(layout.payload(&release).join("foreign-file"), "preserve").unwrap();
-        assert!(plan(&layout, Some(0), false, || Ok(false)).is_err());
-        assert!(layout.payload(&release).join("foreign-file").exists());
-        std::fs::create_dir_all(&layout.bin).unwrap();
+        layout.activate(release.clone(), None).unwrap();
+        // A foreign regular file at one link name does NOT refuse the whole
+        // uninstall: it stays in `retained` while the other owned launchers go.
+        std::fs::remove_file(layout.bin.join("agentdocker")).unwrap();
         std::fs::write(layout.bin.join("agentdocker"), "foreign command").unwrap();
-        assert!(plan(&layout, None, false, || Ok(false)).is_err());
+        // A dangling symlink for a binary dropped by a later build IS removed.
+        let dropped = layout.bin.join("agentdocker-legacy-helper");
+        symlink(
+            layout
+                .root
+                .join("current/payload/bin/agentdocker-legacy-helper"),
+            &dropped,
+        )
+        .unwrap();
+
+        let (review, _) = plan(&layout, None, false, || Ok(false)).unwrap();
+        assert!(
+            review
+                .retained
+                .iter()
+                .any(|e| e.path == layout.bin.join("agentdocker")),
+            "foreign command must be reported in retained: {:?}",
+            review.retained
+        );
+        assert!(
+            review.remove.contains(&dropped),
+            "dropped-binary link must be removed: {:?}",
+            review.remove
+        );
+        assert!(
+            review.remove.contains(&layout.bin.join("agentd")),
+            "other owned links must still be removed: {:?}",
+            review.remove
+        );
+        apply(&layout, &review).unwrap();
         assert_eq!(
             std::fs::read_to_string(layout.bin.join("agentdocker")).unwrap(),
             "foreign command"
         );
+        assert!(dropped.symlink_metadata().is_err());
+        assert!(layout.bin.join("agentd").symlink_metadata().is_err());
+        assert!(layout.active().unwrap().is_none());
+
+        // Pruning still refuses a changed retained payload.
+        let (_temp2, layout2) = fixture();
+        let changed = retained(&layout2, "changed", 1);
+        std::fs::write(layout2.payload(&changed).join("foreign-file"), "preserve").unwrap();
+        assert!(plan(&layout2, Some(0), false, || Ok(false)).is_err());
+        assert!(layout2.payload(&changed).join("foreign-file").exists());
     }
 
     #[test]

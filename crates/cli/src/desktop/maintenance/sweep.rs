@@ -341,6 +341,74 @@ pub(super) fn found(
     found
 }
 
+/// Everything to sweep during `desktop uninstall --purge`: identical to
+/// [`found`] with `active = None`, plus the currently-active generation (since
+/// purge removes the `current` pointer and all versions) and *all* recognized
+/// download directories under `downloads/` (even versions newer than the
+/// previously active release).
+pub(super) fn found_for_purge(layout: &Layout) -> Found {
+    let mut found = found(layout, None, None);
+    let generations = layout.root.join("generations");
+    if let Ok(named) = layout.root.join("current").read_link()
+        && named.parent() == Some(generations.as_path())
+        && !found.remove.iter().any(|l| l.path == named)
+        && uuid::Uuid::try_parse(name_of(&named)).is_ok()
+    {
+        match holds_only(&named, &generation_shape()).ok() {
+            Some(true) => found.remove.push(Leftover {
+                path: named,
+                kind: "generation",
+            }),
+            Some(false) => found.kept.push(Entry {
+                path: named,
+                reason: CONTENTS,
+            }),
+            None => found.kept.push(Entry {
+                path: named,
+                reason: UNREADABLE,
+            }),
+        }
+    }
+    let downloads = layout.root.join("downloads");
+    let shape = download_shape();
+    match listing(&downloads) {
+        None => {}
+        Some(Err(reason)) => found.kept.push(Entry {
+            path: downloads,
+            reason,
+        }),
+        Some(Ok(entries)) => {
+            for path in entries {
+                let valid_version = update::parse_version(name_of(&path))
+                    .ok()
+                    .is_some_and(|version| version.to_string() == name_of(&path));
+                if !valid_version {
+                    found.kept.push(Entry {
+                        path,
+                        reason: UNRECOGNIZED,
+                    });
+                } else {
+                    match holds_only(&path, &shape).ok() {
+                        Some(true) => found.remove.push(Leftover {
+                            path,
+                            kind: "download",
+                        }),
+                        Some(false) => found.kept.push(Entry {
+                            path,
+                            reason: CONTENTS,
+                        }),
+                        None => found.kept.push(Entry {
+                            path,
+                            reason: UNREADABLE,
+                        }),
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Remove one leftover a plan lists, after reading it again: what it is
 /// now decides, not what it was when the plan was made.
 pub(super) fn remove(layout: &Layout, leftover: &Leftover) -> Result<()> {

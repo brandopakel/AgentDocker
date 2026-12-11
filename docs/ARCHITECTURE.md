@@ -1018,8 +1018,44 @@ pointer alone still does not say the installation is whole: `desktop status` rea
 each command link, the launcher against the active release) and derives one
 answer from those facts by a pure function, with the way out of each state an
 interrupted command leaves; it changes nothing and takes no lock. Its output
-keeps every key it had and adds that one. `desktop uninstall` removes owned launchers and deactivates the prefix;
-`desktop prune` removes verified unused payloads. A prune, and the cleanup after
+keeps every key it had and adds that one. `desktop uninstall` classifies each launcher and command link independently,
+removing owned entries (including dangling command links into the store for
+binaries dropped by later builds, within a bounded bin-directory scan that flags
+truncation rather than claiming completeness) and keeping edited or foreign
+entries in `retained` with reasons rather than refusing the whole uninstall;
+`desktop prune` removes verified unused payloads. Both `desktop uninstall` and
+`desktop uninstall --purge` gate on provider leftovers (`setup --leftovers`,
+overridden by `--keep-setup`) and repository leftovers (`repo --leftovers` across
+`<home>/repos/` ledgers and any running daemon's projects, overridden by
+`--keep-repos`). On macOS and Linux, `desktop uninstall --purge` is two-phase:
+`--purge --preview` computes a `plan_id` binding the entire removal plan, reads
+`state.db` read-only for card/memory/plan counts, lists live AgentDocker
+processes, classifies owned user services, store entries, temp directories and
+verified state-home entries, and lists every retained and external item with
+reasons; apply requires `--expect-plan <plan_id>`, refuses while any non-service
+AgentDocker process is running, stops and removes owned daemon/connector services
+first (clearing a recorded Tailscale Funnel only when still pointing at its
+target), then acquires `daemon.lock` exclusively and re-checks all live processes
+with zero exemptions before modifying the store, temp directories or state home.
+State-home removal verifies that `$AGENTDOCKER_HOME` is an AgentDocker home
+(`state.db` schema, `.agentdocker-home` marker written on store open, or verified
+setup receipts, repo ledgers or connector records), removes only the exact
+AgentDocker state-home entries listed beside their writers in
+`agentdocker_core::paths` (never recursing into `<home>/worktrees/` or sibling
+`<home>.worktrees` git checkouts, which are named in `retained` with
+`git worktree remove` / `repo clean` hints), retains any entry whose ownership
+changed after preview without aborting the rest of the purge, acquires an existing
+daemon lock file even on an unverified home (reporting `daemon_lock_held` in the
+result), and reports any leftover foreign files at final directory removal in
+`retained` rather than failing. The desktop app writes external-viewer file copies
+to `$TMPDIR/agentdocker-files` and sweeps user-owned entries whose newest mtime
+inside each copy folder is older than 24 hours on startup without following
+symlinks; `--purge` sweeps all owned entries there.
+On macOS and Linux, `daemon` and `connector` install/uninstall verify existing
+launchd plists and systemd user units byte-for-byte against all emitted
+templates (current and earlier releases' quoting formats, with the file's own
+recorded program path, home, socket and serve arguments) before replacing or
+removing them, refusing symlinks or hand-edited/foreign files. A prune, and the cleanup after
 every activation, also sweep what commands left in the installation's own folder,
 under the installation lock: the stages in `retired/` (a prune moves a release
 there before it deletes it, and marks it verified before the deletion begins, so
