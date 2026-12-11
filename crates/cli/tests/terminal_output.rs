@@ -549,3 +549,41 @@ fn a_terminal_of_no_width_is_the_narrowest() {
         "{text}"
     );
 }
+
+/// Interactive `ps` (without `--input-details`) notes on stderr when live
+/// sessions hold no role, while piped `ps` stays clean for scripts.
+#[test]
+fn interactive_ps_notes_roleless_live_sessions_on_stderr() {
+    let agents = json!([agent(WRITER, "writer-1", "claude-code", true)]);
+    let answers = || {
+        vec![
+            json!({"type":"agents", "agents": agents.clone()}),
+            json!({"type":"agents", "agents": agents.clone()}),
+            json!({"type":"activity", "activity": []}),
+            usage(Vec::new()),
+            json!({"type":"restarts", "outlooks": {}}),
+        ]
+    };
+    let interactive = run(
+        Run {
+            env: &[TERM],
+            stdout: Stream::Terminal(120),
+            stderr: Stream::Terminal(120),
+            ..Run::PIPED
+        },
+        answers(),
+        &["ps", "--no-discover"],
+    );
+    assert_eq!(interactive.status, Some(0), "{}", interactive.stderr);
+    assert!(
+        interactive
+            .stderr
+            .contains("1 live session holds no role; `agentdocker role` assigns one"),
+        "{:?}",
+        interactive.stderr
+    );
+
+    let piped = capture(answers(), &["ps", "--no-discover"]);
+    assert_eq!(piped.status, Some(0), "{}", piped.stderr);
+    assert!(piped.stderr.is_empty(), "{:?}", piped.stderr);
+}

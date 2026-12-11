@@ -3214,7 +3214,7 @@ async fn run() -> Result<()> {
                         && a.roles().is_empty()
                 })
                 .count();
-            if roleless > 0 && caps.human {
+            if roleless > 0 && caps.human && !input_details {
                 let note = if roleless == 1 {
                     "1 live session holds no role; `agentdocker role` assigns one".to_owned()
                 } else {
