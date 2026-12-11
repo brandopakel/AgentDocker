@@ -451,6 +451,9 @@ fn prepare_install_or_refuse(
 /// happened without modifying already-settled (`refused`/`applied`/`undone`)
 /// receipts.
 fn stamp_apply_failure(directory: &Path, plan: &mut Plan, undo: bool, error: &anyhow::Error) {
+    if super::mutation::is_contended(error) {
+        return;
+    }
     match plan.phase {
         Phase::Applying => {
             plan.reason = Some(sanitize_reason(error));
@@ -4361,11 +4364,13 @@ path.write_text(json.dumps(value))
             let _other_writer =
                 super::super::mutation::Guard::acquire([plan.delegated[0].path.clone()]).unwrap();
             let error = apply(&directory, &mut plan, undo).unwrap_err();
+            assert!(super::super::mutation::is_contended(&error), "{error:#}");
             assert!(
                 error
                     .to_string()
                     .contains("another AgentDocker setup operation")
             );
+            stamp_apply_failure(&directory, &mut plan, undo, &error);
             assert_eq!(serde_json::to_value(&plan).unwrap(), plan_before);
             assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_before);
             assert_eq!(

@@ -446,3 +446,84 @@ fn no_receipt_left_when_setup_folder_uncreatable_or_lock_held() {
         "held setup.lock must leave zero receipts: {listed}"
     );
 }
+
+fn hold_config_lock(target: &Path) -> agentdocker_host::lock::Lock {
+    use sha2::{Digest, Sha256};
+
+    let canonical = agentdocker_host::project::try_canonical(target).unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let lock_dir = std::path::PathBuf::from(format!("/tmp/agentdocker-config-locks-{}", unsafe {
+        libc::geteuid()
+    }));
+    agentdocker_host::dirs::ensure_private_dir(&lock_dir).unwrap();
+    let key = format!(
+        "{:x}",
+        Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+    );
+    let lock_path = lock_dir.join(format!("{key}.lock"));
+    agentdocker_host::dirs::private_file(&lock_path, true, false).unwrap();
+    agentdocker_host::lock::try_exclusive_existing(&lock_path)
+        .unwrap()
+        .expect("acquire target configuration lock")
+}
+
+#[test]
+fn blocked_apply_and_undo_under_config_lock_contention_leave_receipt_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("codex")).unwrap();
+    let config = root.join("codex/config.toml");
+    let before = "model = 'example'\n";
+    fs::write(&config, before).unwrap();
+
+    // Prepare a preview plan, then contend on its target configuration lock.
+    let prepared = value(root, &["setup", "codex", "--preview", "--json"]);
+    assert_eq!(prepared["phase"], "prepared");
+    let id = prepared["id"].as_str().unwrap().to_owned();
+    let receipt = root.join("state/setup").join(format!("{id}.json"));
+    let prepared_bytes = fs::read(&receipt).unwrap();
+
+    let held = hold_config_lock(&config);
+    let blocked_apply = cli(root, &["setup", "--apply", &id, "--json"]);
+    assert!(!blocked_apply.status.success());
+    let stderr = String::from_utf8_lossy(&blocked_apply.stderr);
+    assert!(
+        stderr.contains("another AgentDocker setup operation"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read(&receipt).unwrap(),
+        prepared_bytes,
+        "contended setup --apply must leave the saved prepared receipt byte-for-byte unchanged"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+    assert!(!root.join("codex/hooks.json").exists());
+    drop(held);
+
+    // Once contention clears, the unchanged prepared plan applies cleanly.
+    let applied = value(root, &["setup", "--apply", &id, "--json"]);
+    assert_eq!(applied["phase"], "applied");
+    let applied_bytes = fs::read(&receipt).unwrap();
+    let after = fs::read_to_string(&config).unwrap();
+
+    // Contention during `--undo` likewise leaves the applied receipt and config untouched.
+    let held = hold_config_lock(&config);
+    let blocked_undo = cli(root, &["setup", "--undo", &id, "--json"]);
+    assert!(!blocked_undo.status.success());
+    let stderr = String::from_utf8_lossy(&blocked_undo.stderr);
+    assert!(
+        stderr.contains("another AgentDocker setup operation"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read(&receipt).unwrap(),
+        applied_bytes,
+        "contended setup --undo must leave the saved applied receipt byte-for-byte unchanged"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), after);
+    drop(held);
+
+    let undone = value(root, &["setup", "--undo", &id, "--json"]);
+    assert_eq!(undone["phase"], "undone");
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+}
