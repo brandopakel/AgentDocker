@@ -1,14 +1,31 @@
-//! `agentdocker team`: a project's team, read and edited.
+//! `agentdocker team`: gated CLI surface for a project's team (crew).
 //!
-//! The daemon keeps the team's description (its *crew*); this reads it
-//! and saves the person's edits. With none saved it shows the team the
-//! daemon proposes from what is installed. Nothing here starts a session.
+//! `agentdocker team` is hidden from `--help` and refuses every form without
+//! contacting or starting the daemon, directing people to `Agentfile.toml` and
+//! `agentdocker up` / `down`. The parsing, request, and formatting helpers stay
+//! here beside their unit tests while the daemon keeps serving `crew`,
+//! `crew_save`, and `crew_accept`.
 use crate::client::Client;
 use crate::sender;
 use agentdocker_core::crew::{CrewView, MemberInput, MemberView};
 use agentdocker_core::{HUMAN, Request, Response};
 use anyhow::{Result, bail};
 
+/// Refusal printed whenever `agentdocker team` is invoked in any form.
+pub const GATED_MESSAGE: &str = "`agentdocker team` is not available in this release. Define your agents in `Agentfile.toml` and run `agentdocker up` / `agentdocker down` instead.";
+
+/// Refuse any invocation of `agentdocker team` before contacting or starting the daemon.
+pub fn refuse_gated() -> Result<()> {
+    bail!("{GATED_MESSAGE}");
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; parser kept with unit tests"
+    )
+)]
 #[derive(clap::Args)]
 pub struct Args {
     #[command(subcommand)]
@@ -17,10 +34,21 @@ pub struct Args {
     #[arg(long, value_name = "ID|PATH", global = true)]
     project: Option<String>,
     /// Print the team as JSON.
+    #[expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; --json kept with Args"
+    )]
     #[arg(long, global = true)]
     json: bool,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; subcommands kept with unit tests"
+    )
+)]
 #[derive(clap::Subcommand)]
 enum Action {
     /// Save the proposed team as this project's: the one whose key you
@@ -31,12 +59,24 @@ enum Action {
         proposal: String,
     },
     /// Add a member to the team.
+    #[expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; subcommand kept for crew CLI"
+    )]
     Add(AddArgs),
     /// Take a member out of the team, by its name.
+    #[expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; subcommand kept for crew CLI"
+    )]
     #[command(alias = "remove")]
     Rm { name: String },
 }
 
+#[expect(
+    dead_code,
+    reason = "team CLI surface is hidden and gated; AddArgs kept for crew CLI"
+)]
 #[derive(clap::Args)]
 struct AddArgs {
     /// What the member is called: lower-case letters, digits and hyphens.
@@ -63,6 +103,10 @@ struct AddArgs {
     first_words: Option<String>,
 }
 
+#[expect(
+    dead_code,
+    reason = "team CLI surface is hidden and gated; daemon client helper kept for crew CLI"
+)]
 async fn read(client: &Client, project: &Option<String>) -> Result<CrewView> {
     match client
         .call(&Request::Crew {
@@ -75,6 +119,10 @@ async fn read(client: &Client, project: &Option<String>) -> Result<CrewView> {
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "team CLI surface is hidden and gated; daemon response helper kept for crew CLI"
+)]
 fn saved(response: Response) -> Result<CrewView> {
     match response {
         Response::Crew { crew } => Ok(crew),
@@ -84,10 +132,21 @@ fn saved(response: Response) -> Result<CrewView> {
 
 /// The project an invocation is about, as the daemon is told it: the one
 /// named, a path made whole, or the folder the command runs in.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; selector kept with unit tests"
+    )
+)]
 fn selected(project: Option<String>) -> String {
     crate::project_selector(project.as_deref().unwrap_or("."))
 }
 
+#[expect(
+    dead_code,
+    reason = "team CLI surface is hidden and gated; crew command runner kept for crew CLI"
+)]
 pub async fn run(client: &Client, args: Args) -> Result<()> {
     let asked = selected(args.project);
     let project = Some(asked.clone());
@@ -153,6 +212,13 @@ pub async fn run(client: &Client, args: Args) -> Result<()> {
 
 /// The saved team's members as an edit gives them back; none while what is
 /// shown is a proposal, which is not the project's until it is accepted.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; helper kept with unit tests"
+    )
+)]
 fn kept(view: &CrewView) -> Vec<MemberInput> {
     if view.revision == 0 {
         return Vec::new();
@@ -163,6 +229,13 @@ fn kept(view: &CrewView) -> Vec<MemberInput> {
 /// The request that accepts a proposal: the key the person typed, as it
 /// is. The daemon holds it to the proposal there is now and refuses
 /// another.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; helper kept with unit tests"
+    )
+)]
 fn accept(from: String, project: Option<String>, proposal: String) -> Request {
     Request::CrewAccept {
         from,
@@ -177,6 +250,13 @@ fn accept(from: String, project: Option<String>, proposal: String) -> Request {
 /// the one the team was read in; the key is this project's alone, so run
 /// without the project elsewhere it is refused, never saved there. None
 /// when the project cannot be written on one line.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; helper kept with unit tests"
+    )
+)]
 fn accept_command(key: &str, project: &str) -> Option<String> {
     Some(format!(
         "agentdocker team accept {} --project {}",
@@ -185,6 +265,13 @@ fn accept_command(key: &str, project: &str) -> Option<String> {
     ))
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; helper kept with unit tests"
+    )
+)]
 fn no_such_member(view: &CrewView, name: &str) -> String {
     if view.revision == 0 {
         return "no team is saved for this project; nothing to take a member out of".to_owned();
@@ -203,6 +290,13 @@ fn no_such_member(view: &CrewView, name: &str) -> String {
 /// The team for a person to read. `asked` is the project as this
 /// invocation named it to the daemon, which a command printed for the
 /// person to run names again.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "team CLI surface is hidden and gated; formatter kept with unit tests"
+    )
+)]
 pub fn text(view: &CrewView, asked: &str) -> String {
     let mut out = String::new();
     if let Some(why) = &view.unavailable {
@@ -387,8 +481,25 @@ mod tests {
         );
     }
 
-    /// The real command tree, on a thread with room for it.
-    fn parsed(words: Vec<String>) -> Result<crate::Cli, clap::Error> {
+    /// Test-only clap wrapper exercising the retained `crew::Args` parser.
+    #[derive(clap::Parser)]
+    struct CrewCli {
+        #[command(subcommand)]
+        command: CrewCommand,
+    }
+
+    #[derive(clap::Subcommand)]
+    enum CrewCommand {
+        Team(Args),
+    }
+
+    fn parsed(words: Vec<String>) -> Result<CrewCli, clap::Error> {
+        use clap::Parser;
+        CrewCli::try_parse_from(words)
+    }
+
+    /// The real CLI command tree, on a thread with room for it.
+    fn parsed_real(words: Vec<String>) -> Result<crate::Cli, clap::Error> {
         use clap::Parser;
         std::thread::Builder::new()
             .stack_size(256 << 20)
@@ -396,6 +507,61 @@ mod tests {
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    /// `agentdocker team` is hidden from `--help`, routes every form (including
+    /// `--help`, `-h`, and incomplete subcommands) to the gated variant rather
+    /// than printing unfinished subcommand usage, and refuses pointing to
+    /// `Agentfile.toml` and `agentdocker up` / `down`.
+    #[test]
+    fn team_cli_is_hidden_and_gated_for_every_form() {
+        use clap::CommandFactory;
+
+        let help = std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(|| {
+                let mut cmd = crate::Cli::command();
+                let team = cmd
+                    .find_subcommand("team")
+                    .expect("hidden team subcommand exists");
+                assert!(team.is_hide_set(), "`team` must be hidden from --help");
+                cmd.render_help().to_string()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("team ")),
+            "`agentdocker --help` must not list `team`: {help}"
+        );
+
+        for argv in [
+            vec!["agentdocker", "team"],
+            vec!["agentdocker", "team", "--help"],
+            vec!["agentdocker", "team", "-h"],
+            vec!["agentdocker", "team", "help"],
+            vec!["agentdocker", "team", "accept", "k"],
+            vec!["agentdocker", "team", "add", "x"],
+            vec!["agentdocker", "team", "add", "--help"],
+            vec!["agentdocker", "team", "rm", "x"],
+        ] {
+            let cli =
+                parsed_real(argv.iter().map(|s| (*s).to_owned()).collect()).unwrap_or_else(|e| {
+                    panic!("`{}` should reach gated variant, got {e}", argv.join(" "))
+                });
+            assert!(
+                matches!(cli.command, Some(crate::Command::Team { .. })),
+                "`{}` must parse as Command::Team",
+                argv.join(" ")
+            );
+        }
+
+        let err = refuse_gated().unwrap_err().to_string();
+        assert!(err.contains("Agentfile.toml"), "{err}");
+        assert!(err.contains("agentdocker up"), "{err}");
+        assert!(!err.contains("not started"), "{err}");
     }
 
     /// What is accepted is what was shown, where it was shown. The
@@ -434,9 +600,7 @@ mod tests {
             // supplied by the test but who is asking.
             let words = shlex::split(command).expect("the command is shell words");
             let cli = parsed(words).expect("the command a person is given parses");
-            let Some(crate::Command::Team(args)) = cli.command else {
-                panic!("it is the team command");
-            };
+            let CrewCommand::Team(args) = cli.command;
             let Some(Action::Accept { proposal }) = args.action else {
                 panic!("it accepts");
             };

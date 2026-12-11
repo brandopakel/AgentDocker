@@ -642,10 +642,12 @@ enum Command {
     },
     /// Give an agent a role, so `role:<name>` names it as a recipient.
     Role(RoleArgs),
-    /// A project's team: who its members are, on which runtime and with
-    /// which roles. With none saved, the team proposed from what is
-    /// installed; `team accept` saves it, `team add` and `team rm` change it.
-    Team(crew::Args),
+    /// Unavailable in this release: define agents in `Agentfile.toml` and run `agentdocker up` / `agentdocker down`.
+    #[command(hide = true, disable_help_flag = true, disable_help_subcommand = true)]
+    Team {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        _args: Vec<std::ffi::OsString>,
+    },
     /// A project's roles, each with its colour: the five every project
     /// offers and your own. Nothing holds one until you give it.
     Roles {
@@ -5897,7 +5899,7 @@ async fn run() -> Result<()> {
             }
         }
         Command::SecretReview(args) => secret_review::run(&client, args).await?,
-        Command::Team(args) => crew::run(&client, args).await?,
+        Command::Team { .. } => crew::refuse_gated()?,
         Command::Questions { agent, me } => {
             let agent = if me { Some(HUMAN.to_owned()) } else { agent };
             if let Response::Questions { questions } =
