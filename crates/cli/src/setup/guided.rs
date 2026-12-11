@@ -241,20 +241,13 @@ fn validate_targets(names: &[String], agent: Option<&Path>) -> Result<()> {
 /// Whether `plan` only touches auxiliary non-tool configuration (`agentfile`,
 /// `git` pre-commit hook, or `shell`-only startup block).
 fn is_auxiliary(plan: &Plan) -> bool {
-    if !plan.delegated.is_empty() {
-        return false;
-    }
-    if !plan.changes.is_empty() {
-        return plan
-            .changes
+    agentdocker_core::setup::is_auxiliary(
+        plan.changes
             .iter()
-            .all(|c| c.runtime == "agentfile" || c.runtime == "git" || c.channel == "shell");
-    }
-    !plan.notes.is_empty()
-        && plan
-            .notes
-            .iter()
-            .all(|note| note.starts_with("shell:") || note.starts_with("git hook:"))
+            .map(|c| (c.runtime.as_str(), c.channel.as_str())),
+        !plan.delegated.is_empty(),
+        plan.notes.iter().map(String::as_str),
+    )
 }
 
 /// Redact an error for a public receipt summary: keep only the top-level
@@ -3204,6 +3197,60 @@ pub fn apply_saved_setup_plan(plan_id: &str) -> Result<RepoSetupRemoval> {
         changes: plan.changes.len(),
         kept: plan.kept,
     })
+}
+
+/// Preview the setup plan for a single runtime (used by `agentdocker start`'s
+/// inline setup step without saving or writing any file). Returns
+/// `(channel, action, path)` lines from the standard guided setup planner.
+pub(crate) fn preview_runtime_setup(runtime: &str) -> Result<Vec<(String, String, String)>> {
+    let mut roots = Roots::from_env();
+    roots.versions = false;
+    let names = vec![runtime.to_owned()];
+    let plan = prepare_install_for(&roots, &names, &crate::desktop::setup_executable()?, None)?;
+    let view = plan.view();
+    let mut items = Vec::new();
+    if let Some(changes) = view["changes"].as_array() {
+        for change in changes {
+            let channel = change["channel"].as_str().unwrap_or("config").to_owned();
+            let action = change["action"].as_str().unwrap_or("update").to_owned();
+            let path = change["path"].as_str().unwrap_or("").to_owned();
+            items.push((channel, action, path));
+        }
+    }
+    Ok(items)
+}
+
+/// Apply standard guided setup for a single runtime, saving its Format-2
+/// receipt under `<home>/setup/` under `setup.lock`, and return the plan id.
+pub(crate) fn apply_runtime_setup(runtime: &str) -> Result<String> {
+    let names = vec![runtime.to_owned()];
+    validate_targets(&names, None)?;
+    let mut roots = Roots::from_env();
+    roots.versions = false;
+    let home = dirs::home();
+    let directory = directory(&home)?;
+    let lock_path = directory.join("setup.lock");
+    dirs::private_file(&lock_path, true, false)?;
+    let _lock = agentdocker_host::lock::try_exclusive(&lock_path)?
+        .context("another setup operation is in progress")?;
+    let mut plan = prepare_install_or_refuse(
+        &directory,
+        &roots,
+        &names,
+        None,
+        crate::desktop::setup_executable,
+    )?;
+    save(&directory, &plan)?;
+    if let Err(error) = apply(&directory, &mut plan, false) {
+        if plan.phase.next(false).is_ok() {
+            stamp_apply_failure(&directory, &mut plan, false, &error);
+        }
+        bail!(
+            "{error:#}; plan {} is retained for review/resume or undo",
+            plan.id
+        );
+    }
+    Ok(plan.id)
 }
 
 /// One mutually exclusive guided setup operation.

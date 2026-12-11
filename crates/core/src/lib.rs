@@ -79,7 +79,7 @@ pub mod role;
 pub mod search;
 pub mod tag;
 pub use change::{Attribution, Change, ChangeKind, Overlap, OverlapParty, overlaps};
-pub use event::{Event, EventCursor, EventKind, WaitOutcome};
+pub use event::{Event, EventCursor, EventKind, LaunchGrantExpiry, WaitOutcome};
 pub use journal::{Digest, DigestBudget, JournalEntry, JournalFilter, JournalKind, SummarySource};
 pub use lease::{
     ClaimRequest, Claimed, Lease, LeaseError, LeaseId, LeaseMode, LeaseTable, ReleaseAnswer,
@@ -100,7 +100,7 @@ pub use permissions::{
 };
 pub use project::{Pause, ProjectId, ProjectRef, ProjectSource};
 pub use protocol::DigestRequest;
-pub use protocol::{ErrorCode, Request, Response};
+pub use protocol::{ErrorCode, LaunchRole, Request, Response};
 pub use registry::{Registry, RegistryError};
 pub use role::{RoleColor, RoleDef};
 pub use tag::{Tag, TagColor};

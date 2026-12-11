@@ -434,7 +434,7 @@ mod tests {
             // supplied by the test but who is asking.
             let words = shlex::split(command).expect("the command is shell words");
             let cli = parsed(words).expect("the command a person is given parses");
-            let crate::Command::Team(args) = cli.command else {
+            let Some(crate::Command::Team(args)) = cli.command else {
                 panic!("it is the team command");
             };
             let Some(Action::Accept { proposal }) = args.action else {

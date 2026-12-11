@@ -1574,6 +1574,7 @@ async fn a_memory_said_to_a_role_reaches_its_holders_and_the_person() {
             agent: f.peer.id.to_string(),
             add: vec!["reviewer".into()],
             remove: vec![],
+            replace: vec![],
         })
         .await,
         Response::Agent { .. }
@@ -1663,6 +1664,7 @@ async fn a_memory_said_to_a_role_reaches_its_holders_and_the_person() {
             agent: stranger.id.to_string(),
             add: vec!["reviewer".into()],
             remove: vec![],
+            replace: vec![],
         })
         .await,
         Response::Agent { .. }
@@ -2114,6 +2116,7 @@ async fn retiring_a_memory_said_to_a_role_keeps_its_words_out_of_the_journal() {
             agent: f.peer.id.to_string(),
             add: vec!["reviewer".into()],
             remove: vec![],
+            replace: vec![],
         })
         .await,
         Response::Agent { .. }

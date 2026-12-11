@@ -391,3 +391,58 @@ fn refused_plain_setup_is_listed_reported_by_offline_health_and_cleared_on_apply
             .is_none()
     );
 }
+
+#[test]
+fn no_receipt_left_when_setup_folder_uncreatable_or_lock_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    // 1. Uncreatable setup folder (`AGENTDOCKER_HOME` points at a regular file):
+    // real `agentdocker setup` exits non-zero and writes no receipt anywhere.
+    let blocked_home = root.join("blocked-home");
+    fs::write(&blocked_home, "not a directory").unwrap();
+    let blocked_out = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
+        .args(["setup", "codex"])
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("CODEX_HOME", root.join("codex"))
+        .env("AGENTDOCKER_HOME", &blocked_home)
+        .env("AGENTDOCKER_NO_AUTOSTART", "1")
+        .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
+        .env("PATH", root.join("empty-bin"))
+        .output()
+        .unwrap();
+    assert!(!blocked_out.status.success());
+    assert!(blocked_home.is_file());
+
+    // 2. Another setup holding `setup.lock`: real `agentdocker setup` refuses
+    // with the busy-lock message and leaves zero receipts in `<home>/setup/`.
+    let setup_dir = root.join("state/setup");
+    agentdocker_host::dirs::secure_state_dir(&root.join("state")).unwrap();
+    agentdocker_host::dirs::secure_state_dir(&setup_dir).unwrap();
+    let lock_path = setup_dir.join("setup.lock");
+    agentdocker_host::dirs::private_file(&lock_path, true, false).unwrap();
+    let held = agentdocker_host::lock::try_exclusive(&lock_path)
+        .unwrap()
+        .expect("acquire setup.lock before invoking CLI");
+
+    // Plant malformed codex config so if lock acquisition were bypassed it would write a refusal receipt.
+    fs::create_dir(root.join("codex")).unwrap();
+    fs::write(root.join("codex/config.toml"), "[broken").unwrap();
+
+    let locked_out = cli(root, &["setup", "codex"]);
+    assert!(!locked_out.status.success());
+    let stderr = String::from_utf8_lossy(&locked_out.stderr);
+    assert!(
+        stderr.contains("another setup operation is in progress"),
+        "{stderr}"
+    );
+    drop(held);
+
+    let listed = value(root, &["setup", "--list", "--json"]);
+    assert!(
+        listed["plans"].as_array().unwrap().is_empty(),
+        "held setup.lock must leave zero receipts: {listed}"
+    );
+}

@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use agentdocker_core::runtime::RuntimeInfo;
-use agentdocker_core::setup::{Phase, ReceiptSummary, latest_unfinished};
+use agentdocker_core::setup::{Phase, ReceiptSummary, is_auxiliary, latest_unfinished};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
@@ -33,6 +33,8 @@ struct RawReceipt {
     changes: Vec<RawStep>,
     #[serde(default)]
     delegated: Vec<RawStep>,
+    #[serde(default)]
+    notes: Vec<String>,
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
@@ -115,12 +117,13 @@ fn read_summary(path: &Path, stem: &str) -> Option<ReceiptSummary> {
     let removal = total_steps > 0
         && raw.changes.iter().all(|c| c.removal)
         && raw.delegated.iter().all(|d| d.removal);
-    let auxiliary = !raw.changes.is_empty()
-        && raw.delegated.is_empty()
-        && raw
-            .changes
+    let auxiliary = is_auxiliary(
+        raw.changes
             .iter()
-            .all(|c| c.runtime == "agentfile" || c.runtime == "git" || c.channel == "shell");
+            .map(|c| (c.runtime.as_str(), c.channel.as_str())),
+        !raw.delegated.is_empty(),
+        raw.notes.iter().map(String::as_str),
+    );
 
     Some(ReceiptSummary {
         id: raw.id,
@@ -471,5 +474,76 @@ mod tests {
         let summaries = read_summaries(&dir);
         assert_eq!(summaries.len(), MAX_RECEIPTS);
         assert_eq!(summaries[0].id, newest_id);
+    }
+
+    #[test]
+    fn applied_no_change_shell_plan_is_auxiliary_and_does_not_hide_refusal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = make_setup_dir(tmp.path());
+
+        let refused_id = uuid::Uuid::new_v4().to_string();
+        let p_refused = write_private_json(
+            &dir,
+            &refused_id,
+            &json!({
+                "format": 2,
+                "id": refused_id,
+                "phase": "refused",
+                "changes": [],
+                "delegated": [],
+                "notes": ["Next: `agentdocker setup claude-code --health`"],
+                "reason": "Claude Code MCP configuration needs review",
+                "next_command": "agentdocker setup claude-code --health"
+            }),
+        );
+
+        let no_change_shell_id = uuid::Uuid::new_v4().to_string();
+        let p_shell = write_private_json(
+            &dir,
+            &no_change_shell_id,
+            &json!({
+                "format": 1,
+                "id": no_change_shell_id,
+                "phase": "applied",
+                "executable": "/usr/local/bin/agentdocker",
+                "changes": [],
+                "delegated": [],
+                "notes": ["shell: ~/.zshrc already starts every `claude` with the channel flag; open a new terminal for it to apply"]
+            }),
+        );
+
+        let now = SystemTime::now();
+        filetime::set_file_mtime(
+            &p_refused,
+            filetime::FileTime::from_system_time(now - Duration::from_secs(60)),
+        )
+        .unwrap();
+        filetime::set_file_mtime(&p_shell, filetime::FileTime::from_system_time(now)).unwrap();
+
+        let summaries = read_summaries(&dir);
+        assert_eq!(summaries.len(), 2);
+        assert!(
+            summaries[0].auxiliary,
+            "no-change shell plan must be classified as auxiliary"
+        );
+
+        let (tier, missing) = support_of("claude-code");
+        let mut runtimes = vec![RuntimeInfo {
+            name: "claude-code".into(),
+            vendor: "Anthropic".into(),
+            label: "Claude Code".into(),
+            cli: Some("/usr/local/bin/claude".into()),
+            mcp: Wiring::Unverified,
+            hooks: Wiring::Missing,
+            support_tier: tier,
+            missing_capabilities: missing,
+            ..Default::default()
+        }];
+        attach_unfinished_setup(&mut runtimes, &dir);
+        assert_eq!(
+            runtimes[0].unfinished_setup.as_ref().map(|u| u.id.as_str()),
+            Some(refused_id.as_str()),
+            "applied no-change --shell plan must not hide an active refusal"
+        );
     }
 }

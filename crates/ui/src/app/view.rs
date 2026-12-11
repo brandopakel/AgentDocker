@@ -4644,7 +4644,7 @@ mod tests {
         };
         assert_eq!(project, "/work/orchard");
         assert!(matches!(request.as_ref(),
-            Request::RoleAssign { from, agent: to, add, remove }
+            Request::RoleAssign { from, agent: to, add, remove, .. }
                 if from == agentdocker_core::HUMAN && to == &id
                     && add == &["reviewer".to_owned()] && remove.is_empty()));
 

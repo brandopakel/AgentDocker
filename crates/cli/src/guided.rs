@@ -1,0 +1,1741 @@
+//! Guided terminal launch (`agentdocker`, `agentdocker start`) and zero-argument
+//! interactive pickers (`agentdocker role`, `agentdocker standby`).
+//!
+//! Uses `libc::termios` raw mode directly (no external TUI crate), draws on
+//! `stderr`, waits 50 ms on a lone `0x1b` before reading it as `Esc` so split
+//! arrow sequences are never misread, redraws on `SIGWINCH`, restores cooked
+//! mode and clears drawn lines before `exec`, and exits `130` on `Ctrl-C`.
+//!
+//! Nothing prompts unless [`is_person_interactive`] holds: stdin, stdout, and
+//! stderr are all terminals, `TERM != "dumb"`, `CI` and `AGENTDOCKER_NO_GUIDE`
+//! are unset, and the caller is outside every agent session.
+
+use std::collections::BTreeMap;
+use std::io::{self, IsTerminal as _, Write as _};
+use std::path::PathBuf;
+
+use agentdocker_core::runtime::{LaunchBinding, RUNTIMES, RuntimeInfo, RuntimeSpec, SupportTier};
+use agentdocker_core::{
+    AgentId, AgentRecord, HUMAN, LaunchRole, ProjectSource, Request, Response, RoleDef,
+};
+use agentdocker_host::project;
+use agentdocker_host::runtimes::{self, Roots};
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::client::Client;
+
+/// Milliseconds to wait after `0x1b` before treating it as a lone `Esc`,
+/// avoiding false cancels on split arrow-key sequences over slow links.
+pub(crate) const ESC_PREFIX_WAIT_MS: i32 = 50;
+
+/// Options for `agentdocker start`.
+#[derive(clap::Args, Debug, Default)]
+pub struct StartArgs {
+    /// Start this runtime directly instead of asking which tool (`claude-code`,
+    /// `codex`, `antigravity`, or their CLI names `claude`, `codex`, `agy`).
+    #[arg(long, value_name = "TOOL")]
+    pub tool: Option<String>,
+    /// Do not open interactive prompts; require explicit flags or print usage.
+    #[arg(long)]
+    pub no_guide: bool,
+    /// Extra arguments passed straight through to the launched tool after `--`.
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub arguments: Vec<String>,
+}
+
+/// Pure test-friendly check for whether interactive guided prompts may open.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_person_interactive(
+    stdin_tty: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+    term: Option<&str>,
+    no_guide_flag: bool,
+    no_guide_env: Option<&str>,
+    ci_env: Option<&str>,
+    agent_id_env: Option<&str>,
+    is_person_process: bool,
+) -> bool {
+    if !stdin_tty || !stdout_tty || !stderr_tty {
+        return false;
+    }
+    if term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) {
+        return false;
+    }
+    if no_guide_flag {
+        return false;
+    }
+    if no_guide_env.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")) {
+        return false;
+    }
+    if ci_env.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")) {
+        return false;
+    }
+    if agent_id_env.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    is_person_process
+}
+
+/// True only in a person's interactive terminal outside every agent session.
+pub fn is_person_interactive(no_guide_flag: bool) -> bool {
+    let env_str = |name: &str| std::env::var(name).ok();
+    let term = env_str("TERM");
+    let no_guide_env = env_str("AGENTDOCKER_NO_GUIDE");
+    let ci_env = env_str("CI");
+    let agent_id_env = env_str("AGENTDOCKER_AGENT_ID");
+    let is_person = crate::sender::ensure_person_offline(None).is_ok();
+    check_person_interactive(
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+        io::stderr().is_terminal(),
+        term.as_deref(),
+        no_guide_flag,
+        no_guide_env.as_deref(),
+        ci_env.as_deref(),
+        agent_id_env.as_deref(),
+        is_person,
+    )
+}
+
+/// Entry point for bare `agentdocker` with no subcommand.
+pub async fn run_bare(client: Client) -> Result<()> {
+    if !is_person_interactive(false) {
+        let mut cmd = <crate::Cli as clap::CommandFactory>::command();
+        let _ = write!(io::stderr(), "{}", cmd.render_help());
+        std::process::exit(2);
+    }
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let found = project::discover(&cwd);
+    if matches!(found.source, ProjectSource::Directory) {
+        eprintln!("AgentDocker — guided terminal start works inside a project folder.");
+        eprintln!("Move into a git repository or Agentfile project and run:");
+        eprintln!("  cd <project> && agentdocker");
+        eprintln!("Or run `agentdocker start` here, or `agentdocker --help` for all commands.");
+        return Ok(());
+    }
+    run_start(client, StartArgs::default()).await
+}
+
+/// Entry point for `agentdocker start`.
+pub async fn run_start(client: Client, args: StartArgs) -> Result<()> {
+    if !is_person_interactive(args.no_guide) {
+        bail!(
+            "`agentdocker start` is interactive and requires a person's terminal (stdin/stdout/stderr TTY, not CI, not inside an agent session, and without --no-guide / AGENTDOCKER_NO_GUIDE)"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (client, args);
+        bail!("guided terminal start runs only on macOS and Linux");
+    }
+    #[cfg(unix)]
+    unix::run_start_interactive(client, args).await
+}
+
+/// Interactive picker for `agentdocker role` when agent and/or roles are omitted.
+pub async fn pick_role(client: Client, preselected_agent: Option<String>) -> Result<()> {
+    if !is_person_interactive(false) {
+        bail!("name the agent and roles it holds, or use --add, --remove or --clear");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (client, preselected_agent);
+        bail!("interactive role picker runs only on macOS and Linux");
+    }
+    #[cfg(unix)]
+    unix::run_role_picker(&client, preselected_agent.as_deref()).await
+}
+
+/// Interactive picker for `agentdocker standby` when agent and/or bound are omitted.
+pub async fn pick_standby(
+    client: Client,
+    preselected_agent: Option<String>,
+    from: Option<String>,
+) -> Result<()> {
+    if !is_person_interactive(false) {
+        bail!("name the agent and standby bound (`8h`, `30m`, `off`)");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (client, preselected_agent, from);
+        bail!("interactive standby picker runs only on macOS and Linux");
+    }
+    #[cfg(unix)]
+    unix::run_standby_picker(&client, preselected_agent.as_deref(), from).await
+}
+
+/// Map a user `--tool` name or CLI alias onto a known runtime with a launch binding.
+pub(crate) fn resolve_tool_spec(name: &str) -> Result<&'static RuntimeSpec> {
+    let needle = name.trim().to_ascii_lowercase();
+    let found = RUNTIMES.iter().find(|spec| {
+        spec.launch_binding.is_some()
+            && (spec.name == needle
+                || spec.clis.iter().any(|cli| *cli == needle)
+                || (needle == "claude" && spec.name == "claude-code"))
+    });
+    match found {
+        Some(spec) => Ok(spec),
+        None => {
+            let names: Vec<&str> = RUNTIMES
+                .iter()
+                .filter(|s| s.launch_binding.is_some())
+                .map(|s| s.name)
+                .collect();
+            bail!(
+                "unknown guided-start tool `{name}`; supported tools are {}",
+                names.join(", ")
+            )
+        }
+    }
+}
+
+/// Pick the smart default index in the role list: first unheld role in
+/// `[lead, implementer, reviewer]`, then any unheld role, else `No role`.
+pub(crate) fn default_role_index(catalog: &[RoleDef], live_agents: &[AgentRecord]) -> usize {
+    let is_held = |slug: &str| {
+        live_agents
+            .iter()
+            .any(|a| a.status.is_live() && a.roles().contains(&slug))
+    };
+    for preferred in ["lead", "implementer", "reviewer"] {
+        if let Some(pos) = catalog.iter().position(|r| r.role == preferred)
+            && !is_held(preferred)
+        {
+            return pos;
+        }
+    }
+    if let Some(pos) = catalog.iter().position(|r| !is_held(&r.role)) {
+        return pos;
+    }
+    // Last entry is "No role".
+    catalog.len()
+}
+
+/// An installed runtime offered in Step 2 of `agentdocker start`.
+#[derive(Clone, Debug)]
+pub(crate) struct ToolCandidate {
+    pub spec: &'static RuntimeSpec,
+    pub info: RuntimeInfo,
+    pub wired: bool,
+}
+
+/// Prefer a wired tool from a different vendor than live holders of counterpart
+/// roles (`reviewer` vs `lead`/`implementer`) for cross-vendor review by default.
+pub(crate) fn default_tool_index(
+    tools: &[ToolCandidate],
+    chosen_role: Option<&str>,
+    live_agents: &[AgentRecord],
+) -> usize {
+    let counterpart_vendors: Vec<&str> = live_agents
+        .iter()
+        .filter(|a| a.status.is_live() && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME)
+        .filter(|a| match chosen_role {
+            Some("reviewer") => a
+                .roles()
+                .iter()
+                .any(|r| *r == "lead" || *r == "implementer"),
+            Some("lead" | "implementer") => a.roles().contains(&"reviewer"),
+            _ => false,
+        })
+        .filter_map(|a| agentdocker_core::runtime::spec(&a.spec.runtime).map(|s| s.vendor))
+        .collect();
+
+    if !counterpart_vendors.is_empty() {
+        if let Some(idx) = tools
+            .iter()
+            .position(|t| t.wired && !counterpart_vendors.contains(&t.spec.vendor))
+        {
+            return idx;
+        }
+        if let Some(idx) = tools
+            .iter()
+            .position(|t| !counterpart_vendors.contains(&t.spec.vendor))
+        {
+            return idx;
+        }
+    }
+    tools.iter().position(|t| t.wired).unwrap_or(0)
+}
+
+/// Prepare Claude Code launch arguments: ensure the AgentDocker development
+/// channel flag is present unless the caller already passed it.
+pub(crate) fn claude_launch_args(user_args: &[String]) -> Vec<String> {
+    let mut out = user_args.to_vec();
+    let has_channel = user_args.iter().any(|arg| {
+        arg == "--dangerously-load-development-channels"
+            || arg.starts_with("--dangerously-load-development-channels=")
+    });
+    if !has_channel {
+        let insert_at = out
+            .iter()
+            .position(|word| word == "--")
+            .unwrap_or(out.len());
+        out.splice(
+            insert_at..insert_at,
+            [
+                "--dangerously-load-development-channels".to_owned(),
+                "server:agentdocker".to_owned(),
+            ],
+        );
+    }
+    out
+}
+
+/// Fold-in #2: extract `codex resume <uuid>` onto `Startup.resume` when a valid
+/// UUID is given; otherwise return `CodexLaunchPlan::PlainExec` for bare
+/// `codex resume` (so it passes through plain instead of passing `resume` as a
+/// raw option ahead of the launcher's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodexLaunchPlan {
+    Managed {
+        resume: Option<uuid::Uuid>,
+        arguments: Vec<String>,
+    },
+    PlainExec {
+        arguments: Vec<String>,
+    },
+}
+
+pub(crate) fn plan_codex_launch(user_args: &[String]) -> CodexLaunchPlan {
+    if let Some(first) = user_args.first()
+        && first == "resume"
+    {
+        if let Some(second) = user_args.get(1)
+            && let Ok(uuid) = uuid::Uuid::parse_str(second)
+        {
+            return CodexLaunchPlan::Managed {
+                resume: Some(uuid),
+                arguments: user_args[2..].to_vec(),
+            };
+        }
+        return CodexLaunchPlan::PlainExec {
+            arguments: user_args.to_vec(),
+        };
+    }
+    CodexLaunchPlan::Managed {
+        resume: None,
+        arguments: user_args.to_vec(),
+    }
+}
+
+/// Decoded keystroke from the raw terminal reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Backspace,
+    Esc,
+    CtrlC,
+    Char(char),
+    Other,
+}
+
+/// Decode bytes following an `0x1b` byte (CSI `[A`/`[B`/`[C`/`[D` or SS3 `OA`..`OD`).
+pub(crate) fn decode_escape_tail(tail: &[u8]) -> Key {
+    match tail {
+        [] => Key::Esc,
+        [b'[', b'A'] | [b'O', b'A'] => Key::Up,
+        [b'[', b'B'] | [b'O', b'B'] => Key::Down,
+        [b'[', b'C'] | [b'O', b'C'] => Key::Right,
+        [b'[', b'D'] | [b'O', b'D'] => Key::Left,
+        _ => Key::Other,
+    }
+}
+
+/// Decode a single non-ESC byte from raw mode.
+pub(crate) fn decode_single_byte(byte: u8) -> Key {
+    match byte {
+        0x03 => Key::CtrlC,
+        b'\r' | b'\n' => Key::Enter,
+        0x7f | 0x08 => Key::Backspace,
+        b'k' => Key::Up,
+        b'j' => Key::Down,
+        b'h' => Key::Left,
+        b'l' => Key::Right,
+        0x20..=0x7e => Key::Char(byte as char),
+        _ => Key::Other,
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static WINCH_FLAG: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_sigwinch(_: libc::c_int) {
+        WINCH_FLAG.store(true, Ordering::SeqCst);
+    }
+
+    struct WinchGuard {
+        prev: libc::sigaction,
+    }
+
+    impl WinchGuard {
+        fn install() -> Option<Self> {
+            WINCH_FLAG.store(false, Ordering::SeqCst);
+            // SAFETY: installing a minimal async-signal-safe `AtomicBool` setter
+            // for `SIGWINCH` and saving the previous disposition to restore.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handle_sigwinch as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                action.sa_flags = 0; // Do not set SA_RESTART so poll() wakes on resize.
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGWINCH, &action, &mut prev) == 0 {
+                    Some(Self { prev })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for WinchGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the previous `SIGWINCH` handler saved at install.
+            unsafe {
+                let _ = libc::sigaction(libc::SIGWINCH, &self.prev, std::ptr::null_mut());
+            }
+        }
+    }
+
+    struct PickerTerm {
+        stdin_fd: libc::c_int,
+        saved: libc::termios,
+        active: bool,
+        drawn_lines: usize,
+        _winch: Option<WinchGuard>,
+    }
+
+    impl PickerTerm {
+        fn enter() -> io::Result<Self> {
+            let stdin_fd = io::stdin().as_raw_fd();
+            // SAFETY: `saved` is populated by `tcgetattr` before `cfmakeraw`.
+            let saved = unsafe {
+                let mut saved: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(stdin_fd, &mut saved) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut raw = saved;
+                libc::cfmakeraw(&mut raw);
+                if libc::tcsetattr(stdin_fd, libc::TCSANOW, &raw) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                saved
+            };
+            let _ = write!(io::stderr(), "\x1b[?25l");
+            let _ = io::stderr().flush();
+            Ok(Self {
+                stdin_fd,
+                saved,
+                active: true,
+                drawn_lines: 0,
+                _winch: WinchGuard::install(),
+            })
+        }
+
+        fn clear_drawn(&mut self) {
+            if self.drawn_lines > 0 {
+                let mut err = io::stderr();
+                // Move up to top of picker block and erase to end of display.
+                if self.drawn_lines > 1 {
+                    let _ = write!(err, "\r\x1b[{}A\x1b[J", self.drawn_lines - 1);
+                } else {
+                    let _ = write!(err, "\r\x1b[J");
+                }
+                let _ = err.flush();
+                self.drawn_lines = 0;
+            }
+        }
+
+        fn draw_lines(&mut self, lines: &[String]) {
+            self.clear_drawn();
+            let width = agentdocker_host::pty::window_size(io::stderr().as_raw_fd())
+                .map(|(cols, _)| cols as usize)
+                .unwrap_or(80)
+                .max(20);
+            let mut err = io::stderr();
+            for (idx, line) in lines.iter().enumerate() {
+                let clipped = clip_line(line, width);
+                if idx + 1 < lines.len() {
+                    let _ = write!(err, "\r\x1b[2K{clipped}\r\n");
+                } else {
+                    let _ = write!(err, "\r\x1b[2K{clipped}");
+                }
+            }
+            let _ = err.flush();
+            self.drawn_lines = lines.len();
+        }
+
+        /// Restore cooked terminal mode and clear picker lines explicitly
+        /// (must be called before `exec`, which does not run `Drop`).
+        fn finish(mut self) {
+            self.restore();
+        }
+
+        fn restore(&mut self) {
+            if !self.active {
+                return;
+            }
+            self.clear_drawn();
+            let _ = write!(io::stderr(), "\x1b[?25h");
+            let _ = io::stderr().flush();
+            // SAFETY: restoring original `termios` captured at `enter()`.
+            unsafe {
+                let _ = libc::tcsetattr(self.stdin_fd, libc::TCSANOW, &self.saved);
+            }
+            self.active = false;
+        }
+
+        /// Wait for one keystroke, returning `None` if `SIGWINCH` arrived so
+        /// the caller immediately redraws at the new terminal size.
+        fn read_key(&self) -> io::Result<Option<Key>> {
+            let mut pfd = libc::pollfd {
+                fd: self.stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`; blocks until key or EINTR.
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if WINCH_FLAG.swap(false, Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            let Some(first) = read_one_byte(self.stdin_fd)? else {
+                return Ok(Some(Key::Esc));
+            };
+            if first != 0x1b {
+                return Ok(Some(decode_single_byte(first)));
+            }
+            // Wait up to ESC_PREFIX_WAIT_MS (50 ms) for `[` or `O` so a split
+            // arrow-key escape sequence never registers as a lone Esc.
+            let mut tail = Vec::with_capacity(2);
+            if poll_timeout(self.stdin_fd, ESC_PREFIX_WAIT_MS)
+                && let Some(b1) = read_one_byte(self.stdin_fd)?
+            {
+                tail.push(b1);
+                if (b1 == b'[' || b1 == b'O')
+                    && poll_timeout(self.stdin_fd, ESC_PREFIX_WAIT_MS)
+                    && let Some(b2) = read_one_byte(self.stdin_fd)?
+                {
+                    tail.push(b2);
+                }
+            }
+            Ok(Some(decode_escape_tail(&tail)))
+        }
+    }
+
+    impl Drop for PickerTerm {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
+    fn poll_timeout(fd: libc::c_int, timeout_ms: i32) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid stack `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    fn read_one_byte(fd: libc::c_int) -> io::Result<Option<u8>> {
+        let mut byte = [0u8; 1];
+        // SAFETY: reading one byte into stack buffer.
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else if n == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(byte[0]))
+        }
+    }
+
+    fn clip_line(line: &str, max_cols: usize) -> String {
+        // Count visible characters (skip ANSI CSI sequences) so color codes
+        // never get sliced mid-escape.
+        let mut out = String::with_capacity(line.len());
+        let mut visible = 0usize;
+        let mut chars = line.chars().peekable();
+        let mut truncated = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                out.push(ch);
+                if chars.peek() == Some(&'[') {
+                    out.push(chars.next().unwrap());
+                    for esc_ch in chars.by_ref() {
+                        out.push(esc_ch);
+                        if ('@'..='~').contains(&esc_ch) {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if visible + 1 >= max_cols {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            visible += 1;
+        }
+        if truncated {
+            out.push('…');
+            out.push_str("\x1b[0m");
+        }
+        out
+    }
+
+    enum MenuOutcome {
+        Selected(usize),
+        Back,
+        Cancel,
+        Hotkey(char),
+    }
+
+    fn run_menu(
+        term: &mut PickerTerm,
+        header: &[String],
+        items: &[String],
+        default_idx: usize,
+        allow_back: bool,
+        hotkeys: &[char],
+    ) -> io::Result<MenuOutcome> {
+        let mut selected = default_idx.min(items.len().saturating_sub(1));
+        loop {
+            let mut lines = Vec::with_capacity(header.len() + items.len() + 2);
+            lines.extend(header.iter().cloned());
+            for (idx, item) in items.iter().enumerate() {
+                if idx == selected {
+                    lines.push(format!("\x1b[1;36m❯ {item}\x1b[0m"));
+                } else {
+                    lines.push(format!("  {item}"));
+                }
+            }
+            let hint = if allow_back {
+                "↑/↓ move · Enter select · ← back · Esc cancel"
+            } else {
+                "↑/↓ move · Enter select · Esc cancel"
+            };
+            lines.push(format!("\x1b[2m{hint}\x1b[0m"));
+            term.draw_lines(&lines);
+
+            let Some(key) = term.read_key()? else {
+                continue; // SIGWINCH -> redraw
+            };
+            match key {
+                Key::Up => {
+                    if selected == 0 {
+                        selected = items.len().saturating_sub(1);
+                    } else {
+                        selected -= 1;
+                    }
+                }
+                Key::Down => {
+                    if !items.is_empty() {
+                        selected = (selected + 1) % items.len();
+                    }
+                }
+                Key::Enter => return Ok(MenuOutcome::Selected(selected)),
+                Key::Left | Key::Backspace if allow_back => return Ok(MenuOutcome::Back),
+                Key::Esc => return Ok(MenuOutcome::Cancel),
+                Key::CtrlC => {
+                    term.restore();
+                    std::process::exit(130);
+                }
+                Key::Char(ch) if hotkeys.contains(&ch) => return Ok(MenuOutcome::Hotkey(ch)),
+                _ => {}
+            }
+        }
+    }
+
+    fn discover_tools() -> Result<Vec<ToolCandidate>> {
+        let mut roots = Roots::from_env();
+        roots.versions = false;
+        let inv = runtimes::inventory(&roots, "agentdocker")
+            .context("cannot inspect installed agent tools")?;
+        let mut out = Vec::new();
+        for spec in RUNTIMES.iter().filter(|s| s.launch_binding.is_some()) {
+            let Some(info) = inv.iter().find(|r| r.name == spec.name).cloned() else {
+                continue;
+            };
+            if info.cli.is_none() {
+                continue;
+            }
+            let wired = !info.mcp.needs_review() && (!spec.hooks || !info.hooks.needs_review());
+            out.push(ToolCandidate { spec, info, wired });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_project_context(
+        client: &Client,
+        project_selector: &str,
+    ) -> Result<(Vec<AgentRecord>, Vec<RoleDef>)> {
+        let agents = match client
+            .call(&Request::List {
+                all: false,
+                project: Some(project_selector.to_owned()),
+                labels: BTreeMap::new(),
+            })
+            .await?
+        {
+            Response::Agents { agents, .. } => agents
+                .into_iter()
+                .filter(|a| a.status.is_live() && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME)
+                .collect(),
+            other => bail!("unexpected reply listing agents: {other:?}"),
+        };
+        let roles = match client
+            .call(&Request::RoleCatalog {
+                project: Some(project_selector.to_owned()),
+            })
+            .await?
+        {
+            Response::RoleCatalog { roles } => roles,
+            other => bail!("unexpected reply reading project roles: {other:?}"),
+        };
+        Ok((agents, roles))
+    }
+
+    pub(super) async fn run_start_interactive(client: Client, args: StartArgs) -> Result<()> {
+        let cwd = std::env::current_dir().context("cannot read the current directory")?;
+        let found = project::discover(&cwd);
+        let project_root = found.root.display().to_string();
+        let project_name = found
+            .root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&project_root)
+            .to_owned();
+
+        let (mut live_agents, catalog) = fetch_project_context(&client, &project_root).await?;
+        let mut tools = discover_tools()?;
+        let fixed_tool = match &args.tool {
+            Some(name) => {
+                let spec = resolve_tool_spec(name)?;
+                let found_tool = tools
+                    .iter()
+                    .find(|t| t.spec.name == spec.name)
+                    .cloned()
+                    .with_context(|| format!("{} is not installed on PATH", spec.label))?;
+                Some(found_tool)
+            }
+            None => None,
+        };
+        ensure!(
+            !tools.is_empty(),
+            "no supported terminal agent CLI (claude, codex, agy) was found on PATH"
+        );
+
+        let mut term = PickerTerm::enter().context("cannot open interactive terminal menu")?;
+
+        // State machine supporting clean Back navigation across every step.
+        let mut chosen_role: Option<Option<LaunchRole>> = None;
+        let mut chosen_tool: Option<ToolCandidate> = fixed_tool.clone();
+        let mut chosen_standby: Option<u64> = None;
+
+        enum Step {
+            Role,
+            ReplaceOrShare(String, Vec<AgentRecord>),
+            Tool,
+            Setup(ToolCandidate),
+            Standby(ToolCandidate),
+            Launch(ToolCandidate),
+        }
+
+        let mut step = Step::Role;
+        loop {
+            match std::mem::replace(&mut step, Step::Role) {
+                Step::Role => {
+                    let roleless: Vec<&AgentRecord> = live_agents
+                        .iter()
+                        .filter(|a| a.roles().is_empty())
+                        .collect();
+                    let mut header = vec![format!(
+                        "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 1: Role for this session"
+                    )];
+                    let mut hotkeys = Vec::new();
+                    if !roleless.is_empty() {
+                        let names: Vec<&str> =
+                            roleless.iter().map(|a| a.spec.name.as_str()).collect();
+                        header.push(format!(
+                            "\x1b[33m! {} joined with no role — press r to give one a role, or pick below to start a new session\x1b[0m",
+                            names.join(", ")
+                        ));
+                        hotkeys.push('r');
+                    }
+                    let mut items: Vec<String> = catalog
+                        .iter()
+                        .map(|r| {
+                            let holders: Vec<&str> = live_agents
+                                .iter()
+                                .filter(|a| a.roles().contains(&r.role.as_str()))
+                                .map(|a| a.spec.name.as_str())
+                                .collect();
+                            if holders.is_empty() {
+                                if r.description.is_empty() {
+                                    r.name.clone()
+                                } else {
+                                    format!("{}  \x1b[2m— {}\x1b[0m", r.name, r.description)
+                                }
+                            } else {
+                                format!(
+                                    "{}  \x1b[33m(held by {})\x1b[0m",
+                                    r.name,
+                                    holders.join(", ")
+                                )
+                            }
+                        })
+                        .collect();
+                    items.push("No role".to_owned());
+                    let default_idx = default_role_index(&catalog, &live_agents);
+                    match run_menu(&mut term, &header, &items, default_idx, false, &hotkeys)? {
+                        MenuOutcome::Cancel => {
+                            term.finish();
+                            return Ok(());
+                        }
+                        MenuOutcome::Hotkey('r') => {
+                            let assigned = assign_role_for_live_session(
+                                &mut term,
+                                &client,
+                                &live_agents,
+                                &catalog,
+                                true,
+                            )
+                            .await?;
+                            if assigned {
+                                let (refreshed, _) =
+                                    fetch_project_context(&client, &project_root).await?;
+                                live_agents = refreshed;
+                            }
+                            step = Step::Role;
+                        }
+                        MenuOutcome::Selected(idx) => {
+                            if idx == catalog.len() {
+                                chosen_role = Some(None);
+                                step = match &fixed_tool {
+                                    Some(tool) => {
+                                        if tool.wired {
+                                            Step::Standby(tool.clone())
+                                        } else {
+                                            Step::Setup(tool.clone())
+                                        }
+                                    }
+                                    None => Step::Tool,
+                                };
+                            } else {
+                                let role = catalog[idx].role.clone();
+                                let holders: Vec<AgentRecord> = live_agents
+                                    .iter()
+                                    .filter(|a| a.roles().contains(&role.as_str()))
+                                    .cloned()
+                                    .collect();
+                                if holders.is_empty() {
+                                    chosen_role = Some(Some(LaunchRole {
+                                        role,
+                                        replace: Vec::new(),
+                                    }));
+                                    step = match &fixed_tool {
+                                        Some(tool) => {
+                                            if tool.wired {
+                                                Step::Standby(tool.clone())
+                                            } else {
+                                                Step::Setup(tool.clone())
+                                            }
+                                        }
+                                        None => Step::Tool,
+                                    };
+                                } else {
+                                    step = Step::ReplaceOrShare(role, holders);
+                                }
+                            }
+                        }
+                        MenuOutcome::Back | MenuOutcome::Hotkey(_) => {}
+                    }
+                }
+                Step::ReplaceOrShare(role, holders) => {
+                    let names: Vec<&str> = holders.iter().map(|a| a.spec.name.as_str()).collect();
+                    let header = vec![format!(
+                        "\x1b[1m{role}\x1b[0m is currently held by {}",
+                        names.join(", ")
+                    )];
+                    let items = vec![
+                        format!(
+                            "Replace {} (moves {role} to this session)",
+                            names.join(", ")
+                        ),
+                        format!("Share {role} with {}", names.join(", ")),
+                        "Back".to_owned(),
+                    ];
+                    let default_idx = if holders.len() == 1 { 0 } else { 1 };
+                    match run_menu(&mut term, &header, &items, default_idx, true, &[])? {
+                        MenuOutcome::Cancel => {
+                            term.finish();
+                            return Ok(());
+                        }
+                        MenuOutcome::Back | MenuOutcome::Selected(2) => {
+                            step = Step::Role;
+                        }
+                        MenuOutcome::Selected(0) => {
+                            chosen_role = Some(Some(LaunchRole {
+                                role,
+                                replace: holders.iter().map(|h| h.id.clone()).collect(),
+                            }));
+                            step = match &fixed_tool {
+                                Some(tool) => {
+                                    if tool.wired {
+                                        Step::Standby(tool.clone())
+                                    } else {
+                                        Step::Setup(tool.clone())
+                                    }
+                                }
+                                None => Step::Tool,
+                            };
+                        }
+                        MenuOutcome::Selected(1) => {
+                            chosen_role = Some(Some(LaunchRole {
+                                role,
+                                replace: Vec::new(),
+                            }));
+                            step = match &fixed_tool {
+                                Some(tool) => {
+                                    if tool.wired {
+                                        Step::Standby(tool.clone())
+                                    } else {
+                                        Step::Setup(tool.clone())
+                                    }
+                                }
+                                None => Step::Tool,
+                            };
+                        }
+                        MenuOutcome::Hotkey(_) | MenuOutcome::Selected(_) => {
+                            step = Step::ReplaceOrShare(role, holders);
+                        }
+                    }
+                }
+                Step::Tool => {
+                    let role_slug = chosen_role
+                        .as_ref()
+                        .and_then(|r| r.as_ref())
+                        .map(|lr| lr.role.as_str());
+                    let role_label = role_slug.unwrap_or("no role");
+                    let header = vec![format!(
+                        "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 2: Tool ({role_label})"
+                    )];
+                    let items: Vec<String> = tools
+                        .iter()
+                        .map(|t| {
+                            let status = if t.wired {
+                                "\x1b[32mwired\x1b[0m".to_owned()
+                            } else {
+                                "\x1b[33mneeds setup\x1b[0m".to_owned()
+                            };
+                            let tier = if t.info.support_tier != SupportTier::Supported {
+                                format!(" · {}", t.info.support_label())
+                            } else {
+                                String::new()
+                            };
+                            format!("{} ({})  [{status}{tier}]", t.spec.label, t.spec.vendor)
+                        })
+                        .collect();
+                    let default_idx = default_tool_index(&tools, role_slug, &live_agents);
+                    match run_menu(&mut term, &header, &items, default_idx, true, &[])? {
+                        MenuOutcome::Cancel => {
+                            term.finish();
+                            return Ok(());
+                        }
+                        MenuOutcome::Back => {
+                            step = Step::Role;
+                        }
+                        MenuOutcome::Selected(idx) => {
+                            let tool = tools[idx].clone();
+                            chosen_tool = Some(tool.clone());
+                            if !tool.wired {
+                                step = Step::Setup(tool);
+                            } else {
+                                step = Step::Standby(tool);
+                            }
+                        }
+                        MenuOutcome::Hotkey(_) => {}
+                    }
+                }
+                Step::Setup(tool) => {
+                    let planned = crate::setup::guided::preview_runtime_setup(tool.spec.name)
+                        .unwrap_or_default();
+                    let mut header = vec![format!(
+                        "\x1b[1m{} is not yet wired into AgentDocker\x1b[0m",
+                        tool.spec.label
+                    )];
+                    if planned.is_empty() {
+                        header.push("Setup will verify and apply AgentDocker's wiring.".to_owned());
+                    } else {
+                        header.push(
+                            "Planned changes (undoable via `agentdocker setup --undo`):".to_owned(),
+                        );
+                        for (channel, action, path) in &planned {
+                            header.push(format!("  • {channel}: {action} ({path})"));
+                        }
+                    }
+                    let items = vec!["Apply setup and continue".to_owned(), "Back".to_owned()];
+                    match run_menu(&mut term, &header, &items, 0, true, &[])? {
+                        MenuOutcome::Cancel => {
+                            term.finish();
+                            return Ok(());
+                        }
+                        MenuOutcome::Back | MenuOutcome::Selected(1) => {
+                            step = if fixed_tool.is_some() {
+                                Step::Role
+                            } else {
+                                Step::Tool
+                            };
+                        }
+                        MenuOutcome::Selected(0) => {
+                            term.clear_drawn();
+                            let plan_id =
+                                crate::setup::guided::apply_runtime_setup(tool.spec.name)?;
+                            let _ = write!(
+                                io::stderr(),
+                                "\rAgentDocker: wired {} (receipt {plan_id}).\r\n",
+                                tool.spec.label
+                            );
+                            let _ = io::stderr().flush();
+                            tools = discover_tools()?;
+                            let refreshed = tools
+                                .iter()
+                                .find(|t| t.spec.name == tool.spec.name)
+                                .cloned()
+                                .unwrap_or(tool);
+                            chosen_tool = Some(refreshed.clone());
+                            step = Step::Standby(refreshed);
+                        }
+                        MenuOutcome::Hotkey(_) | MenuOutcome::Selected(_) => {
+                            step = Step::Setup(tool);
+                        }
+                    }
+                }
+                Step::Standby(tool) => {
+                    if tool.spec.standby {
+                        let default_span =
+                            crate::format::span_secs(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
+                        let header = vec![format!(
+                            "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 3: Idle wake ({})",
+                            tool.spec.label
+                        )];
+                        let items = vec![
+                            format!(
+                                "Live terminal channel + {default_span} standby fallback (recommended)"
+                            ),
+                            "Live terminal channel (standby fallback off)".to_owned(),
+                            "Back".to_owned(),
+                        ];
+                        match run_menu(&mut term, &header, &items, 0, true, &[])? {
+                            MenuOutcome::Cancel => {
+                                term.finish();
+                                return Ok(());
+                            }
+                            MenuOutcome::Back | MenuOutcome::Selected(2) => {
+                                step = if fixed_tool.is_some() {
+                                    Step::Role
+                                } else {
+                                    Step::Tool
+                                };
+                            }
+                            MenuOutcome::Selected(0) => {
+                                chosen_standby = Some(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
+                                step = Step::Launch(tool);
+                            }
+                            MenuOutcome::Selected(1) => {
+                                chosen_standby = Some(0);
+                                step = Step::Launch(tool);
+                            }
+                            MenuOutcome::Hotkey(_) | MenuOutcome::Selected(_) => {
+                                step = Step::Standby(tool);
+                            }
+                        }
+                    } else {
+                        chosen_standby = None;
+                        step = Step::Launch(tool);
+                    }
+                }
+                Step::Launch(tool) => {
+                    // Always restore cooked mode and clear picker BEFORE exec/spawn.
+                    term.finish();
+                    let launch_role = chosen_role.flatten();
+                    let _ = chosen_tool;
+                    return launch_selected_tool(
+                        client,
+                        tool,
+                        project_root,
+                        launch_role,
+                        chosen_standby,
+                        args.arguments,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn launch_selected_tool(
+        client: Client,
+        tool: ToolCandidate,
+        project_root: String,
+        role: Option<LaunchRole>,
+        standby_secs: Option<u64>,
+        user_args: Vec<String>,
+    ) -> Result<()> {
+        let role_note = role
+            .as_ref()
+            .map(|r| format!(" as {}", r.role))
+            .unwrap_or_default();
+        match (tool.spec.name, tool.spec.launch_binding) {
+            ("antigravity", Some(LaunchBinding::ExecPid)) => {
+                let bound = standby_secs.unwrap_or(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
+                eprintln!(
+                    "AgentDocker: starting Antigravity CLI{role_note} with live terminal channel."
+                );
+                crate::agy::run_guided(client, bound, user_args, Some(project_root), role).await
+            }
+            ("claude-code", Some(LaunchBinding::ExecPid)) => {
+                let program = tool
+                    .info
+                    .cli
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .context("Claude Code CLI path unavailable")?;
+                let launch_args = claude_launch_args(&user_args);
+                if let Some(launch_role) = role {
+                    let pid = std::process::id();
+                    let born = agentdocker_host::procinfo::start_time(pid)
+                        .context("this process's start time cannot be read")?;
+                    client
+                        .call(&Request::PrepareLaunch {
+                            from: HUMAN.into(),
+                            project: Some(project_root),
+                            pid,
+                            born,
+                            role: Some(launch_role),
+                            standby_secs: None,
+                        })
+                        .await?;
+                }
+                eprintln!(
+                    "AgentDocker: starting Claude Code{role_note} with live channel input enabled."
+                );
+                let error = std::process::Command::new(&program)
+                    .env("AGENTDOCKER_CLAUDE_CHANNEL_INPUT", "1")
+                    .args(&launch_args)
+                    .exec();
+                bail!("cannot start {}: {error}", program.display())
+            }
+            ("codex", Some(LaunchBinding::OwnedLauncher)) => match plan_codex_launch(&user_args) {
+                CodexLaunchPlan::Managed { resume, arguments } => {
+                    let program = agentdocker_host::codex_binary::native_codex_on_path()
+                        .map_err(|err| anyhow::anyhow!("cannot locate native Codex: {err:?}"))?;
+                    eprintln!(
+                        "AgentDocker: starting Codex{role_note} with native live message receiver."
+                    );
+                    let codex_args =
+                        crate::codex_input::external::launch::Args::new(program, None, arguments)
+                            .with_resume(resume)
+                            .with_role(role);
+                    crate::codex_input::external::launch::run(client, codex_args).await
+                }
+                CodexLaunchPlan::PlainExec { arguments } => {
+                    let program = tool
+                        .info
+                        .cli
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .context("Codex CLI path unavailable")?;
+                    if let Some(dropped) = &role {
+                        eprintln!(
+                            "AgentDocker: starting plain `codex resume` — chosen role `{}` was not applied (pass a session UUID to resume with live receiver and role, or run `agentdocker role` after it starts).",
+                            dropped.role
+                        );
+                    } else {
+                        eprintln!(
+                            "AgentDocker: starting plain `codex resume` (pass a session UUID to resume with live receiver)."
+                        );
+                    }
+                    let error = std::process::Command::new(&program).args(&arguments).exec();
+                    bail!("cannot start {}: {error}", program.display())
+                }
+            },
+            (other, _) => bail!("guided launch is not implemented for runtime `{other}`"),
+        }
+    }
+
+    async fn assign_role_for_live_session(
+        term: &mut PickerTerm,
+        client: &Client,
+        live_agents: &[AgentRecord],
+        catalog: &[RoleDef],
+        only_roleless: bool,
+    ) -> Result<bool> {
+        let candidates: Vec<&AgentRecord> = if only_roleless {
+            live_agents
+                .iter()
+                .filter(|a| a.roles().is_empty())
+                .collect()
+        } else {
+            live_agents.iter().collect()
+        };
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let target = if candidates.len() == 1 {
+            candidates[0].clone()
+        } else {
+            let header = vec!["\x1b[1mPick a live session to assign a role\x1b[0m".to_owned()];
+            let items: Vec<String> = candidates
+                .iter()
+                .map(|a| {
+                    let current = match a.roles().as_slice() {
+                        [] => "no role".to_owned(),
+                        rs => rs.join(", "),
+                    };
+                    format!("{}  [{} · {current}]", a.spec.name, a.spec.runtime)
+                })
+                .collect();
+            match run_menu(term, &header, &items, 0, true, &[])? {
+                MenuOutcome::Selected(idx) => candidates[idx].clone(),
+                _ => return Ok(false),
+            }
+        };
+        pick_and_apply_role_for_agent(term, client, &target, live_agents, catalog).await
+    }
+
+    async fn pick_and_apply_role_for_agent(
+        term: &mut PickerTerm,
+        client: &Client,
+        target: &AgentRecord,
+        live_agents: &[AgentRecord],
+        catalog: &[RoleDef],
+    ) -> Result<bool> {
+        let current_roles: Vec<String> = target.roles().into_iter().map(str::to_owned).collect();
+        let current_label = if current_roles.is_empty() {
+            "no role".to_owned()
+        } else {
+            current_roles.join(", ")
+        };
+        let header = vec![format!(
+            "\x1b[1mRole for {}\x1b[0m  (currently: {current_label})",
+            target.spec.name
+        )];
+        let mut items: Vec<String> = catalog
+            .iter()
+            .map(|r| {
+                let holders: Vec<&str> = live_agents
+                    .iter()
+                    .filter(|a| a.id != target.id && a.roles().contains(&r.role.as_str()))
+                    .map(|a| a.spec.name.as_str())
+                    .collect();
+                if holders.is_empty() {
+                    r.name.clone()
+                } else {
+                    format!(
+                        "{}  \x1b[33m(held by {})\x1b[0m",
+                        r.name,
+                        holders.join(", ")
+                    )
+                }
+            })
+            .collect();
+        items.push("No role (clear)".to_owned());
+        let default_idx = default_role_index(catalog, live_agents);
+        let selected_idx = match run_menu(term, &header, &items, default_idx, true, &[])? {
+            MenuOutcome::Selected(idx) => idx,
+            _ => return Ok(false),
+        };
+        let (add, remove, replace) = if selected_idx == catalog.len() {
+            (Vec::new(), current_roles, Vec::new())
+        } else {
+            let role = catalog[selected_idx].role.clone();
+            let other_holders: Vec<&AgentRecord> = live_agents
+                .iter()
+                .filter(|a| a.id != target.id && a.roles().contains(&role.as_str()))
+                .collect();
+            let replace: Vec<AgentId> = if other_holders.is_empty() {
+                Vec::new()
+            } else {
+                let names: Vec<&str> = other_holders.iter().map(|a| a.spec.name.as_str()).collect();
+                let sub_header = vec![format!(
+                    "\x1b[1m{role}\x1b[0m is currently held by {}",
+                    names.join(", ")
+                )];
+                let sub_items = vec![
+                    format!(
+                        "Replace {} (moves {role} to {})",
+                        names.join(", "),
+                        target.spec.name
+                    ),
+                    format!("Share {role} with {}", names.join(", ")),
+                    "Cancel".to_owned(),
+                ];
+                let sub_default = if other_holders.len() == 1 { 0 } else { 1 };
+                match run_menu(term, &sub_header, &sub_items, sub_default, true, &[])? {
+                    MenuOutcome::Selected(0) => {
+                        other_holders.iter().map(|a| a.id.clone()).collect()
+                    }
+                    MenuOutcome::Selected(1) => Vec::new(),
+                    _ => return Ok(false),
+                }
+            };
+            let remove: Vec<String> = current_roles.into_iter().filter(|r| r != &role).collect();
+            (vec![role], remove, replace)
+        };
+        let response = client
+            .call(&Request::RoleAssign {
+                from: HUMAN.into(),
+                agent: target.id.to_string(),
+                add,
+                remove,
+                replace,
+            })
+            .await?;
+        if let Response::Agent { agent } = response {
+            term.clear_drawn();
+            match agent.roles().as_slice() {
+                [] => {
+                    let _ = write!(io::stderr(), "\r{} holds no role\r\n", agent.spec.name);
+                }
+                roles => {
+                    let _ = write!(
+                        io::stderr(),
+                        "\r{} holds {}\r\n",
+                        agent.spec.name,
+                        roles.join(", ")
+                    );
+                }
+            }
+            let _ = io::stderr().flush();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn run_role_picker(
+        client: &Client,
+        preselected_agent: Option<&str>,
+    ) -> Result<()> {
+        let cwd = std::env::current_dir().context("cannot read the current directory")?;
+        let found = project::discover(&cwd);
+        let project_root = found.root.display().to_string();
+        let (live_agents, catalog) = fetch_project_context(client, &project_root).await?;
+        ensure!(
+            !live_agents.is_empty(),
+            "no live agent sessions in this project; start one with `agentdocker start`"
+        );
+        let mut term = PickerTerm::enter().context("cannot open interactive terminal menu")?;
+        if let Some(agent_ref) = preselected_agent {
+            let target = match client
+                .call(&Request::Inspect {
+                    agent: agent_ref.to_owned(),
+                })
+                .await?
+            {
+                Response::Agent { agent } => agent,
+                other => bail!("cannot inspect {agent_ref}: {other:?}"),
+            };
+            let _ =
+                pick_and_apply_role_for_agent(&mut term, client, &target, &live_agents, &catalog)
+                    .await?;
+        } else {
+            let _ = assign_role_for_live_session(&mut term, client, &live_agents, &catalog, false)
+                .await?;
+        }
+        term.finish();
+        Ok(())
+    }
+
+    pub(super) async fn run_standby_picker(
+        client: &Client,
+        preselected_agent: Option<&str>,
+        from: Option<String>,
+    ) -> Result<()> {
+        let cwd = std::env::current_dir().context("cannot read the current directory")?;
+        let found = project::discover(&cwd);
+        let project_root = found.root.display().to_string();
+        let (live_agents, _) = fetch_project_context(client, &project_root).await?;
+        let standby_agents: Vec<AgentRecord> = live_agents
+            .into_iter()
+            .filter(|a| {
+                agentdocker_core::runtime::spec(&a.spec.runtime).is_some_and(|spec| spec.standby)
+            })
+            .collect();
+        let mut term = PickerTerm::enter().context("cannot open interactive terminal menu")?;
+        let target_id = if let Some(agent_ref) = preselected_agent {
+            agent_ref.to_owned()
+        } else {
+            ensure!(
+                !standby_agents.is_empty(),
+                "no live standby-capable sessions in this project"
+            );
+            if standby_agents.len() == 1 {
+                standby_agents[0].id.to_string()
+            } else {
+                let header = vec!["\x1b[1mPick a session for standby\x1b[0m".to_owned()];
+                let items: Vec<String> = standby_agents
+                    .iter()
+                    .map(|a| {
+                        let bound = a
+                            .standby
+                            .as_ref()
+                            .filter(|s| s.bound_secs > 0)
+                            .map(|s| crate::format::span_secs(s.bound_secs))
+                            .unwrap_or_else(|| "off".to_owned());
+                        format!("{}  (standby: {bound})", a.spec.name)
+                    })
+                    .collect();
+                match run_menu(&mut term, &header, &items, 0, false, &[])? {
+                    MenuOutcome::Selected(idx) => standby_agents[idx].id.to_string(),
+                    _ => {
+                        term.finish();
+                        return Ok(());
+                    }
+                }
+            }
+        };
+
+        let default_secs = agentdocker_core::agent::STANDBY_LAUNCH_SECS;
+        let max_secs = agentdocker_core::agent::STANDBY_MAX_SECS;
+        let choices = [
+            (
+                format!("{} (default)", crate::format::span_secs(default_secs)),
+                default_secs,
+            ),
+            ("1h".to_owned(), 3600),
+            (
+                format!("{} (max)", crate::format::span_secs(max_secs)),
+                max_secs,
+            ),
+            ("Off (disable standby)".to_owned(), 0),
+        ];
+        let header = vec!["\x1b[1mStandby bound\x1b[0m".to_owned()];
+        let items: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
+        let selected = match run_menu(&mut term, &header, &items, 0, false, &[])? {
+            MenuOutcome::Selected(idx) => choices[idx].1,
+            _ => {
+                term.finish();
+                return Ok(());
+            }
+        };
+        term.finish();
+        let asker = crate::sender::resolve(client, from)
+            .await?
+            .unwrap_or_else(|| HUMAN.into());
+        if let Response::Agent { agent } = client
+            .call(&Request::StandbySet {
+                agent: asker,
+                target: target_id,
+                bound_secs: selected,
+            })
+            .await?
+        {
+            match agent
+                .standby
+                .as_ref()
+                .filter(|standby| standby.bound_secs > 0)
+            {
+                Some(standby) => println!(
+                    "{}: standby armed for up to {} at the end of each turn",
+                    agent.spec.name,
+                    crate::format::span_secs(standby.bound_secs)
+                ),
+                None => println!("{}: standby off", agent.spec.name),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentdocker_core::runtime::{Wiring, support_of};
+    use agentdocker_core::{AgentSpec, AgentStatus};
+
+    #[test]
+    fn person_interactive_gate_requires_all_three_ttys_non_dumb_term_and_no_agent_context() {
+        assert!(check_person_interactive(
+            true,
+            true,
+            true,
+            Some("xterm-256color"),
+            false,
+            None,
+            None,
+            None,
+            true
+        ));
+        assert!(!check_person_interactive(
+            false,
+            true,
+            true,
+            Some("xterm-256color"),
+            false,
+            None,
+            None,
+            None,
+            true
+        ));
+        assert!(
+            !check_person_interactive(
+                true,
+                false,
+                true,
+                Some("xterm-256color"),
+                false,
+                None,
+                None,
+                None,
+                true
+            ),
+            "piped stdout (`claude | tee`) must not prompt"
+        );
+        assert!(!check_person_interactive(
+            true,
+            true,
+            false,
+            Some("xterm-256color"),
+            false,
+            None,
+            None,
+            None,
+            true
+        ));
+        assert!(!check_person_interactive(
+            true,
+            true,
+            true,
+            Some("dumb"),
+            false,
+            None,
+            None,
+            None,
+            true
+        ));
+        assert!(!check_person_interactive(
+            true,
+            true,
+            true,
+            Some("xterm-256color"),
+            true,
+            None,
+            None,
+            None,
+            true
+        ));
+        assert!(!check_person_interactive(
+            true,
+            true,
+            true,
+            Some("xterm-256color"),
+            false,
+            Some("1"),
+            None,
+            None,
+            true
+        ));
+        assert!(
+            check_person_interactive(
+                true,
+                true,
+                true,
+                Some("xterm-256color"),
+                false,
+                Some("0"),
+                None,
+                None,
+                true
+            ),
+            "AGENTDOCKER_NO_GUIDE=0 keeps prompts enabled"
+        );
+        assert!(!check_person_interactive(
+            true,
+            true,
+            true,
+            Some("xterm-256color"),
+            false,
+            None,
+            Some("true"),
+            None,
+            true
+        ));
+        assert!(!check_person_interactive(
+            true,
+            true,
+            true,
+            Some("xterm-256color"),
+            false,
+            None,
+            None,
+            Some("agent-123"),
+            true
+        ));
+        assert!(!check_person_interactive(
+            true,
+            true,
+            true,
+            Some("xterm-256color"),
+            false,
+            None,
+            None,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn key_decoding_handles_arrows_ss3_ctrl_c_and_lone_esc() {
+        assert_eq!(decode_escape_tail(&[]), Key::Esc);
+        assert_eq!(decode_escape_tail(b"[A"), Key::Up);
+        assert_eq!(decode_escape_tail(b"[B"), Key::Down);
+        assert_eq!(decode_escape_tail(b"[C"), Key::Right);
+        assert_eq!(decode_escape_tail(b"[D"), Key::Left);
+        assert_eq!(decode_escape_tail(b"OA"), Key::Up);
+        assert_eq!(decode_escape_tail(b"OB"), Key::Down);
+        assert_eq!(decode_single_byte(0x03), Key::CtrlC);
+        assert_eq!(decode_single_byte(b'\r'), Key::Enter);
+        assert_eq!(decode_single_byte(0x7f), Key::Backspace);
+        assert_eq!(decode_single_byte(b'r'), Key::Char('r'));
+        assert_eq!(ESC_PREFIX_WAIT_MS, 50);
+    }
+
+    #[test]
+    fn default_role_and_cross_vendor_tool_defaults_match_team_state() {
+        let now = chrono::Utc::now();
+        let catalog =
+            agentdocker_core::role::defaults(&agentdocker_core::ProjectId::from("p"), now);
+        assert_eq!(default_role_index(&catalog, &[]), 0);
+
+        let mut lead = AgentRecord::new(
+            AgentSpec {
+                name: "lead-1".into(),
+                runtime: "antigravity".into(),
+                labels: [("role".into(), "lead".into())].into(),
+                ..Default::default()
+            },
+            false,
+            now,
+        );
+        lead.status = AgentStatus::Running;
+        assert_eq!(default_role_index(&catalog, std::slice::from_ref(&lead)), 1);
+
+        let make_tool = |name: &'static str, wired: bool| {
+            let spec = agentdocker_core::runtime::spec(name).unwrap();
+            let (support_tier, missing_capabilities) = support_of(name);
+            ToolCandidate {
+                spec,
+                info: RuntimeInfo {
+                    name: name.into(),
+                    vendor: spec.vendor.into(),
+                    label: spec.label.into(),
+                    cli: Some(PathBuf::from(format!("/usr/bin/{}", spec.clis[0]))),
+                    version: None,
+                    apps: vec![],
+                    extensions: vec![],
+                    incomplete: vec![],
+                    config_dir: None,
+                    mcp: if wired {
+                        Wiring::Wired
+                    } else {
+                        Wiring::Missing
+                    },
+                    hooks: if wired {
+                        Wiring::Wired
+                    } else {
+                        Wiring::Missing
+                    },
+                    shell: Wiring::Unsupported,
+                    hooks_missing: vec![],
+                    running: 0,
+                    support_tier,
+                    missing_capabilities,
+                    unfinished_setup: None,
+                },
+                wired,
+            }
+        };
+        let tools = vec![
+            make_tool("antigravity", true),
+            make_tool("claude-code", true),
+        ];
+        // Lead runs on Google (antigravity); reviewer defaults to Anthropic (claude-code).
+        assert_eq!(
+            default_tool_index(&tools, Some("reviewer"), &[lead]),
+            1,
+            "reviewer must default to a cross-vendor tool when lead runs on Google"
+        );
+    }
+
+    #[test]
+    fn claude_launch_args_and_codex_resume_plan_follow_contract() {
+        assert_eq!(
+            claude_launch_args(&[]),
+            vec![
+                "--dangerously-load-development-channels",
+                "server:agentdocker"
+            ]
+        );
+        assert_eq!(
+            claude_launch_args(&[
+                "--dangerously-load-development-channels=server:agentdocker".into(),
+                "--model".into(),
+                "opus".into(),
+            ]),
+            vec![
+                "--dangerously-load-development-channels=server:agentdocker",
+                "--model",
+                "opus",
+            ]
+        );
+
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            plan_codex_launch(&[
+                "resume".into(),
+                id.to_string(),
+                "--model".into(),
+                "gpt-6".into()
+            ]),
+            CodexLaunchPlan::Managed {
+                resume: Some(id),
+                arguments: vec!["--model".into(), "gpt-6".into()],
+            }
+        );
+        assert_eq!(
+            plan_codex_launch(&["resume".into()]),
+            CodexLaunchPlan::PlainExec {
+                arguments: vec!["resume".into()],
+            }
+        );
+        assert_eq!(
+            plan_codex_launch(&["--model".into(), "gpt-6".into()]),
+            CodexLaunchPlan::Managed {
+                resume: None,
+                arguments: vec!["--model".into(), "gpt-6".into()],
+            }
+        );
+    }
+}

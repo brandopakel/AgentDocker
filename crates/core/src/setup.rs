@@ -232,6 +232,9 @@ pub enum WriteState {
     PartlyWritten,
     /// Stopped after recording the start of an undo (`undoing`): files may be partly undone.
     PartlyUndone,
+    /// A write state written by a newer release that this client does not recognize.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The latest unfinished setup attempt that still applies to a runtime.
@@ -289,8 +292,57 @@ impl UnfinishedSetup {
                     None => format!("Setup {} {verb} (never written). Next: `{next}`", self.id),
                 }
             }
+            WriteState::Unknown => {
+                let next = self
+                    .next_command
+                    .as_deref()
+                    .unwrap_or("agentdocker setup --preview");
+                match self.reason.as_deref() {
+                    Some(reason) => format!(
+                        "Setup {} did not complete: {reason}. Next: `{next}`",
+                        self.id
+                    ),
+                    None => format!("Setup {} did not complete. Next: `{next}`", self.id),
+                }
+            }
         }
     }
+}
+
+/// Whether a setup receipt touches only auxiliary non-tool configuration
+/// (`agentfile`, `git` pre-commit hook, or `shell`-only startup block),
+/// including no-change `--shell` and `--git-hook` plans identified solely by
+/// their notes.
+///
+/// Both the CLI's refusal-pruning pass and the host receipt reader call this
+/// single rule so `--list`, `--health`, and `runtimes` never disagree on
+/// whether an applied auxiliary receipt supersedes a tool refusal.
+pub fn is_auxiliary<'a, I, J>(changes: I, has_delegated: bool, notes: J) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+    J: IntoIterator<Item = &'a str>,
+{
+    if has_delegated {
+        return false;
+    }
+    let mut any_change = false;
+    for (runtime, channel) in changes {
+        any_change = true;
+        if !(runtime == "agentfile" || runtime == "git" || channel == "shell") {
+            return false;
+        }
+    }
+    if any_change {
+        return true;
+    }
+    let mut any_note = false;
+    for note in notes {
+        any_note = true;
+        if !(note.starts_with("shell:") || note.starts_with("git hook:")) {
+            return false;
+        }
+    }
+    any_note
 }
 
 /// Public metadata from one setup receipt, without private file snapshots.
@@ -739,5 +791,70 @@ mod tests {
             .expect("partly written apply stays visible until resumed or undone");
         assert_eq!(hit.write_state, WriteState::PartlyWritten);
         assert_eq!(hit.phase, Phase::Applying);
+    }
+
+    #[test]
+    fn unknown_write_state_deserializes_and_summarizes_without_guessing_writes() {
+        let decoded: WriteState = serde_json::from_value(serde_json::json!("migrating")).unwrap();
+        assert_eq!(decoded, WriteState::Unknown);
+        let unfinished = UnfinishedSetup {
+            id: "44444444-4444-4444-8444-444444444444".into(),
+            phase: Phase::Applying,
+            write_state: decoded,
+            reason: Some("future state".into()),
+            next_command: Some("agentdocker setup --list".into()),
+        };
+        let line = unfinished.summary_line();
+        assert!(line.contains("did not complete"), "{line}");
+        assert!(
+            !line.contains("never written") && !line.contains("partly written"),
+            "{line}"
+        );
+        assert!(line.contains("agentdocker setup --list"), "{line}");
+    }
+
+    #[test]
+    fn is_auxiliary_covers_changes_and_no_change_shell_or_git_hook_notes() {
+        assert!(is_auxiliary(
+            [("claude-code", "shell")],
+            false,
+            std::iter::empty()
+        ));
+        assert!(is_auxiliary(
+            [("git", "pre-commit hook")],
+            false,
+            std::iter::empty()
+        ));
+        assert!(is_auxiliary(
+            [("agentfile", "agentfile")],
+            false,
+            std::iter::empty()
+        ));
+        assert!(is_auxiliary(
+            std::iter::empty(),
+            false,
+            ["shell: ~/.zshrc already starts every `claude` with the channel flag"]
+        ));
+        assert!(is_auxiliary(
+            std::iter::empty(),
+            false,
+            ["git hook: /repo/.git/hooks/pre-commit already refuses commits"]
+        ));
+        assert!(!is_auxiliary(
+            [("claude-code", "hooks")],
+            false,
+            std::iter::empty()
+        ));
+        assert!(!is_auxiliary(
+            [("claude-code", "shell")],
+            true,
+            std::iter::empty()
+        ));
+        assert!(!is_auxiliary(std::iter::empty(), false, std::iter::empty()));
+        assert!(!is_auxiliary(
+            std::iter::empty(),
+            false,
+            ["Restart the selected provider session after applying."]
+        ));
     }
 }

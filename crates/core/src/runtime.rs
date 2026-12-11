@@ -375,6 +375,20 @@ const OPENCODE_CAPABILITIES: &[Capability] = &[
     Capability::TruthfulStatus,
 ];
 
+/// How AgentDocker binds a pre-launch role/standby grant when a person starts
+/// an interactive terminal session through `agentdocker start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchBinding {
+    /// `agentdocker start` registers a `(pid, born)` pre-launch grant via
+    /// `prepare_launch` and starts the runtime (`exec` or owned-PTY child)
+    /// whose hooks register under that `(pid, born)`.
+    ExecPid,
+    /// AgentDocker's own launcher runs in the person's process tree, registers
+    /// the child session, and calls `role_assign` right after `register`.
+    OwnedLauncher,
+}
+
 /// One runtime AgentDocker can recognise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeSpec {
@@ -396,6 +410,12 @@ pub struct RuntimeSpec {
     pub mcp: McpWiring,
     /// AgentDocker ships a hooks adapter for it.
     pub hooks: bool,
+    /// Its turn-end hook can stand by for messages (with an idle-wake standby
+    /// fallback option in `agentdocker start` and `agentdocker standby`).
+    pub standby: bool,
+    /// How `agentdocker start` binds a person's pre-launch role grant to a
+    /// session it launches; `None` for runtimes without guided terminal launch.
+    pub launch_binding: Option<LaunchBinding>,
     /// Conformance capabilities this runtime passes on macOS (and on other
     /// platforms unless [`Self::linux_capabilities`] or
     /// [`Self::windows_capabilities`] overrides them).
@@ -419,6 +439,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".claude.json",
         },
         hooks: true,
+        standby: false,
+        launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -440,6 +462,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             McpWiring::None
         },
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: Some(&[]),
         windows_capabilities: Some(&[]),
@@ -458,6 +482,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -475,6 +501,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codex/config.toml",
         },
         hooks: true,
+        standby: false,
+        launch_binding: Some(LaunchBinding::OwnedLauncher),
         capabilities: Capability::ALL,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -490,6 +518,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: Some(&[]),
         windows_capabilities: Some(&[]),
@@ -505,6 +535,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: Some(&[]),
         windows_capabilities: Some(&[]),
@@ -523,6 +555,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -540,6 +574,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/settings.json",
         },
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -561,6 +597,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/config/mcp_config.json",
         },
         hooks: true,
+        standby: true,
+        launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
         linux_capabilities: None,
         windows_capabilities: Some(MCP_ONLY_CAPABILITIES),
@@ -578,6 +616,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".cursor/mcp.json",
         },
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -595,6 +635,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codeium/windsurf/mcp_config.json",
         },
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: Some(MCP_ONLY_NO_DISCOVERY),
@@ -610,6 +652,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".copilot"),
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -630,6 +674,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         // An editor bundle does not prove an agent extension is installed.
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: Some(&[]),
@@ -645,6 +691,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -660,6 +708,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/goose"),
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -675,6 +725,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/amp"),
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -692,6 +744,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".config/opencode/opencode.json",
         },
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: OPENCODE_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -712,6 +766,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/cagent"),
         mcp: McpWiring::AgentConfig,
         hooks: false,
+        standby: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -794,6 +850,16 @@ pub fn support_of(name: &str) -> (SupportTier, Vec<Capability>) {
     }
 }
 
+/// Deserialize `RuntimeInfoWire.unfinished_setup` leniently so a future
+/// `Phase` word or extended wire shape degrades this optional field to `None`
+/// instead of failing the entire `runtimes` response parse.
+fn deserialize_lenient_unfinished<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::setup::UnfinishedSetup>, D::Error> {
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
 #[derive(Deserialize)]
 struct RuntimeInfoWire {
     name: String,
@@ -823,7 +889,7 @@ struct RuntimeInfoWire {
     support_tier: Option<SupportTier>,
     #[serde(default)]
     missing_capabilities: Option<Vec<Capability>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_unfinished")]
     unfinished_setup: Option<crate::setup::UnfinishedSetup>,
 }
 
@@ -1320,6 +1386,27 @@ mod tests {
         assert!(antigravity.iter().all(|(event, _)| *event != "SessionEnd"));
         let spec = spec("antigravity").unwrap();
         assert_eq!((spec.vendor, spec.clis), ("Google", &["agy"][..]));
+        assert_eq!(spec.launch_binding, Some(LaunchBinding::ExecPid));
+        assert!(spec.standby);
+        assert!(!crate::runtime::spec("claude-code").unwrap().standby);
+        assert!(!crate::runtime::spec("codex").unwrap().standby);
+        assert_eq!(
+            crate::runtime::spec("claude-code").unwrap().launch_binding,
+            Some(LaunchBinding::ExecPid)
+        );
+        assert_eq!(
+            crate::runtime::spec("codex").unwrap().launch_binding,
+            Some(LaunchBinding::OwnedLauncher)
+        );
+        for rt in RUNTIMES {
+            if rt.support_tier_on("macos") == SupportTier::Supported {
+                assert!(
+                    rt.launch_binding.is_some(),
+                    "supported runtime {} must declare launch_binding",
+                    rt.name
+                );
+            }
+        }
     }
 
     #[test]
@@ -1353,5 +1440,45 @@ mod tests {
             round_trip.unfinished_setup,
             with_unfinished.unfinished_setup
         );
+
+        // A future write_state word decodes to WriteState::Unknown without failing RuntimeInfo.
+        let future_write_state: RuntimeInfo = serde_json::from_value(serde_json::json!({
+            "name": "codex",
+            "vendor": "OpenAI",
+            "label": "Codex",
+            "mcp": "missing",
+            "hooks": "missing",
+            "unfinished_setup": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "phase": "applying",
+                "write_state": "migrating",
+                "reason": "future daemon state"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            future_write_state
+                .unfinished_setup
+                .as_ref()
+                .map(|u| u.write_state),
+            Some(crate::setup::WriteState::Unknown)
+        );
+
+        // A future phase word in unfinished_setup degrades leniently to None rather than failing `runtimes`.
+        let future_phase: RuntimeInfo = serde_json::from_value(serde_json::json!({
+            "name": "codex",
+            "vendor": "OpenAI",
+            "label": "Codex",
+            "mcp": "missing",
+            "hooks": "missing",
+            "unfinished_setup": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "phase": "future_phase",
+                "write_state": "never_written"
+            }
+        }))
+        .unwrap();
+        assert_eq!(future_phase.name, "codex");
+        assert_eq!(future_phase.unfinished_setup, None);
     }
 }
