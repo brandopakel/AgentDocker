@@ -8,6 +8,32 @@ use crate::{
     ProjectId, ProjectRef, ResourceKey, VcsState,
 };
 
+/// Why a pre-launch grant (`prepare_launch` / `standby_launch`) expired
+/// without being applied to a registering session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchGrantExpiry {
+    /// Kept past its 10-minute registration window without matching a session.
+    Timeout,
+    /// The launched process exited before registering with AgentDocker.
+    ProcessExited,
+    /// The process registered in a different project than the grant named.
+    ProjectMismatch,
+    #[serde(other)]
+    Unknown,
+}
+
+impl LaunchGrantExpiry {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Timeout => "timed out waiting for registration",
+            Self::ProcessExited => "process exited before registering",
+            Self::ProjectMismatch => "session registered in a different project",
+            Self::Unknown => "unknown reason",
+        }
+    }
+}
+
 /// An opaque position in one durable event log. Retain the complete cursor:
 /// a sequence alone cannot distinguish another database or rewritten history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,6 +613,16 @@ pub enum EventKind {
     AgentStandbyEnded {
         agent: AgentId,
         reason: crate::agent::StandbyEnd,
+    },
+    /// A pre-launch grant (`prepare_launch` / `standby_launch`) expired or
+    /// failed to match before applying to a registering session.
+    LaunchGrantExpired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        pid: u32,
+        reason: LaunchGrantExpiry,
     },
     /// A record has learned what its provider says of its conversation:
     /// the role the provider gave the thread and the thread that spawned

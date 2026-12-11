@@ -13,7 +13,11 @@
 
 use super::*;
 use agentdocker_core::HUMAN;
-use agentdocker_core::agent::{Standby, StandbyEnd, StandbyEnded, StandingBy, standby_change};
+use agentdocker_core::agent::{
+    Standby, StandbyEnd, StandbyEnded, StandingBy, check_role, standby_change,
+};
+use agentdocker_core::event::LaunchGrantExpiry;
+use agentdocker_core::protocol::LaunchRole;
 
 /// How often a waiting standby looks at its agent's queue.
 const POLL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -35,8 +39,9 @@ pub(super) struct Standbys {
     /// Senders of messages involved in a PTY wake (`agent -> (message -> from)`),
     /// retained across timeout so a late wake can notify them as read (`F4`).
     pub(super) pty_senders: HashMap<AgentId, HashMap<MessageId, String>>,
-    /// Launches to stand by whose session has not registered yet.
-    launches: Vec<Launch>,
+    /// Pre-launch grants (`prepare_launch` / `standby_launch`) whose session
+    /// has not registered yet. One grant per pid.
+    launches: Vec<LaunchGrant>,
 }
 
 struct PendingWake {
@@ -45,10 +50,12 @@ struct PendingWake {
     messages: Vec<(MessageId, String)>,
 }
 
-struct Launch {
+pub(super) struct LaunchGrant {
     pid: u32,
     born: DateTime<Utc>,
-    bound_secs: u64,
+    project: Option<ProjectId>,
+    role: Option<LaunchRole>,
+    standby_secs: Option<u64>,
     at: DateTime<Utc>,
 }
 
@@ -243,7 +250,9 @@ impl State {
         }
     }
 
-    /// The person's launch to stand by, kept until its session registers.
+    /// The person's launch to stand by, kept in the unified launch-grant table
+    /// until its session registers. Superseded by `prepare_launch`, kept for
+    /// older CLIs.
     pub(super) fn standby_launch(
         &mut self,
         reference: &str,
@@ -273,58 +282,307 @@ impl State {
                 "a session stands by only where the Antigravity CLI's hooks are installed, which is not Windows",
             );
         }
-        let now = Utc::now();
-        let launches = &mut self.standbys.launches;
-        launches.retain(|launch| now - launch.at < LAUNCH_KEPT && launch.pid != pid);
-        launches.push(Launch {
+        self.insert_launch_grant(LaunchGrant {
             pid,
             born,
-            bound_secs,
-            at: now,
+            project: None,
+            role: None,
+            standby_secs: Some(bound_secs),
+            at: Utc::now(),
         });
         Response::Ok
     }
 
-    /// Arm a session a launch to stand by started, once it registers: the
-    /// one whose process is the launch's, by pid and birth.
-    pub(super) fn arm_launched(&mut self, registered: &AgentRecord) {
-        let (Some(pid), Some(born)) = (registered.pid, registered.process_started_at) else {
-            return;
+    /// The person's pre-launch grant (`agentdocker start`, `agentdocker agy`),
+    /// keyed on `(pid, born)` and stored in the single launch-grant table.
+    pub(super) fn prepare_launch(
+        &mut self,
+        reference: &str,
+        project: Option<ProjectId>,
+        pid: u32,
+        born: DateTime<Utc>,
+        role: Option<LaunchRole>,
+        standby_secs: Option<u64>,
+    ) -> Response {
+        let actor = match self.actor(reference) {
+            Ok(actor) => actor,
+            Err(response) => return *response,
         };
-        let Some(at) = self
+        if !actor.human {
+            return Response::error(
+                ErrorCode::Forbidden,
+                "only the person prepares a session launch",
+            );
+        }
+        let standby_secs = standby_secs.filter(|secs| *secs > 0);
+        if role.is_none() && standby_secs.is_none() {
+            return Response::error(
+                ErrorCode::Invalid,
+                "prepare_launch requires a role or a standby bound",
+            );
+        }
+        if let Some(bound_secs) = standby_secs {
+            if bound_secs > agentdocker_core::agent::STANDBY_MAX_SECS {
+                return Response::error(
+                    ErrorCode::Invalid,
+                    "a standby is between one second and 24 hours",
+                );
+            }
+            if !stands_by("antigravity") {
+                return Response::error(
+                    ErrorCode::Unavailable,
+                    "a session stands by only where the Antigravity CLI's hooks are installed, which is not Windows",
+                );
+            }
+        }
+        if let Some(launch_role) = &role {
+            if let Err(reason) = check_role(&launch_role.role) {
+                return Response::error(ErrorCode::Invalid, reason);
+            }
+            let Some(project_id) = &project else {
+                return Response::error(
+                    ErrorCode::Invalid,
+                    "a role launch grant requires a project",
+                );
+            };
+            let catalog = match self.project_roles(project_id) {
+                Ok(catalog) => catalog,
+                Err(response) => return *response,
+            };
+            if !catalog.iter().any(|c| c.role == launch_role.role) {
+                let names: Vec<&str> = catalog.iter().map(|r| r.role.as_str()).collect();
+                return Response::Error {
+                    code: ErrorCode::Invalid,
+                    message: format!(
+                        "the project has no role called {}; its roles are {}",
+                        launch_role.role,
+                        names.join(", ")
+                    ),
+                    details: Some(serde_json::json!({ "roles": names })),
+                };
+            }
+        }
+        let grant = LaunchGrant {
+            pid,
+            born,
+            project,
+            role,
+            standby_secs,
+            at: Utc::now(),
+        };
+        // If the session already registered during the launch race window,
+        // apply immediately instead of leaving the grant waiting unused.
+        let existing = self
+            .registry
+            .all()
+            .into_iter()
+            .find(|a| {
+                a.status.is_live() && a.pid == Some(pid) && a.process_started_at == Some(born)
+            })
+            .cloned();
+        if let Some(existing) = existing {
+            self.apply_grant_to_record(&existing, grant);
+            return self.write_failure().unwrap_or(Response::Ok);
+        }
+        self.insert_launch_grant(grant);
+        Response::Ok
+    }
+
+    fn insert_launch_grant(&mut self, grant: LaunchGrant) {
+        let launches = &mut self.standbys.launches;
+        launches.retain(|existing| existing.pid != grant.pid);
+        launches.push(grant);
+    }
+
+    /// Apply a pending pre-launch grant (`prepare_launch` / `standby_launch`)
+    /// matching `registered`'s `(pid, born)`, consuming it at most once.
+    pub(super) fn apply_launch_grant(&mut self, registered: &AgentRecord) -> Option<AgentRecord> {
+        let (Some(pid), Some(born)) = (registered.pid, registered.process_started_at) else {
+            return None;
+        };
+        let at = self
             .standbys
             .launches
             .iter()
-            .position(|launch| launch.pid == pid && launch.born == born)
-        else {
-            return;
-        };
-        let launch = self.standbys.launches.remove(at);
-        if registered
-            .standby
-            .as_ref()
-            .is_some_and(|standby| standby.launched)
-        {
-            return;
+            .position(|launch| launch.pid == pid && launch.born == born)?;
+        let grant = self.standbys.launches.remove(at);
+        self.apply_grant_to_record(registered, grant)
+    }
+
+    fn apply_grant_to_record(
+        &mut self,
+        registered: &AgentRecord,
+        grant: LaunchGrant,
+    ) -> Option<AgentRecord> {
+        let now = Utc::now();
+        if let Some(launch_role) = grant.role {
+            let registered_project = registered.project.as_ref().map(ProjectRef::id);
+            if grant.project.is_some() && registered_project != grant.project {
+                self.record_launch_grant_expired(
+                    grant.project,
+                    Some(launch_role.role),
+                    grant.pid,
+                    LaunchGrantExpiry::ProjectMismatch,
+                    now,
+                );
+            } else if let Err(response) = self.apply_role_assignment(
+                &registered.id,
+                std::slice::from_ref(&launch_role.role),
+                &[],
+                &launch_role.replace,
+            ) {
+                info!(
+                    agent = %registered.id,
+                    role = %launch_role.role,
+                    ?response,
+                    "pre-launch role grant could not be applied"
+                );
+            }
         }
-        let mut updated = registered.clone();
-        updated.standby = Some(Standby {
-            bound_secs: launch.bound_secs,
-            set_by: HUMAN.to_owned(),
-            launched: true,
-            standing_by: None,
-            listening_until: None,
-            ended: None,
-        });
-        let _ = self.standby_written(
-            "standby armed at launch",
-            updated,
-            EventKind::AgentStandbySet {
-                agent: registered.id.clone(),
-                bound_secs: launch.bound_secs,
-                by: HUMAN.to_owned(),
+        if let Some(bound_secs) = grant.standby_secs
+            && bound_secs > 0
+            && stands_by(&registered.spec.runtime)
+            && let Some(current) = self.registry.get(&registered.id).cloned()
+            && !current
+                .standby
+                .as_ref()
+                .is_some_and(|standby| standby.launched)
+        {
+            let mut updated = current;
+            updated.standby = Some(Standby {
+                bound_secs,
+                set_by: HUMAN.to_owned(),
                 launched: true,
+                standing_by: None,
+                listening_until: None,
+                ended: None,
+            });
+            let _ = self.standby_written(
+                "standby armed at launch",
+                updated,
+                EventKind::AgentStandbySet {
+                    agent: registered.id.clone(),
+                    bound_secs,
+                    by: HUMAN.to_owned(),
+                    launched: true,
+                },
+            );
+        }
+        self.registry.get(&registered.id).cloned()
+    }
+
+    /// Expire unused pre-launch grants past `LAUNCH_KEPT` or whose process has
+    /// exited before registering, emitting `LaunchGrantExpired` and notifying
+    /// the person (`HUMAN`) loudly.
+    pub(super) fn sweep_launch_grants_at(
+        &mut self,
+        now: DateTime<Utc>,
+        birth_of: impl Fn(u32) -> Option<DateTime<Utc>>,
+    ) {
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < self.standbys.launches.len() {
+            let reason = if now - self.standbys.launches[i].at >= LAUNCH_KEPT {
+                Some(LaunchGrantExpiry::Timeout)
+            } else if birth_of(self.standbys.launches[i].pid)
+                != Some(self.standbys.launches[i].born)
+            {
+                Some(LaunchGrantExpiry::ProcessExited)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let grant = self.standbys.launches.remove(i);
+                expired.push((grant, reason));
+            } else {
+                i += 1;
+            }
+        }
+        for (grant, reason) in expired {
+            self.record_launch_grant_expired(
+                grant.project,
+                grant.role.map(|r| r.role),
+                grant.pid,
+                reason,
+                now,
+            );
+        }
+    }
+
+    fn record_launch_grant_expired(
+        &mut self,
+        project: Option<ProjectId>,
+        role: Option<String>,
+        pid: u32,
+        reason: LaunchGrantExpiry,
+        now: DateTime<Utc>,
+    ) {
+        let event = Event::new(
+            EventKind::LaunchGrantExpired {
+                project: project.clone(),
+                role: role.clone(),
+                pid,
+                reason,
             },
+            now,
+        );
+        let _ = self.commit(
+            "launch grant expired",
+            vec![event],
+            |store, events| {
+                for ev in events {
+                    store.append_event(ev)?;
+                }
+                Ok(())
+            },
+            |_, _, ()| {},
+        );
+        let human_id = match self.registry.resolve(HUMAN) {
+            Ok(id) => id,
+            Err(RegistryError::NotFound(_)) => {
+                let mut human = AgentRecord::new(
+                    AgentSpec {
+                        name: HUMAN.to_owned(),
+                        runtime: agentdocker_core::HUMAN_RUNTIME.to_owned(),
+                        ..AgentSpec::default()
+                    },
+                    false,
+                    now,
+                );
+                human.status = AgentStatus::Running;
+                human.started_at = Some(now);
+                match self.insert_record(human) {
+                    Response::Agent { agent } => agent.id,
+                    _ => return,
+                }
+            }
+            Err(_) => return,
+        };
+        let what = match &role {
+            Some(r) => format!("role `{r}`"),
+            None => "standby".to_owned(),
+        };
+        let where_text = match &project {
+            Some(p) => format!(" in project {p}"),
+            None => String::new(),
+        };
+        let text = format!(
+            "Launch grant for {what}{where_text} (pid {pid}) was never applied: {}.",
+            reason.word()
+        );
+        let payload = serde_json::json!({
+            "text": text,
+            "pid": pid,
+            "project": project,
+            "role": role,
+            "reason": reason,
+        });
+        let _ = self.send(
+            agentdocker_core::conversation::DAEMON.to_owned(),
+            Destination::Agent(human_id),
+            "notice".to_owned(),
+            payload,
+            None,
         );
     }
 
@@ -851,6 +1109,25 @@ impl State {
 }
 
 impl Daemon {
+    /// Expire unused pre-launch grants whose 10-minute window has elapsed or
+    /// whose process exited before registering. Process birth lookups happen
+    /// outside the daemon state mutex.
+    pub fn sweep_launch_grants(&self) {
+        let pending_pids: Vec<u32> = {
+            let state = lock(&self.state);
+            if state.standbys.launches.is_empty() {
+                return;
+            }
+            state.standbys.launches.iter().map(|g| g.pid).collect()
+        };
+        let mut births = HashMap::with_capacity(pending_pids.len());
+        for pid in pending_pids {
+            births.insert(pid, agentdocker_host::procinfo::start_time(pid));
+        }
+        lock(&self.state)
+            .sweep_launch_grants_at(Utc::now(), |pid| births.get(&pid).copied().flatten());
+    }
+
     /// A turn-end hook stands by for `reference` until `until`: held until
     /// a message waits (`woke`), the bound passes, the standby is turned off
     /// or superseded, or the connection closes.
@@ -2485,5 +2762,392 @@ mod tests {
                 force: true,
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn prepare_launch_enforces_human_applies_role_replace_atomically_and_consumes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = open(&dir);
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        // Register an existing holder of `lead` in `proj`.
+        let old_lead = match daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "old-lead".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(project_dir.clone()),
+                    ..AgentSpec::default()
+                },
+                pid: None,
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected old-lead agent, got {other:?}"),
+        };
+        assert!(matches!(
+            daemon
+                .handle(Request::RoleAssign {
+                    from: HUMAN.into(),
+                    agent: old_lead.id.to_string(),
+                    add: vec!["lead".into()],
+                    remove: Vec::new(),
+                    replace: Vec::new(),
+                })
+                .await,
+            Response::Agent { .. }
+        ));
+
+        // Non-human cannot prepare a launch grant.
+        let pid = std::process::id();
+        let born = agentdocker_host::procinfo::start_time(pid).unwrap();
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: old_lead.id.to_string(),
+                    project: Some(project_dir.display().to_string()),
+                    pid,
+                    born,
+                    role: Some(LaunchRole {
+                        role: "lead".into(),
+                        replace: vec![old_lead.id.clone()],
+                    }),
+                    standby_secs: None,
+                })
+                .await,
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+
+        // Human prepares a launch grant replacing `old_lead` + arming standby.
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    pid,
+                    born,
+                    role: Some(LaunchRole {
+                        role: "lead".into(),
+                        replace: vec![old_lead.id.clone()],
+                    }),
+                    standby_secs: Some(3600),
+                })
+                .await,
+            Response::Ok
+        ));
+
+        // Registering the process consumes the grant, moves `lead` from `old_lead`
+        // to the newcomer atomically, and arms standby on an antigravity session.
+        let newcomer = match daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "new-lead".into(),
+                    runtime: "antigravity".into(),
+                    workdir: Some(project_dir.clone()),
+                    ..AgentSpec::default()
+                },
+                pid: Some(pid),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected newcomer agent, got {other:?}"),
+        };
+        assert_eq!(newcomer.roles(), vec!["lead"]);
+        assert_eq!(
+            newcomer
+                .standby
+                .as_ref()
+                .map(|s| (s.bound_secs, s.launched)),
+            Some((3600, true))
+        );
+        let refreshed_old = match daemon
+            .handle(Request::Inspect {
+                agent: old_lead.id.to_string(),
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected old-lead inspect, got {other:?}"),
+        };
+        assert!(
+            refreshed_old.roles().is_empty(),
+            "old lead must lose role atomically: {:?}",
+            refreshed_old.roles()
+        );
+
+        // Concurrent-picker case: a second session prepared with `replace: []`
+        // shares `lead` instead of stripping `newcomer`, and the room notice says so.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let child_born = agentdocker_host::procinfo::start_time(child_pid).unwrap();
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    pid: child_pid,
+                    born: child_born,
+                    role: Some(LaunchRole {
+                        role: "lead".into(),
+                        replace: Vec::new(),
+                    }),
+                    standby_secs: None,
+                })
+                .await,
+            Response::Ok
+        ));
+        let co_lead = match daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "co-lead".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(project_dir.clone()),
+                    ..AgentSpec::default()
+                },
+                pid: Some(child_pid),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected co-lead agent, got {other:?}"),
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(co_lead.roles(), vec!["lead"]);
+        let still_lead = match daemon
+            .handle(Request::Inspect {
+                agent: newcomer.id.to_string(),
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected newcomer inspect, got {other:?}"),
+        };
+        assert_eq!(still_lead.roles(), vec!["lead"]);
+        let inbox = match daemon
+            .handle(Request::Inbox {
+                agent: newcomer.id.to_string(),
+                drain: false,
+            })
+            .await
+        {
+            Response::Messages { messages } => messages,
+            other => panic!("expected messages, got {other:?}"),
+        };
+        assert!(
+            inbox.iter().any(|m| {
+                m.payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.contains("shared with new-lead"))
+            }),
+            "role room notice must name shared holder: {inbox:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_or_mismatched_launch_grants_emit_event_and_notify_human() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = open(&dir);
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let wrong_dir = dir.path().join("wrong");
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        let now = Utc::now();
+
+        // 1. Timeout expiry past LAUNCH_KEPT.
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    pid: 999_001,
+                    born: now,
+                    role: Some(LaunchRole {
+                        role: "reviewer".into(),
+                        replace: Vec::new(),
+                    }),
+                    standby_secs: None,
+                })
+                .await,
+            Response::Ok
+        ));
+        lock(&daemon.state)
+            .sweep_launch_grants_at(now + LAUNCH_KEPT + chrono::Duration::seconds(1), |_| {
+                Some(now)
+            });
+
+        // 2. Process exit before registering.
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    pid: 999_002,
+                    born: now,
+                    role: Some(LaunchRole {
+                        role: "implementer".into(),
+                        replace: Vec::new(),
+                    }),
+                    standby_secs: None,
+                })
+                .await,
+            Response::Ok
+        ));
+        lock(&daemon.state).sweep_launch_grants_at(now + chrono::Duration::seconds(1), |_| None);
+
+        // 3. Project mismatch at Register.
+        let pid = std::process::id();
+        let born = agentdocker_host::procinfo::start_time(pid).unwrap();
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    pid,
+                    born,
+                    role: Some(LaunchRole {
+                        role: "lead".into(),
+                        replace: Vec::new(),
+                    }),
+                    standby_secs: None,
+                })
+                .await,
+            Response::Ok
+        ));
+        let mismatched = match daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "wrong-proj".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(wrong_dir),
+                    ..AgentSpec::default()
+                },
+                pid: Some(pid),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected agent, got {other:?}"),
+        };
+        assert!(
+            mismatched.roles().is_empty(),
+            "mismatched project must not receive role"
+        );
+
+        let events = lock(&daemon.state).store.recent_events(100).unwrap();
+        let expired: Vec<_> = events
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::LaunchGrantExpired {
+                    role, pid, reason, ..
+                } => Some((role, pid, reason)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            expired.contains(&(Some("reviewer".into()), 999_001, LaunchGrantExpiry::Timeout)),
+            "missing Timeout event: {expired:?}"
+        );
+        assert!(
+            expired.contains(&(
+                Some("implementer".into()),
+                999_002,
+                LaunchGrantExpiry::ProcessExited
+            )),
+            "missing ProcessExited event: {expired:?}"
+        );
+        assert!(
+            expired.contains(&(Some("lead".into()), pid, LaunchGrantExpiry::ProjectMismatch)),
+            "missing ProjectMismatch event: {expired:?}"
+        );
+
+        let human_inbox = match daemon
+            .handle(Request::Inbox {
+                agent: HUMAN.into(),
+                drain: false,
+            })
+            .await
+        {
+            Response::Messages { messages } => messages,
+            other => panic!("expected human inbox, got {other:?}"),
+        };
+        assert!(
+            human_inbox.len() >= 3,
+            "human must receive notices for all three unused grants: {human_inbox:?}"
+        );
+    }
+
+    /// Fold-in #3 (AD-168): Codex `OwnedLauncher` runs in the person's process
+    /// tree while registering its child Codex process (`record.pid != launcher`),
+    /// so its immediate `RoleAssign` traces as the person (`actor.human`) and
+    /// is never attributed to the Codex record it just registered.
+    #[tokio::test]
+    async fn owned_launcher_role_assign_after_register_traces_as_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = open(&dir);
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+
+        let registered = match daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "codex-owned".into(),
+                    runtime: "codex".into(),
+                    workdir: Some(project_dir),
+                    ..AgentSpec::default()
+                },
+                pid: Some(child_pid),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected codex agent, got {other:?}"),
+        };
+        assert_eq!(registered.pid, Some(child_pid));
+
+        // The launcher process (our own pid, distinct from child_pid) is not
+        // owned by the child codex record, so socket peer tracing sees no agent
+        // and allows `from: HUMAN` on `RoleAssign`.
+        let launcher_pid = std::process::id();
+        assert_ne!(launcher_pid, child_pid);
+        let assigned = daemon
+            .handle(Request::RoleAssign {
+                from: HUMAN.into(),
+                agent: registered.id.to_string(),
+                add: vec!["reviewer".into()],
+                remove: Vec::new(),
+                replace: Vec::new(),
+            })
+            .await;
+        let _ = child.kill();
+        let _ = child.wait();
+        match assigned {
+            Response::Agent { agent } => assert_eq!(agent.roles(), vec!["reviewer"]),
+            other => {
+                panic!("expected owned launcher RoleAssign to succeed as human, got {other:?}")
+            }
+        }
     }
 }

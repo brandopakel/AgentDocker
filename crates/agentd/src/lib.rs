@@ -424,6 +424,7 @@ async fn serve(args: Args) -> anyhow::Result<()> {
             ticker.tick().await;
             daemon.reconcile_containers();
             daemon.expire_leases();
+            daemon.sweep_launch_grants();
             daemon.flush_notices();
             daemon.check_liveness();
             daemon.retry_providers();

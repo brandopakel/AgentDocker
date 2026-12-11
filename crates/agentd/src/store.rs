@@ -533,16 +533,17 @@ impl Store {
         Ok(())
     }
 
-    /// An agent's roles, the rooms that follow them and their events, as one
-    /// commit: a role and its room's members are never out of step.
+    /// Agents' roles, the rooms that follow them and their events, as one
+    /// commit: replaced holders, the new holder and each role's room are never
+    /// out of step.
     pub fn roles_change(
         &self,
-        record: Option<&AgentRecord>,
+        records: &[AgentRecord],
         rooms: &[agentdocker_core::channel::Channel],
         events: &[Event],
     ) -> Result<()> {
         let tx = write_transaction(&self.conn)?;
-        if let Some(record) = record {
+        for record in records {
             self.upsert_agent(record)?;
         }
         for room in rooms {

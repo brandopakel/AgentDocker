@@ -375,6 +375,20 @@ const OPENCODE_CAPABILITIES: &[Capability] = &[
     Capability::TruthfulStatus,
 ];
 
+/// How AgentDocker binds a pre-launch role/standby grant when a person starts
+/// an interactive terminal session through `agentdocker start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchBinding {
+    /// `agentdocker start` registers a `(pid, born)` pre-launch grant via
+    /// `prepare_launch` and starts the runtime (`exec` or owned-PTY child)
+    /// whose hooks register under that `(pid, born)`.
+    ExecPid,
+    /// AgentDocker's own launcher runs in the person's process tree, registers
+    /// the child session, and calls `role_assign` right after `register`.
+    OwnedLauncher,
+}
+
 /// One runtime AgentDocker can recognise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeSpec {
@@ -396,6 +410,9 @@ pub struct RuntimeSpec {
     pub mcp: McpWiring,
     /// AgentDocker ships a hooks adapter for it.
     pub hooks: bool,
+    /// How `agentdocker start` binds a person's pre-launch role grant to a
+    /// session it launches; `None` for runtimes without guided terminal launch.
+    pub launch_binding: Option<LaunchBinding>,
     /// Conformance capabilities this runtime passes on macOS (and on other
     /// platforms unless [`Self::linux_capabilities`] or
     /// [`Self::windows_capabilities`] overrides them).
@@ -419,6 +436,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".claude.json",
         },
         hooks: true,
+        launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -440,6 +458,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             McpWiring::None
         },
         hooks: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: Some(&[]),
         windows_capabilities: Some(&[]),
@@ -458,6 +477,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -475,6 +495,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codex/config.toml",
         },
         hooks: true,
+        launch_binding: Some(LaunchBinding::OwnedLauncher),
         capabilities: Capability::ALL,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -490,6 +511,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: Some(&[]),
         windows_capabilities: Some(&[]),
@@ -505,6 +527,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: Some(&[]),
         windows_capabilities: Some(&[]),
@@ -523,6 +546,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -540,6 +564,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/settings.json",
         },
         hooks: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -561,6 +586,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/config/mcp_config.json",
         },
         hooks: true,
+        launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
         linux_capabilities: None,
         windows_capabilities: Some(MCP_ONLY_CAPABILITIES),
@@ -578,6 +604,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".cursor/mcp.json",
         },
         hooks: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -595,6 +622,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codeium/windsurf/mcp_config.json",
         },
         hooks: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: Some(MCP_ONLY_NO_DISCOVERY),
@@ -610,6 +638,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".copilot"),
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -630,6 +659,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         // An editor bundle does not prove an agent extension is installed.
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: Some(&[]),
@@ -645,6 +675,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -660,6 +691,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/goose"),
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -675,6 +707,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/amp"),
         mcp: McpWiring::None,
         hooks: false,
+        launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -692,6 +725,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".config/opencode/opencode.json",
         },
         hooks: false,
+        launch_binding: None,
         capabilities: OPENCODE_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -712,6 +746,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/cagent"),
         mcp: McpWiring::AgentConfig,
         hooks: false,
+        launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
         windows_capabilities: None,
@@ -1312,5 +1347,23 @@ mod tests {
         assert!(antigravity.iter().all(|(event, _)| *event != "SessionEnd"));
         let spec = spec("antigravity").unwrap();
         assert_eq!((spec.vendor, spec.clis), ("Google", &["agy"][..]));
+        assert_eq!(spec.launch_binding, Some(LaunchBinding::ExecPid));
+        assert_eq!(
+            crate::runtime::spec("claude-code").unwrap().launch_binding,
+            Some(LaunchBinding::ExecPid)
+        );
+        assert_eq!(
+            crate::runtime::spec("codex").unwrap().launch_binding,
+            Some(LaunchBinding::OwnedLauncher)
+        );
+        for rt in RUNTIMES {
+            if rt.support_tier_on("macos") == SupportTier::Supported {
+                assert!(
+                    rt.launch_binding.is_some(),
+                    "supported runtime {} must declare launch_binding",
+                    rt.name
+                );
+            }
+        }
     }
 }

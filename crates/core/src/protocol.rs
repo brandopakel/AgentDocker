@@ -95,6 +95,15 @@ pub const FEATURE_DIGEST_MAX_BYTES: &str = "digest_max_bytes";
 /// there, so a client asks first and sends no such edit to one.
 pub const FEATURE_PLAN_REVISION: &str = "plan_revision";
 
+/// A role granted at guided terminal launch (`Request::PrepareLaunch`), with
+/// any existing live holders whose role is moved to the new session atomically.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchRole {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace: Vec<AgentId>,
+}
+
 /// The names a daemon of this build answers in `pong.features`.
 pub const FEATURES: &[&str] = &[
     FEATURE_FRESH_CLAIM,
@@ -519,12 +528,29 @@ pub enum Request {
     /// The person's launch of a session to stand by (`agentdocker agy
     /// --standby`), before the CLI starts in its process: the session that
     /// registers from process `pid`, born at `born`, is armed for
-    /// `bound_secs`, as launched. Answers `ok`.
+    /// `bound_secs`, as launched. Superseded by `PrepareLaunch`, kept for
+    /// older CLIs. Answers `ok`.
     StandbyLaunch {
         agent: String,
         pid: u32,
         born: chrono::DateTime<chrono::Utc>,
         bound_secs: u64,
+    },
+    /// The person's pre-launch grant (`agentdocker start`, `agentdocker agy`),
+    /// keyed on the launched process `(pid, born)` verified against the kernel.
+    /// Grants a role (with optional atomic holder replacement), a standby
+    /// bound, or both, consumed at most once when that process registers.
+    /// Answers `ok`.
+    PrepareLaunch {
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        pid: u32,
+        born: chrono::DateTime<chrono::Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<LaunchRole>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standby_secs: Option<u64>,
     },
     /// A turn-end hook stands by for `agent`, as process `pid` (born at
     /// `born`), until `until`. Held: answered `standby {ended}` when a
@@ -1262,7 +1288,8 @@ pub enum Request {
         tools: Option<Vec<String>>,
     },
     /// Give an agent roles from its project's palette, or take some away.
-    /// The person's to do. Answers `agent`.
+    /// Any live agents named in `replace` give up the roles in `add` in the
+    /// same commit. The person's to do. Answers `agent`.
     RoleAssign {
         from: String,
         agent: String,
@@ -1270,6 +1297,8 @@ pub enum Request {
         add: Vec<String>,
         #[serde(default)]
         remove: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replace: Vec<AgentId>,
     },
     /// Take a role out of the project's palette. The person's to do.
     /// Answers `ok`.
