@@ -858,10 +858,111 @@ enum EscapeState {
     OscEsc,
 }
 
+/// A sequence `vt100` leaves undone that moves the cursor or draws, and that
+/// a CLI's renderer does send: applied by [`ComposerTracker::feed`] at the
+/// byte that ends it, so the model keeps the screen the terminal shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Undone {
+    /// `CSI n Z`: back `n` tab stops.
+    TabBack(u16),
+    /// `CSI n I`: forward `n` tab stops.
+    TabForward(u16),
+    /// ``CSI n ` ``: to column `n`.
+    Column(u16),
+    /// `CSI n a`: right `n` columns.
+    Right(u16),
+    /// `CSI n e`: down `n` rows.
+    Down(u16),
+    /// `CSI r ; c f`: to row `r`, column `c`.
+    Position(u16, u16),
+    /// `CSI n b`: the character before the cursor, `n` more times.
+    Repeat(u16),
+    /// `CSI s` and `CSI u`: the cursor kept and put back.
+    SaveCursor,
+    RestoreCursor,
+    /// `ESC D` and `ESC E`: down a row, and to the start of the next.
+    Index,
+    NextLine,
+}
+
+/// The bytes that end a sequence [`Undone`] names: output is handed to the
+/// parser up to each one, so the cursor is where the sequence found it.
+const UNDONE_FINALS: &[u8] = b"ZI`aefbsuDE";
+
+/// What the parser reports as not implemented. A sequence [`Undone`] names is
+/// kept for `feed` to apply; one that only asks, or sets a mode or a colour,
+/// changes no cell and is passed over; any other could have drawn or moved
+/// something this model did not, and the screen is no longer taken as known.
+#[derive(Debug, Default)]
+struct Unmodelled {
+    pending: Option<Undone>,
+    doubt: bool,
+}
+
+impl vt100::Callbacks for Unmodelled {
+    fn unhandled_csi(
+        &mut self,
+        _: &mut vt100::Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        // Marked private or with an intermediate byte: modes, queries, the
+        // cursor's shape, the keyboard's protocol. None of them draws.
+        if i1.is_some() {
+            return;
+        }
+        let n = |at: usize| {
+            params
+                .get(at)
+                .and_then(|param| param.first())
+                .copied()
+                .filter(|value| *value != 0)
+                .unwrap_or(1)
+        };
+        self.pending = Some(match c {
+            'Z' => Undone::TabBack(n(0)),
+            'I' => Undone::TabForward(n(0)),
+            '`' => Undone::Column(n(0)),
+            'a' => Undone::Right(n(0)),
+            'e' => Undone::Down(n(0)),
+            'f' => Undone::Position(n(0), n(1)),
+            'b' => Undone::Repeat(n(0)),
+            's' => Undone::SaveCursor,
+            'u' => Undone::RestoreCursor,
+            // A colour or style this parser has no name for, a report asked
+            // of the terminal, a window operation, a mode set back to the
+            // default this model already assumes.
+            'm' | 'n' | 'c' | 't' | 'l' => return,
+            // The lines scrolled off the top erased: none is on the screen.
+            'J' if params.first().and_then(|param| param.first()) == Some(&3) => return,
+            _ => {
+                self.doubt = true;
+                return;
+            }
+        });
+    }
+
+    fn unhandled_escape(&mut self, _: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, b: u8) {
+        // With an intermediate byte: a character set chosen.
+        if i1.is_some() {
+            return;
+        }
+        match b {
+            b'D' => self.pending = Some(Undone::Index),
+            b'E' => self.pending = Some(Undone::NextLine),
+            // The end of a string.
+            b'\\' => {}
+            _ => self.doubt = true,
+        }
+    }
+}
+
 /// Stateful PTY screen tracker shared by Surface A (`supervisor.rs`) and
 /// Surface B (`cli/src/pty_channel.rs`).
 pub struct ComposerTracker {
-    parser: vt100::Parser,
+    parser: vt100::Parser<Unmodelled>,
     size: (u16, u16),
     escape: EscapeState,
     csi_buf: Vec<u8>,
@@ -875,7 +976,7 @@ impl ComposerTracker {
         let cols = cols.max(1);
         let rows = rows.max(1);
         Self {
-            parser: vt100::Parser::new(rows, cols, 0),
+            parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Unmodelled::default()),
             size: (cols, rows),
             escape: EscapeState::Ground,
             csi_buf: Vec::with_capacity(32),
@@ -902,10 +1003,66 @@ impl ComposerTracker {
         if bytes.is_empty() {
             return;
         }
-        self.parser.process(bytes);
+        for run in bytes.split_inclusive(|byte| UNDONE_FINALS.contains(byte)) {
+            self.parser.process(run);
+            if let Some(undone) = self.parser.callbacks_mut().pending.take() {
+                self.apply(undone);
+            }
+        }
         self.scan_framing(bytes);
         self.awaiting_resize_repaint = false;
         self.last_output_at = Some(now);
+    }
+
+    /// Do what the parser left undone, in sequences it does implement.
+    fn apply(&mut self, undone: Undone) {
+        const TAB: u16 = 8;
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        let last_col = self.size.0 - 1;
+        let done = match undone {
+            Undone::TabBack(stops) => {
+                let to = col.div_ceil(TAB).saturating_sub(stops) * TAB;
+                format!("\x1b[{}G", to + 1)
+            }
+            Undone::TabForward(stops) => {
+                let to = (col / TAB)
+                    .saturating_add(stops)
+                    .saturating_mul(TAB)
+                    .min(last_col);
+                format!("\x1b[{}G", to + 1)
+            }
+            Undone::Column(column) => format!("\x1b[{column}G"),
+            Undone::Right(columns) => format!("\x1b[{columns}C"),
+            Undone::Down(rows) => format!("\x1b[{rows}B"),
+            Undone::Position(to_row, to_col) => format!("\x1b[{to_row};{to_col}H"),
+            Undone::SaveCursor => "\x1b7".to_owned(),
+            Undone::RestoreCursor => "\x1b8".to_owned(),
+            Undone::Index => "\n".to_owned(),
+            Undone::NextLine => "\r\n".to_owned(),
+            Undone::Repeat(times) => {
+                // The character the renderer has just drawn is the one left
+                // of the cursor, or two to the left when it is a wide one.
+                let drawn = (1..=2)
+                    .filter_map(|back| col.checked_sub(back))
+                    .filter_map(|at| screen.cell(row, at))
+                    .find(|cell| !cell.is_wide_continuation())
+                    .map(vt100::Cell::contents)
+                    .filter(|text| !text.is_empty());
+                let Some(drawn) = drawn else {
+                    self.parser.callbacks_mut().doubt = true;
+                    return;
+                };
+                drawn.repeat(usize::from(times.min(self.size.0)))
+            }
+        };
+        self.parser.process(done.as_bytes());
+    }
+
+    /// Whether the CLI has sent something this model could not follow: the
+    /// screen it holds may no longer be the one the terminal shows.
+    pub fn unmodelled(&self) -> bool {
+        self.parser.callbacks().doubt
     }
 
     /// Record a `TIOCSWINSZ` / `AttachResize` change: fails closed until at
@@ -938,8 +1095,13 @@ impl ComposerTracker {
     /// Evaluate the current screen at `now`, returning `None` if output has
     /// not yet settled or is caught mid-frame.
     pub fn settled_match(&self, now: DateTime<Utc>) -> Option<ScreenMatch> {
-        self.settled_at(now)
-            .then(|| recognise_screen(self.parser.screen()))
+        self.settled_at(now).then(|| {
+            if self.unmodelled() {
+                ScreenMatch::Unrecognised
+            } else {
+                recognise_screen(self.parser.screen())
+            }
+        })
     }
 
     /// Project the settled screen onto [`PtyScreenObservation`] for reporting.
@@ -1084,6 +1246,184 @@ mod tests {
 
     fn t0() -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    /// A cursor move the parser leaves undone is still made, so the model
+    /// holds the screen the terminal shows: the CLI's renderer tabs back to a
+    /// column when that is the shorter way there.
+    #[test]
+    fn a_draft_drawn_with_a_tab_back_is_seen_and_seen_cleared() {
+        let (mut tracker, now) = feed_settled(
+            100,
+            28,
+            include_bytes!("../tests/fixtures/agy_1_5_21/idle_100x28.bin"),
+        );
+        assert!(matches!(
+            tracker.settled_match(now),
+            Some(ScreenMatch::EmptyIdle { .. })
+        ));
+        // As the CLI drew a draft on a busy machine: the footer redrawn part
+        // way through the text, and the cursor brought back to the text by
+        // tab stops (columns fitted to this fixture's footer).
+        let typed = now + Duration::seconds(1);
+        tracker.feed(
+            b"\x1b[?25ldr\x1b[K\x1b[?25h\x1b[?25laft in compo\n\n\x1b[54C\x1b[1K \
+              \x1b[38;2;249;171;0ma\x1b[m\x1b[2A\x1b[7Z\x1b[?25h\x1b[?25lser\x1b[?25h",
+            typed,
+        );
+        let (row, col) = tracker.screen().cursor_position();
+        assert_eq!(col, 19, "the cursor stands after the draft");
+        assert_eq!(
+            tracker.screen().contents_between(row, 0, row, 19),
+            "> draft in composer"
+        );
+        assert_eq!(
+            tracker.settled_match(typed + COMPOSER_SETTLE),
+            Some(ScreenMatch::DraftPresent)
+        );
+        // The person clears it, as the CLI drew that.
+        let cleared = typed + Duration::seconds(5);
+        tracker.feed(
+            b"\x1b[?25l\x1b[17D\x1b[K\x1b[?25h\x1b[?25l\r\n\n\
+              \x1b[38;2;154;160;166m? for shortcuts\x1b[m\x1b[2A\x1b[13D\x1b[?25h",
+            cleared,
+        );
+        assert!(!tracker.unmodelled());
+        assert!(
+            matches!(
+                tracker.settled_match(cleared + COMPOSER_SETTLE),
+                Some(ScreenMatch::EmptyIdle { .. })
+            ),
+            "a cleared draft must not go on being read as a draft: {:?}",
+            tracker.settled_match(cleared + COMPOSER_SETTLE)
+        );
+    }
+
+    #[test]
+    fn moves_and_repeats_the_parser_leaves_undone_are_made() {
+        let at = |tracker: &ComposerTracker| tracker.screen().cursor_position();
+        let fed = |bytes: &[u8]| {
+            let mut tracker = ComposerTracker::new(40, 6);
+            tracker.feed(bytes, t0());
+            tracker
+        };
+        // Tab stops, forward and back, held at the screen's edges.
+        assert_eq!(at(&fed(b"ab\x1b[2I")), (0, 16));
+        assert_eq!(at(&fed(b"ab\x1b[9I")), (0, 39));
+        assert_eq!(at(&fed(b"\x1b[17G\x1b[Z")), (0, 8));
+        assert_eq!(at(&fed(b"\x1b[10G\x1b[Z")), (0, 8));
+        assert_eq!(at(&fed(b"\x1b[30G\x1b[2Z")), (0, 16));
+        assert_eq!(at(&fed(b"\x1b[10G\x1b[5Z")), (0, 0));
+        // A column, and moves counted from where the cursor is.
+        assert_eq!(at(&fed(b"\x1b[10`")), (0, 9));
+        assert_eq!(at(&fed(b"\x1b[10`\x1b[3a")), (0, 12));
+        assert_eq!(at(&fed(b"\x1b[2e")), (2, 0));
+        assert_eq!(at(&fed(b"\x1b[2;5f")), (1, 4));
+        assert_eq!(at(&fed(b"\x1b[3;4H\x1b[s\x1b[H\x1b[u")), (2, 3));
+        assert_eq!(at(&fed(b"\x1b[1;5H\x1bD")), (1, 4));
+        assert_eq!(at(&fed(b"\x1b[1;5H\x1bE")), (1, 0));
+        // The character just drawn, again.
+        assert_eq!(
+            fed(b"x\x1b[4b").screen().contents_between(0, 0, 0, 40),
+            "xxxxx"
+        );
+        assert_eq!(
+            fed("\u{2500}\x1b[9b".as_bytes())
+                .screen()
+                .contents_between(0, 0, 0, 40),
+            "\u{2500}".repeat(10)
+        );
+        assert_eq!(
+            fed("\u{4e16}\x1b[2b".as_bytes())
+                .screen()
+                .contents_between(0, 0, 0, 40),
+            "\u{4e16}".repeat(3)
+        );
+        // A sequence that arrives in pieces is one sequence.
+        let mut pieces = ComposerTracker::new(40, 6);
+        for piece in [b"\x1b[30G\x1b".as_slice(), b"[", b"2", b"Z"] {
+            pieces.feed(piece, t0());
+        }
+        assert_eq!(at(&pieces), (0, 16));
+        // Text that holds the same letters is text.
+        let text = fed(b"Zebra sub fade IDE `use`");
+        assert_eq!(
+            text.screen().contents_between(0, 0, 0, 40),
+            "Zebra sub fade IDE `use`"
+        );
+        assert!(!text.unmodelled());
+    }
+
+    /// What asks, or sets a mode or a colour, draws nothing and is passed
+    /// over; what could draw or move and is not modelled ends the model's
+    /// word on the screen.
+    #[test]
+    fn an_unmodelled_sequence_that_could_draw_makes_the_screen_unrecognised() {
+        let idle = include_bytes!("../tests/fixtures/agy_1_5_21/idle_100x28.bin");
+        let (mut tracker, now) = feed_settled(100, 28, idle);
+        let later = now + Duration::seconds(1);
+        tracker.feed(
+            b"\x1b[3J\x1b[6n\x1b[c\x1b[22;2t\x1b[>4;2m\x1b[4:3m\x1b[4l\x1b(B\x1b[ q\x1b[?1004h\x1b]0;t\x1b\\",
+            later,
+        );
+        assert!(!tracker.unmodelled());
+        assert!(matches!(
+            tracker.settled_match(later + COMPOSER_SETTLE),
+            Some(ScreenMatch::EmptyIdle { .. })
+        ));
+        // Insert mode would shift what is drawn next; this model does not.
+        let doubted = later + Duration::seconds(1);
+        tracker.feed(b"\x1b[4h", doubted);
+        assert!(tracker.unmodelled());
+        assert_eq!(
+            tracker.settled_match(doubted + COMPOSER_SETTLE),
+            Some(ScreenMatch::Unrecognised)
+        );
+        // A repeat with nothing drawn before it has nothing to repeat.
+        let mut empty = ComposerTracker::new(40, 6);
+        empty.feed(b"\x1b[3b", t0());
+        assert!(empty.unmodelled());
+        // Nothing in the screens taken from the CLI is left unmodelled.
+        for (cols, rows, bytes) in [
+            (100, 28, idle.as_slice()),
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/active_turn_100x28.bin").as_slice(),
+            ),
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/permission_100x28.bin").as_slice(),
+            ),
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/untrusted_100x28.bin").as_slice(),
+            ),
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/modal_model_100x28.bin").as_slice(),
+            ),
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/draft_100x28.bin").as_slice(),
+            ),
+            (
+                100,
+                28,
+                include_bytes!("../tests/fixtures/agy_1_5_21/wake_ctrl_u_100x28.bin").as_slice(),
+            ),
+            (
+                50,
+                22,
+                include_bytes!("../tests/fixtures/agy_1_5_21/idle_50x22.bin").as_slice(),
+            ),
+        ] {
+            assert!(!feed_settled(cols, rows, bytes).0.unmodelled());
+        }
     }
 
     fn feed_settled(cols: u16, rows: u16, bytes: &[u8]) -> (ComposerTracker, DateTime<Utc>) {
