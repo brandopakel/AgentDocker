@@ -1249,17 +1249,8 @@ mod unix {
         agent_id: &str,
         token: &str,
     ) -> Option<VerifiedWakeCheck> {
-        // Stamped before the two reads: the relay's freshness limit counts
-        // from when the reading began, not from when its answers came.
-        let fetched_at = Utc::now();
-        let inspect = Request::Inspect {
-            agent: agent_id.to_owned(),
-        };
-        let Ok(Ok(Response::Agent { agent })) =
-            tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(inspect)).await
-        else {
-            return None;
-        };
+        // The queue first: reading it is written down by the daemon, which
+        // can be slow on a busy machine, and mail that waits goes on waiting.
         let inbox_req = Request::ProviderInbox {
             agent: agent_id.to_owned(),
             acknowledge: Vec::new(),
@@ -1267,6 +1258,18 @@ mod unix {
         };
         let Ok(Ok(Response::InputBatch { messages, .. })) =
             tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(inbox_req)).await
+        else {
+            return None;
+        };
+        // Then the record, whose word on the gates is what must be fresh:
+        // the reading is stamped as this read begins, so the relay's limit
+        // counts the whole of it and nothing that came before.
+        let fetched_at = Utc::now();
+        let inspect = Request::Inspect {
+            agent: agent_id.to_owned(),
+        };
+        let Ok(Ok(Response::Agent { agent })) =
+            tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(inspect)).await
         else {
             return None;
         };
@@ -1474,6 +1477,37 @@ mod unix {
             };
             let ((), handed) = tokio::join!(poller, relay);
             handed
+        }
+
+        /// A reading is as old as its read of the record, however long the
+        /// read of the queue before it took: a daemon slow to write that read
+        /// down must not make every reading too old to act on.
+        #[tokio::test]
+        async fn a_slow_read_of_the_queue_does_not_age_the_reading() {
+            #[derive(Clone)]
+            struct SlowQueue(CountingDaemon);
+            impl Backend for SlowQueue {
+                async fn call(&self, request: Request) -> Result<Response> {
+                    if matches!(request, Request::ProviderInbox { .. }) {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    self.0.call(request).await
+                }
+            }
+            let daemon = SlowQueue(CountingDaemon::idle(4242, Utc::now()));
+            let asked = Utc::now();
+            let check = fetch_verified_wake_check(&daemon, "agy-1", "token")
+                .await
+                .expect("both reads answered");
+            let age = (Utc::now() - check.fetched_at).num_milliseconds();
+            assert!(
+                (check.fetched_at - asked).num_milliseconds() >= 400,
+                "stamped after the read of the queue"
+            );
+            assert!(
+                age <= SNAPSHOT_MAX_AGE_MS,
+                "the reading is {age} ms old as it is handed over"
+            );
         }
 
         /// An idle session with nothing waiting costs the daemon two reads of
