@@ -554,10 +554,11 @@ async fn stream_attach(
                                 continue;
                             }
                         };
-                        if let Some(bytes) = agentdocker_core::protocol::decode_bytes(&data)
-                            && session.input.send(bytes).await.is_err()
-                        {
-                            break;
+                        if let Some(bytes) = agentdocker_core::protocol::decode_bytes(&data) {
+                            session.note_user_input(chrono::Utc::now());
+                            if session.input.send(bytes).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(Request::AttachResize { cols, rows }) => {

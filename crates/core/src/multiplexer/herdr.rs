@@ -66,6 +66,8 @@ impl Status {
             detail: None,
             source: Some(ActivitySource::Herdr),
             evidence: None,
+            tool: None,
+            turn_end: None,
         })
     }
 }

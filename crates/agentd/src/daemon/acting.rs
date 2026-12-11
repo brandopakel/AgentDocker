@@ -230,6 +230,7 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         R::BindInput { .. }
         | R::UpgradeController { .. }
         | R::ReportInput { .. }
+        | R::ReportPtyChannel { .. }
         | R::ProviderInbox { .. }
         | R::UnbindInput { .. }
         | R::ResumeInput { .. }

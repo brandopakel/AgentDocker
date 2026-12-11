@@ -207,11 +207,17 @@ impl Daemon {
                     state.transition_binding(&id, &binding, now, |record| {
                         // A fresh heartbeat from the controller that just
                         // died must not keep showing delivery as verified.
-                        pause_delivery(
-                            record,
-                            agentdocker_core::input::PAUSE_CONTROLLER_ENDED,
-                            now,
-                        );
+                        if record.spec.runtime == "antigravity" {
+                            if let Some(pty) = record.pty_channel.as_mut() {
+                                pty.note_controller_ended(now);
+                            }
+                        } else {
+                            pause_delivery(
+                                record,
+                                agentdocker_core::input::PAUSE_CONTROLLER_ENDED,
+                                now,
+                            );
+                        }
                         record
                             .input_binding
                             .as_mut()
@@ -361,6 +367,12 @@ impl State {
     /// bound controller, or the daemon's own bridge.
     pub(super) fn input_owner(&self, id: &AgentId) -> Option<Response> {
         let record = self.registry.get(id)?;
+        // Antigravity's terminal wrapper binds a controller token to authenticate
+        // `ProviderInbox` and `ReportPtyChannel`, while hooks and MCP tools still
+        // deliver and acknowledge message bodies from the queue.
+        if record.spec.runtime == "antigravity" {
+            return None;
+        }
         if let Some(binding) = &record.input_binding {
             return Some(Response::InputOwned {
                 agent: id.clone(),

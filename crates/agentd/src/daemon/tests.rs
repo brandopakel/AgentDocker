@@ -5604,6 +5604,8 @@ async fn status_changes_are_said_once_and_answer_with_activity() {
         detail: None,
         source: None,
         evidence,
+        tool: None,
+        turn_end: None,
     };
     let report = |observation: ActivityObservation| {
         let response = lock(&daemon.state).report_activity(agent.id.as_str(), observation, now);
@@ -5803,6 +5805,8 @@ async fn a_wait_keeps_what_it_is_for_through_the_store() {
         detail: Some("Bash: cargo\u{202E} test\nrm -rf target".into()),
         source: None,
         evidence: None,
+        tool: None,
+        turn_end: None,
     };
     let mut events = daemon.subscribe_events();
     let mut state = lock(&daemon.state);
@@ -5937,6 +5941,8 @@ async fn a_password_in_a_wait_detail_is_never_kept_or_announced() {
                     detail: Some(detail.clone()),
                     source: None,
                     evidence: None,
+                    tool: None,
+                    turn_end: None,
                 },
                 at,
             ),
@@ -6000,6 +6006,8 @@ async fn a_search_detail_keeps_only_the_tool_name() {
                     detail: Some(sent.into()),
                     source: None,
                     evidence: None,
+                    tool: None,
+                    turn_end: None,
                 },
                 at,
             ),
@@ -6042,6 +6050,8 @@ async fn provider_activity_is_ordered_expires_and_commits_with_its_event() {
         detail: None,
         source: None,
         evidence: None,
+        tool: None,
+        turn_end: None,
     };
     let idle = ActivityObservation {
         activity: ReportedActivity::Idle,
@@ -6050,6 +6060,8 @@ async fn provider_activity_is_ordered_expires_and_commits_with_its_event() {
         detail: None,
         source: None,
         evidence: None,
+        tool: None,
+        turn_end: None,
     };
     let mut events = daemon.subscribe_events();
     {
@@ -6697,6 +6709,8 @@ async fn failed_activity_write_publishes_no_state_or_event() {
                 detail: None,
                 source: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             },
         })
         .await;
@@ -6734,6 +6748,8 @@ async fn delayed_idle_report_cannot_become_work_when_it_expires() {
             detail: None,
             source: None,
             evidence: None,
+            tool: None,
+            turn_end: None,
         },
         now,
     );
@@ -6783,6 +6799,8 @@ async fn polling_does_not_turn_a_hooked_agents_idle_report_into_work() {
             detail: None,
             source: None,
             evidence: None,
+            tool: None,
+            turn_end: None,
         },
         now,
     );

@@ -275,6 +275,8 @@ async fn activity(client: &Client, agent: &str, activity: ReportedActivity) -> R
                         detail: None,
                         source: None,
                         evidence: None,
+                        tool: None,
+                        turn_end: None,
                     }
                 }
             )

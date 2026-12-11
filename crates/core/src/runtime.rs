@@ -364,18 +364,6 @@ const MCP_ONLY_NO_DISCOVERY: &[Capability] = &[
     Capability::TruthfulStatus,
 ];
 
-const ANTIGRAVITY_UNIX_CAPABILITIES: &[Capability] = &[
-    Capability::Discovery,
-    Capability::SetupAndRemoval,
-    Capability::SelfRegistration,
-    Capability::ModelReport,
-    Capability::Roles,
-    Capability::EditLeases,
-    Capability::MidTurnMessages,
-    Capability::ManagedLaunch,
-    Capability::TruthfulStatus,
-];
-
 const OPENCODE_CAPABILITIES: &[Capability] = &[
     Capability::Discovery,
     Capability::SetupAndRemoval,
@@ -573,7 +561,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/config/mcp_config.json",
         },
         hooks: true,
-        capabilities: ANTIGRAVITY_UNIX_CAPABILITIES,
+        capabilities: Capability::ALL,
         linux_capabilities: None,
         windows_capabilities: Some(MCP_ONLY_CAPABILITIES),
     },
@@ -1210,14 +1198,11 @@ mod tests {
             }
         }
         for os in ["macos", "linux"] {
-            for supported in ["claude-code", "codex"] {
+            for supported in ["claude-code", "codex", "antigravity"] {
                 let s = spec(supported).unwrap();
                 assert_eq!(s.support_tier_on(os), SupportTier::Supported);
                 assert!(s.missing_capabilities_on(os).is_empty());
             }
-            let agy = spec("antigravity").unwrap();
-            assert_eq!(agy.support_tier_on(os), SupportTier::Partial);
-            assert_eq!(agy.missing_capabilities_on(os), vec![Capability::IdleWake]);
             let oc = spec("opencode").unwrap();
             assert_eq!(oc.support_tier_on(os), SupportTier::Partial);
             assert_eq!(
@@ -1225,6 +1210,10 @@ mod tests {
                 vec![Capability::ModelReport, Capability::ManagedLaunch]
             );
         }
+        assert_eq!(
+            spec("antigravity").unwrap().support_tier_on("windows"),
+            SupportTier::Partial
+        );
         assert_eq!(
             spec("claude-desktop").unwrap().support_tier_on("macos"),
             SupportTier::Partial

@@ -317,6 +317,8 @@ async fn finish_report<B: Backend>(
                 detail: None,
                 source: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             },
         })
         .await?
@@ -356,6 +358,8 @@ async fn report_keyed<B: Backend>(
                 detail: None,
                 source: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             },
         })
         .await?
@@ -994,6 +998,8 @@ async fn deliver<B: Backend>(
                         detail: None,
                         source: None,
                         evidence: None,
+                        tool: None,
+                        turn_end: None,
                     },
                 }),
             )

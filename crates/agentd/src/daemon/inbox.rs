@@ -98,14 +98,15 @@ impl State {
         if messages.is_empty() {
             return Response::Ok;
         }
+        let now = Utc::now();
         let event = Event::new(
             EventKind::InboxAcknowledged {
                 agent: id.clone(),
                 messages: messages.to_vec(),
             },
-            Utc::now(),
+            now,
         );
-        let _ = self.transition(
+        let committed = self.transition(
             "inbox acknowledgement",
             event,
             |store, event| store.ack_inbox(&id, &messages, event),
@@ -124,6 +125,9 @@ impl State {
                 state.note_waking_messages_read(&id, &messages);
             },
         );
+        if committed == Persisted::Committed {
+            self.settle_pty_wake_ack(&id, &messages, now);
+        }
         self.write_failure().unwrap_or(Response::Ok)
     }
 

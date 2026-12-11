@@ -783,7 +783,7 @@ An agent that has ended shows the exit code that was recorded for it: `exited (0
 | `roles` | A project's roles, each with its colour: the five every project offers (lead, implementer, reviewer, explorer, tester) and your own. `roles add "Security reviewer" --color red --description "…"` makes one, `roles set reviewer --name "Code review" --color pink` changes one (its address stays), `roles rm tester` takes one out. `roles set reviewer --tools review_verdict,review_gate,get_task` offers its holders only those MCP tools and the few every agent keeps (`--tools` works on `roles add` too), `roles set reviewer --all-tools` offers every tool again; the list shows a limited role's tools. Only you change them, and nothing holds a role until you give it; run from an agent's shell, including a Codex conversation's shared server, they are refused. `--project` names another project |
 | `team` | A project's team: its members, each with its runtime, its roles and where its session stands. With none saved it shows the team proposed from what is installed here (a writer on one vendor and a reviewer on another, where two are installed), and says so when every member runs on one vendor's runtime. `team accept <key> --project <project>` saves the proposed team as the project's, by the key it was shown under: the command is printed whole, with the key and the project that was asked about, so it means the same run from any folder. The key is that project's alone, so a team proposed since from other runtimes, or the key of another project's proposal, is refused and nothing is saved unseen; `team add <name> --runtime claude-code\|codex\|antigravity [--role <role>]… [--model …] [--effort …] [--own-worktree] [--plan <plan>] [--first-words "…"]` adds a member and `team rm <name>` takes one out. Saving and changing a team is yours; an agent can read it. `--project <id\|path>` names another project, `--json` prints the answer as the daemon gave it. Nothing here starts a session. |
 | `standby <agent> <duration\|off>` | Arm an Antigravity CLI session to stand by for messages at the end of each turn, for up to the duration (`8h`, `30m`, `90s`; at most 24h), or end its standby with `off`. `ps` and the session's terminal tab title say how long is left, and say so when it has stopped listening. You arm any session; an agent (`--as`) may shorten or end its own, and arm itself only in a session started with `agentdocker agy`. Esc in that session gives the prompt back at once |
-| `agy [--standby <duration\|off>] [--no-prompt] [--allow-agentdocker-tools] [-- <agy options>]` | Start the Antigravity CLI in this terminal, armed to stand by for messages at the end of each turn (eight hours unless said) and given a first prompt of its own unless `--no-prompt` or a prompt after `--` is given: its hooks have told it who it is, where the work stands and what messages wait, and the prompt asks it to answer *ready* and call no tool, so no permission prompt of agy's stops it (a waiting message that asks for work is taken up at once; a conversation resumed with `-- --conversation <id>` or `-- -c` is told it was resumed). The session registers through its hooks, reports its model and is standing by without you typing; it says first that Esc gives the prompt back. `--allow-agentdocker-tools` lets AgentDocker's own MCP tools run without agy asking in this session (off unless you give it; never shell commands or another server; refused from inside an agent's session; agy's own settings are not changed). Needs the hook set up (`setup antigravity`). Not on Windows |
+| `agy [--standby <duration\|off>] [--no-prompt] [--allow-agentdocker-tools] [-- <agy options>]` | Start the Antigravity CLI in this terminal on AgentDocker's live terminal channel, so that an arriving message wakes it while it sits idle (ten seconds after an Esc that cancelled a turn), holding while you type or while an unsent draft sits in its composer, with the turn-end standby armed (eight hours unless said) as the fallback whenever the composer's screen is not recognised or stdin or stdout is not a terminal. It is given a first prompt of its own unless `--no-prompt` or a prompt after `--` is given: its hooks have told it who it is, where the work stands and what messages wait, and the prompt asks it to answer *ready* and call no tool, so no permission prompt of agy's stops it (a waiting message that asks for work is taken up at once; a conversation resumed with `-- --conversation <id>` or `-- -c` is told it was resumed). The session registers through its hooks, reports its model and can be woken without you typing. `--allow-agentdocker-tools` lets AgentDocker's own MCP tools run without agy asking in this session (off unless you give it; never shell commands or another server; refused from inside an agent's session; agy's own settings are not changed). Needs the hook set up (`setup antigravity`). Not on Windows |
 | `rename <agent> <name>` | Give a live agent a name of your choosing (up to 64 characters, unique among live agents); its id and everything addressed by id are unchanged |
 | `deregister --as <agent>` / `rm <agent>` | Mark an external agent finished, without signalling its process / forget a finished one. `rm` on a live agent says which of the two applies: `stop` for one AgentDocker started, `deregister` for one it did not. A finished record that holds nothing is forgotten by itself thirty days on, or after `[agents] retention` in `~/.agentdocker/agentd.toml` (`"off"` keeps every record) |
 | `up` / `down` | Start or stop the agents in an `Agentfile.toml`. An entry with `after = "build exits 0"` starts once `build` has exited 0; `up` stays while it waits (`waiting: build exits 0`), and if `build` exits otherwise, is stopped or fails to start, it and everything waiting on it are not started (`not started: build exited 1`) and `up` exits unsuccessfully. `up test` alone takes an earlier exit 0 of `build`, from another `up`, as success when it was `build`'s own: its record says no stop was asked of that run, and it is still the run of the entry as this file gives it now (the same command, runtime, working directory, environment and the rest of how it runs; not renamed). Edit `build` in any of those ways, or give it `isolate = true`, and bring it up again before `test`. An earlier `build` that was stopped does not count, whatever it exited with (`not started: build was stopped`), and neither does one whose record cannot show this (`not started: build ended before this run; …`); the record is kept, and the answer with it, across a daemon restart and until retention forgets it. For an agent `up` is watching, only an exit 0 whose event it received counts, so an exit 0 seen after `up` has said its event stream ended does not |
@@ -824,10 +824,15 @@ the same unacknowledged message again. Provider limits remain separate from rece
 health. When the daemon does not report readiness, `send` prints `recipient input readiness unavailable from this daemon` rather than imply that every recipient can wake.
 
 While you type a line in a live Codex's terminal (one started with
-`--codex-input` or Launch agent), a message from anyone else waits until you
+`--codex-input` or Launch agent) or in an Antigravity CLI terminal (`agentdocker agy`
+or a session AgentDocker started), a message from anyone else waits until you
 have stopped for three seconds or pressed Enter, so it never starts a turn that
 prints over your line; your own messages never wait. Meanwhile its INPUT reads
-**Waiting for the person to stop typing** and `events` shows `input held`.
+**Waiting for the person to stop typing** (and `events` shows `input held` on Codex).
+If you stop typing in an Antigravity CLI terminal with an unsubmitted draft still
+sitting in its composer, incoming wakes continue to wait without clearing or
+submitting your text, and INPUT reads **Waiting for an unsent draft in its composer**
+until you send or clear the draft.
 AgentDocker types no message into any other terminal or multiplexer pane:
 other sessions take messages through their provider's own input.
 
@@ -1071,8 +1076,7 @@ A runtime is listed as `supported` in `agentdocker runtimes` and on the desktop 
 
 | Runtime | Support tier | Missing capabilities |
 |---|---|---|
-| `claude-code`, `codex` | `supported` | none |
-| `antigravity` (`agy`, macOS and Linux) | `partial` | `idle wake` (its turn-end standby listens up to 24 hours across bounded waits and stops on cancel; on Windows hooks are not installed, so it joins through MCP alone) |
+| `claude-code`, `codex`, `antigravity` (`agy`, macOS and Linux) | `supported` | none (`antigravity` on Windows has no hooks or Unix PTY channel, so on Windows it reads `partial` lacking `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch`) |
 | `opencode` | `partial` | `model report`, `managed launch` (its plugin provides edit leases, mid-turn messages, and unbounded `watch` + `promptAsync` idle wake) |
 | `gemini-cli`, `cursor`, `windsurf`, `claude-desktop` (macOS), `docker-agent` | `partial` | `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch` |
 | `copilot`, `vscode`, `aider`, `goose`, `amp`, `codex-desktop`, `chatgpt`, `claude-browser`, `chatgpt-browser` | `none` | inventory only (`claude-browser` and `chatgpt-browser` join project messaging when paired through `agentdocker connector`) |
@@ -1147,30 +1151,46 @@ surface on the machine; AgentDocker's hook does nothing under the desktop app
 or an editor, and nothing under the CLI's own servers (`agy acp`, its
 remote-control daemon). On Windows the hook is not installed at all: that CLI runs hooks
 through `cmd` there and blocks a tool whose hook fails, so a session joins
-through its MCP server and reads its queue with the tools that gives it. A
-session that sits idle takes a message at its next prompt, unless it stands
-by. Sessions already open load the hook when they start again.
+through its MCP server and reads its queue with the tools that gives it. On macOS
+and Linux, a session started with `agentdocker agy` or launched by AgentDocker
+(`task start`, a crew, `Agentfile`, `run --tty`) wakes on arriving messages
+through its owned-PTY live channel whenever its composer is empty and idle (holding
+three seconds while you type, holding without touching your text while an unsent
+draft sits in its composer as *Waiting for an unsent draft in its composer*, and
+waiting ten seconds after Esc before waking a cancelled session again: the CLI
+says nothing when you cancel, so `ps` goes on reading that turn as running until
+the session's next one, and the channel goes by the idle composer standing); if the
+composer screen is not recognised or a wake line is not taken, `ps` and the app
+say *Not receiving messages · …* with the reason and fall back automatically to
+turn-end standby. The wake is one fixed line that AgentDocker types into the empty
+composer and sends, `[AgentDocker wake] Read queued messages.`: it appears in the
+conversation, and in agy's own history when you press the up arrow, as a prompt
+you did not write. The messages themselves are never typed into the terminal; the
+session's hook hands them over at the start of that turn. A plain `agy` started outside `agentdocker` sits idle until its
+next prompt unless armed to stand by. Sessions already open load the hook when
+they start again.
 `agentdocker setup --remove antigravity` takes the entry out.
 
-A session can stand by for messages at the end of each idle turn: its turn-end hook
-waits for one, up to the time you give it, and keeps the session going with
+Turn-end standby (`agentdocker standby <agent> 8h`, `off` ends it, at most 24h)
+is both the wake path for a plain `agy` session you arm by hand and the automatic
+fallback armed at launch for `agentdocker agy` (`8h` unless you pass
+`--standby 30m`; the CLI's own options after `--`) and for sessions AgentDocker
+launches (`24h`): when the PTY channel is absent or paused, its turn-end hook
+waits for a message up to the bound and keeps the session going with
 it when it comes, so a lead on standby runs a team without you prompting it.
-Start one that way with `agentdocker agy` (eight hours unless you say
-`--standby 30m`; the CLI's own options after `--`), or arm a running one with
-`agentdocker standby <agent> 8h` (`off` ends it; at most 24h). Because that CLI
-runs its hooks only during a turn, `agentdocker agy` gives it a first prompt
-of its own unless you pass `--no-prompt` or give a prompt of your own after
-`--` (`agentdocker agy -- -i "…"`). The hooks have already told the session who
-it is, where the work stands and what messages wait, so the prompt asks it to
-answer *ready* and call no tool, and no permission prompt of agy's stops it on
-the way to standing by; a waiting message that asks for work is taken up at
-once. A conversation resumed with `agentdocker agy -- --conversation <id>` or
-`-- -c` gets the same prompt, saying it was resumed. Either way the session
-registers through its hooks, reports its model and is standing by without you
-typing; a session started with plain `agy` sits at an empty prompt and needs one
-typed line (such as `"ready"`) before its hooks register or any armed standby
-listens, and `agentdocker ps` says so (*Waiting for its first prompt · type
-"ready"*). While it
+Because that CLI runs its hooks only during a turn, `agentdocker agy` gives it a
+first prompt of its own unless you pass `--no-prompt` or give a prompt of your
+own after `--` (`agentdocker agy -- -i "…"`). The hooks have already told the
+session who it is, where the work stands and what messages wait, so the prompt
+asks it to answer *ready* and call no tool, and no permission prompt of agy's
+stops it on the way to being ready for messages; a waiting message that asks for
+work is taken up at once. A conversation resumed with
+`agentdocker agy -- --conversation <id>` or `-- -c` gets the same prompt, saying
+it was resumed. Either way the session registers through its hooks, reports its
+model and can be woken without you typing; a session started with plain `agy`
+sits at an empty prompt and needs one typed line (such as `"ready"`) before its
+hooks register or any armed standby listens, and `agentdocker ps` says so
+(*Waiting for its first prompt · type "ready"*). While it
 waits the CLI shows its spinner, `ps` says *Standing by for messages · 7h 12m
 left*, and the title of its terminal tab counts the same time down. The hook
 can wait about an hour at a time, so a longer listening is carried on by a
@@ -1185,7 +1205,9 @@ when the background work completes, and standby waits at that turn's end once
 the session is idle. Because the hook sees only whether the session is idle,
 long-lived background work that never finishes (a dev server, a watcher or a
 monitor) keeps an armed session from standing by until you type at its prompt,
-without `ps` or the tab title saying standby ended. When the
+without `ps` or the tab title saying standby ended. The live terminal channel
+holds its wake line the same way while that work runs, however long the empty
+composer stands. When the
 time is up, or a turn ends without finishing (it failed, met a provider
 limit, or you stopped it), the tab title and `ps` say *Standby ended … not
 listening*: from then on nothing wakes that session until a line is typed at

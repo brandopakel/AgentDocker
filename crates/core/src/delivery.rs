@@ -54,6 +54,8 @@ pub enum State {
     /// Queued for a session whose receiver holds its input while the person
     /// types in its terminal ([`crate::typing`]).
     HeldForTyping,
+    /// Queued for a session whose PTY composer holds an unsent user draft.
+    HeldForDraft,
     Paused,
     Blocked,
     /// Queued for a session whose receiver has gone quiet.
@@ -107,6 +109,7 @@ impl State {
             }
             Readiness::Ready { .. } | Readiness::StandingBy => Self::WaitingToTake,
             Readiness::HeldForTyping => Self::HeldForTyping,
+            Readiness::HeldForDraft => Self::HeldForDraft,
         }
     }
 
@@ -122,6 +125,7 @@ impl State {
             Self::WaitsForCheckIn => "waits until it checks in",
             Self::WaitingToTake => "waiting for it to take it",
             Self::HeldForTyping => "waiting for you to stop typing in its terminal",
+            Self::HeldForDraft => "waiting for an unsent draft in its composer",
             Self::Paused => "delivery paused",
             Self::Blocked => "its provider is blocked",
             Self::Silent => "its receiver has gone quiet",
@@ -145,7 +149,8 @@ impl State {
             Self::WaitingForPrompt
             | Self::WaitsForCheckIn
             | Self::WaitingToTake
-            | Self::HeldForTyping => "Waiting",
+            | Self::HeldForTyping
+            | Self::HeldForDraft => "Waiting",
             Self::Paused => "Paused",
             Self::Blocked => "Provider blocked",
             Self::Silent => "Not heard from",

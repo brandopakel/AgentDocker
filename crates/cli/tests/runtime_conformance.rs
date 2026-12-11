@@ -49,6 +49,7 @@ mod standin {
     pub const CODEX_MOCK_ENV: &str = "AGENTDOCKER_TEST_CODEX_MOCK";
     pub const LAUNCH_DIR_ENV: &str = "AGENTDOCKER_TEST_LAUNCH_DIR";
     pub const AGENTDOCKER_EXE_ENV: &str = "AGENTDOCKER_TEST_EXE";
+    pub const AGY_TUI_SOCK_ENV: &str = "AGENTDOCKER_TEST_AGY_TUI_SOCK";
 
     pub fn run() -> i32 {
         let args: Vec<String> = std::env::args().collect();
@@ -63,6 +64,9 @@ mod standin {
             && std::env::var_os(CODEX_MOCK_ENV).is_some()
         {
             return serve_codex_app_server();
+        }
+        if std::env::var_os(AGY_TUI_SOCK_ENV).is_some() {
+            return run_agy_tui();
         }
         if std::env::var_os(DRIVER_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
             return run_driver();
@@ -596,12 +600,213 @@ mod standin {
             _ => 1,
         }
     }
+
+    struct AgyTuiState {
+        received: Vec<u8>,
+        wake_cursor: usize,
+        auto_wake: Option<(String, PathBuf)>,
+        wake_turns: Vec<Value>,
+    }
+
+    fn agy_fixture_bytes(name: &str) -> &'static [u8] {
+        match name {
+            "idle" => include_bytes!("../../core/tests/fixtures/agy_1_5_21/idle_100x28.bin"),
+            "active_turn" => {
+                include_bytes!("../../core/tests/fixtures/agy_1_5_21/active_turn_100x28.bin")
+            }
+            "permission" => {
+                include_bytes!("../../core/tests/fixtures/agy_1_5_21/permission_100x28.bin")
+            }
+            "untrusted" => {
+                include_bytes!("../../core/tests/fixtures/agy_1_5_21/untrusted_100x28.bin")
+            }
+            "draft" => include_bytes!("../../core/tests/fixtures/agy_1_5_21/draft_100x28.bin"),
+            "modal_model" => {
+                include_bytes!("../../core/tests/fixtures/agy_1_5_21/modal_model_100x28.bin")
+            }
+            other => panic!("unknown agy fixture screen: {other}"),
+        }
+    }
+
+    fn run_agy_hook(exe: &PathBuf, cwd: &std::path::Path, event: &Value) -> Value {
+        let payload = serde_json::to_vec(event).unwrap();
+        let mut child = Command::new(exe)
+            .args(["hook", "antigravity"])
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        json!({
+            "status": out.status.code().unwrap_or(-1),
+            "stdout": String::from_utf8_lossy(&out.stdout),
+            "stderr": String::from_utf8_lossy(&out.stderr),
+        })
+    }
+
+    fn run_agy_tui() -> i32 {
+        use agentdocker_core::pty_channel::{PTY_WAKE_BYTES, PTY_WAKE_LINE};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let sock_path = PathBuf::from(std::env::var_os(AGY_TUI_SOCK_ENV).unwrap());
+        let exe =
+            PathBuf::from(std::env::var_os(AGENTDOCKER_EXE_ENV).expect("AGENTDOCKER_TEST_EXE"));
+        let _raw = agentdocker_host::pty::RawMode::enter(0);
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind AGY_TUI_SOCK");
+
+        let state = Arc::new(Mutex::new(AgyTuiState {
+            received: Vec::new(),
+            wake_cursor: 0,
+            auto_wake: None,
+            wake_turns: Vec::new(),
+        }));
+        let out_lock = Arc::new(Mutex::new(()));
+
+        let reader_state = Arc::clone(&state);
+        let reader_out = Arc::clone(&out_lock);
+        let reader_exe = exe.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            loop {
+                // SAFETY: reading from stdin fd 0 into valid stack buffer.
+                let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let wake_target = {
+                    let mut guard = reader_state.lock().unwrap();
+                    guard.received.extend_from_slice(&buf[..n as usize]);
+                    let hay = &guard.received[guard.wake_cursor..];
+                    if let Some(pos) = hay
+                        .windows(PTY_WAKE_BYTES.len())
+                        .position(|w| w == PTY_WAKE_BYTES)
+                    {
+                        guard.wake_cursor += pos + PTY_WAKE_BYTES.len();
+                        guard.auto_wake.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((cid, cwd)) = wake_target {
+                    let pre = run_agy_hook(
+                        &reader_exe,
+                        &cwd,
+                        &json!({
+                            "hookEventName": "PreInvocation",
+                            "conversationId": cid,
+                            "cwd": cwd,
+                            "invocationNum": 0,
+                            "userPrompt": PTY_WAKE_LINE,
+                        }),
+                    );
+                    let _ = run_agy_hook(
+                        &reader_exe,
+                        &cwd,
+                        &json!({
+                            "hookEventName": "Stop",
+                            "conversationId": cid,
+                            "cwd": cwd,
+                            "terminationReason": "NO_TOOL_CALL",
+                            "fullyIdle": true,
+                        }),
+                    );
+                    {
+                        let _g = reader_out.lock().unwrap();
+                        let mut out = std::io::stdout().lock();
+                        let _ = out.write_all(b"\x1b[?1049l\x1b[?25h\x1b[0m\x1b[2J\x1b[H");
+                        let _ = out.write_all(agy_fixture_bytes("idle"));
+                        let _ = out.flush();
+                    }
+                    let parsed =
+                        serde_json::from_str::<Value>(pre["stdout"].as_str().unwrap_or("{}"))
+                            .unwrap_or_else(|_| json!({"raw": pre["stdout"]}));
+                    reader_state.lock().unwrap().wake_turns.push(parsed);
+                }
+            }
+        });
+
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else { break };
+            let mut line = String::new();
+            if BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap_or(0)
+                == 0
+            {
+                continue;
+            }
+            let cmd: Value = serde_json::from_str(&line).expect("agy tui ctl json");
+            match cmd["kind"].as_str().unwrap_or_default() {
+                "hello" => {
+                    let _ = writeln!(stream, "{}", json!({"pid": std::process::id()}));
+                }
+                "hook" => {
+                    let cwd = PathBuf::from(cmd["cwd"].as_str().unwrap());
+                    let resp = run_agy_hook(&exe, &cwd, &cmd["event"]);
+                    let _ = writeln!(stream, "{resp}");
+                }
+                "screen" => {
+                    let name = cmd["name"].as_str().unwrap();
+                    let reset = cmd["reset"].as_bool().unwrap_or(true);
+                    {
+                        let _g = out_lock.lock().unwrap();
+                        let mut out = std::io::stdout().lock();
+                        if reset {
+                            out.write_all(b"\x1b[?1049l\x1b[?25h\x1b[0m\x1b[2J\x1b[H")
+                                .unwrap();
+                        }
+                        out.write_all(agy_fixture_bytes(name)).unwrap();
+                        out.flush().unwrap();
+                    }
+                    let _ = writeln!(stream, "{}", json!({"ok": true}));
+                }
+                "enable_auto_wake" => {
+                    let cid = cmd["cid"].as_str().unwrap().to_owned();
+                    let cwd = PathBuf::from(cmd["cwd"].as_str().unwrap());
+                    state.lock().unwrap().auto_wake = Some((cid, cwd));
+                    let _ = writeln!(stream, "{}", json!({"ok": true}));
+                }
+                "clear_received" => {
+                    let mut guard = state.lock().unwrap();
+                    guard.received.clear();
+                    guard.wake_cursor = 0;
+                    let _ = writeln!(stream, "{}", json!({"ok": true}));
+                }
+                "state" => {
+                    let guard = state.lock().unwrap();
+                    let _ = writeln!(
+                        stream,
+                        "{}",
+                        json!({
+                            "received_len": guard.received.len(),
+                            "received_utf8": String::from_utf8_lossy(&guard.received),
+                            "wake_turns": guard.wake_turns,
+                        })
+                    );
+                }
+                "exit" => {
+                    let _ = writeln!(stream, "{}", json!({"ok": true}));
+                    let _ = stream.flush();
+                    let _ = std::fs::remove_file(&sock_path);
+                    return 0;
+                }
+                other => panic!("unknown agy tui ctl command: {other}"),
+            }
+        }
+        0
+    }
 }
 
 #[cfg(unix)]
 mod unix_suite {
     use super::standin::{
-        AGENTDOCKER_EXE_ENV, CODEX_MOCK_ENV, DRIVER_ENV, LAUNCH_DIR_ENV, STANDIN_ENV,
+        AGENTDOCKER_EXE_ENV, AGY_TUI_SOCK_ENV, CODEX_MOCK_ENV, DRIVER_ENV, LAUNCH_DIR_ENV,
+        STANDIN_ENV,
     };
     use agentdocker_core::agent::{Standby, StandbyEnd, StandbyEnded, StandingBy};
     use agentdocker_core::readiness::{self, Fix, State};
@@ -993,6 +1198,11 @@ mod unix_suite {
                 run: idle_wake_codex,
             },
             ConformanceCase {
+                runtime: "antigravity",
+                capability: Capability::IdleWake,
+                run: idle_wake_antigravity,
+            },
+            ConformanceCase {
                 runtime: "opencode",
                 capability: Capability::IdleWake,
                 run: idle_wake_opencode,
@@ -1152,23 +1362,33 @@ mod unix_suite {
             );
         }
 
-        // Mutation check on the meta-gate itself: claiming IdleWake on antigravity
-        // (turning it Supported without an IdleWake case) MUST fail the gate.
+        // Mutation check on the meta-gate itself: claiming Capability::ALL on opencode
+        // (turning it Supported without ModelReport / ManagedLaunch cases) MUST fail the gate.
         let mut mutated: Vec<RuntimeSpec> = RUNTIMES.to_vec();
-        let agy = mutated
-            .iter_mut()
-            .find(|r| r.name == "antigravity")
-            .unwrap();
-        agy.capabilities = Capability::ALL;
-        agy.linux_capabilities = None;
+        let oc = mutated.iter_mut().find(|r| r.name == "opencode").unwrap();
+        oc.capabilities = Capability::ALL;
+        oc.linux_capabilities = None;
         let err = verify_catalog_coverage(&mutated, &cases, std::env::consts::OS)
-            .expect_err("declaring IdleWake on antigravity without a test case must fail");
+            .expect_err("declaring ModelReport on opencode without a test case must fail");
+        assert!(
+            err.contains("opencode") && err.contains("model report"),
+            "{err}"
+        );
+
+        // Likewise, dropping IdleWake for a Supported runtime (antigravity) or Partial
+        // runtime (opencode) MUST fail the gate.
+        let fewer_agy: Vec<ConformanceCase> = cases
+            .iter()
+            .copied()
+            .filter(|c| !(c.runtime == "antigravity" && c.capability == Capability::IdleWake))
+            .collect();
+        let err = verify_catalog_coverage(RUNTIMES, &fewer_agy, std::env::consts::OS)
+            .expect_err("dropping antigravity IdleWake case must fail");
         assert!(
             err.contains("antigravity") && err.contains("idle wake"),
             "{err}"
         );
 
-        // Likewise, dropping a case for a Partial runtime ("lacks X" claims the rest) fails.
         let fewer: Vec<ConformanceCase> = cases
             .iter()
             .copied()
@@ -3068,6 +3288,364 @@ mod unix_suite {
         let _ = env.rpc(json!({"op": "stop", "agent": id, "force": true}));
     }
 
+    fn agy_tui_ctl(sock: &Path, req: Value) -> Value {
+        let mut stream = UnixStream::connect(sock).expect("connect agy tui ctl");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(stream, "{req}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("parse agy tui ctl reply")
+    }
+
+    fn idle_wake_antigravity(env: &Env) {
+        let proj = env.fresh_git_project("wake-agy");
+        let setup = env.cli_in(&env.machine_home, &proj, &["setup", "antigravity"]);
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+
+        let ctl_sock = env.tmp.path().join(env.next_id("agy-tui-ctl.sock"));
+        let mut outer = agentdocker_host::pty::Pty::open().unwrap();
+        outer.resize(100, 28).unwrap();
+        let outer_slave = outer.take_slave().unwrap();
+        let outer_master_owned = outer.into_master();
+        let outer_reader = std::fs::File::from(outer_master_owned.try_clone().unwrap());
+        let mut outer_writer = std::fs::File::from(outer_master_owned);
+
+        // Drain outer PTY output so the `agentdocker agy` relay never blocks on stdout.
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut r = outer_reader;
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = r.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let path_env = format!(
+            "{}:{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            env.bin_dir.display(),
+            env.daemon_bin_dir.display()
+        );
+        let mut wrapper = Command::new(&env.agentdocker_exe)
+            .args(["agy"])
+            .current_dir(&proj)
+            .env_clear()
+            .env("HOME", &env.machine_home)
+            .env("PATH", path_env)
+            .env("AGENTDOCKER_HOME", &env.state_home)
+            .env("AGENTDOCKER_SOCKET", &env.socket)
+            .env("AGENTDOCKER_NO_AUTOSTART", "1")
+            .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
+            .env(STANDIN_ENV, "1")
+            .env(AGENTDOCKER_EXE_ENV, &env.agentdocker_exe)
+            .env(AGY_TUI_SOCK_ENV, &ctl_sock)
+            .stdin(Stdio::from(outer_slave.try_clone().unwrap()))
+            .stdout(Stdio::from(outer_slave.try_clone().unwrap()))
+            .stderr(Stdio::from(outer_slave))
+            .spawn()
+            .unwrap();
+
+        let sock_deadline = Instant::now() + Duration::from_secs(8);
+        while !ctl_sock.exists() {
+            assert!(
+                Instant::now() < sock_deadline,
+                "stand-in agy TUI did not bind ctl socket"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let hello = agy_tui_ctl(&ctl_sock, json!({"kind": "hello"}));
+        assert!(hello["pid"].as_u64().unwrap() > 0, "{hello}");
+
+        let cid = env.next_id("agy-wake-conv");
+        let started = agy_tui_ctl(
+            &ctl_sock,
+            json!({
+                "kind": "hook",
+                "cwd": proj,
+                "event": {"hookEventName": "SessionStart", "conversationId": cid, "cwd": proj}
+            }),
+        );
+        assert_eq!(started["status"], 0, "{started}");
+        let agent = find_live_agent(env, "antigravity", &cid);
+        let id = agent["id"].as_str().unwrap().to_owned();
+        agy_tui_ctl(
+            &ctl_sock,
+            json!({"kind": "enable_auto_wake", "cid": cid, "cwd": proj}),
+        );
+
+        // Queue a deliverable message BEFORE cycling through non-idle screens:
+        // zero wake bytes may be injected on trust dialog, permission prompt,
+        // active turn, unsent draft, modal/unrecognised screen, or user typing.
+        send_peer_message(env, &proj, &id, "wake-agy-idle-1");
+
+        for screen in ["untrusted", "permission", "active_turn"] {
+            agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": screen}));
+            std::thread::sleep(Duration::from_millis(450));
+            let st = agy_tui_ctl(&ctl_sock, json!({"kind": "state"}));
+            assert_eq!(
+                st["received_len"], 0,
+                "zero bytes may be injected onto `{screen}` screen: {st}"
+            );
+            assert!(
+                st["wake_turns"].as_array().unwrap().is_empty(),
+                "must not wake on `{screen}` screen: {st}"
+            );
+        }
+
+        // Unsent user draft: must report `HeldForDraft` and inject 0 bytes.
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "draft"}));
+        let draft_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let inspected = env.rpc(json!({"op": "inspect", "agent": id}));
+            let rec: AgentRecord = serde_json::from_value(inspected["agent"].clone()).unwrap();
+            if readiness::decide(&rec, Utc::now(), None).state == State::HeldForDraft {
+                break;
+            }
+            assert!(
+                Instant::now() < draft_deadline,
+                "draft screen must report HeldForDraft, got {:?}",
+                readiness::decide(&rec, Utc::now(), None)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let st_draft = agy_tui_ctl(&ctl_sock, json!({"kind": "state"}));
+        assert_eq!(
+            st_draft["received_len"], 0,
+            "zero bytes may be injected onto draft composer: {st_draft}"
+        );
+
+        // Unrecognised screen settled >= 3s: reports Paused (composer unrecognised) and 0 bytes.
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "modal_model"}));
+        // Three seconds to pause, and room for a loaded machine beyond them.
+        let pause_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let inspected = env.rpc(json!({"op": "inspect", "agent": id}));
+            let rec: AgentRecord = serde_json::from_value(inspected["agent"].clone()).unwrap();
+            let state = readiness::decide(&rec, Utc::now(), None).state;
+            if state == State::Paused {
+                assert!(
+                    state
+                        .words(&rec, Utc::now())
+                        .contains("composer screen not recognised")
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < pause_deadline,
+                "unrecognised screen must pause channel after 3s, got {state:?}"
+            );
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert_eq!(
+            agy_tui_ctl(&ctl_sock, json!({"kind": "state"}))["received_len"],
+            0
+        );
+
+        // Active user typing on idle screen: holds for 3s without injecting wake bytes.
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "idle"}));
+        outer_writer.write_all(b"x").unwrap();
+        outer_writer.flush().unwrap();
+        let typed_deadline = Instant::now() + Duration::from_secs(3);
+        while agy_tui_ctl(&ctl_sock, json!({"kind": "state"}))["received_utf8"] != "x" {
+            assert!(
+                Instant::now() < typed_deadline,
+                "outer user keystroke did not reach child PTY"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(450));
+        let during_typing = agy_tui_ctl(&ctl_sock, json!({"kind": "state"}));
+        assert_eq!(
+            during_typing["received_utf8"], "x",
+            "must not inject wake while user typing hold is active: {during_typing}"
+        );
+
+        // Once typing quiet (`3s`) passes with zero further user keystrokes,
+        // the owned-PTY channel wakes the idle composer and delivers `"wake-agy-idle-1"`.
+        let wake1_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let st = agy_tui_ctl(&ctl_sock, json!({"kind": "state"}));
+            let turns = st["wake_turns"].as_array().unwrap();
+            if !turns.is_empty() {
+                assert!(
+                    turns[0]["injectSteps"]
+                        .to_string()
+                        .contains("wake-agy-idle-1"),
+                    "wake turn must deliver queued message: {turns:?}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < wake1_deadline,
+                "antigravity owned-PTY channel did not wake idle composer: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(60));
+        }
+
+        // Verify readiness is now `Ready { receiving: true }` and holds at +48h (no standby cliff).
+        let verified_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let inspected = env.rpc(json!({"op": "inspect", "agent": id}));
+            let mut rec: AgentRecord = serde_json::from_value(inspected["agent"].clone()).unwrap();
+            if readiness::decide(&rec, Utc::now(), None).state == (State::Ready { receiving: true })
+            {
+                let future = Utc::now() + ChronoDuration::hours(48);
+                if let Some(pty) = &mut rec.pty_channel {
+                    pty.reported_at = future;
+                }
+                assert_eq!(
+                    readiness::decide(&rec, future, None).state,
+                    State::Ready { receiving: true },
+                    "antigravity PTY channel stays Ready (verified) at +48h with zero wake ceiling"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < verified_deadline,
+                "record did not reach Ready(receiving: true)"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        // Leg 2: After `Esc` (`Stop` with `terminationReason: "USER_CANCELED", fullyIdle: true`),
+        // `Stop`-hook standby yields to the active PTY channel (record does NOT end listening),
+        // holds for `CANCEL_QUIET` (`10s`), and then wakes automatically with zero typed line.
+        let _ = agy_tui_ctl(
+            &ctl_sock,
+            json!({
+                "kind": "hook",
+                "cwd": proj,
+                "event": {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": cid,
+                    "cwd": proj,
+                    "invocationNum": 0,
+                    "userPrompt": "work before esc",
+                }
+            }),
+        );
+        let cancelled = agy_tui_ctl(
+            &ctl_sock,
+            json!({
+                "kind": "hook",
+                "cwd": proj,
+                "event": {
+                    "hookEventName": "Stop",
+                    "conversationId": cid,
+                    "cwd": proj,
+                    "terminationReason": "USER_CANCELED",
+                    "fullyIdle": true,
+                }
+            }),
+        );
+        assert_eq!(cancelled["status"], 0, "{cancelled}");
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "idle"}));
+        let after_esc_rec: AgentRecord =
+            serde_json::from_value(env.rpc(json!({"op": "inspect", "agent": id}))["agent"].clone())
+                .unwrap();
+        assert_ne!(
+            readiness::decide(&after_esc_rec, Utc::now(), None).state,
+            State::StandbyEnded,
+            "active PTY channel must suppress StandbyEnded on Esc"
+        );
+
+        send_peer_message(env, &proj, &id, "wake-agy-after-esc");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            agy_tui_ctl(&ctl_sock, json!({"kind": "state"}))["wake_turns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "post-Esc CANCEL_QUIET window must hold wake briefly after user cancel"
+        );
+
+        let wake2_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = agy_tui_ctl(&ctl_sock, json!({"kind": "state"}));
+            let turns = st["wake_turns"].as_array().unwrap();
+            if turns.len() >= 2 {
+                assert!(
+                    turns[1]["injectSteps"]
+                        .to_string()
+                        .contains("wake-agy-after-esc"),
+                    "post-Esc wake must deliver queued message with zero typed line: {turns:?}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < wake2_deadline,
+                "antigravity PTY channel did not wake after Esc + CANCEL_QUIET: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Leg 3: what the real CLI does when a turn is cancelled with Esc: it
+        // runs no hook at all, so the hooks' last word stays "in a turn". The
+        // empty composer, drawn after that word and standing since, is what
+        // tells; the wake waits out the cancel's quiet and then goes.
+        let _ = agy_tui_ctl(
+            &ctl_sock,
+            json!({
+                "kind": "hook",
+                "cwd": proj,
+                "event": {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": cid,
+                    "cwd": proj,
+                    "invocationNum": 0,
+                    "userPrompt": "work before an esc that no hook reports",
+                }
+            }),
+        );
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "active_turn"}));
+        std::thread::sleep(Duration::from_millis(450));
+        agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "idle"}));
+        send_peer_message(env, &proj, &id, "wake-agy-after-silent-esc");
+        std::thread::sleep(Duration::from_millis(2000));
+        assert_eq!(
+            agy_tui_ctl(&ctl_sock, json!({"kind": "state"}))["wake_turns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "a cancel no hook reported still has a cancel's quiet"
+        );
+        let wake3_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let st = agy_tui_ctl(&ctl_sock, json!({"kind": "state"}));
+            let turns = st["wake_turns"].as_array().unwrap();
+            if turns.len() >= 3 {
+                assert!(
+                    turns[2]["injectSteps"]
+                        .to_string()
+                        .contains("wake-agy-after-silent-esc"),
+                    "the wake after a silent cancel must deliver the queued message: {turns:?}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < wake3_deadline,
+                "the channel stayed deaf after a cancel that no hook reported: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let _ = agy_tui_ctl(&ctl_sock, json!({"kind": "exit"}));
+        let status = wrapper.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "wrapper must propagate clean exit");
+    }
+
     fn idle_wake_opencode(env: &Env) {
         let proj = env.fresh_git_project("wake-opencode");
         let sid = env.next_id("oc-wake");
@@ -3444,6 +4022,80 @@ mod unix_suite {
         let ended = readiness::decide(&agy, expired, None);
         assert_eq!(ended.state, State::StandbyEnded);
         assert!(ended.state.words(&agy, expired).contains("not listening"));
+
+        // Owned-PTY channel states: Ready, HeldForDraft, and Paused with cause.
+        let mut pty_rec = agentdocker_core::PtyChannelRecord::new(
+            birth,
+            agentdocker_core::PtyChannelSurface::TerminalWrapper,
+            now,
+        );
+        pty_rec.apply_report(
+            agentdocker_core::PtyChannelReport::State {
+                surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
+                screen: agentdocker_core::PtyScreenObservation::EmptyIdle,
+                typing_until: None,
+                idle_since: None,
+            },
+            now,
+            true,
+            None,
+        );
+        agy.pty_channel = Some(pty_rec.clone());
+        assert_eq!(
+            readiness::decide(&agy, now, None).state,
+            State::Ready { receiving: false }
+        );
+
+        pty_rec.apply_report(
+            agentdocker_core::PtyChannelReport::State {
+                surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
+                screen: agentdocker_core::PtyScreenObservation::DraftPresent,
+                typing_until: None,
+                idle_since: None,
+            },
+            now,
+            true,
+            None,
+        );
+        agy.pty_channel = Some(pty_rec.clone());
+        let draft_dec = readiness::decide(&agy, now, None);
+        assert_eq!(draft_dec.state, State::HeldForDraft);
+        assert_eq!(
+            draft_dec.state.words(&agy, now),
+            "Waiting for an unsent draft in its composer"
+        );
+
+        pty_rec.apply_report(
+            agentdocker_core::PtyChannelReport::State {
+                surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
+                screen: agentdocker_core::PtyScreenObservation::Unrecognised,
+                typing_until: None,
+                idle_since: None,
+            },
+            now,
+            true,
+            None,
+        );
+        let paused_at = now + ChronoDuration::seconds(4);
+        pty_rec.apply_report(
+            agentdocker_core::PtyChannelReport::State {
+                surface: agentdocker_core::PtyChannelSurface::TerminalWrapper,
+                screen: agentdocker_core::PtyScreenObservation::Unrecognised,
+                typing_until: None,
+                idle_since: None,
+            },
+            paused_at,
+            true,
+            None,
+        );
+        agy.standby = None;
+        agy.pty_channel = Some(pty_rec);
+        let paused_dec = readiness::decide(&agy, paused_at, None);
+        assert_eq!(paused_dec.state, State::Paused);
+        assert_eq!(
+            paused_dec.state.words(&agy, paused_at),
+            "Not receiving messages · composer screen not recognised"
+        );
     }
 
     fn truthful_status_opencode(_env: &Env) {
@@ -3517,14 +4169,20 @@ mod unix_suite {
         );
     }
 
-    // --- Regression proof for Antigravity Partial (lacks: idle wake) & CLI output ---
+    // --- Regression proof for plain Antigravity standby fallback & Windows Partial tier ---
 
     fn antigravity_chained_standby_falls_short_of_idle_wake_and_reads_partial() {
         let agy_spec = spec("antigravity").unwrap();
-        assert_eq!(agy_spec.support_tier(), SupportTier::Partial);
-        assert_eq!(agy_spec.missing_capabilities(), vec![Capability::IdleWake]);
+        assert_eq!(agy_spec.support_tier(), SupportTier::Supported);
+        assert!(agy_spec.missing_capabilities().is_empty());
+        // On Windows (no hooks or owned Unix PTY), Antigravity remains MCP-only Partial.
+        assert!(
+            !agy_spec
+                .capabilities_on("windows")
+                .contains(&Capability::IdleWake)
+        );
 
-        // 1. Past STANDBY_MAX_SECS (e.g. +48h), an armed Antigravity standby has expired.
+        // 1. Without an active PTY channel, past STANDBY_MAX_SECS (+48h) chained standby expires.
         let now = Utc::now();
         let birth = now - ChronoDuration::minutes(1);
         let mut agy = AgentRecord::new(
@@ -3620,7 +4278,10 @@ mod unix_suite {
         let text = String::from_utf8_lossy(&table_out.stdout);
         assert!(text.contains("SUPPORT"), "{text}");
         assert!(text.contains("supported"), "{text}");
-        assert!(text.contains("partial: lacks idle wake"), "{text}");
+        assert!(
+            !text.contains("partial: lacks idle wake\n"),
+            "antigravity must graduate to supported on Unix: {text}"
+        );
         assert!(
             text.contains("partial: lacks model report, managed launch"),
             "{text}"
@@ -3633,11 +4294,8 @@ mod unix_suite {
         assert_eq!(by_name("claude-code").support_tier, SupportTier::Supported);
         assert!(by_name("claude-code").missing_capabilities.is_empty());
         assert_eq!(by_name("codex").support_tier, SupportTier::Supported);
-        assert_eq!(by_name("antigravity").support_tier, SupportTier::Partial);
-        assert_eq!(
-            by_name("antigravity").missing_capabilities,
-            vec![Capability::IdleWake]
-        );
+        assert_eq!(by_name("antigravity").support_tier, SupportTier::Supported);
+        assert!(by_name("antigravity").missing_capabilities.is_empty());
         assert_eq!(by_name("opencode").support_tier, SupportTier::Partial);
         assert_eq!(
             by_name("opencode").missing_capabilities,

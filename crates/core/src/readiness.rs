@@ -42,6 +42,9 @@ pub enum State {
     /// A current receiver holding its next input while the person types in
     /// its terminal ([`crate::typing`]); it takes it once they stop.
     HeldForTyping,
+    /// A current PTY channel holding wake injection because an unsent user
+    /// draft stands in its terminal composer past typing quiet.
+    HeldForDraft,
     /// Its turn-end hook waits for a message, which wakes it
     /// ([`crate::agent::Standby`]).
     StandingBy,
@@ -66,6 +69,7 @@ impl State {
             Self::Ready { receiving: false } => "Ready for messages",
             Self::Ready { receiving: true } => "Receiving messages",
             Self::HeldForTyping => "Waiting for the person to stop typing",
+            Self::HeldForDraft => "Waiting for an unsent draft in its composer",
             Self::StandingBy => "Standing by for messages",
             Self::StandbyEnded => "Standby ended: not listening",
         }
@@ -76,6 +80,14 @@ impl State {
     /// The clock is read at `now`, so a surface that redraws shows it move.
     pub fn words(self, agent: &AgentRecord, now: DateTime<Utc>) -> String {
         use crate::agent::{StandbyClock, standby_clock};
+        if self == Self::Paused
+            && let Some(pause) = agent
+                .pty_channel
+                .as_ref()
+                .and_then(|pty| pty.paused_for(agent.process_started_at))
+        {
+            return format!("{} · {}", self.label(), pause.kind.words());
+        }
         match (self, standby_clock(agent, now)) {
             (Self::StandingBy, Some(clock @ StandbyClock::Listening { .. })) => {
                 format!("{} · {}", self.label(), clock.words(now))
@@ -279,9 +291,20 @@ fn state(
                 delivery
                     .held_for_typing(agent.process_started_at, now)
                     .is_some()
+            }) || agent.pty_channel.as_ref().is_some_and(|pty| {
+                pty.held_for_typing(agent.process_started_at, now).is_some()
             }) =>
         {
             State::HeldForTyping
+        }
+        InputReadiness::AwaitingFirstReceipt | InputReadiness::Verified
+            if agent.pty_channel.as_ref().is_some_and(|pty| {
+                pty.current_for(agent.process_started_at, now)
+                    && pty.screen == crate::pty_channel::PtyScreenObservation::DraftPresent
+                    && pty.wake_in_flight.is_none()
+            }) =>
+        {
+            State::HeldForDraft
         }
         InputReadiness::AwaitingFirstReceipt => State::Ready { receiving: false },
         InputReadiness::Verified => State::Ready { receiving: true },
@@ -320,7 +343,9 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
     };
     let runtime = agent.spec.runtime.as_str();
     match state {
-        State::Ready { .. } | State::HeldForTyping | State::StandingBy => Fix::None,
+        State::Ready { .. } | State::HeldForTyping | State::HeldForDraft | State::StandingBy => {
+            Fix::None
+        }
         // Only a line at its own prompt starts it listening again.
         State::StandbyEnded => Fix::None,
         State::ProviderBlocked(_) => Fix::WaitForProvider,
@@ -390,6 +415,7 @@ impl Decision {
             (Fix::None, State::Ended) => "Its messages wait until it is resumed.",
             (Fix::None, State::Ready { .. }) => "It takes messages now.",
             (Fix::None, State::HeldForTyping) => "It takes them once the person stops typing.",
+            (Fix::None, State::HeldForDraft) => "Send or clear the draft in its terminal.",
             (Fix::None, State::StandbyEnded) => {
                 "Type a line in its terminal to start it listening again."
             }
@@ -488,6 +514,7 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
             "This {name} session's standby has ended (not listening), so nothing wakes it now: it takes messages when a line is typed in its terminal, and stands by again at the end of that turn."
         ),
         State::HeldForTyping => "The person is typing in its terminal; what was sent waits until they stop, then goes in.".into(),
+        State::HeldForDraft => "An unsent draft stands in its terminal composer, so AgentDocker holds wake injection rather than typing over it; its messages are kept until the draft is sent or cleared.".into(),
     }
 }
 
@@ -507,7 +534,7 @@ mod tests {
         "custom",
         "gemini-cli",
     ];
-    const STATES: [&str; 9] = [
+    const STATES: [&str; 10] = [
         "ended",
         "provider_blocked",
         "paused",
@@ -517,6 +544,7 @@ mod tests {
         "waits_for_prompt",
         "ready",
         "held_for_typing",
+        "held_for_draft",
     ];
 
     /// An absolute checkout on every platform.
@@ -610,6 +638,16 @@ mod tests {
                 held.typing_until = Some(now + crate::typing::QUIET);
                 agent.input_delivery = Some(held);
             }
+            "held_for_draft" => {
+                let mut pty = crate::pty_channel::PtyChannelRecord::new(
+                    birth,
+                    crate::pty_channel::PtyChannelSurface::TerminalWrapper,
+                    now,
+                );
+                pty.has_matched_idle = true;
+                pty.screen = crate::pty_channel::PtyScreenObservation::DraftPresent;
+                agent.pty_channel = Some(pty);
+            }
             other => panic!("no such state {other}"),
         }
         (agent, now, block)
@@ -641,11 +679,14 @@ mod tests {
                         "awaits_check_in" => State::AwaitsCheckIn,
                         "waits_for_prompt" => State::WaitsForPrompt,
                         "held_for_typing" => State::HeldForTyping,
+                        "held_for_draft" => State::HeldForDraft,
                         _ => State::Ready { receiving: false },
                     };
                     assert_eq!(decision.state, expected_state, "{runtime} {name} {known}");
                     let expected = match (expected_state, runtime, known) {
-                        (State::Ready { .. } | State::HeldForTyping, ..) => Fix::None,
+                        (State::Ready { .. } | State::HeldForTyping | State::HeldForDraft, ..) => {
+                            Fix::None
+                        }
                         (State::ProviderBlocked(_), ..) => Fix::WaitForProvider,
                         (State::Paused, ..) => Fix::ReviewDelivery,
                         (State::AwaitsCheckIn, ..) => Fix::WaitForCheckIn,

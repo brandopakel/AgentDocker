@@ -342,6 +342,10 @@ pub enum Step {
     /// CLI's after-tool answer carries no context, so the queue is left
     /// for an event that can deliver it.
     Observe(HookInput),
+    /// Non-file tool before/after, or a failed/read-only after-tool event:
+    /// answer plainly and report lifecycle activity (`F1`: sets `tool` on
+    /// `PreToolUse` and clears `tool` on `PostToolUse`).
+    Activity(HookInput),
 }
 
 /// One event as the Antigravity CLI writes it to a hook's stdin: protojson,
@@ -501,6 +505,10 @@ pub fn typed_after(history: &Path, conversation: &str, after: i64) -> bool {
                     .get("timestamp")
                     .and_then(Value::as_i64)
                     .is_some_and(|at| at > after)
+                && !entry
+                    .get("display")
+                    .and_then(Value::as_str)
+                    .is_some_and(agentdocker_core::pty_channel::is_wake_prompt)
         })
 }
 
@@ -674,16 +682,31 @@ impl Event {
                 hook_event_name: "PostToolUse".into(),
                 ..base()
             }),
-            "PreToolUse" => Step::Engine(tool("PreToolUse")?),
+            "PreToolUse" => match tool("PreToolUse") {
+                Some(input) => Step::Engine(input),
+                None => Step::Activity(HookInput {
+                    hook_event_name: "PreToolUse".into(),
+                    ..base()
+                }),
+            },
             "PostToolUse" => {
-                // A tool that failed wrote nothing to have seen.
+                // A tool that failed wrote nothing to have seen, and a read
+                // was observed before it ran; both still report completion so
+                // `InToolCall` clears (`F1`).
+                let activity_only = || {
+                    Step::Activity(HookInput {
+                        hook_event_name: "PostToolUse".into(),
+                        ..base()
+                    })
+                };
                 if self.error.as_deref().is_some_and(|error| !error.is_empty()) {
-                    return None;
+                    return Some(activity_only());
                 }
-                let observed = tool("PostToolUse")?;
-                // Only an edit is observed afterwards; a read was, before.
+                let Some(observed) = tool("PostToolUse") else {
+                    return Some(activity_only());
+                };
                 if observed.paths.is_empty() {
-                    return None;
+                    return Some(activity_only());
                 }
                 Step::Observe(observed)
             }
@@ -719,6 +742,33 @@ impl Event {
             self.termination_reason.as_deref(),
             None | Some("NO_TOOL_CALL" | "TERMINAL_STEP_TYPE")
         )
+    }
+
+    /// Active tool name on `PreToolUse` (`F1`); `None` on every other event.
+    pub fn active_tool(&self) -> Option<String> {
+        if self.hook_event_name != "PreToolUse" {
+            return None;
+        }
+        self.tool_call
+            .as_ref()
+            .and_then(|call| agentdocker_core::wait::settled_tool_name(&call.name))
+    }
+
+    /// Turn-end classification for `SessionStart` and `Stop` (`F1`).
+    pub fn turn_end(&self) -> Option<agentdocker_core::TurnEndKind> {
+        use agentdocker_core::TurnEndKind;
+        match self.hook_event_name.as_str() {
+            "SessionStart" => Some(TurnEndKind::SessionReady),
+            "Stop" if self.fully_idle == Some(false) => Some(TurnEndKind::BackgroundWork),
+            "Stop" if self.termination_reason.as_deref() == Some("USER_CANCELED") => {
+                Some(TurnEndKind::UserCanceled)
+            }
+            "Stop" if self.wakes() || self.termination_reason.as_deref() == Some("COMPLETED") => {
+                Some(TurnEndKind::Completed)
+            }
+            "Stop" => Some(TurnEndKind::StoppedOrError),
+            _ => None,
+        }
     }
 
     /// The model this turn runs on and a name for the turn, at the turn's
@@ -1038,10 +1088,19 @@ mod tests {
             ("edit_file", json!({})),
         ] {
             assert!(
-                call("PreToolUse", name, args.clone()).step().is_none(),
+                matches!(
+                    call("PreToolUse", name, args.clone()).step(),
+                    Some(Step::Activity(_))
+                ),
                 "{name}"
             );
-            assert!(call("PostToolUse", name, args).step().is_none(), "{name}");
+            assert!(
+                matches!(
+                    call("PostToolUse", name, args).step(),
+                    Some(Step::Activity(_))
+                ),
+                "{name}"
+            );
         }
     }
 
@@ -1068,12 +1127,12 @@ mod tests {
             "read_file",
             json!({"Path": "/work/app/a.rs"}),
         );
-        assert!(read.step().is_none());
+        assert!(matches!(read.step(), Some(Step::Activity(_))));
         assert_eq!(read.answer(None), Some(json!({})));
         // An edit that failed wrote nothing to have seen.
         let mut failed = after.clone();
         failed.error = Some("exit status 1".into());
-        assert!(failed.step().is_none());
+        assert!(matches!(failed.step(), Some(Step::Activity(_))));
         assert_eq!(failed.answer(None), Some(json!({})));
         failed.error = Some(String::new());
         assert!(matches!(failed.step(), Some(Step::Observe(_))));
@@ -1086,8 +1145,9 @@ mod tests {
         let touches = |name: &str| {
             call("PreToolUse", name, json!({"Path": "/work/app/a.rs"}))
                 .step()
-                .map(|step| match step {
-                    Step::Engine(input) | Step::Observe(input) => input.tool_name.unwrap(),
+                .and_then(|step| match step {
+                    Step::Engine(input) | Step::Observe(input) => input.tool_name,
+                    Step::Activity(_) => None,
                 })
         };
         for name in [

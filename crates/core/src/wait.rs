@@ -465,6 +465,28 @@ impl ActivitySource {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEndKind {
+    /// `SessionStart` finished before any prompt: idle composer is ready.
+    SessionReady,
+    /// Model turn finished cleanly (`COMPLETED` with `fully_idle: true`).
+    Completed,
+    /// Person cancelled the turn (`USER_CANCELED`): wakes hold for
+    /// [`crate::pty_channel::CANCEL_QUIET`] so the person can type a fix.
+    UserCanceled,
+    /// Turn ended on an error or a limit.
+    StoppedOrError,
+    /// The turn's own end left work of its running (`fully_idle: false`):
+    /// said with `working`, since the session is not idle. It is what tells
+    /// that end from a turn still running, whose composer never stands
+    /// empty, so that an empty composer after it is not taken for a cancel.
+    BackgroundWork,
+    /// A kind from a newer adapter.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityObservation {
     pub activity: ReportedActivity,
@@ -490,6 +512,14 @@ pub struct ActivityObservation {
     /// ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+    /// Active tool name on a `Working` observation (`PreToolUse`), cleared
+    /// (`None`) on `PostToolUse`, `PreInvocation`, and `Stop` (`F1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// How the session became `Idle` (`SessionStart` or `Stop`), used by
+    /// the PTY channel's turn-end gate (`F1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end: Option<TurnEndKind>,
 }
 
 /// The most characters a wait's detail keeps.
@@ -794,6 +824,16 @@ fn invisible(c: char) -> bool {
     )
 }
 
+pub fn settled_tool_name(word: &str) -> Option<String> {
+    let trimmed = word.trim();
+    (!trimmed.is_empty()
+        && trimmed.chars().count() <= 80
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:".contains(c)))
+    .then(|| trimmed.to_owned())
+}
+
 impl ActivityObservation {
     /// The observation as the daemon keeps it after `previous`: a detail
     /// only on a wait, and only as [`wait_detail`] leaves it; and a plain
@@ -803,9 +843,36 @@ impl ActivityObservation {
     /// it. A wait whose detail was left out (it read like a secret) is a
     /// prompt of its own and carries nothing over.
     pub fn settled(mut self, previous: Option<&ActivityObservation>) -> Self {
-        if self.activity != ReportedActivity::Waiting {
-            self.detail = None;
-            return self;
+        match self.activity {
+            ReportedActivity::Working => {
+                self.detail = None;
+                // A running turn has no end; a turn that ended with work of
+                // its own still running has that one.
+                self.turn_end = self
+                    .turn_end
+                    .filter(|kind| *kind == TurnEndKind::BackgroundWork);
+                self.tool = self.tool.as_deref().and_then(settled_tool_name);
+                return self;
+            }
+            ReportedActivity::Idle => {
+                self.detail = None;
+                self.tool = None;
+                if self.turn_end.is_none()
+                    && let Some(prev) = previous.filter(|prev| {
+                        prev.activity == ReportedActivity::Idle
+                            && prev.source.is_none()
+                            && self.source.is_none()
+                            && prev.observed_at <= self.observed_at
+                    })
+                {
+                    self.turn_end = prev.turn_end;
+                }
+                return self;
+            }
+            ReportedActivity::Waiting => {
+                self.tool = None;
+                self.turn_end = None;
+            }
         }
         let plain = self.detail.is_none();
         self.detail = self.detail.as_deref().and_then(wait_detail);
@@ -922,6 +989,9 @@ pub struct AgentActivity {
     /// How good the evidence behind `status` and `waiting_for` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+    /// Active tool name while `Working`, when reported by the adapter (`PreToolUse`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 impl AgentActivity {
@@ -980,6 +1050,8 @@ mod tests {
                 detail: None,
                 source: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             };
             assert!(observation.current(now).is_some());
             assert!(
@@ -1008,6 +1080,8 @@ mod tests {
             detail: None,
             source: None,
             evidence: None,
+            tool: None,
+            turn_end: None,
         };
         assert_eq!(
             observation.current(now + chrono::Duration::hours(2)),
@@ -1247,6 +1321,8 @@ mod tests {
                 detail: detail.map(str::to_owned),
                 source: None,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             };
         let permission = Some(WaitReason::Permission);
         let asked = observation(
@@ -1331,6 +1407,8 @@ mod tests {
             detail: None,
             source: Some(ActivitySource::Herdr),
             evidence: None,
+            tool: None,
+            turn_end: None,
         };
         assert!(
             waiting
@@ -1372,6 +1450,8 @@ mod tests {
                 detail: None,
                 source: Some(ActivitySource::CodexServer),
                 evidence: None,
+                tool: None,
+                turn_end: None,
             };
             assert!(
                 observation
@@ -1409,6 +1489,8 @@ mod tests {
                 detail: None,
                 source,
                 evidence: None,
+                tool: None,
+                turn_end: None,
             };
         let server = said(Some(ActivitySource::CodexServer), ReportedActivity::Idle);
         let herdr = said(Some(ActivitySource::Herdr), ReportedActivity::Working);
@@ -1450,6 +1532,8 @@ mod tests {
             detail: None,
             source,
             evidence,
+            tool: None,
+            turn_end: None,
         };
         let prompt = said(None, ReportedActivity::Waiting, None);
         let turn = said(None, ReportedActivity::Working, None);

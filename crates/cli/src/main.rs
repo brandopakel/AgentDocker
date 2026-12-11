@@ -28,6 +28,7 @@ mod mcp;
 mod opencode_plugin;
 mod out;
 mod provider_status;
+mod pty_channel;
 mod repo;
 mod rtk;
 mod secret_review;
@@ -5481,6 +5482,8 @@ async fn run() -> Result<()> {
                         detail: None,
                         source: None,
                         evidence: None,
+                        tool: None,
+                        turn_end: None,
                     },
                 })
                 .await?;

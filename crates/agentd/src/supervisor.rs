@@ -206,9 +206,28 @@ pub struct Session {
     /// agent drew it, bounded by [`SCREEN_COLS`] and [`SCREEN_ROWS`]; a
     /// terminal nobody sized is the classic 80 by 24.
     size: Arc<std::sync::Mutex<(u16, u16)>>,
+    /// Timestamp of the latest user `AttachInput` byte, stamped before
+    /// queueing onto `input` so Surface A's PTY wake gate sees typing with
+    /// zero channel lag (`D2`).
+    last_user_input: Arc<std::sync::Mutex<Option<chrono::DateTime<Utc>>>>,
 }
 
 impl Session {
+    pub fn note_user_input(&self, at: chrono::DateTime<Utc>) {
+        let mut guard = self
+            .last_user_input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(guard.map_or(at, |prev| prev.max(at)));
+    }
+
+    pub fn latest_user_input(&self) -> Option<chrono::DateTime<Utc>> {
+        *self
+            .last_user_input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Tell the terminal its window changed, so full-screen agents relay
     /// out and get `SIGWINCH`.
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
@@ -334,6 +353,7 @@ impl Session {
             resize: mpsc::channel(1).0,
             scrollback: Arc::default(),
             size: Arc::new(std::sync::Mutex::new((80, 24))),
+            last_user_input: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -899,6 +919,7 @@ impl Spawned {
             resize,
             scrollback: scrollback.clone(),
             size: Arc::new(std::sync::Mutex::new((80, 24))),
+            last_user_input: Arc::new(std::sync::Mutex::new(None)),
         });
         self.keystrokes = Some(keystrokes);
         self.resizes = Some(resizes);
@@ -949,17 +970,18 @@ impl Spawned {
         Ok(())
     }
 
-    fn relay(&mut self, offset: u64, bytes: &[u8]) {
+    fn relay<'a>(&mut self, offset: u64, bytes: &'a [u8]) -> &'a [u8] {
         // Offsets make a replay after a reconnect idempotent: only bytes
         // past what this daemon already showed are added.
         let end = offset + bytes.len() as u64;
         if end <= self.relayed {
-            return;
+            return &[];
         }
         let skip = usize::try_from(self.relayed.saturating_sub(offset)).unwrap_or(0);
         let fresh = &bytes[skip.min(bytes.len())..];
         self.relayed = end;
         self.show(fresh);
+        fresh
     }
 
     /// Bytes `..to` scrolled out of the owner's retention while nobody was
@@ -1021,6 +1043,42 @@ enum Outcome {
     },
 }
 
+struct SupervisedPtyDriver {
+    tracker: agentdocker_core::pty_channel::ComposerTracker,
+    last_typed_at: Option<chrono::DateTime<Utc>>,
+    last_reported_screen: Option<agentdocker_core::PtyScreenObservation>,
+    last_reported_typing: Option<chrono::DateTime<Utc>>,
+    last_reported_idle_since: Option<chrono::DateTime<Utc>>,
+    last_report_at: Option<chrono::DateTime<Utc>>,
+    wake_in_flight: Option<chrono::DateTime<Utc>>,
+    ctrl_u_sent_at: Option<chrono::DateTime<Utc>>,
+}
+
+impl SupervisedPtyDriver {
+    fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            tracker: agentdocker_core::pty_channel::ComposerTracker::new(cols, rows),
+            last_typed_at: None,
+            last_reported_screen: None,
+            last_reported_typing: None,
+            last_reported_idle_since: None,
+            last_report_at: None,
+            wake_in_flight: None,
+            ctrl_u_sent_at: None,
+        }
+    }
+
+    fn note_typed(&mut self, at: chrono::DateTime<Utc>) {
+        self.last_typed_at = Some(self.last_typed_at.map_or(at, |prev| prev.max(at)));
+    }
+
+    fn sync_session_typing(&mut self, session: Option<&Session>) {
+        if let Some(at) = session.and_then(Session::latest_user_input) {
+            self.note_typed(at);
+        }
+    }
+}
+
 /// Relay until the owner reports the exit or is gone for good. A dropped
 /// transport is not an exit: while the owner process lives, reconnect and
 /// carry on, so a daemon hiccup never releases a running agent's leases.
@@ -1031,6 +1089,20 @@ async fn relay_until_exit(
     keystrokes: &mut Option<mpsc::Receiver<Vec<u8>>>,
     resizes: &mut Option<mpsc::Receiver<(u16, u16)>>,
 ) -> Outcome {
+    use agentdocker_core::pty_channel::{
+        PTY_CTRL_U, PTY_WAKE_BYTES, PtyChannelReport, PtyChannelSurface, PtyScreenObservation,
+        ScreenMatch, WAKE_IN_FLIGHT_TIMEOUT, decide_wake, should_clear_timed_out_wake,
+    };
+    let mut pty_driver = if spawned.session.is_some()
+        && daemon.is_supervised_antigravity(id, spawned.process_started_at)
+    {
+        let (cols, rows) = spawned.session.as_ref().map_or((80, 24), |s| s.screen().1);
+        Some(SupervisedPtyDriver::new(cols, rows))
+    } else {
+        None
+    };
+    let mut pty_tick = tokio::time::interval(Duration::from_millis(200));
+    pty_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let exit_file = exit_path(&daemon.home, id);
     let exit_report = |spawned: &Spawned| {
         read_exit_file(
@@ -1058,7 +1130,14 @@ async fn relay_until_exit(
                     }
                 }
                 report = spawned.controller.next() => match report {
-                    Ok(Some(OwnerReport::Output { offset, bytes })) => spawned.relay(offset, &bytes),
+                    Ok(Some(OwnerReport::Output { offset, bytes })) => {
+                        let fresh = spawned.relay(offset, &bytes);
+                        if let Some(driver) = pty_driver.as_mut()
+                            && !fresh.is_empty()
+                        {
+                            driver.tracker.feed(fresh, Utc::now());
+                        }
+                    }
                     Ok(Some(OwnerReport::Gap { from, to })) => {
                         tracing::info!(agent = %id, from, to, "terminal output skipped ahead after a gap");
                         spawned.note_gap(to);
@@ -1087,6 +1166,9 @@ async fn relay_until_exit(
                     Err(error) => break Some(error),
                 },
                 Some(bytes) = async { keystrokes.as_mut().expect("guarded").recv().await }, if keystrokes.is_some() => {
+                    if let Some(driver) = pty_driver.as_mut() {
+                        driver.note_typed(Utc::now());
+                    }
                     if let Err(error) = spawned.controller.send(&OwnerCommand::Input { bytes }).await {
                         // The frame may or may not have reached the owner. Say
                         // so, never replay it, keep typing possible, and let
@@ -1100,8 +1182,188 @@ async fn relay_until_exit(
                     }
                 }
                 Some((cols, rows)) = async { resizes.as_mut().expect("guarded").recv().await }, if resizes.is_some() => {
+                    if let Some(driver) = pty_driver.as_mut() {
+                        driver.tracker.resize(cols, rows);
+                    }
                     if let Err(error) = spawned.controller.send(&OwnerCommand::Resize { cols, rows }).await {
                         break Some(error);
+                    }
+                }
+                _ = pty_tick.tick(), if pty_driver.is_some() => {
+                    let driver = pty_driver.as_mut().expect("guarded");
+                    // Drain any queued user keystrokes before evaluating wake gates (`D2`).
+                    let mut send_err = None;
+                    if let Some(rx) = keystrokes.as_mut() {
+                        while let Ok(bytes) = rx.try_recv() {
+                            driver.note_typed(Utc::now());
+                            if let Err(error) = spawned.controller.send(&OwnerCommand::Input { bytes }).await {
+                                spawned.show(b"\r\n[agentdocker: input delivery uncertain; check the terminal before retrying]\r\n");
+                                daemon.emit(agentdocker_core::EventKind::AgentInputDropped {
+                                    agent: id.clone(),
+                                    reason: format!("delivery uncertain: {error:#}"),
+                                });
+                                send_err = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(error) = send_err {
+                        break Some(error);
+                    }
+                    driver.sync_session_typing(spawned.session.as_ref());
+                    let now = Utc::now();
+                    let Some(snap) = daemon.supervised_pty_snapshot(id, spawned.process_started_at, now) else {
+                        continue;
+                    };
+                    if snap.wake_in_flight.is_none() {
+                        driver.wake_in_flight = None;
+                        driver.ctrl_u_sent_at = None;
+                    }
+                    if let Some(sent_at) = driver.ctrl_u_sent_at {
+                        if now - sent_at >= chrono::Duration::milliseconds(200) {
+                            let cleared = matches!(
+                                driver.tracker.settled_match(now),
+                                Some(ScreenMatch::EmptyIdle { .. })
+                            );
+                            driver.wake_in_flight = None;
+                            driver.ctrl_u_sent_at = None;
+                            driver.last_report_at = Some(now);
+                            daemon.report_supervised_pty_channel(
+                                id,
+                                spawned.process_started_at,
+                                now,
+                                PtyChannelReport::WakeTimedOut {
+                                    surface: PtyChannelSurface::Supervised,
+                                    cleared_to_idle: cleared,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(injected_at) = driver.wake_in_flight
+                        && now - injected_at >= WAKE_IN_FLIGHT_TIMEOUT
+                    {
+                        if should_clear_timed_out_wake(
+                            &driver.tracker,
+                            injected_at,
+                            driver.last_typed_at,
+                            now,
+                        ) {
+                            if let Err(error) = spawned
+                                .controller
+                                .send(&OwnerCommand::Input {
+                                    bytes: PTY_CTRL_U.to_vec(),
+                                })
+                                .await
+                            {
+                                break Some(error);
+                            }
+                            driver.ctrl_u_sent_at = Some(now);
+                        } else {
+                            let cleared = matches!(
+                                driver.tracker.settled_match(now),
+                                Some(ScreenMatch::EmptyIdle { .. })
+                            );
+                            driver.wake_in_flight = None;
+                            driver.last_report_at = Some(now);
+                            daemon.report_supervised_pty_channel(
+                                id,
+                                spawned.process_started_at,
+                                now,
+                                PtyChannelReport::WakeTimedOut {
+                                    surface: PtyChannelSurface::Supervised,
+                                    cleared_to_idle: cleared,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+
+                    let typing_until = match agentdocker_core::typing::decide(driver.last_typed_at, now) {
+                        agentdocker_core::typing::Hold::Until(until) => Some(until),
+                        agentdocker_core::typing::Hold::Deliver => None,
+                    };
+                    if let Some(screen) = driver.tracker.observation_at(now) {
+                        let heartbeat_due = driver
+                            .last_report_at
+                            .is_none_or(|at| now - at >= chrono::Duration::seconds(30));
+                        let unrecognised_tick = screen == PtyScreenObservation::Unrecognised
+                            && !snap.paused
+                            && snap.lifecycle.allows_wake()
+                            && agentdocker_core::pty_channel::unrecognised_report_due(
+                                driver.last_report_at,
+                                now,
+                            );
+                        // While the hooks say a turn runs, an idle composer
+                        // drawn anew is news: how a cancelled turn, which
+                        // ends with no hook, is known.
+                        let idle_since = driver.tracker.idle_since(now);
+                        let stood_anew = !snap.lifecycle.allows_wake()
+                            && idle_since.is_some()
+                            && idle_since != driver.last_reported_idle_since;
+                        if driver.last_reported_screen != Some(screen)
+                            || driver.last_reported_typing != typing_until
+                            || unrecognised_tick
+                            || stood_anew
+                            || heartbeat_due
+                        {
+                            driver.last_reported_screen = Some(screen);
+                            driver.last_reported_typing = typing_until;
+                            driver.last_reported_idle_since = idle_since;
+                            driver.last_report_at = Some(now);
+                            daemon.report_supervised_pty_channel(
+                                id,
+                                spawned.process_started_at,
+                                now,
+                                PtyChannelReport::State {
+                                    surface: PtyChannelSurface::Supervised,
+                                    screen,
+                                    typing_until,
+                                    idle_since,
+                                },
+                            );
+                        }
+                    }
+
+                    // Re-check user input immediately before writing wake bytes (`D2`).
+                    driver.sync_session_typing(spawned.session.as_ref());
+                    let inbox_clear = keystrokes.as_ref().is_none_or(|rx| rx.is_empty());
+                    let now_inject = Utc::now();
+                    if inbox_clear
+                        && matches!(
+                            decide_wake(
+                                &snap.lifecycle,
+                                snap.turn_end,
+                                &driver.tracker,
+                                driver.last_typed_at,
+                                driver.wake_in_flight.is_some(),
+                                snap.paused,
+                                !snap.deliverable_messages.is_empty(),
+                                now_inject,
+                            ),
+                            agentdocker_core::pty_channel::WakeDecision::InjectWake
+                        )
+                    {
+                        if let Err(error) = spawned
+                            .controller
+                            .send(&OwnerCommand::Input {
+                                bytes: PTY_WAKE_BYTES.to_vec(),
+                            })
+                            .await
+                        {
+                            break Some(error);
+                        }
+                        driver.wake_in_flight = Some(now_inject);
+                        driver.last_report_at = Some(now_inject);
+                        daemon.report_supervised_pty_channel(
+                            id,
+                            spawned.process_started_at,
+                            now_inject,
+                            PtyChannelReport::WakeInjected {
+                                surface: PtyChannelSurface::Supervised,
+                                messages: snap.deliverable_messages,
+                            },
+                        );
                     }
                 }
             }

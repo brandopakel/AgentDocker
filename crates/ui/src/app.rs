@@ -2458,6 +2458,7 @@ impl App {
                 }
             }
             EventKind::InputDeliveryReported { .. }
+            | EventKind::AgentPtyChannelUpdated { .. }
             | EventKind::InputHeldForTyping { .. }
             | EventKind::InputBound { .. }
             | EventKind::InputUnbound { .. }
@@ -7126,6 +7127,7 @@ pub(crate) mod tests {
                 status: None,
                 waiting_for: None,
                 evidence: None,
+                tool: None,
             }]))
             .unwrap();
         messages
@@ -7176,6 +7178,7 @@ pub(crate) mod tests {
                 status: None,
                 waiting_for: None,
                 evidence: None,
+                tool: None,
             }]))
             .unwrap();
         app.drain();
@@ -8829,6 +8832,7 @@ pub(crate) mod tests {
                         status: None,
                         waiting_for: None,
                         evidence: None,
+                        tool: None,
                     })
                     .collect(),
             )
