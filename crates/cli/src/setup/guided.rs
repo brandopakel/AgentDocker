@@ -1158,19 +1158,23 @@ fn prepare_shell(plan: &mut Plan, roots: &Roots) -> Result<()> {
         ));
         return Ok(());
     };
-    match runtimes::shell::wiring(roots) {
-        Wiring::Wired => {
+    match runtimes::shell::state(roots) {
+        runtimes::shell::ShellState::Current => {
             plan.notes.push(format!(
-                "shell: {} already starts every `claude` with the channel flag; open a new terminal for it to apply",
+                "shell: {} already wires `claude`, `codex`, and `agy` for guided terminal start; open a new terminal for it to apply",
                 shell.rc.display()
             ));
             return Ok(());
         }
-        Wiring::Unverified => plan.notes.push(format!(
-            "shell: {} holds an older agentdocker block; this plan replaces it",
+        runtimes::shell::ShellState::Legacy => plan.notes.push(format!(
+            "shell: {} holds an earlier agentdocker shell block (`claude`-only); this plan upgrades it in place for `claude`, `codex`, and `agy`",
             shell.rc.display()
         )),
-        Wiring::Missing | Wiring::Unsupported => {}
+        runtimes::shell::ShellState::Unverified => plan.notes.push(format!(
+            "shell: {} holds an older or modified agentdocker block; this plan replaces it",
+            shell.rc.display()
+        )),
+        runtimes::shell::ShellState::Missing | runtimes::shell::ShellState::Unsupported => {}
     }
     let before = read_config(&shell.rc)?;
     let after = runtimes::shell::with_block(before.as_deref(), shell.name);
@@ -1189,7 +1193,7 @@ fn prepare_shell(plan: &mut Plan, roots: &Roots) -> Result<()> {
         restored_mode: None,
     });
     plan.notes.push(
-        "shell: a `claude` function that runs the real claude with the channel flag; takes effect in new terminals, and `agentdocker setup --undo` takes it back"
+        "shell: functions for `claude`, `codex`, and `agy` that open guided start when `agentdocker` is on PATH and fall straight back to `command <tool>` otherwise; takes effect in new terminals, and `agentdocker setup --undo` takes it back"
             .into(),
     );
     Ok(())
@@ -3346,12 +3350,46 @@ mod tests {
             again
                 .notes
                 .iter()
-                .any(|n| n.contains("already starts every `claude`"))
+                .any(|n| n.contains("already wires `claude`, `codex`, and `agy`"))
         );
 
         apply(&directory, &mut plan, true).unwrap();
         assert_eq!(std::fs::read_to_string(&rc).unwrap(), "export EDITOR=vi\n");
         assert_eq!(runtimes::shell::wiring(&roots), Wiring::Missing);
+
+        // An earlier `claude`-only block is recognised as Legacy (not Unverified),
+        // upgraded in place by `setup --shell`, and undone back to the exact bytes
+        // from before setup.
+        let legacy_file = format!(
+            "export EDITOR=vi\n\n{}",
+            runtimes::shell::legacy_blocks("zsh")[0]
+        );
+        std::fs::write(&rc, &legacy_file).unwrap();
+        assert_eq!(
+            runtimes::shell::state(&roots),
+            runtimes::shell::ShellState::Legacy
+        );
+        assert_eq!(runtimes::shell::wiring(&roots), Wiring::Wired);
+        let mut upgrade = prepare(&roots, &[], &executable, true).unwrap();
+        assert_eq!(upgrade.changes.len(), 1);
+        assert!(
+            upgrade
+                .notes
+                .iter()
+                .any(|n| n.contains("upgrades it in place"))
+        );
+        save(&directory, &upgrade).unwrap();
+        apply(&directory, &mut upgrade, false).unwrap();
+        assert_eq!(
+            runtimes::shell::state(&roots),
+            runtimes::shell::ShellState::Current
+        );
+        apply(&directory, &mut upgrade, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&rc).unwrap(),
+            legacy_file,
+            "undo restores the exact pre-upgrade bytes"
+        );
 
         roots.shell = Some("/bin/tcsh".into());
         let unknown = prepare(&roots, &[], &executable, true).unwrap();

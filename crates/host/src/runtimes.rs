@@ -209,8 +209,8 @@ pub fn inspect(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> std::io::Resu
         incomplete,
         config_dir,
         mcp: mcp_wiring(spec, roots, marker),
-        shell: if spec.name == "claude-code" {
-            shell::wiring(roots)
+        shell: if spec.launch_binding.is_some() {
+            shell::wiring_for(spec.name, roots)
         } else {
             Wiring::Unsupported
         },

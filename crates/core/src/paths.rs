@@ -40,6 +40,8 @@ pub const WORKSPACE_FILE: &str = "workspace.json";
 pub const DRAFTS_FILE: &str = "drafts.json";
 pub const VIEWING_FILE: &str = "viewing.json";
 pub const UNCOORDINATED_FILE: &str = "uncoordinated.json";
+/// Per-project guided shell-wrapper mute settings written by `agentdocker start --from-shell`.
+pub const GUIDED_START_FILE: &str = "guided-start.json";
 /// Marker written inside an AgentDocker state home on store open.
 pub const HOME_MARKER_FILE: &str = ".agentdocker-home";
 
@@ -84,6 +86,7 @@ pub const STATE_HOME_FILES: &[&str] = &[
     DRAFTS_FILE,
     VIEWING_FILE,
     UNCOORDINATED_FILE,
+    GUIDED_START_FILE,
     HOME_MARKER_FILE,
 ];
 
