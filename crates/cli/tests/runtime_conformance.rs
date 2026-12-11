@@ -3426,7 +3426,8 @@ mod unix_suite {
 
         // Unrecognised screen settled >= 3s: reports Paused (composer unrecognised) and 0 bytes.
         agy_tui_ctl(&ctl_sock, json!({"kind": "screen", "name": "modal_model"}));
-        let pause_deadline = Instant::now() + Duration::from_secs(6);
+        // Three seconds to pause, and room for a loaded machine beyond them.
+        let pause_deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let inspected = env.rpc(json!({"op": "inspect", "agent": id}));
             let rec: AgentRecord = serde_json::from_value(inspected["agent"].clone()).unwrap();

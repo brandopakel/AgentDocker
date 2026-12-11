@@ -1289,7 +1289,11 @@ async fn relay_until_exit(
                             .is_none_or(|at| now - at >= chrono::Duration::seconds(30));
                         let unrecognised_tick = screen == PtyScreenObservation::Unrecognised
                             && !snap.paused
-                            && snap.lifecycle.allows_wake();
+                            && snap.lifecycle.allows_wake()
+                            && agentdocker_core::pty_channel::unrecognised_report_due(
+                                driver.last_report_at,
+                                now,
+                            );
                         // While the hooks say a turn runs, an idle composer
                         // drawn anew is news: how a cancelled turn, which
                         // ends with no hook, is known.

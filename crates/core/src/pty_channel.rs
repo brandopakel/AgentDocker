@@ -58,6 +58,21 @@ pub const CANCEL_QUIET: Duration = Duration::seconds(10);
 /// open before the PTY channel marks itself `Paused(ComposerUnrecognised)`.
 pub const UNRECOGNISED_PAUSE_AFTER: Duration = Duration::seconds(3);
 
+/// How often an owner says again that it does not recognise the screen while
+/// the record is not yet paused. The record pauses on the first such report
+/// that comes [`UNRECOGNISED_PAUSE_AFTER`] after the first, so one a second is
+/// enough: said at every tick, the reports queue behind a slow daemon and the
+/// one that crosses the mark arrives late, with every other report behind it.
+pub const UNRECOGNISED_REPORT_EVERY: Duration = Duration::seconds(1);
+
+/// Whether an owner whose screen is still unrecognised owes the record
+/// another report: none sent yet, or the last one
+/// [`UNRECOGNISED_REPORT_EVERY`] ago.
+#[must_use]
+pub fn unrecognised_report_due(last_report_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_report_at.is_none_or(|at| now - at >= UNRECOGNISED_REPORT_EVERY)
+}
+
 /// How long a wake line in flight waits for `PreInvocation` before timing out.
 pub const WAKE_IN_FLIGHT_TIMEOUT: Duration = Duration::seconds(15);
 
@@ -1296,6 +1311,27 @@ mod tests {
     /// hook, so the hooks' last word stays "in a turn". The idle composer,
     /// drawn after that word and standing since, is what says the turn is
     /// over; one that stood before the turn began says nothing.
+    #[test]
+    fn an_unrecognised_screen_is_reported_once_a_second_and_still_pauses_on_time() {
+        let t0 = t0();
+        // An owner's tick is a tenth of a second: it owes a report at the
+        // first tick and then once a second, not at every tick.
+        let mut last = None;
+        let mut said = Vec::new();
+        for tick in 0..=40 {
+            let now = t0 + Duration::milliseconds(tick * 100);
+            if unrecognised_report_due(last, now) {
+                last = Some(now);
+                said.push(now);
+            }
+        }
+        assert_eq!(said.len(), 5, "{said:?}");
+        // The fourth of them is the first to come three seconds after the
+        // first, which is the one the record pauses on.
+        assert!(said[2] - said[0] < UNRECOGNISED_PAUSE_AFTER);
+        assert!(said[3] - said[0] >= UNRECOGNISED_PAUSE_AFTER);
+    }
+
     #[test]
     fn a_turn_cancelled_with_no_hook_is_known_by_the_idle_composer_standing_after_it() {
         let birth = t0();
