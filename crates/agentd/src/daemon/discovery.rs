@@ -136,11 +136,17 @@ impl Daemon {
     }
 
     /// The agent tools on this machine, with how many unregistered
-    /// processes of each the last scan saw.
+    /// processes of each the last scan saw and any unfinished setup attempt.
     pub(super) async fn runtimes(&self) -> Response {
         let roots = self.runtime_roots();
+        let setup_dir = self.home.join(agentdocker_core::paths::SETUP_DIR);
         let inventory = tokio::task::spawn_blocking(move || {
-            agentdocker_host::runtimes::inventory(&roots, "agentdocker")
+            let mut runtimes = agentdocker_host::runtimes::inventory(&roots, "agentdocker")?;
+            agentdocker_host::runtimes::setup_receipts::attach_unfinished_setup(
+                &mut runtimes,
+                &setup_dir,
+            );
+            Ok::<_, std::io::Error>(runtimes)
         })
         .await;
         let mut runtimes = match inventory {

@@ -6016,6 +6016,7 @@ mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         }];
         app.shell.launch = true;
         app.shell.launch_runtime = Some("codex".into());

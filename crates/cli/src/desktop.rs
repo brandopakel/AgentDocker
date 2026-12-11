@@ -86,6 +86,19 @@ enum Reading {
 }
 const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Error returned when the running copy belongs to an inactive or superseded
+/// managed desktop installation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InactiveExecutable(pub(crate) &'static str);
+
+impl std::fmt::Display for InactiveExecutable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InactiveExecutable {}
+
 /// Use the managed command link for provider setup so registrations survive
 /// activation of another release. Refuse setup from an obsolete running copy.
 pub fn setup_executable() -> Result<PathBuf> {
@@ -94,7 +107,19 @@ pub fn setup_executable() -> Result<PathBuf> {
 
 #[cfg(windows)]
 fn stable_executable(executable: &Path) -> Result<PathBuf> {
-    agentdocker_host::installation::windows::stable_executable(executable).map_err(Into::into)
+    agentdocker_host::installation::windows::stable_executable(executable).map_err(|error| {
+        let text = error.to_string();
+        if text.contains("no longer active") {
+            InactiveExecutable(
+                "this copy is no longer active; reopen before configuring integrations",
+            )
+            .into()
+        } else if text.contains("launcher is missing") {
+            InactiveExecutable("managed Windows launcher is missing").into()
+        } else {
+            error.into()
+        }
+    })
 }
 
 #[cfg(not(windows))]
@@ -110,21 +135,23 @@ fn stable_executable(executable: &Path) -> Result<PathBuf> {
         let layout = Layout::new(prefix.to_owned())?;
         let active = layout
             .active()?
-            .context("managed installation is inactive")?;
-        ensure!(
-            layout
-                .payload(&active.current)
-                .join(layout.binary_subdir())
-                .join("agentdocker")
-                == executable,
-            "this copy is no longer active; reopen agentdocker before configuring integrations"
-        );
+            .ok_or(InactiveExecutable("managed installation is inactive"))?;
+        if layout
+            .payload(&active.current)
+            .join(layout.binary_subdir())
+            .join("agentdocker")
+            != executable
+        {
+            return Err(InactiveExecutable(
+                "this copy is no longer active; reopen agentdocker before configuring integrations",
+            )
+            .into());
+        }
         layout.preflight()?;
         let command = layout.bin.join("agentdocker");
-        ensure!(
-            command.canonicalize()? == executable,
-            "managed command link changed"
-        );
+        if command.canonicalize()? != executable {
+            return Err(InactiveExecutable("managed command link changed").into());
+        }
         return Ok(command);
     }
     Ok(executable.to_owned())

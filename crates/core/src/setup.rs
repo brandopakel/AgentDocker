@@ -26,6 +26,10 @@ pub enum Phase {
     /// Everything is as it was before the plan. Terminal: the snapshots
     /// are of a state that has passed, so it is never applied again.
     Undone,
+    /// Stopped before a plan was written: nothing was planned or changed.
+    /// Terminal: apply is refused with the recorded reason, and undo has
+    /// nothing to take back.
+    Refused,
 }
 
 /// What a plan's files hold while its receipt is at rest in a phase.
@@ -62,16 +66,20 @@ pub enum Refusal {
     /// Its undo started and did not finish. It is half undone, and
     /// finishing the undo is what settles it.
     UndoUnfinished,
+    /// The setup run was refused before saving a plan: nothing was written
+    /// and there is nothing to apply.
+    Refused,
 }
 
 impl Phase {
     /// Every phase, in the order a plan can pass through them.
-    pub const ALL: [Phase; 5] = [
+    pub const ALL: [Phase; 6] = [
         Phase::Prepared,
         Phase::Applying,
         Phase::Applied,
         Phase::Undoing,
         Phase::Undone,
+        Phase::Refused,
     ];
 
     /// The stored and printed word.
@@ -82,13 +90,14 @@ impl Phase {
             Phase::Applied => "applied",
             Phase::Undoing => "undoing",
             Phase::Undone => "undone",
+            Phase::Refused => "refused",
         }
     }
 
     /// What the plan's files must hold for a receipt at rest in this phase.
     pub const fn files(self) -> Files {
         match self {
-            Phase::Prepared | Phase::Undone => Files::Before,
+            Phase::Prepared | Phase::Undone | Phase::Refused => Files::Before,
             Phase::Applied => Files::After,
             Phase::Applying | Phase::Undoing => Files::Either,
         }
@@ -111,12 +120,13 @@ impl Phase {
             (Phase::Applied, false) => Ok(Step::Stay),
             (Phase::Undoing, false) => Err(Refusal::UndoUnfinished),
             (Phase::Undone, false) => Err(Refusal::Undone),
+            (Phase::Refused, false) => Err(Refusal::Refused),
             (Phase::Prepared, true) => Ok(Step::Record(Phase::Undone)),
             (Phase::Applying | Phase::Applied | Phase::Undoing, true) => Ok(Step::Work {
                 through: Phase::Undoing,
                 to: Phase::Undone,
             }),
-            (Phase::Undone, true) => Ok(Step::Stay),
+            (Phase::Undone | Phase::Refused, true) => Ok(Step::Stay),
         }
     }
 }
@@ -168,12 +178,228 @@ impl<'de> Deserialize<'de> for Phase {
     }
 }
 
+/// Why a setup run stopped before a plan could be saved.
+///
+/// Kept as a structured kind on `refused` receipts so the recorded next
+/// command comes from the classification rather than parsing error strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalKind {
+    /// The running binary belongs to an inactive or superseded managed installation.
+    InactiveExecutable,
+    /// Claude Code's MCP configuration is disabled, malformed, or points elsewhere.
+    ClaudeMcpNeedsReview,
+    /// Claude Code MCP is missing and the `claude` CLI is unavailable to register it.
+    ClaudeCliNeeded,
+    /// Any other refusal before a plan could be saved (unreadable or malformed config).
+    Other,
+}
+
+impl RefusalKind {
+    /// The command that continues from this refusal, given the normalized
+    /// runtime names passed to setup (empty for plain `agentdocker setup`).
+    pub fn next_command(self, targets: &[String]) -> String {
+        match self {
+            RefusalKind::InactiveExecutable => {
+                if targets.is_empty() {
+                    "agentdocker setup".to_owned()
+                } else {
+                    format!("agentdocker setup {}", targets.join(" "))
+                }
+            }
+            RefusalKind::ClaudeMcpNeedsReview => {
+                "agentdocker setup claude-code --health".to_owned()
+            }
+            RefusalKind::ClaudeCliNeeded => "agentdocker setup claude-code --preview".to_owned(),
+            RefusalKind::Other => {
+                if targets.is_empty() {
+                    "agentdocker setup --preview".to_owned()
+                } else {
+                    format!("agentdocker setup {} --preview", targets.join(" "))
+                }
+            }
+        }
+    }
+}
+
+/// Whether an unfinished setup attempt touched any tool configuration file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteState {
+    /// Stopped before writing any tool file (`refused`, or `prepared` stopped in preflight).
+    NeverWritten,
+    /// Stopped after recording the start of an apply (`applying`): files may be partly written.
+    PartlyWritten,
+    /// Stopped after recording the start of an undo (`undoing`): files may be partly undone.
+    PartlyUndone,
+}
+
+/// The latest unfinished setup attempt that still applies to a runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnfinishedSetup {
+    pub id: String,
+    pub phase: Phase,
+    pub write_state: WriteState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_command: Option<String>,
+}
+
+impl UnfinishedSetup {
+    /// One-line human summary naming whether anything was written and the
+    /// command(s) that go on from here.
+    pub fn summary_line(&self) -> String {
+        match self.write_state {
+            WriteState::PartlyWritten => match self.reason.as_deref() {
+                Some(reason) => format!(
+                    "Setup {} stopped while applying (partly written): {reason}. Resume with `agentdocker setup --apply {}` or revert with `agentdocker setup --undo {}`",
+                    self.id, self.id, self.id
+                ),
+                None => format!(
+                    "Setup {} stopped while applying (partly written). Resume with `agentdocker setup --apply {}` or revert with `agentdocker setup --undo {}`",
+                    self.id, self.id, self.id
+                ),
+            },
+            WriteState::PartlyUndone => match self.reason.as_deref() {
+                Some(reason) => format!(
+                    "Setup {} stopped while undoing (partly undone): {reason}. Finish with `agentdocker setup --undo {}`",
+                    self.id, self.id
+                ),
+                None => format!(
+                    "Setup {} stopped while undoing (partly undone). Finish with `agentdocker setup --undo {}`",
+                    self.id, self.id
+                ),
+            },
+            WriteState::NeverWritten => {
+                let next = self
+                    .next_command
+                    .as_deref()
+                    .unwrap_or("agentdocker setup --preview");
+                let verb = if self.phase == Phase::Refused {
+                    "was refused"
+                } else {
+                    "stopped before writing"
+                };
+                match self.reason.as_deref() {
+                    Some(reason) => format!(
+                        "Setup {} {verb} (never written): {reason}. Next: `{next}`",
+                        self.id
+                    ),
+                    None => format!("Setup {} {verb} (never written). Next: `{next}`", self.id),
+                }
+            }
+        }
+    }
+}
+
+/// Public metadata from one setup receipt, without private file snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptSummary {
+    pub id: String,
+    pub phase: Phase,
+    /// Normalized runtime names requested on the command line; empty means all
+    /// installed runtimes.
+    pub targets: Vec<String>,
+    /// Runtime names touched by file changes or delegated steps in the plan.
+    pub change_runtimes: Vec<String>,
+    /// Whether every change/delegated step is a removal (`setup --remove`).
+    pub removal: bool,
+    /// Whether every step belongs to an auxiliary non-tool receipt
+    /// (`agentfile`, `git`, or `shell`-only).
+    pub auxiliary: bool,
+    pub reason: Option<String>,
+    pub next_command: Option<String>,
+}
+
+/// Whether `runtime` still has any supported local setup channel that is
+/// missing, unverified, or outdated.
+pub fn runtime_needs_setup(runtime: &crate::runtime::RuntimeInfo) -> bool {
+    use crate::runtime::{SupportTier, Wiring};
+    runtime.support_tier != SupportTier::InventoryOnly
+        && !runtime.in_browser()
+        && (matches!(runtime.mcp, Wiring::Missing | Wiring::Unverified)
+            || matches!(runtime.hooks, Wiring::Missing | Wiring::Unverified)
+            || runtime.hooks_outdated())
+}
+
+/// The latest unfinished setup attempt that still applies to `runtime`, from
+/// `receipts_newest_first`.
+///
+/// Auxiliary receipts (`agentfile`, `git`, `shell`-only) and read-only
+/// `prepared` previews (carrying no recorded failure reason) are ignored so
+/// running `setup --preview` never masks a refusal or interrupted run. A newer
+/// `applied` or `undone` receipt covering the runtime supersedes older
+/// attempts.
+pub fn latest_unfinished(
+    receipts_newest_first: &[ReceiptSummary],
+    runtime: &crate::runtime::RuntimeInfo,
+) -> Option<UnfinishedSetup> {
+    let name = runtime.name.as_str();
+    let needs_setup = runtime_needs_setup(runtime);
+    for receipt in receipts_newest_first {
+        if receipt.auxiliary {
+            continue;
+        }
+        if receipt.phase == Phase::Prepared && receipt.reason.is_none() {
+            continue;
+        }
+        let explicitly_covers = receipt.targets.iter().any(|t| t == name)
+            || receipt.change_runtimes.iter().any(|r| r == name);
+        let covers_as_all = receipt.targets.is_empty()
+            && (receipt.phase == Phase::Applied
+                || (receipt.phase == Phase::Refused
+                    && receipt.change_runtimes.is_empty()
+                    && runtime.installed()
+                    && needs_setup));
+        if !explicitly_covers && !covers_as_all {
+            continue;
+        }
+        match receipt.phase {
+            Phase::Applied | Phase::Undone => return None,
+            Phase::Applying => {
+                return Some(UnfinishedSetup {
+                    id: receipt.id.clone(),
+                    phase: Phase::Applying,
+                    write_state: WriteState::PartlyWritten,
+                    reason: receipt.reason.clone(),
+                    next_command: Some(format!("agentdocker setup --apply {}", receipt.id)),
+                });
+            }
+            Phase::Undoing => {
+                return Some(UnfinishedSetup {
+                    id: receipt.id.clone(),
+                    phase: Phase::Undoing,
+                    write_state: WriteState::PartlyUndone,
+                    reason: receipt.reason.clone(),
+                    next_command: Some(format!("agentdocker setup --undo {}", receipt.id)),
+                });
+            }
+            Phase::Refused | Phase::Prepared => {
+                let per_agent = crate::runtime::spec(name)
+                    .is_some_and(|s| s.mcp == crate::runtime::McpWiring::AgentConfig);
+                if !needs_setup && !(explicitly_covers && per_agent) {
+                    return None;
+                }
+                return Some(UnfinishedSetup {
+                    id: receipt.id.clone(),
+                    phase: receipt.phase,
+                    write_state: WriteState::NeverWritten,
+                    reason: receipt.reason.clone(),
+                    next_command: receipt.next_command.clone(),
+                });
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Every (phase, move) pair, pinned: the moves that are legal, where
-    /// each goes, and the two an apply is refused for.
+    /// each goes, and the three an apply is refused for.
     #[test]
     fn every_phase_and_move_has_one_pinned_outcome() {
         use Phase::*;
@@ -196,6 +422,8 @@ mod tests {
             (Undoing, true, undoes),
             (Undone, false, Err(Refusal::Undone)),
             (Undone, true, Ok(Step::Stay)),
+            (Refused, false, Err(Refusal::Refused)),
+            (Refused, true, Ok(Step::Stay)),
         ];
         for (phase, undo, outcome) in table {
             assert_eq!(phase.next(undo), outcome, "{phase}, undo={undo}");
@@ -210,9 +438,9 @@ mod tests {
         }
     }
 
-    /// An undo is never refused for the phase, undone is the end, and a
-    /// move's work is recorded through the in-progress phase of its own
-    /// direction.
+    /// An undo is never refused for the phase, undone and refused are
+    /// terminal, and a move's work is recorded through the in-progress phase
+    /// of its own direction.
     #[test]
     fn undone_is_terminal_and_work_passes_through_its_own_in_progress_phase() {
         for phase in Phase::ALL {
@@ -227,6 +455,8 @@ mod tests {
         }
         assert_eq!(Phase::Undone.next(false), Err(Refusal::Undone));
         assert_eq!(Phase::Undone.next(true), Ok(Step::Stay));
+        assert_eq!(Phase::Refused.next(false), Err(Refusal::Refused));
+        assert_eq!(Phase::Refused.next(true), Ok(Step::Stay));
     }
 
     /// A settled phase names one state of the files; only a phase that
@@ -240,16 +470,17 @@ mod tests {
             (Applied, Files::After),
             (Undoing, Files::Either),
             (Undone, Files::Before),
+            (Refused, Files::Before),
         ] {
             assert_eq!(phase.files(), files, "{phase}");
             assert_eq!(phase.in_progress(), files == Files::Either, "{phase}");
         }
     }
 
-    /// The five words read and write as they always have, as a bare JSON
-    /// string, and any other word is refused.
+    /// The six words read and write as a bare JSON string, and any other word
+    /// is refused.
     #[test]
-    fn the_five_words_round_trip_unchanged_and_an_unknown_word_is_refused() {
+    fn the_six_words_round_trip_unchanged_and_an_unknown_word_is_refused() {
         use Phase::*;
         let words = [
             (Prepared, "prepared"),
@@ -257,6 +488,7 @@ mod tests {
             (Applied, "applied"),
             (Undoing, "undoing"),
             (Undone, "undone"),
+            (Refused, "refused"),
         ];
         assert_eq!(words.map(|(phase, _)| phase), Phase::ALL);
         for (phase, word) in words {
@@ -283,5 +515,229 @@ mod tests {
         for other in ["null", "1", "{}", "[\"applied\"]"] {
             assert!(serde_json::from_str::<Phase>(other).is_err(), "{other}");
         }
+    }
+
+    fn runtime_fixture(
+        name: &str,
+        installed: bool,
+        mcp: crate::runtime::Wiring,
+        hooks: crate::runtime::Wiring,
+    ) -> crate::runtime::RuntimeInfo {
+        let (support_tier, missing_capabilities) = crate::runtime::support_of(name);
+        crate::runtime::RuntimeInfo {
+            name: name.into(),
+            vendor: "fixture".into(),
+            label: name.into(),
+            cli: installed.then(|| "/bin/tool".into()),
+            mcp,
+            hooks,
+            support_tier,
+            missing_capabilities,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refusal_kind_derives_next_command_and_round_trips() {
+        for (kind, word) in [
+            (RefusalKind::InactiveExecutable, "inactive_executable"),
+            (RefusalKind::ClaudeMcpNeedsReview, "claude_mcp_needs_review"),
+            (RefusalKind::ClaudeCliNeeded, "claude_cli_needed"),
+            (RefusalKind::Other, "other"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), word);
+            assert_eq!(
+                serde_json::from_value::<RefusalKind>(serde_json::json!(word)).unwrap(),
+                kind
+            );
+        }
+        assert_eq!(
+            RefusalKind::InactiveExecutable.next_command(&[]),
+            "agentdocker setup"
+        );
+        assert_eq!(
+            RefusalKind::InactiveExecutable.next_command(&["codex".into()]),
+            "agentdocker setup codex"
+        );
+        assert_eq!(
+            RefusalKind::ClaudeMcpNeedsReview.next_command(&[]),
+            "agentdocker setup claude-code --health"
+        );
+        assert_eq!(
+            RefusalKind::ClaudeCliNeeded.next_command(&[]),
+            "agentdocker setup claude-code --preview"
+        );
+        assert_eq!(
+            RefusalKind::Other.next_command(&[]),
+            "agentdocker setup --preview"
+        );
+        assert_eq!(
+            RefusalKind::Other.next_command(&["claude-code".into(), "codex".into()]),
+            "agentdocker setup claude-code codex --preview"
+        );
+    }
+
+    #[test]
+    fn unfinished_summary_distinguishes_partly_written_from_never_written() {
+        let applying = UnfinishedSetup {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            phase: Phase::Applying,
+            write_state: WriteState::PartlyWritten,
+            reason: Some("claude mcp add failed".into()),
+            next_command: Some(
+                "agentdocker setup --apply 11111111-1111-4111-8111-111111111111".into(),
+            ),
+        };
+        let line = applying.summary_line();
+        assert!(line.contains("partly written"), "{line}");
+        assert!(
+            line.contains("agentdocker setup --apply 11111111-1111-4111-8111-111111111111"),
+            "{line}"
+        );
+        assert!(
+            line.contains("agentdocker setup --undo 11111111-1111-4111-8111-111111111111"),
+            "{line}"
+        );
+
+        let refused = UnfinishedSetup {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            phase: Phase::Refused,
+            write_state: WriteState::NeverWritten,
+            reason: Some("Claude Code MCP configuration needs review".into()),
+            next_command: Some("agentdocker setup claude-code --health".into()),
+        };
+        let line = refused.summary_line();
+        assert!(line.contains("never written"), "{line}");
+        assert!(!line.contains("partly written"), "{line}");
+        assert!(
+            line.contains("agentdocker setup claude-code --health"),
+            "{line}"
+        );
+
+        let undoing = UnfinishedSetup {
+            id: "33333333-3333-4333-8333-333333333333".into(),
+            phase: Phase::Undoing,
+            write_state: WriteState::PartlyUndone,
+            reason: None,
+            next_command: Some(
+                "agentdocker setup --undo 33333333-3333-4333-8333-333333333333".into(),
+            ),
+        };
+        let line = undoing.summary_line();
+        assert!(line.contains("partly undone"), "{line}");
+        assert!(
+            line.contains("agentdocker setup --undo 33333333-3333-4333-8333-333333333333"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn latest_unfinished_respects_previews_auxiliary_receipts_and_supersession() {
+        use crate::runtime::Wiring;
+        let claude = runtime_fixture("claude-code", true, Wiring::Unverified, Wiring::Missing);
+        let codex = runtime_fixture("codex", true, Wiring::Missing, Wiring::Missing);
+        let cursor_uninstalled =
+            runtime_fixture("cursor", false, Wiring::Missing, Wiring::Unsupported);
+        let codex_wired = runtime_fixture("codex", true, Wiring::Wired, Wiring::Wired);
+
+        let refused_plain = ReceiptSummary {
+            id: "refused-1".into(),
+            phase: Phase::Refused,
+            targets: vec![],
+            change_runtimes: vec![],
+            removal: false,
+            auxiliary: false,
+            reason: Some("Claude Code MCP configuration needs review".into()),
+            next_command: Some("agentdocker setup claude-code --health".into()),
+        };
+        let readonly_preview = ReceiptSummary {
+            id: "preview-1".into(),
+            phase: Phase::Prepared,
+            targets: vec!["claude-code".into()],
+            change_runtimes: vec!["claude-code".into()],
+            removal: false,
+            auxiliary: false,
+            reason: None,
+            next_command: None,
+        };
+        let auxiliary_shell = ReceiptSummary {
+            id: "shell-1".into(),
+            phase: Phase::Applying,
+            targets: vec![],
+            change_runtimes: vec!["claude-code".into()],
+            removal: false,
+            auxiliary: true,
+            reason: Some("shell edit failed".into()),
+            next_command: Some("agentdocker setup --apply shell-1".into()),
+        };
+
+        // Read-only previews and auxiliary receipts do not hide or fabricate an unfinished tool setup.
+        let receipts = vec![auxiliary_shell, readonly_preview, refused_plain.clone()];
+        let claude_hit = latest_unfinished(&receipts, &claude).expect("claude sees refusal");
+        assert_eq!(claude_hit.id, "refused-1");
+        assert_eq!(claude_hit.write_state, WriteState::NeverWritten);
+        assert_eq!(
+            latest_unfinished(&receipts, &codex).map(|u| u.id),
+            Some("refused-1".into())
+        );
+        assert_eq!(
+            latest_unfinished(&receipts, &cursor_uninstalled),
+            None,
+            "plain refusal never attaches to an uninstalled tool"
+        );
+        assert_eq!(
+            latest_unfinished(&receipts, &codex_wired),
+            None,
+            "already-wired tool ignores stale NeverWritten refusal"
+        );
+
+        // A targeted Applied receipt for codex supersedes codex while leaving claude-code reported.
+        let codex_applied = ReceiptSummary {
+            id: "applied-codex".into(),
+            phase: Phase::Applied,
+            targets: vec!["codex".into()],
+            change_runtimes: vec!["codex".into()],
+            removal: false,
+            auxiliary: false,
+            reason: None,
+            next_command: None,
+        };
+        let after_codex = vec![codex_applied, refused_plain.clone()];
+        assert_eq!(latest_unfinished(&after_codex, &codex), None);
+        assert_eq!(
+            latest_unfinished(&after_codex, &claude).map(|u| u.id),
+            Some("refused-1".into())
+        );
+
+        // A plain Applied receipt (empty targets) supersedes everything before it.
+        let plain_applied = ReceiptSummary {
+            id: "applied-all".into(),
+            phase: Phase::Applied,
+            targets: vec![],
+            change_runtimes: vec!["claude-code".into()],
+            removal: false,
+            auxiliary: false,
+            reason: None,
+            next_command: None,
+        };
+        let after_plain = vec![plain_applied, refused_plain];
+        assert_eq!(latest_unfinished(&after_plain, &claude), None);
+        assert_eq!(latest_unfinished(&after_plain, &codex), None);
+
+        // An Applying receipt still reports PartlyWritten even if MCP/hooks appear wired.
+        let applying_codex = ReceiptSummary {
+            id: "applying-codex".into(),
+            phase: Phase::Applying,
+            targets: vec!["codex".into()],
+            change_runtimes: vec!["codex".into()],
+            removal: false,
+            auxiliary: false,
+            reason: Some("skill write failed".into()),
+            next_command: None,
+        };
+        let hit = latest_unfinished(&[applying_codex], &codex_wired)
+            .expect("partly written apply stays visible until resumed or undone");
+        assert_eq!(hit.write_state, WriteState::PartlyWritten);
+        assert_eq!(hit.phase, Phase::Applying);
     }
 }

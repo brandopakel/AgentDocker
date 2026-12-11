@@ -14,6 +14,7 @@ use crate::command;
 pub mod browser;
 mod desktop;
 pub mod health;
+pub mod setup_receipts;
 pub mod shell;
 
 /// Where to look: injectable so tests can build a machine in a temp dir.
@@ -219,6 +220,7 @@ pub fn inspect(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> std::io::Resu
         running: 0,
         support_tier: spec.support_tier(),
         missing_capabilities: spec.missing_capabilities(),
+        unfinished_setup: None,
     })
 }
 
