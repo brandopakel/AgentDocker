@@ -582,7 +582,11 @@ pub fn derive_hook_gates(
     // otherwise: the empty idle composer, drawn after that last word and
     // standing since. A running turn never shows it (its composer row reads
     // `esc to cancel`), so it is taken as a cancel, with a cancel's quiet.
+    // Not so after a turn whose own end said it left work running: there the
+    // empty composer is expected, the session is busy, and the gates stay
+    // closed until a later hook says otherwise.
     if obs.activity != ReportedActivity::Idle
+        && obs.turn_end != Some(TurnEndKind::BackgroundWork)
         && let Some(stood_since) = idle_composer_since(agent, born, obs.observed_at)
     {
         if provider_blocked {
@@ -619,9 +623,12 @@ pub fn derive_hook_gates(
                         PtyTurnEnd::Allow
                     }
                 }
-                Some(TurnEndKind::StoppedOrError | TurnEndKind::Unknown) | None => {
-                    PtyTurnEnd::Blocked
-                }
+                Some(
+                    TurnEndKind::StoppedOrError
+                    | TurnEndKind::BackgroundWork
+                    | TurnEndKind::Unknown,
+                )
+                | None => PtyTurnEnd::Blocked,
             };
             (PtyLifecycle::Idle, turn_end)
         }
@@ -1330,6 +1337,74 @@ mod tests {
         // first, which is the one the record pauses on.
         assert!(said[2] - said[0] < UNRECOGNISED_PAUSE_AFTER);
         assert!(said[3] - said[0] >= UNRECOGNISED_PAUSE_AFTER);
+    }
+
+    #[test]
+    fn a_turn_that_ended_with_work_still_running_is_not_taken_for_a_cancel() {
+        let birth = t0();
+        let mut agent = AgentRecord::new(
+            AgentSpec {
+                name: "agy-1".into(),
+                runtime: "antigravity".into(),
+                ..Default::default()
+            },
+            false,
+            birth,
+        );
+        agent.status = AgentStatus::Running;
+        agent.process_started_at = Some(birth);
+        // The turn's own end, `fully_idle: false`: said with `working`.
+        let stopped = birth + Duration::seconds(60);
+        let observation = |turn_end| {
+            ActivityObservation {
+                activity: ReportedActivity::Working,
+                observed_at: stopped,
+                reason: None,
+                detail: None,
+                source: None,
+                evidence: None,
+                tool: None,
+                turn_end,
+            }
+            .settled(None)
+        };
+        // The composer is drawn empty right after it and stands a minute.
+        let drawn = stopped + Duration::seconds(1);
+        let mut pty = PtyChannelRecord::new(birth, PtyChannelSurface::TerminalWrapper, birth);
+        pty.apply_report(
+            PtyChannelReport::State {
+                surface: PtyChannelSurface::TerminalWrapper,
+                screen: PtyScreenObservation::EmptyIdle,
+                typing_until: None,
+                idle_since: Some(drawn),
+            },
+            drawn + Duration::milliseconds(200),
+            false,
+            None,
+        );
+        agent.pty_channel = Some(pty);
+        let later = drawn + Duration::seconds(60);
+
+        agent.reported_activity = Some(observation(Some(TurnEndKind::BackgroundWork)));
+        assert_eq!(
+            agent.reported_activity.as_ref().unwrap().turn_end,
+            Some(TurnEndKind::BackgroundWork),
+            "a working observation keeps this one turn end"
+        );
+        assert_eq!(
+            derive_hook_gates(&agent, false, later),
+            (PtyLifecycle::InTurn, PtyTurnEnd::Blocked),
+            "busy with its own work: no wake, however long the composer stands"
+        );
+
+        // The same screen after a turn that only started is a cancel.
+        agent.reported_activity = Some(observation(None));
+        assert_eq!(
+            derive_hook_gates(&agent, false, later),
+            (PtyLifecycle::Idle, PtyTurnEnd::Allow)
+        );
+        // No other turn end rides on a working observation.
+        assert_eq!(observation(Some(TurnEndKind::Completed)).turn_end, None);
     }
 
     #[test]

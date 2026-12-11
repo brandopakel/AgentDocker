@@ -759,7 +759,7 @@ impl Event {
         use agentdocker_core::TurnEndKind;
         match self.hook_event_name.as_str() {
             "SessionStart" => Some(TurnEndKind::SessionReady),
-            "Stop" if self.fully_idle == Some(false) => None,
+            "Stop" if self.fully_idle == Some(false) => Some(TurnEndKind::BackgroundWork),
             "Stop" if self.termination_reason.as_deref() == Some("USER_CANCELED") => {
                 Some(TurnEndKind::UserCanceled)
             }

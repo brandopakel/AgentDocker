@@ -475,8 +475,13 @@ pub enum TurnEndKind {
     /// Person cancelled the turn (`USER_CANCELED`): wakes hold for
     /// [`crate::pty_channel::CANCEL_QUIET`] so the person can type a fix.
     UserCanceled,
-    /// Turn ended on an error, limit, or `fully_idle: false`.
+    /// Turn ended on an error or a limit.
     StoppedOrError,
+    /// The turn's own end left work of its running (`fully_idle: false`):
+    /// said with `working`, since the session is not idle. It is what tells
+    /// that end from a turn still running, whose composer never stands
+    /// empty, so that an empty composer after it is not taken for a cancel.
+    BackgroundWork,
     /// A kind from a newer adapter.
     #[serde(other)]
     Unknown,
@@ -841,7 +846,11 @@ impl ActivityObservation {
         match self.activity {
             ReportedActivity::Working => {
                 self.detail = None;
-                self.turn_end = None;
+                // A running turn has no end; a turn that ended with work of
+                // its own still running has that one.
+                self.turn_end = self
+                    .turn_end
+                    .filter(|kind| *kind == TurnEndKind::BackgroundWork);
                 self.tool = self.tool.as_deref().and_then(settled_tool_name);
                 return self;
             }

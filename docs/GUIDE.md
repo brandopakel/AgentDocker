@@ -1199,7 +1199,9 @@ when the background work completes, and standby waits at that turn's end once
 the session is idle. Because the hook sees only whether the session is idle,
 long-lived background work that never finishes (a dev server, a watcher or a
 monitor) keeps an armed session from standing by until you type at its prompt,
-without `ps` or the tab title saying standby ended. When the
+without `ps` or the tab title saying standby ended. The live terminal channel
+holds its wake line the same way while that work runs, however long the empty
+composer stands. When the
 time is up, or a turn ends without finishing (it failed, met a provider
 limit, or you stopped it), the tab title and `ps` say *Standby ended … not
 listening*: from then on nothing wakes that session until a line is typed at

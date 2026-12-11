@@ -53,7 +53,11 @@ mod unix {
     use crate::hooks::antigravity;
 
     const DAEMON_RPC_TIMEOUT: Duration = Duration::from_millis(600);
-    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+    /// How often the poller reads the record and the queue: two requests a
+    /// read, and the queue's read is written down by the daemon (the reader
+    /// was seen), under the lock every hook needs inside its one second. No
+    /// faster than the Codex bridge reads its own.
+    const POLL_INTERVAL: Duration = Duration::from_millis(500);
     const SNAPSHOT_MAX_AGE_MS: i64 = 350;
     /// How long a CLI told to end is given before it is killed.
     const ENDING_GRACE: chrono::Duration = chrono::Duration::seconds(5);
@@ -82,10 +86,36 @@ mod unix {
         paused: bool,
         lifecycle_allows_wake: bool,
         wake_in_flight_on_record: bool,
+        /// The last reading had mail waiting behind open gates: a wake would
+        /// go. Only then does the relay ask for a reading ahead of the next
+        /// poll.
+        wake_ready: bool,
         /// How many of this wrapper's `WakeInjected` reports the daemon has
         /// answered `Ok`. A reading of `wake_in_flight_on_record` says nothing
         /// about a wake whose report the daemon has not taken yet.
         wake_reports_applied: u64,
+    }
+
+    /// Whether a reading says a wake would go now: mail waits, the hooks'
+    /// gates are open and the channel is not paused.
+    fn wake_ready(check: &VerifiedWakeCheck) -> bool {
+        !check.deliverable_messages.is_empty()
+            && check.lifecycle.allows_wake()
+            && check.turn_end.allows_wake()
+            && !check.paused
+    }
+
+    /// Whether the relay asks the poller for a reading now, ahead of its next
+    /// poll: only to check once more before a wake it has cause to expect.
+    /// An idle session with nothing waiting, or with mail behind a closed
+    /// gate, is read at the poller's own pace and no faster.
+    pub(super) fn owes_wake_check(
+        wake_ready: bool,
+        wake_in_flight: bool,
+        typing_quiet: bool,
+        composer_idle: bool,
+    ) -> bool {
+        wake_ready && !wake_in_flight && typing_quiet && composer_idle
     }
 
     /// The wrapper's own note of the wake line it last wrote.
@@ -701,6 +731,12 @@ mod unix {
                         }
                         continue;
                     }
+                    // Bytes the CLI has drawn and this side has not read yet
+                    // could be a screen the line must not land on: read them
+                    // first, and let the next reading decide.
+                    if poll_ready(master_raw, libc::POLLIN) {
+                        continue;
+                    }
                     let now = Utc::now();
                     if ending.is_some() {
                         continue;
@@ -915,15 +951,17 @@ mod unix {
                             }
                         }
 
-                        // Ask the background poller for a fresh daemon check whenever
-                        // our local composer screen is EmptyIdle and typing is quiet.
-                        if wake_in_flight.is_none()
-                            && typing_until.is_none()
-                            && matches!(
+                        // Ask the poller for a fresh reading only when its last
+                        // one said a wake would go and this side is quiet too.
+                        if owes_wake_check(
+                            poller.wake_ready,
+                            wake_in_flight.is_some(),
+                            typing_until.is_none(),
+                            matches!(
                                 tracker.settled_match(now),
                                 Some(ScreenMatch::EmptyIdle { .. })
-                            )
-                        {
+                            ),
+                        ) {
                             let _ = check_req_tx.try_send(());
                         }
                     }
@@ -1090,18 +1128,16 @@ mod unix {
                         if check.wake_in_flight_on_record {
                             wake_reports_applied = wake_reports_sent;
                         }
+                        let ready = wake_ready(&check);
                         let _ = status_tx.send(PollerStatus {
                             bound: true,
                             paused: check.paused,
                             lifecycle_allows_wake: check.lifecycle.allows_wake(),
                             wake_in_flight_on_record: check.wake_in_flight_on_record,
+                            wake_ready: ready,
                             wake_reports_applied,
                         });
-                        if !check.deliverable_messages.is_empty()
-                            && check.lifecycle.allows_wake()
-                            && check.turn_end.allows_wake()
-                            && !check.paused
-                        {
+                        if ready {
                             let _ = verified_tx.try_send(check);
                         }
                     }
@@ -1137,6 +1173,7 @@ mod unix {
                                     paused: false,
                                     lifecycle_allows_wake: true,
                                     wake_in_flight_on_record: false,
+                                    wake_ready: false,
                                     wake_reports_applied,
                                 });
                             }
@@ -1147,13 +1184,20 @@ mod unix {
                         if check.wake_in_flight_on_record {
                             wake_reports_applied = wake_reports_sent;
                         }
+                        // A poll that finds a wake due hands its reading to
+                        // the relay as it is, fresh: no second read for it.
+                        let ready = wake_ready(&check);
                         let _ = status_tx.send(PollerStatus {
                             bound: true,
                             paused: check.paused,
                             lifecycle_allows_wake: check.lifecycle.allows_wake(),
                             wake_in_flight_on_record: check.wake_in_flight_on_record,
+                            wake_ready: ready,
                             wake_reports_applied,
                         });
+                        if ready {
+                            let _ = verified_tx.try_send(check);
+                        }
                     }
                 }
             }
@@ -1205,6 +1249,9 @@ mod unix {
         agent_id: &str,
         token: &str,
     ) -> Option<VerifiedWakeCheck> {
+        // Stamped before the two reads: the relay's freshness limit counts
+        // from when the reading began, not from when its answers came.
+        let fetched_at = Utc::now();
         let inspect = Request::Inspect {
             agent: agent_id.to_owned(),
         };
@@ -1245,7 +1292,7 @@ mod unix {
                 .collect()
         };
         Some(VerifiedWakeCheck {
-            fetched_at: now,
+            fetched_at,
             lifecycle,
             turn_end,
             paused,
@@ -1296,6 +1343,182 @@ mod unix {
             let pid = child.id();
             let born = agentdocker_host::procinfo::start_time(pid).unwrap_or_else(Utc::now);
             (inner, child, pid, born)
+        }
+
+        /// What a daemon answers an idle wrapped session with: its record, a
+        /// binding, and a queue that holds `waiting` messages.
+        #[derive(Clone)]
+        struct CountingDaemon {
+            record: agentdocker_core::AgentRecord,
+            waiting: Vec<agentdocker_core::Envelope>,
+            queue_reads: Arc<Mutex<usize>>,
+            requests: Arc<Mutex<usize>>,
+        }
+
+        impl CountingDaemon {
+            fn idle(child_pid: u32, born: DateTime<Utc>) -> Self {
+                let mut record = agentdocker_core::AgentRecord::new(
+                    agentdocker_core::AgentSpec {
+                        name: "agy-1".into(),
+                        runtime: antigravity::RUNTIME.into(),
+                        labels: BTreeMap::from([("session_id".to_owned(), "s-1".to_owned())]),
+                        ..Default::default()
+                    },
+                    false,
+                    born,
+                );
+                record.status = agentdocker_core::AgentStatus::Running;
+                record.pid = Some(child_pid);
+                record.process_started_at = Some(born);
+                record.reported_activity = Some(agentdocker_core::wait::ActivityObservation {
+                    activity: agentdocker_core::ReportedActivity::Idle,
+                    observed_at: born,
+                    reason: None,
+                    detail: None,
+                    source: None,
+                    evidence: None,
+                    tool: None,
+                    turn_end: Some(agentdocker_core::TurnEndKind::Completed),
+                });
+                Self {
+                    record,
+                    waiting: Vec::new(),
+                    queue_reads: Arc::default(),
+                    requests: Arc::default(),
+                }
+            }
+        }
+
+        impl Backend for CountingDaemon {
+            async fn call(&self, request: Request) -> Result<Response> {
+                *self.requests.lock().unwrap() += 1;
+                Ok(match request {
+                    Request::List { .. } => Response::Agents {
+                        agents: vec![self.record.clone()],
+                        aliases: BTreeMap::new(),
+                    },
+                    Request::BindInput {
+                        provider,
+                        controller,
+                        ..
+                    } => Response::InputBound {
+                        agent: self.record.id.clone(),
+                        binding: agentdocker_core::InputBinding {
+                            provider,
+                            controller,
+                            controller_since: Utc::now(),
+                            token_sha256: String::new(),
+                            bound_at: Utc::now(),
+                            controller_generations: 1,
+                            uncertain: Vec::new(),
+                            launch: None,
+                            restart: Default::default(),
+                        },
+                        resumed: false,
+                    },
+                    Request::Inspect { .. } => Response::Agent {
+                        agent: self.record.clone(),
+                    },
+                    Request::ProviderInbox { .. } => {
+                        *self.queue_reads.lock().unwrap() += 1;
+                        Response::InputBatch {
+                            agent: self.record.id.clone(),
+                            messages: self.waiting.clone(),
+                            uncertain: Vec::new(),
+                            answers_routed: true,
+                        }
+                    }
+                    _ => Response::Ok,
+                })
+            }
+        }
+
+        /// Runs the poller against `daemon` beside a relay that ticks every
+        /// tenth of a second for `ticks` ticks with its composer idle and
+        /// nobody typing, as an idle session's does. Returns how many
+        /// readings the poller handed over for a wake.
+        async fn idle_ticks(daemon: &CountingDaemon, ticks: usize) -> usize {
+            let child_pid = daemon.record.pid.unwrap();
+            let born = daemon.record.process_started_at.unwrap();
+            let (_report_tx, report_rx) = mpsc::channel(64);
+            let (check_req_tx, check_req_rx) = mpsc::channel::<()>(1);
+            let (verified_tx, mut verified_rx) = mpsc::channel::<VerifiedWakeCheck>(4);
+            let (status_tx, status_rx) = watch::channel(PollerStatus::default());
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let poller = daemon_poller(
+                daemon.clone(),
+                child_pid,
+                born,
+                PathBuf::from("profile"),
+                report_rx,
+                check_req_rx,
+                verified_tx,
+                status_tx,
+                stop_rx,
+            );
+            let relay = async {
+                let mut handed = 0;
+                for _ in 0..ticks {
+                    let ready = status_rx.borrow().wake_ready;
+                    if owes_wake_check(ready, false, true, true) {
+                        let _ = check_req_tx.try_send(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    while verified_rx.try_recv().is_ok() {
+                        handed += 1;
+                    }
+                }
+                assert!(status_rx.borrow().bound, "the poller bound the session");
+                stop_tx.send(true).unwrap();
+                handed
+            };
+            let ((), handed) = tokio::join!(poller, relay);
+            handed
+        }
+
+        /// An idle session with nothing waiting costs the daemon two reads of
+        /// its queue a second and no more: each read is written down there,
+        /// under the lock every hook needs inside its one second.
+        #[tokio::test(start_paused = true)]
+        async fn an_idle_session_with_nothing_waiting_reads_its_queue_twice_a_second() {
+            let daemon = CountingDaemon::idle(4242, Utc::now());
+            let handed = idle_ticks(&daemon, 100).await;
+            let reads = *daemon.queue_reads.lock().unwrap();
+            assert!(
+                (15..=21).contains(&reads),
+                "ten idle seconds read the queue {reads} times"
+            );
+            let requests = *daemon.requests.lock().unwrap();
+            assert!(requests <= 2 * reads + 4, "{requests} requests in all");
+            assert_eq!(handed, 0, "nothing waits, so no reading is handed over");
+        }
+
+        /// With mail waiting behind open gates the relay does ask ahead of
+        /// the poll, so the wake is not held back to the poller's pace.
+        #[tokio::test(start_paused = true)]
+        async fn mail_behind_open_gates_is_read_ahead_of_the_poll() {
+            let mut daemon = CountingDaemon::idle(4242, Utc::now());
+            daemon.waiting = vec![agentdocker_core::Envelope::new(
+                "peer-1",
+                agentdocker_core::Destination::Agent(daemon.record.id.clone()),
+                "chat",
+                serde_json::json!({"text": "hello"}),
+                None,
+                Utc::now(),
+            )];
+            let handed = idle_ticks(&daemon, 20).await;
+            assert!(handed >= 4, "two seconds handed over {handed} readings");
+            assert!(owes_wake_check(true, false, true, true));
+            assert!(!owes_wake_check(false, false, true, true), "nothing due");
+            assert!(!owes_wake_check(true, true, true, true), "a wake is out");
+            assert!(
+                !owes_wake_check(true, false, false, true),
+                "the person types"
+            );
+            assert!(
+                !owes_wake_check(true, false, true, false),
+                "not the idle composer"
+            );
         }
 
         /// A wake is forgotten only on the daemon's word about that wake. A

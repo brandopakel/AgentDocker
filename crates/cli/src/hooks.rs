@@ -1855,6 +1855,12 @@ where
         if let Some(obs) = obs.as_mut() {
             if obs.activity == agentdocker_core::ReportedActivity::Working {
                 obs.tool = event.active_tool();
+                // A turn that ended with work of its own still running says
+                // so: the live channel must not take its idle composer for
+                // a cancelled turn.
+                obs.turn_end = event
+                    .turn_end()
+                    .filter(|kind| *kind == agentdocker_core::TurnEndKind::BackgroundWork);
             } else if obs.activity == agentdocker_core::ReportedActivity::Idle {
                 obs.turn_end = event.turn_end();
             }
@@ -8595,7 +8601,16 @@ mod tests {
             "stand_by must not run while fullyIdle is false"
         );
         assert_eq!(answer, Some(json!({})));
-        assert_eq!(observed, Some(Observed::from(Working)));
+        // Working, and said to be this turn's own end with work left
+        // running: what keeps the live channel from reading the idle
+        // composer after it as a cancelled turn.
+        assert_eq!(
+            observed,
+            Some(Observed {
+                turn_end: Some(agentdocker_core::TurnEndKind::BackgroundWork),
+                ..Observed::from(Working)
+            })
+        );
         assert!(refreshed.is_none());
         assert!(
             backend.standby_ends().is_empty(),
@@ -8686,7 +8701,15 @@ mod tests {
         .await;
         assert_eq!(calls.get(), 0);
         assert_eq!(answer, Some(json!({})));
-        assert_eq!(observed, Some(Observed::from(Working)));
+        // Still working, by the work left running, and said so: a cancel
+        // does not make the session idle while that work goes on.
+        assert_eq!(
+            observed,
+            Some(Observed {
+                turn_end: Some(agentdocker_core::TurnEndKind::BackgroundWork),
+                ..Observed::from(Working)
+            })
+        );
         assert!(refreshed.is_some());
         assert_eq!(backend.standby_ends(), vec![StandbyEnd::Stopped]);
 
