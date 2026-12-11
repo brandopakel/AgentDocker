@@ -32,7 +32,7 @@ function hook(event) {
   const run = spawnSync(AGENTDOCKER, ["hook", "opencode"], {
     input: JSON.stringify(event),
     encoding: "utf8",
-    timeout: 5000,
+    timeout: 8000,
   })
   if (run.status !== 0 || !run.stdout || !run.stdout.trim()) return null
   try {
@@ -250,16 +250,19 @@ export const AgentDocker = async ({ directory, client }) => {
       if (!orientation.has(session)) {
         const answer = hook(base(session, "SessionStart"))
         learn(session, answer)
-        starts.set(session, tellings(answer))
         // Orientation is repeated on every request; the messages waiting at
-        // the start are told once, like any other delivery.
+        // the start are told once, like any other delivery. A failed or empty
+        // SessionStart is never cached so the next request retries orientation.
         const start = context(answer) ?? ""
-        const cut = start.indexOf("\nMessages waiting (")
-        orientation.set(session, cut < 0 ? start : start.slice(0, cut))
-        queue(session, {
-          hookSpecificOutput: { additionalContext: cut < 0 ? null : start.slice(cut + 1) },
-          agentdocker: answer?.agentdocker,
-        })
+        if (start) {
+          starts.set(session, tellings(answer))
+          const cut = start.indexOf("\nMessages waiting (")
+          orientation.set(session, cut < 0 ? start : start.slice(0, cut))
+          queue(session, {
+            hookSpecificOutput: { additionalContext: cut < 0 ? null : start.slice(cut + 1) },
+            agentdocker: answer?.agentdocker,
+          })
+        }
       }
       const told = orientation.get(session)
       if (told) output.system.push(told)

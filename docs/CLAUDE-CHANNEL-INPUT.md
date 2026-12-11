@@ -231,7 +231,7 @@ keeps only the file identity, process/session generation, head ID and offset;
 successive hook boundaries advance with a 1 MiB overlap. Changes of head,
 generation or source, and truncation, reset the scan. No historical proof is
 trusted without rereading it. Each proof is limited to 4,096 records after its
-candidate ID, within a 250 ms recovery budget inside the existing one-second
+candidate ID, within a 250 ms recovery budget inside the
 hook budget. It requires the
 current process generation and session, and rejects provider errors, synthetic
 responses, responses written before the input, sidechains, changed bodies and malformed metadata.

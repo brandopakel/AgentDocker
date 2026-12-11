@@ -24,6 +24,32 @@ use std::time::{Duration, SystemTime};
 /// is over; a session start clears those out.
 const KEPT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
+/// Header line recording which incarnation/conversation was oriented once its
+/// `SessionStart` (or fallback prompt) output was actually delivered. Ignored
+/// by [`Told::read`] so memory deduplication stays unchanged.
+const ORIENTED_PREFIX: &str = "# oriented ";
+
+/// Clock tolerance for legacy pre-upgrade files written without an orientation
+/// header when comparing filesystem mtime against a process birth timestamp.
+const LEGACY_MTIME_TOLERANCE: chrono::Duration = chrono::Duration::seconds(2);
+
+/// Stable per-incarnation orientation marker combining the agent's process
+/// birth (or record start time when pidless) with the active conversation or
+/// session id. A new process (relaunch/resume) or a new conversation (`/clear`)
+/// produces a new key so a missed `SessionStart` falls back on the next prompt.
+pub(crate) fn orientation_key(me: &agentdocker_core::AgentRecord, conversation: &str) -> String {
+    let birth = me
+        .process_started_at
+        .or(me.started_at)
+        .map(|at| at.to_rfc3339())
+        .unwrap_or_default();
+    let conversation: String = conversation
+        .chars()
+        .filter(|ch| *ch != '\n' && *ch != '\r')
+        .collect();
+    format!("{birth}|{conversation}")
+}
+
 pub(crate) struct Told {
     path: PathBuf,
 }
@@ -48,20 +74,71 @@ impl Told {
     /// The ids told so far.
     pub(crate) fn read(&self) -> HashSet<String> {
         std::fs::read_to_string(&self.path)
-            .map(|text| text.lines().map(str::to_owned).collect())
+            .map(|text| {
+                text.lines()
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    /// Whether orientation for `key` (in a process born at `born`) has already
+    /// been delivered to this session.
+    ///
+    /// - No file yet: `false` (fresh session or `SessionStart` failed before
+    ///   stdout delivery).
+    /// - File has an `# oriented <recorded>` header: `recorded == key`.
+    /// - Legacy pre-upgrade file without a header: `true` if its modification
+    ///   time is not older than `born` (within [`LEGACY_MTIME_TOLERANCE`]), so
+    ///   an already-running session is not re-oriented across an upgrade while
+    ///   a resumed process reusing the same agent id still gets oriented.
+    pub(crate) fn oriented(&self, key: &str, born: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return false;
+        };
+        if let Some(recorded) = text
+            .lines()
+            .find_map(|line| line.strip_prefix(ORIENTED_PREFIX))
+        {
+            return recorded == key;
+        }
+        let Some(born) = born else {
+            return true;
+        };
+        let Ok(modified) = std::fs::metadata(&self.path).and_then(|meta| meta.modified()) else {
+            return false;
+        };
+        let modified: chrono::DateTime<chrono::Utc> = modified.into();
+        modified + LEGACY_MTIME_TOLERANCE >= born
     }
 
     /// A session start told `ids`: the list begins again with them, and
     /// lists of sessions long over are removed.
+    #[cfg(test)]
     pub(crate) fn start(&self, ids: &[String]) {
+        self.start_with(None, ids);
+    }
+
+    /// A session start (or fallback orientation prompt) delivered `ids` for
+    /// `orientation`: the list begins again with the `# oriented` header (when
+    /// supplied) and `ids`, and lists of sessions long over are removed.
+    pub(crate) fn start_with(&self, orientation: Option<&str>, ids: &[String]) {
         let Some(dir) = self.path.parent() else {
             return;
         };
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
-        let _ = std::fs::write(&self.path, lines(ids));
+        let mut content = String::new();
+        if let Some(key) = orientation.filter(|key| !key.is_empty() && !key.contains(['\n', '\r']))
+        {
+            content.push_str(ORIENTED_PREFIX);
+            content.push_str(key);
+            content.push('\n');
+        }
+        content.push_str(&lines(ids));
+        let _ = std::fs::write(&self.path, content);
         let now = SystemTime::now();
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let old = entry
@@ -102,6 +179,8 @@ pub struct Telling {
     pub agent: String,
     #[serde(default)]
     pub start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<String>,
     #[serde(default)]
     pub memories: Vec<String>,
 }
@@ -113,7 +192,7 @@ impl Telling {
             return;
         };
         if self.start {
-            told.start(&self.memories);
+            told.start_with(self.orientation.as_deref(), &self.memories);
         } else {
             told.add(&self.memories);
         }
@@ -160,6 +239,7 @@ mod tests {
         let telling = |start: bool, memories: &[&str]| Telling {
             agent: "agent-1".into(),
             start,
+            orientation: None,
             memories: ids(memories),
         };
         telling(false, &["m1"]).delivered(home.path());
@@ -204,5 +284,73 @@ mod tests {
         Told::at(home.path(), "new").unwrap().start(&ids(&["m3"]));
         assert!(!stale.path.exists(), "a list nobody wrote for weeks");
         assert!(recent.path.exists());
+    }
+
+    #[test]
+    fn orientation_marker_tracks_incarnation_and_conversation_and_keeps_memory_reads_clean() {
+        let home = tempfile::tempdir().unwrap();
+        let told = Told::at(home.path(), "agent-1").unwrap();
+        let birth1 = chrono::Utc::now() - chrono::Duration::seconds(30);
+        let birth2 = chrono::Utc::now();
+        let key_a = format!("{}|conv-a", birth1.to_rfc3339());
+        let key_b = format!("{}|conv-b", birth1.to_rfc3339());
+        let key_resumed = format!("{}|conv-a", birth2.to_rfc3339());
+
+        assert!(
+            !told.oriented(&key_a, Some(birth1)),
+            "fresh session not oriented"
+        );
+        Telling {
+            agent: "agent-1".into(),
+            start: true,
+            orientation: Some(key_a.clone()),
+            memories: ids(&["m1"]),
+        }
+        .delivered(home.path());
+        assert!(
+            told.oriented(&key_a, Some(birth1)),
+            "delivered start marks oriented"
+        );
+        assert!(
+            !told.oriented(&key_b, Some(birth1)),
+            "switching conversation (/clear) needs fresh orientation"
+        );
+        assert!(
+            !told.oriented(&key_resumed, Some(birth2)),
+            "resuming in a newer process needs fresh orientation"
+        );
+        assert_eq!(
+            told.read(),
+            ["m1"].map(String::from).into(),
+            "orientation header is never treated as a memory id"
+        );
+
+        // Appending prompt memories keeps the orientation header intact.
+        Telling {
+            agent: "agent-1".into(),
+            start: false,
+            orientation: None,
+            memories: ids(&["m2"]),
+        }
+        .delivered(home.path());
+        assert!(told.oriented(&key_a, Some(birth1)));
+        assert_eq!(told.read(), ["m1", "m2"].map(String::from).into());
+    }
+
+    #[test]
+    fn legacy_told_file_without_header_respects_process_birth() {
+        let home = tempfile::tempdir().unwrap();
+        let told = Told::at(home.path(), "agent-1").unwrap();
+        told.start(&ids(&["m1"]));
+        let before = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let after = chrono::Utc::now() + chrono::Duration::seconds(60);
+        assert!(
+            told.oriented("any|conv", Some(before)),
+            "live session started before the legacy file was written stays oriented"
+        );
+        assert!(
+            !told.oriented("any|conv", Some(after)),
+            "newer resumed process is not fooled by an older legacy file"
+        );
     }
 }
