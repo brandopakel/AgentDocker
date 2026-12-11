@@ -106,7 +106,9 @@ impl Layout {
     }
 
     pub fn log(&self) -> PathBuf {
-        self.home.join("connector").join("serve.log")
+        self.home
+            .join(agentdocker_core::paths::CONNECTOR_DIR)
+            .join("serve.log")
     }
 
     #[cfg(any(not(windows), test))]
@@ -453,7 +455,9 @@ pub fn enable(args: &ServeArgs, dry_run: bool) -> Result<()> {
     for (path, contents) in &plan.files {
         ensure_definition(path, contents)?;
     }
-    agentdocker_host::dirs::secure_state_dir(&layout.home.join("connector"))?;
+    agentdocker_host::dirs::secure_state_dir(
+        &layout.home.join(agentdocker_core::paths::CONNECTOR_DIR),
+    )?;
     plan.files.clear();
     execute(&plan, false)?;
     eprintln!(

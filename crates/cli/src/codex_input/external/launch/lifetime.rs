@@ -70,7 +70,9 @@ pub(super) async fn connect(value: &std::ffi::OsStr) -> Result<Connection> {
             && owner_matches(&invitation.owner),
         "native lifetime owner is not this invocation's exact live parent"
     );
-    let parent = dirs::home().join("codex-native").canonicalize()?;
+    let parent = dirs::home()
+        .join(agentdocker_core::paths::CODEX_NATIVE_DIR)
+        .canonicalize()?;
     ensure!(
         invitation.directory.is_absolute()
             && invitation.directory.parent() == Some(parent.as_path())
@@ -153,7 +155,7 @@ pub(super) async fn supervise(
     arguments: Option<Vec<std::ffi::OsString>>,
 ) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let parent = dirs::home().join("codex-native");
+    let parent = dirs::home().join(agentdocker_core::paths::CODEX_NATIVE_DIR);
     dirs::ensure_private_dir(&parent)?;
     let directory = parent.join(uuid::Uuid::new_v4().simple().to_string());
     dirs::ensure_private_dir(&directory)?;

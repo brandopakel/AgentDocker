@@ -77,7 +77,7 @@ impl Reader {
 }
 
 pub async fn bind(daemon: &Daemon) -> anyhow::Result<Listener> {
-    dirs::secure_state_dir(&daemon.home.join("logs"))?;
+    dirs::secure_state_dir(&daemon.home.join(agentdocker_core::paths::LOGS_DIR))?;
     require_fits(&daemon.socket)?;
     prepare_socket_parent(&daemon.home, &daemon.socket)?;
     #[cfg(unix)]

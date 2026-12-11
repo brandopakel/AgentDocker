@@ -32,7 +32,7 @@ pub struct StateDbSummary {
 /// Returns `Ok(None)` when `state.db` does not exist; returns `Err` when the
 /// file is present but unreadable or does not hold AgentDocker's schema.
 pub fn inspect_state_db(home: &Path) -> Result<Option<StateDbSummary>> {
-    let path = home.join("state.db");
+    let path = home.join(agentdocker_core::paths::STATE_DB_FILE);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {

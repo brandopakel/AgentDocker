@@ -307,8 +307,9 @@ fn apply(layout: &Layout, plan: &Plan) -> Result<()> {
             .ok()
             .and_then(|path| path.canonicalize().ok());
         for path in &plan.remove {
-            remove_owned(layout, path)
+            let removed = remove_owned(layout, path)
                 .with_context(|| stopped(layout, path, program.as_deref()))?;
+            ensure!(removed, "{}", stopped(layout, path, program.as_deref()));
         }
         layout.settle_launch_services();
     } else {
@@ -339,9 +340,13 @@ fn apply(layout: &Layout, plan: &Plan) -> Result<()> {
 
 /// Remove one thing an uninstall plan lists, re-verifying ownership of that
 /// specific path right before unlinking it (never failing for an unrelated
-/// edited/foreign entry elsewhere).
-pub(super) fn remove_owned(layout: &Layout, path: &Path) -> Result<()> {
+/// edited/foreign entry elsewhere). Returns `Ok(true)` if removed (or already
+/// gone) and `Ok(false)` if the entry changed since preview and was preserved.
+pub(super) fn remove_owned(layout: &Layout, path: &Path) -> Result<bool> {
     layout.preflight_paths()?;
+    if path.symlink_metadata().is_err() {
+        return Ok(true);
+    }
     let owned = if path == layout.root.join("current") {
         path.symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink())
@@ -354,11 +359,9 @@ pub(super) fn remove_owned(layout: &Layout, path: &Path) -> Result<()> {
     } else {
         false
     };
-    ensure!(
-        owned,
-        "{} changed since it was reviewed; preserved",
-        path.display()
-    );
+    if !owned {
+        return Ok(false);
+    }
     if path.symlink_metadata()?.is_dir() {
         layout.launch_services(Registration::Unregister, path);
         std::fs::remove_dir_all(path)?;
@@ -366,7 +369,7 @@ pub(super) fn remove_owned(layout: &Layout, path: &Path) -> Result<()> {
         std::fs::remove_file(path)?;
     }
     std::fs::File::open(path.parent().context("launcher has no parent")?)?.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 /// What an uninstall says when it stops at `path`. The pointer is the

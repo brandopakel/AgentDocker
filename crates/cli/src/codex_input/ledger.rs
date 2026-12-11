@@ -1546,7 +1546,7 @@ impl Ledger {
                 && binding.provider_home.is_absolute(),
             "Codex input paths must be absolute"
         );
-        let parent = home.join("codex-input");
+        let parent = home.join(agentdocker_core::paths::CODEX_INPUT_DIR);
         dirs::secure_state_dir(&parent)?;
         let directory = parent.join(&binding.agent);
         dirs::secure_state_dir(&directory)?;

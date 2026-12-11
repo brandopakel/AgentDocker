@@ -148,10 +148,12 @@ installed on the machine when asked: owned daemon and connector user services
 store (`versions/`, `generations/`, `downloads/`, `retired/`, `pins/`,
 `launcher.json` and locks), all owned command links and launchers, temporary files
 (`$TMPDIR/agentdocker-files`, config lock files, and distinct socket or workspace
-directories), and the verified state home (`$AGENTDOCKER_HOME`, removing known
-AgentDocker files and folders only after verifying `state.db`, `.agentdocker-home`
-or verified receipts, ledgers or connector records; an unverified custom home and
-any foreign files stay and are named). Purge is always previewed first:
+directories), and the verified state home (`$AGENTDOCKER_HOME`, removing the exact AgentDocker
+files and folders defined in `agentdocker_core::paths` only after verifying
+`state.db`, `.agentdocker-home` or verified receipts, ledgers or connector records;
+an unverified custom home, any foreign files, and legacy git checkouts under
+`<home>/worktrees/` or sibling `<home>.worktrees` stay and are named with
+`git worktree remove` / `agentdocker repo clean` hints). Purge is always previewed first:
 
 ```sh
 agentdocker desktop uninstall --purge --preview
@@ -165,10 +167,13 @@ reason (including external items AgentDocker cannot remove: OS notification or
 Automation permissions, provider transcripts and approvals, and Homebrew packages),
 and prints a plan id that `--expect-plan` binds to the full removal list. Purge
 refuses while any non-service AgentDocker process is running or the daemon lock is
-held; after stopping owned user services it takes the daemon lock and re-checks for
-live processes before changing the installation or state home. On startup, the
-desktop app also sweeps its own temporary viewer copies under
-`$TMPDIR/agentdocker-files` older than 24 hours; `--purge` sweeps all of them.
+held; after stopping owned user services it takes the daemon lock (acquiring an
+existing lock file without creating one when the home is unverified, and reporting
+in the result whether the lock was held) and re-checks for live processes before
+changing the installation or state home. On startup, the desktop app also sweeps
+its own temporary viewer copies under `$TMPDIR/agentdocker-files` whose newest
+modification time inside each copy folder is older than 24 hours; `--purge` sweeps
+all of them.
 Use `desktop --prefix <directory>` for
 an isolated installation. Start menu shortcuts and PATH changes are not installed.
 Windows pruning keeps the exact versions referenced by recognized services,

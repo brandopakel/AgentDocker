@@ -248,7 +248,7 @@ pub async fn run(client: Client, args: ConnectorArgs) -> Result<()> {
 /// Where clients and grants live between runs.
 fn state_path() -> PathBuf {
     agentdocker_host::dirs::home()
-        .join("connector")
+        .join(agentdocker_core::paths::CONNECTOR_DIR)
         .join("state.json")
 }
 
@@ -1840,7 +1840,7 @@ async fn serve(
 /// OAuth state, its status file and its Funnel record are single files, and
 /// a second connector would write over the first's.
 fn claim_home(home: &Path) -> Result<agentdocker_host::lock::Lock> {
-    let dir = home.join("connector");
+    let dir = home.join(agentdocker_core::paths::CONNECTOR_DIR);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let lock = agentdocker_host::lock::try_exclusive(&agentdocker_host::connector::lock_path(home))
         .with_context(|| format!("cannot lock {}", dir.display()))?

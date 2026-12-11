@@ -306,12 +306,14 @@ fn directory_path(home: &Path, agent: &str) -> Result<PathBuf> {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
         "invalid native queue agent ID"
     );
-    Ok(home.join("codex-queue").join(agent))
+    Ok(home
+        .join(agentdocker_core::paths::CODEX_QUEUE_DIR)
+        .join(agent))
 }
 
 pub(super) fn directory(home: &Path, agent: &str) -> Result<PathBuf> {
     let directory = directory_path(home, agent)?;
-    let parent = home.join("codex-queue");
+    let parent = home.join(agentdocker_core::paths::CODEX_QUEUE_DIR);
     dirs::secure_state_dir(&parent)?;
     dirs::secure_state_dir(&directory)?;
     Ok(directory)
@@ -336,7 +338,7 @@ pub(super) fn upgrade_credential(
     accepted: &InputBinding,
 ) -> Result<(Binding, String)> {
     let directory = directory_path(home, agent)?;
-    dirs::check_private_dir(&home.join("codex-queue"))?;
+    dirs::check_private_dir(&home.join(agentdocker_core::paths::CODEX_QUEUE_DIR))?;
     dirs::check_private_dir(&directory)?;
     let mut record: Record = durable::snapshot(
         &directory.join("delivery.json"),

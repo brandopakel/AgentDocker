@@ -100,7 +100,8 @@ fn pause_delivery(record: &mut AgentRecord, reason: &str, now: DateTime<Utc>) {
 /// Where a launched controller's output goes: appended, next to the
 /// daemon's other logs, so a controller that keeps dying leaves a trace.
 fn controller_log(home: &Path, id: &AgentId) -> PathBuf {
-    home.join("logs").join(format!("{id}.controller.log"))
+    home.join(agentdocker_core::paths::LOGS_DIR)
+        .join(format!("{id}.controller.log"))
 }
 
 /// Start a launch descriptor, detached: its own process group, nothing on

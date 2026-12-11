@@ -90,7 +90,7 @@ pub async fn run(client: Client, args: DeferredArgs) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let _ = tokio::time::timeout_at(deadline, async {
         let home = dirs::home();
-        let directory = home.join("channel-receipts");
+        let directory = home.join(agentdocker_core::paths::CHANNEL_RECEIPTS_DIR);
         dirs::ensure_private_dir(&directory)?;
         let key = format!("worker-{:x}.lock", Sha256::digest(args.agent.as_bytes()));
         let path = directory.join(key);

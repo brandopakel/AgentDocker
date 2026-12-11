@@ -30,11 +30,11 @@ const WIDEST_SOCKET_NAME: &str = "ffffffffffffffffffffffffffffffff.sock";
 /// directory the daemon falls back to for long homes. One letter, for the
 /// same reason.
 pub fn sessions_dir(home: &std::path::Path) -> PathBuf {
-    let beside = crate::paths::socket_dir(home).join("s");
+    let beside = crate::paths::socket_dir(home).join(crate::paths::SESSIONS_DIR);
     if crate::paths::fits_socket(&beside.join(WIDEST_SOCKET_NAME)) {
         return beside;
     }
-    crate::paths::short_socket_dir(home).join("s")
+    crate::paths::short_socket_dir(home).join(crate::paths::SESSIONS_DIR)
 }
 
 /// Where an owner's socket lives on Unix; on every platform, the name the

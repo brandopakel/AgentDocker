@@ -1036,11 +1036,18 @@ target), then acquires `daemon.lock` exclusively and re-checks all live processe
 with zero exemptions before modifying the store, temp directories or state home.
 State-home removal verifies that `$AGENTDOCKER_HOME` is an AgentDocker home
 (`state.db` schema, `.agentdocker-home` marker written on store open, or verified
-setup receipts, repo ledgers or connector records), removes only known AgentDocker
-names, and reports any leftover foreign files at final directory removal in
+setup receipts, repo ledgers or connector records), removes only the exact
+AgentDocker state-home entries listed beside their writers in
+`agentdocker_core::paths` (never recursing into `<home>/worktrees/` or sibling
+`<home>.worktrees` git checkouts, which are named in `retained` with
+`git worktree remove` / `repo clean` hints), retains any entry whose ownership
+changed after preview without aborting the rest of the purge, acquires an existing
+daemon lock file even on an unverified home (reporting `daemon_lock_held` in the
+result), and reports any leftover foreign files at final directory removal in
 `retained` rather than failing. The desktop app writes external-viewer file copies
-to `$TMPDIR/agentdocker-files` and sweeps user-owned entries older than 24 hours
-on startup without following symlinks; `--purge` sweeps all owned entries there.
+to `$TMPDIR/agentdocker-files` and sweeps user-owned entries whose newest mtime
+inside each copy folder is older than 24 hours on startup without following
+symlinks; `--purge` sweeps all owned entries there.
 On macOS and Linux, `daemon` and `connector` install/uninstall verify existing
 launchd plists and systemd user units byte-for-byte against all emitted
 templates (current and earlier releases' quoting formats, with the file's own

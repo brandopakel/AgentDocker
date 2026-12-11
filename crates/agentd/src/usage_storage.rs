@@ -88,7 +88,7 @@ fn inspect_bounded(home: &Path, max_pages: u64, deadline: Duration) -> Result<Re
         .canonicalize()
         .context("state home must already exist")?;
     agentdocker_host::dirs::check_private_dir(&home)?;
-    let path = home.join("state.db");
+    let path = home.join(agentdocker_core::paths::STATE_DB_FILE);
     let original = agentdocker_host::dirs::read_private_file(&path)?;
     let original = same_file::Handle::from_file(original)?;
     let files_before = file_lengths(&path)?;

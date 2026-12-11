@@ -38,7 +38,10 @@ impl Told {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         (plain && home.is_dir()).then(|| Self {
-            path: home.join("hooks").join("told").join(agent),
+            path: home
+                .join(agentdocker_core::paths::HOOKS_DIR)
+                .join("told")
+                .join(agent),
         })
     }
 

@@ -99,7 +99,7 @@ impl std::error::Error for Refusal {}
 
 impl Catalog {
     pub fn load(home: &Path) -> anyhow::Result<Self> {
-        let path = home.join("workspace.json");
+        let path = home.join(agentdocker_core::paths::WORKSPACE_FILE);
         if !path.try_exists()? {
             return Ok(Self::default());
         }
@@ -354,7 +354,7 @@ impl Catalog {
 
     pub fn save(&self, home: &Path) -> anyhow::Result<()> {
         agentdocker_host::dirs::secure_state_dir(home)?;
-        let target = home.join("workspace.json");
+        let target = home.join(agentdocker_core::paths::WORKSPACE_FILE);
         // Refuse a symlink/foreign file before replacing an existing preference.
         if target.symlink_metadata().is_ok() {
             agentdocker_host::dirs::private_file(&target, false, false)?;

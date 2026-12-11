@@ -266,7 +266,7 @@ pub fn canonical_home(home: PathBuf) -> PathBuf {
 
 /// Marker written inside an AgentDocker state home so purge knows a custom
 /// `AGENTDOCKER_HOME` belongs to AgentDocker even if `state.db` is absent.
-pub const HOME_MARKER: &str = ".agentdocker-home";
+pub const HOME_MARKER: &str = paths::HOME_MARKER_FILE;
 
 /// Best-effort marker recording that `home` is an AgentDocker state home.
 pub fn mark_state_home(home: &Path) {
@@ -365,15 +365,50 @@ pub fn list_app_temp_files(dir: &Path, max_age: Option<std::time::Duration>) -> 
                 .push((path, "not privately owned by this user; preserved"));
             continue;
         }
-        if let Some(limit) = max_age
-            && let Ok(modified) = meta.modified()
-            && now.duration_since(modified).unwrap_or_default() < limit
-        {
-            continue;
+        if let Some(limit) = max_age {
+            // Judge a temp copy folder by the newest mtime inside it so a copy
+            // edited in place is not swept while the parent folder keeps its
+            // creation timestamp. Fail closed (preserve) if mtime cannot be read.
+            let Some(newest) = newest_mtime(&path, &meta) else {
+                out.kept
+                    .push((path, "cannot read modification time; preserved"));
+                continue;
+            };
+            if now.duration_since(newest).unwrap_or_default() < limit {
+                continue;
+            }
         }
         out.removed.push(path);
     }
     out
+}
+
+/// Return the newest modification time of `path` and (when `path` is a
+/// directory) its direct non-symlink children, bounded to 1000 entries.
+/// Returns `None` if `path` or any child cannot be inspected.
+fn newest_mtime(path: &Path, meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    let mut newest = meta.modified().ok()?;
+    if meta.is_dir() {
+        let entries = std::fs::read_dir(path).ok()?;
+        let mut count = 0usize;
+        for entry in entries {
+            count += 1;
+            if count > 1000 {
+                return None;
+            }
+            let child = entry.ok()?.path();
+            let child_meta = std::fs::symlink_metadata(&child).ok()?;
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(m) = child_meta.modified()
+                && m > newest
+            {
+                newest = m;
+            }
+        }
+    }
+    Some(newest)
 }
 
 /// Remove owned temporary copies under `dir` older than `max_age` (or all when
@@ -588,16 +623,23 @@ mod tests {
         let root = tmp.path().join("agentdocker-files");
         ensure_private_dir(&root).unwrap();
 
-        // Subdirectory with old mtime (48h ago) vs fresh subdirectory.
+        // Subdirectory with old mtime (48h ago) AND old file inside -> swept.
         let old_dir = root.join("old-copy");
         ensure_private_dir(&old_dir).unwrap();
-        std::fs::write(old_dir.join("notes.md"), b"old").unwrap();
+        let old_file = old_dir.join("notes.md");
+        std::fs::write(&old_file, b"old").unwrap();
+
+        // Subdirectory with old folder mtime (48h ago) BUT a recently edited
+        // file inside -> must be KEPT by the 24h startup sweep!
+        let edited_in_place = root.join("edited-in-place");
+        ensure_private_dir(&edited_in_place).unwrap();
+        std::fs::write(edited_in_place.join("notes.md"), b"edited just now").unwrap();
+
         let fresh_dir = root.join("fresh-copy");
         ensure_private_dir(&fresh_dir).unwrap();
         std::fs::write(fresh_dir.join("notes.md"), b"fresh").unwrap();
 
-        // Backdate old_dir via libc::utimes.
-        let c_old = std::ffi::CString::new(old_dir.as_os_str().as_encoded_bytes()).unwrap();
+        // Backdate old_file, old_dir, and edited_in_place (parent folder only) via libc::utimes.
         let two_days_ago = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -613,8 +655,11 @@ mod tests {
                 tv_usec: 0,
             },
         ];
-        // SAFETY: c_old is a NUL-terminated path and times is a valid 2-element array.
-        assert_eq!(unsafe { libc::utimes(c_old.as_ptr(), times.as_ptr()) }, 0);
+        for target in [&old_file, &old_dir, &edited_in_place] {
+            let c_path = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: c_path is a NUL-terminated path and times is a valid 2-element array.
+            assert_eq!(unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) }, 0);
+        }
 
         // Symlink inside root pointing to an outside file must be preserved, target untouched.
         let outside = tmp.path().join("precious.txt");
@@ -622,18 +667,26 @@ mod tests {
         let link = root.join("link-to-outside");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
 
-        // Startup sweep (max_age = 24h): removes old_dir, keeps fresh_dir and symlink.
+        // Startup sweep (max_age = 24h): removes old_dir, keeps edited_in_place, fresh_dir, and symlink.
         let startup = clean_app_temp_files(&root, Some(std::time::Duration::from_secs(24 * 3600)));
         assert_eq!(startup.removed, vec![old_dir.clone()]);
         assert!(!old_dir.exists());
+        assert!(
+            edited_in_place.exists(),
+            "in-place edited file must keep folder alive"
+        );
         assert!(fresh_dir.exists());
         assert!(link.symlink_metadata().is_ok());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
         assert!(startup.kept.iter().any(|(p, _)| p == &link));
 
-        // Purge sweep (max_age = None): removes fresh_dir, still preserves symlink.
+        // Purge sweep (max_age = None): removes both remaining owned copies, still preserves symlink.
         let purge = clean_app_temp_files(&root, None);
-        assert_eq!(purge.removed, vec![fresh_dir.clone()]);
+        assert_eq!(
+            purge.removed,
+            vec![edited_in_place.clone(), fresh_dir.clone()]
+        );
+        assert!(!edited_in_place.exists());
         assert!(!fresh_dir.exists());
         assert!(link.symlink_metadata().is_ok());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");

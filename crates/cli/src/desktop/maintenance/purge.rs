@@ -39,44 +39,6 @@ pub(super) struct LiveProcess {
     pub(super) stop_hint: String,
 }
 
-const KNOWN_HOME_FILES: &[&str] = &[
-    "state.db",
-    "state.db-wal",
-    "state.db-shm",
-    "state.db-journal",
-    paths::HOST_SOCKET,
-    paths::CONTAINER_SOCKET,
-    "agentd.lock",
-    "agentd.log",
-    "agentd.log.1",
-    "agentd.pid",
-    "agentd.toml",
-    "policy.toml",
-    "ui.json",
-    "drafts.json",
-    "catalog.json",
-    "desktop.json",
-    dirs::HOME_MARKER,
-];
-
-const KNOWN_HOME_DIRS: &[&str] = &[
-    "backups",
-    "setup",
-    "repos",
-    "connector",
-    "hooks",
-    "codex-native",
-    "logs",
-    "mounts",
-    "ui",
-    "drafts",
-    "projects",
-    "worktrees",
-    "coordination",
-    "gates",
-    "receivers",
-];
-
 const EXTERNAL_PRESERVED: &[&str] = &[
     "OS notification and Automation permissions (macOS TCC; reset in System Settings if desired)",
     "Provider tool transcripts, conversations and user-approved permissions inside Claude Code, Codex and Antigravity",
@@ -502,8 +464,8 @@ fn classify_live_process(
 
 /// D3: verify that `home` is an AgentDocker state home (by valid `state.db`
 /// schema, `.agentdocker-home` marker, or verified AgentDocker state files)
-/// before deleting generic directory names like `logs/`, `backups/`, `setup/`,
-/// or `hooks/`.
+/// before deleting AgentDocker-owned directories like `logs/`, `setup/`, or
+/// `hooks/`.
 pub(super) fn is_verified_agentdocker_home(
     home: &Path,
     state_db: &Option<agentd::StateDbSummary>,
@@ -517,14 +479,15 @@ pub(super) fn is_verified_agentdocker_home(
     if agentdocker_host::connector::read_status(home).is_some()
         || agentdocker_host::connector::read_funnel(home).is_some()
         || home
-            .join("connector/state.json")
+            .join(paths::CONNECTOR_DIR)
+            .join("state.json")
             .symlink_metadata()
             .is_ok_and(|m| m.is_file())
     {
         return true;
     }
     // Check if `<home>/setup/` contains at least one valid AgentDocker setup receipt.
-    let setup_dir = home.join("setup");
+    let setup_dir = home.join(paths::SETUP_DIR);
     if let Ok(entries) = std::fs::read_dir(&setup_dir) {
         for entry in entries.take(64).flatten() {
             let path = entry.path();
@@ -541,10 +504,151 @@ pub(super) fn is_verified_agentdocker_home(
     false
 }
 
+/// Walk a legacy worktrees directory (`<home>/worktrees` or `<home>.worktrees`)
+/// up to a small bounded depth without following symlinks and NEVER recursing
+/// into a git checkout (any directory containing `.git`). Every discovered
+/// checkout (or the folder itself if empty/non-checkout) is added to `retained`
+/// with a `git worktree remove` hint so uncommitted work is never destroyed.
+fn collect_legacy_worktrees(root: &Path, retained: &mut Vec<Entry>, sibling: bool) {
+    let checkout_reason = if sibling {
+        "legacy git worktree checkout under sibling worktrees folder; remove with `git worktree remove` or `agentdocker repo clean`"
+    } else {
+        "legacy git worktree checkout under state home; remove with `git worktree remove`"
+    };
+    let folder_reason = if sibling {
+        "legacy sibling worktrees folder; remove any checkouts with `git worktree remove` or `agentdocker repo clean`"
+    } else {
+        "legacy worktrees folder under state home; inspect and remove any checkouts with `git worktree remove`"
+    };
+    let entry_reason = if sibling {
+        "entry under legacy sibling worktrees folder; inspect and remove manually"
+    } else {
+        "entry under legacy worktrees folder; inspect and remove manually"
+    };
+
+    let Ok(meta) = root.symlink_metadata() else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        retained.push(Entry {
+            path: root.to_path_buf(),
+            reason: folder_reason,
+        });
+        return;
+    }
+
+    let before = retained.len();
+    let mut visited = 0usize;
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        visited: &mut usize,
+        retained: &mut Vec<Entry>,
+        checkout_reason: &'static str,
+        entry_reason: &'static str,
+    ) {
+        if *visited >= 1000 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            retained.push(Entry {
+                path: dir.to_path_buf(),
+                reason: entry_reason,
+            });
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .take(1000usize.saturating_sub(*visited))
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            *visited += 1;
+            let Ok(meta) = child.symlink_metadata() else {
+                retained.push(Entry {
+                    path: child,
+                    reason: entry_reason,
+                });
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                retained.push(Entry {
+                    path: child,
+                    reason: entry_reason,
+                });
+                continue;
+            }
+            if child.join(".git").symlink_metadata().is_ok() {
+                retained.push(Entry {
+                    path: child,
+                    reason: checkout_reason,
+                });
+                // Never descend into a git checkout.
+                continue;
+            }
+            if depth < 2 {
+                walk(
+                    &child,
+                    depth + 1,
+                    visited,
+                    retained,
+                    checkout_reason,
+                    entry_reason,
+                );
+            } else {
+                retained.push(Entry {
+                    path: child,
+                    reason: entry_reason,
+                });
+            }
+        }
+    }
+
+    if root.join(".git").symlink_metadata().is_ok() {
+        retained.push(Entry {
+            path: root.to_path_buf(),
+            reason: checkout_reason,
+        });
+        return;
+    }
+    walk(
+        root,
+        0,
+        &mut visited,
+        retained,
+        checkout_reason,
+        entry_reason,
+    );
+    if retained.len() == before {
+        retained.push(Entry {
+            path: root.to_path_buf(),
+            reason: folder_reason,
+        });
+    }
+}
+
 /// Classify known entries inside `$AGENTDOCKER_HOME` for `--purge`, leaving
-/// any unrecognized entry in `retained` with reason (and leaving the entire
-/// home untouched if not verified as an AgentDocker state directory).
+/// any unrecognized entry (and any git checkouts under `<home>/worktrees` or
+/// sibling `<home>.worktrees`) in `retained` with reason, and leaving the
+/// entire home untouched if not verified as an AgentDocker state directory.
 fn plan_state_home(
+    home: &Path,
+    state_db: &Option<agentd::StateDbSummary>,
+    socket: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<Entry>) {
+    let (mut remove, mut retained) = plan_state_home_entries(home, state_db, socket);
+    let sibling = paths::legacy_sibling_worktrees(home);
+    if sibling.symlink_metadata().is_ok() {
+        collect_legacy_worktrees(&sibling, &mut retained, true);
+    }
+    remove.sort();
+    retained.sort_by(|a, b| a.path.cmp(&b.path));
+    retained.dedup_by(|a, b| a.path == b.path);
+    (remove, retained)
+}
+
+fn plan_state_home_entries(
     home: &Path,
     state_db: &Option<agentd::StateDbSummary>,
     socket: Option<&Path>,
@@ -611,10 +715,14 @@ fn plan_state_home(
             });
             continue;
         }
+        if meta.is_dir() && name_str == paths::LEGACY_HOME_WORKTREES_DIR {
+            collect_legacy_worktrees(&path, &mut retained, false);
+            continue;
+        }
         let is_known_lock = daemon_lock_name.as_deref() == Some(name.as_os_str());
-        let is_known_dir = meta.is_dir() && KNOWN_HOME_DIRS.contains(&name_str.as_ref());
-        let is_known_file =
-            !meta.is_dir() && (KNOWN_HOME_FILES.contains(&name_str.as_ref()) || is_known_lock);
+        let is_known_dir = meta.is_dir() && paths::STATE_HOME_DIRS.contains(&name_str.as_ref());
+        let is_known_file = !meta.is_dir()
+            && (paths::STATE_HOME_FILES.contains(&name_str.as_ref()) || is_known_lock);
         if is_known_dir || is_known_file {
             remove.push(path);
         } else {
@@ -624,8 +732,6 @@ fn plan_state_home(
             });
         }
     }
-    remove.sort();
-    retained.sort_by(|a, b| a.path.cmp(&b.path));
     (remove, retained)
 }
 
@@ -1149,34 +1255,54 @@ pub(in crate::desktop) async fn run_purge(
 
     // Step 2 (D1 + E1): hold the daemon instance lock exclusively through the
     // end of step 6, and re-check ALL live processes with zero exemptions.
+    // On an unverified or absent home we never create a lock file inside it,
+    // but if an existing lock file is already there we still acquire it (without
+    // unlinking it afterward) so an active daemon is still detected and fenced.
     let sock_path = socket
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dirs::socket_path(state_home));
     let daemon_lock_path = paths::daemon_lock(state_home, &sock_path);
-    let mut daemon_lock_guard = if state_home.is_dir() && !plan.state_home.is_empty() {
-        let lock_parent = daemon_lock_path.parent().unwrap_or(state_home);
-        if lock_parent.is_dir() {
-            dirs::private_file(&daemon_lock_path, true, false)?;
-            match lock::try_exclusive(&daemon_lock_path)? {
-                Some(guard) => Some(guard),
-                None => {
-                    let prefix = if services_removed {
-                        "owned user services were removed, and the purge stopped before changing the installation or state home; "
-                    } else {
-                        ""
-                    };
-                    bail!(
-                        "{prefix}the daemon instance lock ({}) is held by a running agentd; stop it and re-run `agentdocker desktop uninstall --purge --preview` to finish",
-                        daemon_lock_path.display()
-                    );
+    let lock_busy_err = || {
+        let prefix = if services_removed {
+            "owned user services were removed, and the purge stopped before changing the installation or state home; "
+        } else {
+            ""
+        };
+        anyhow::anyhow!(
+            "{prefix}the daemon instance lock ({}) is held by a running agentd; stop it and re-run `agentdocker desktop uninstall --purge --preview` to finish",
+            daemon_lock_path.display()
+        )
+    };
+    let (mut daemon_lock_guard, unlink_daemon_lock) =
+        if state_home.is_dir() && !plan.state_home.is_empty() {
+            let lock_parent = daemon_lock_path.parent().unwrap_or(state_home);
+            if lock_parent.is_dir() {
+                dirs::private_file(&daemon_lock_path, true, false)?;
+                match lock::try_exclusive(&daemon_lock_path)? {
+                    Some(guard) => (Some(guard), true),
+                    None => return Err(lock_busy_err()),
                 }
+            } else {
+                (None, false)
+            }
+        } else if daemon_lock_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        {
+            match lock::try_exclusive_existing(&daemon_lock_path)? {
+                Some(guard) => (Some(guard), false),
+                None => return Err(lock_busy_err()),
             }
         } else {
-            None
-        }
-    } else {
-        None
-    };
+            (None, false)
+        };
+    let daemon_lock_held = daemon_lock_guard.is_some();
+    if !daemon_lock_held {
+        eprintln!(
+            "note: daemon instance lock ({}) was not held because no verified state home or existing lock file is present",
+            daemon_lock_path.display()
+        );
+    }
 
     // Post-lock live-process re-check (zero exemptions now that Step 1 finished).
     let bin_set: BTreeSet<PathBuf> = plan
@@ -1224,6 +1350,7 @@ pub(in crate::desktop) async fn run_purge(
         &app_temp_dir,
         config_locks_dir.as_deref(),
         &daemon_lock_path,
+        unlink_daemon_lock,
         &plan,
         pins,
         &mut services_lock,
@@ -1238,6 +1365,7 @@ pub(in crate::desktop) async fn run_purge(
         "plan_id": id,
         "preview": false,
         "purged": true,
+        "daemon_lock_held": daemon_lock_held,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -1253,6 +1381,7 @@ fn apply_purge_fs(
     app_temp_dir: &Path,
     config_locks_dir: Option<&Path>,
     daemon_lock_path: &Path,
+    unlink_daemon_lock: bool,
     plan: &Plan,
     pins: installation::VersionInventoryGuard,
     services_lock: &mut Option<lock::Lock>,
@@ -1292,8 +1421,11 @@ fn apply_purge_fs(
                 layout.forget_stored(&bundle);
             }
             std::fs::remove_dir_all(path)?;
-        } else {
-            remove_owned(layout, path)?;
+        } else if !remove_owned(layout, path)? {
+            retained.push(Entry {
+                path: path.clone(),
+                reason: "changed since preview; preserved",
+            });
         }
     }
     layout.settle_launch_services();
@@ -1404,12 +1536,13 @@ fn apply_purge_fs(
         }
     }
 
-    // Release the daemon instance lock last and unlink the lock file right
-    // before removing `state_home`.
+    // Release the daemon instance lock last and unlink the lock file only when
+    // we created/owned it inside the verified state home being removed.
     drop(daemon_lock_guard.take());
-    if daemon_lock_path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
+    if unlink_daemon_lock
+        && daemon_lock_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
     {
         let _ = std::fs::remove_file(daemon_lock_path);
     }
@@ -1451,17 +1584,49 @@ mod tests {
         let archive = crate::desktop::update::archive_name(crate::desktop::update::host_target());
         std::fs::write(dl_dir.join(&archive), b"zip").unwrap();
 
-        // Create a verified AgentDocker state home with state.db + unknown user file
+        // Create a verified AgentDocker state home seeded with EVERY entry a
+        // real home writes, plus a user file, phantom names, and legacy worktrees.
         let state_tmp = tempfile::tempdir().unwrap();
         let state_home = state_tmp.path().join("ad-home");
         dirs::secure_state_dir(&state_home).unwrap();
         dirs::mark_state_home(&state_home);
-        std::fs::create_dir_all(state_home.join("logs")).unwrap();
-        std::fs::write(state_home.join("logs/agent.log"), b"log").unwrap();
-        std::fs::create_dir_all(state_home.join("backups")).unwrap();
-        std::fs::write(state_home.join("backups/old.db"), b"bak").unwrap();
+        for dir_name in paths::STATE_HOME_DIRS {
+            let d = state_home.join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("sample"), b"data").unwrap();
+        }
+        for file_name in paths::STATE_HOME_FILES {
+            if *file_name == paths::STATE_DB_FILE || *file_name == paths::HOME_MARKER_FILE {
+                continue;
+            }
+            std::fs::write(state_home.join(file_name), b"state").unwrap();
+        }
         let user_note = state_home.join("my-personal-notes.txt");
         std::fs::write(&user_note, b"keep me").unwrap();
+        // Phantom names that AgentDocker does NOT write must stay untouched even in a verified home!
+        let phantom_projects = state_home.join("projects");
+        std::fs::create_dir_all(&phantom_projects).unwrap();
+        std::fs::write(phantom_projects.join("important.txt"), b"mine").unwrap();
+        let phantom_backups = state_home.join("backups");
+        std::fs::create_dir_all(&phantom_backups).unwrap();
+        std::fs::write(phantom_backups.join("manual.bak"), b"mine").unwrap();
+        // Legacy git worktree checkouts under `<home>/worktrees` and `<home>.worktrees` must stay!
+        let home_wt = state_home.join("worktrees/repo-a/wt-1");
+        std::fs::create_dir_all(&home_wt).unwrap();
+        std::fs::write(
+            home_wt.join(".git"),
+            b"gitdir: /tmp/repo-a/.git/worktrees/wt-1\n",
+        )
+        .unwrap();
+        std::fs::write(home_wt.join("dirty.rs"), b"uncommitted").unwrap();
+        let sibling_wt = paths::legacy_sibling_worktrees(&state_home).join("wt-2");
+        std::fs::create_dir_all(&sibling_wt).unwrap();
+        std::fs::write(
+            sibling_wt.join(".git"),
+            b"gitdir: /tmp/repo-a/.git/worktrees/wt-2\n",
+        )
+        .unwrap();
+        std::fs::write(sibling_wt.join("dirty.rs"), b"uncommitted").unwrap();
 
         // App temp dir
         let app_temp = state_tmp.path().join("agentdocker-files");
@@ -1506,9 +1671,29 @@ mod tests {
         );
         assert!(plan.sweep.iter().any(|l| l.path == dl_dir));
         assert!(plan.temp_files.contains(&copy_dir));
-        assert!(plan.state_home.contains(&state_home.join("logs")));
-        assert!(plan.state_home.contains(&state_home.join("backups")));
+        for dir_name in paths::STATE_HOME_DIRS {
+            assert!(
+                plan.state_home.contains(&state_home.join(dir_name)),
+                "expected state_home dir {dir_name} in plan"
+            );
+        }
         assert!(plan.retained.iter().any(|e| e.path == user_note));
+        assert!(plan.retained.iter().any(|e| e.path == phantom_projects));
+        assert!(plan.retained.iter().any(|e| e.path == phantom_backups));
+        assert!(
+            plan.retained
+                .iter()
+                .any(|e| e.path == home_wt && e.reason.contains("git worktree remove")),
+            "expected home worktree retained: {:?}",
+            plan.retained
+        );
+        assert!(
+            plan.retained
+                .iter()
+                .any(|e| e.path == sibling_wt && e.reason.contains("repo clean")),
+            "expected sibling worktree retained: {:?}",
+            plan.retained
+        );
 
         let mut post_retained = plan.retained.clone();
         let mut s_lock = None;
@@ -1521,6 +1706,7 @@ mod tests {
             &app_temp,
             Some(&locks_dir),
             &lock_path,
+            true,
             &plan,
             pins,
             &mut s_lock,
@@ -1540,11 +1726,106 @@ mod tests {
             !locks_dir.exists(),
             "unlocked config locks dir should be removed"
         );
-        assert!(!state_home.join("logs").exists());
-        assert!(!state_home.join("backups").exists());
-        // E3: personal file stayed and did not fail purge.
+        for dir_name in paths::STATE_HOME_DIRS {
+            assert!(
+                !state_home.join(dir_name).exists(),
+                "expected state_home dir {dir_name} to be removed"
+            );
+        }
+        // Phantom names, personal file, and git worktrees stayed intact!
         assert_eq!(std::fs::read(&user_note).unwrap(), b"keep me");
+        assert_eq!(
+            std::fs::read(phantom_projects.join("important.txt")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(
+            std::fs::read(phantom_backups.join("manual.bak")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(
+            std::fs::read(home_wt.join("dirty.rs")).unwrap(),
+            b"uncommitted"
+        );
+        assert_eq!(
+            std::fs::read(sibling_wt.join("dirty.rs")).unwrap(),
+            b"uncommitted"
+        );
         assert!(post_retained.iter().any(|e| e.path == user_note));
+    }
+
+    #[test]
+    fn p3_changed_bin_link_during_purge_is_retained_without_aborting() {
+        let (_temp, layout) = fixture();
+        let release = make_retained(&layout, "current", 1);
+        layout.activate(release.clone(), None).unwrap();
+
+        let state_tmp = tempfile::tempdir().unwrap();
+        let state_home = state_tmp.path().join("ad-home");
+        dirs::secure_state_dir(&state_home).unwrap();
+        dirs::mark_state_home(&state_home);
+        let app_temp = state_tmp.path().join("agentdocker-files");
+        let user_home = state_tmp.path().join("user-home");
+        std::fs::create_dir_all(&user_home).unwrap();
+
+        let mut own_pin = None;
+        let (plan, pins, _) = build_purge_plan(
+            &layout,
+            &state_home,
+            None,
+            &user_home,
+            &app_temp,
+            None,
+            cfg!(target_os = "macos"),
+            true,
+            false,
+            false,
+            false,
+            Vec::new(),
+            &[],
+            |_| None,
+            || Ok(services::References::default()),
+            &mut own_pin,
+        )
+        .unwrap();
+
+        // Replace one planned bin link with a user script between preview and apply.
+        let replaced_bin = layout.bin.join("agentd");
+        std::fs::remove_file(&replaced_bin).unwrap();
+        std::fs::write(&replaced_bin, b"#!/bin/sh\necho user-owned\n").unwrap();
+
+        let mut post_retained = plan.retained.clone();
+        let mut s_lock = None;
+        let mut i_lock = None;
+        let mut d_lock = None;
+        let lock_path = paths::daemon_lock(&state_home, &dirs::socket_path(&state_home));
+        apply_purge_fs(
+            &layout,
+            &state_home,
+            &app_temp,
+            None,
+            &lock_path,
+            true,
+            &plan,
+            pins,
+            &mut s_lock,
+            &mut i_lock,
+            &mut d_lock,
+            &mut post_retained,
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(&replaced_bin).unwrap(),
+            b"#!/bin/sh\necho user-owned\n"
+        );
+        assert!(
+            post_retained
+                .iter()
+                .any(|e| e.path == replaced_bin && e.reason.contains("changed since preview")),
+            "replaced link should be retained without aborting purge: {post_retained:?}"
+        );
+        assert!(!layout.root.exists(), "rest of store must still be purged");
+        assert!(!state_home.exists(), "verified home must still be purged");
     }
 
     #[test]
@@ -1553,12 +1834,21 @@ mod tests {
         let foreign_home = state_tmp.path().join("unrelated-folder");
         std::fs::create_dir_all(foreign_home.join("logs")).unwrap();
         std::fs::write(foreign_home.join("logs/other.log"), b"precious").unwrap();
-        std::fs::create_dir_all(foreign_home.join("backups")).unwrap();
-        std::fs::write(foreign_home.join("backups/db.bak"), b"precious").unwrap();
+        std::fs::create_dir_all(foreign_home.join("projects")).unwrap();
+        std::fs::write(foreign_home.join("projects/work.txt"), b"precious").unwrap();
+        // Sibling `<home>.worktrees` is still named in retained even when home is unverified.
+        let sibling_wt = paths::legacy_sibling_worktrees(&foreign_home).join("checkout-1");
+        std::fs::create_dir_all(&sibling_wt).unwrap();
+        std::fs::write(
+            sibling_wt.join(".git"),
+            b"gitdir: /tmp/x/.git/worktrees/c1\n",
+        )
+        .unwrap();
 
         let (remove, retained) = plan_state_home(&foreign_home, &None, None);
         assert!(remove.is_empty(), "must delete nothing in unverified home");
         assert!(retained.iter().any(|e| e.path == foreign_home));
+        assert!(retained.iter().any(|e| e.path == sibling_wt));
         assert!(foreign_home.join("logs/other.log").exists());
     }
 

@@ -78,7 +78,7 @@ mod sqlite_fixture {
 pub fn stored_state_schema(home: &std::path::Path) -> anyhow::Result<Option<u32>> {
     use anyhow::Context;
     initialize_storage_platform()?;
-    let path = home.join("state.db");
+    let path = home.join(paths::STATE_DB_FILE);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),

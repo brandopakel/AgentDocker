@@ -1138,3 +1138,285 @@ fn d2_e2_service_ownership_refuses_edited_and_accepts_other_version_and_funnel_d
         "--dry-run must not remove funnel.json"
     );
 }
+
+/// P2-1 drift guard: every production writer across all workspace crates that
+/// joins a literal name directly onto an AgentDocker state home must appear in
+/// `agentdocker_core::paths::{STATE_HOME_FILES, STATE_HOME_DIRS, LEGACY_HOME_WORKTREES_DIR}`,
+/// and every name in `STATE_HOME_DIRS` must correspond to an actual writer in
+/// the workspace (zero phantom entries).
+#[test]
+fn every_state_home_writer_is_listed_in_paths_constants() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let crates_root = manifest_dir.parent().expect("crates dir");
+
+    const USER_HOME_ENTRIES: &[&str] = &[
+        ".bashrc",
+        ".cargo",
+        ".claude",
+        ".codex",
+        ".config",
+        ".docker",
+        ".gemini",
+        ".local",
+        ".zshrc",
+        "Applications",
+        "AppData",
+        "Library",
+        "config.toml",
+    ];
+
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                    continue;
+                }
+                collect_rs(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut rs_files = Vec::new();
+    for krate in ["core", "host", "agentd", "cli", "ui"] {
+        collect_rs(&crates_root.join(krate).join("src"), &mut rs_files);
+    }
+    rs_files.sort();
+
+    let mut all_prod_text = String::new();
+    let mut violations = Vec::new();
+    let receivers = [
+        "dirs::home().join(\"",
+        "state_home.join(\"",
+        "daemon.home.join(\"",
+        "self.home.join(\"",
+        "home.join(\"",
+    ];
+
+    /// Remove `#[cfg(test)] mod ... { ... }` blocks by brace depth so
+    /// production code appearing after an inline test module is still scanned.
+    fn strip_cfg_test_modules(src: &str) -> String {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = lines[i].trim();
+            let is_cfg_test = trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(all(test,");
+            if is_cfg_test
+                && i + 1 < lines.len()
+                && lines[i + 1].trim_start().starts_with("mod ")
+                && lines[i + 1].contains('{')
+            {
+                let mut depth: i32 = 0;
+                i += 1;
+                while i < lines.len() {
+                    for b in lines[i].bytes() {
+                        if b == b'{' {
+                            depth += 1;
+                        } else if b == b'}' {
+                            depth -= 1;
+                        }
+                    }
+                    i += 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push_str(lines[i]);
+            out.push('\n');
+            i += 1;
+        }
+        out
+    }
+
+    for file in &rs_files {
+        let rel = file.strip_prefix(crates_root).unwrap().to_string_lossy();
+        if rel.ends_with("_tests.rs")
+            || rel.ends_with("/tests.rs")
+            || rel.ends_with("/testing.rs")
+            || rel.ends_with("/sources.rs")
+            || rel.contains("/windows")
+            || rel.ends_with("windows.rs")
+        {
+            continue;
+        }
+        let raw = fs::read_to_string(file).unwrap();
+        let prod = strip_cfg_test_modules(&raw);
+        all_prod_text.push_str(&prod);
+        all_prod_text.push('\n');
+
+        let lines: Vec<&str> = prod.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || (idx > 0 && lines[idx - 1].trim() == "#[cfg(test)]") {
+                continue;
+            }
+            for rx in receivers {
+                let mut rest = *line;
+                while let Some(pos) = rest.find(rx) {
+                    let prefix_ok = pos == 0
+                        || rx != "home.join(\""
+                        || (!rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                            && rest.as_bytes()[pos - 1] != b'_'
+                            && rest.as_bytes()[pos - 1] != b'.');
+                    let after = &rest[pos + rx.len()..];
+                    if prefix_ok && let Some(end) = after.find('"') {
+                        let literal = &after[..end];
+                        let top = literal.split('/').next().unwrap_or(literal);
+                        let listed = paths::STATE_HOME_FILES.contains(&top)
+                            || paths::STATE_HOME_DIRS.contains(&top)
+                            || top == paths::LEGACY_HOME_WORKTREES_DIR
+                            || USER_HOME_ENTRIES.contains(&top);
+                        if !listed {
+                            violations.push(format!(
+                                "{rel}:{}: unlisted state-home entry {top:?}",
+                                idx + 1
+                            ));
+                        }
+                    }
+                    rest = after;
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "found state-home writers not listed in agentdocker_core::paths::STATE_HOME_{{FILES,DIRS}}:\n{}",
+        violations.join("\n")
+    );
+
+    let dir_consts = [
+        ("SETUP_DIR", paths::SETUP_DIR),
+        ("REPOS_DIR", paths::REPOS_DIR),
+        ("CONNECTOR_DIR", paths::CONNECTOR_DIR),
+        ("HOOKS_DIR", paths::HOOKS_DIR),
+        ("CHANNEL_INPUT_DIR", paths::CHANNEL_INPUT_DIR),
+        ("CHANNEL_RECEIPTS_DIR", paths::CHANNEL_RECEIPTS_DIR),
+        ("CODEX_INPUT_DIR", paths::CODEX_INPUT_DIR),
+        ("CODEX_QUEUE_DIR", paths::CODEX_QUEUE_DIR),
+        ("CODEX_NATIVE_DIR", paths::CODEX_NATIVE_DIR),
+        ("LOGS_DIR", paths::LOGS_DIR),
+        ("MOUNTS_DIR", paths::MOUNTS_DIR),
+        ("SESSIONS_DIR", paths::SESSIONS_DIR),
+        ("DRAFTS_DIR", paths::DRAFTS_DIR),
+    ];
+    for (const_name, dir_value) in dir_consts {
+        assert!(
+            paths::STATE_HOME_DIRS.contains(&dir_value),
+            "constant {const_name} ({dir_value}) missing from STATE_HOME_DIRS"
+        );
+        let refs = all_prod_text.matches(const_name).count();
+        assert!(
+            refs >= 3,
+            "state-home directory constant {const_name} ({dir_value}) appears unused by writers (refs={refs})"
+        );
+    }
+}
+
+#[test]
+fn p3_unverified_home_with_existing_daemon_lock_is_fenced_and_lock_preserved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let user_home = base.join("user-home");
+    let prefix = base.join("prefix");
+    let foreign_home = base.join("unverified-home");
+    let socket = foreign_home.join("agentd.sock");
+    let tmpdir = base.join("tmp");
+    for d in [&user_home, &prefix, &foreign_home, &tmpdir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let install = populate_managed_install(&prefix);
+    let prefix_str = prefix.to_str().unwrap();
+
+    // Plant an existing agentd.lock file inside an UNVERIFIED home and hold it.
+    let lock_path = paths::daemon_lock(&foreign_home, &socket);
+    dirs::private_file(&lock_path, true, false).unwrap();
+    let held = lock::try_exclusive(&lock_path).unwrap().unwrap();
+
+    let prev = run_cli(
+        &user_home,
+        &foreign_home,
+        &socket,
+        &tmpdir,
+        &[
+            "desktop",
+            "--prefix",
+            prefix_str,
+            "uninstall",
+            "--purge",
+            "--preview",
+        ],
+        &[],
+    );
+    assert_eq!(prev.code, 0, "stderr: {}", prev.stderr);
+    let plan_id = serde_json::from_str::<Value>(&prev.stdout).unwrap()["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // While held: purge must refuse before touching the desktop store!
+    let refused = run_cli(
+        &user_home,
+        &foreign_home,
+        &socket,
+        &tmpdir,
+        &[
+            "desktop",
+            "--prefix",
+            prefix_str,
+            "uninstall",
+            "--purge",
+            "--expect-plan",
+            &plan_id,
+        ],
+        &[],
+    );
+    assert_ne!(
+        refused.code, 0,
+        "held lock in unverified home must block purge"
+    );
+    assert!(
+        refused.stderr.contains("daemon instance lock"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        install.version_dir.exists(),
+        "desktop store must remain intact"
+    );
+
+    // Once released: purge acquires the existing lock, removes store, reports daemon_lock_held=true,
+    // and leaves the unverified home + its existing lock file untouched!
+    drop(held);
+    let applied = run_cli(
+        &user_home,
+        &foreign_home,
+        &socket,
+        &tmpdir,
+        &[
+            "desktop",
+            "--prefix",
+            prefix_str,
+            "uninstall",
+            "--purge",
+            "--expect-plan",
+            &plan_id,
+        ],
+        &[],
+    );
+    assert_eq!(applied.code, 0, "stderr: {}", applied.stderr);
+    let report: Value = serde_json::from_str(&applied.stdout).unwrap();
+    assert_eq!(report["daemon_lock_held"], true);
+    assert!(!install.root.exists(), "desktop store should be removed");
+    assert!(
+        lock_path.exists(),
+        "existing lock file in unverified home must not be unlinked"
+    );
+}

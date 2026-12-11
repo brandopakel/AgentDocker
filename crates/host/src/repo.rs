@@ -44,7 +44,7 @@ pub const OFFLINE_PROBE_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 pub const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 pub fn repos_dir(home: &Path) -> PathBuf {
-    home.join("repos")
+    home.join(agentdocker_core::paths::REPOS_DIR)
 }
 
 pub fn receipts_dir(home: &Path) -> PathBuf {

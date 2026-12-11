@@ -93,7 +93,7 @@ pub(super) fn find(
     let mut source = dirs::read_private_file(transcript)?;
     let before = source.metadata()?;
     let identity = files::identity(&source)?;
-    let directory = home.join("channel-receipts");
+    let directory = home.join(agentdocker_core::paths::CHANNEL_RECEIPTS_DIR);
     dirs::ensure_private_dir(&directory)?;
     let key = format!("{:x}", Sha256::digest(agent.id.as_str().as_bytes()));
     let lock_path = directory.join(format!("{key}.lock"));

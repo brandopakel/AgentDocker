@@ -51,7 +51,7 @@ fn location(home: &Path, daemon: &Path) -> (PathBuf, PathBuf) {
     #[cfg(windows)]
     {
         (
-            home.join("ui").join(&key),
+            home.join(agentdocker_core::paths::UI_DIR).join(&key),
             PathBuf::from(format!(r"\\.\pipe\agentdocker-ui-{key}")),
         )
     }

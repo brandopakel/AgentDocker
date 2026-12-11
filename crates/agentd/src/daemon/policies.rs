@@ -214,7 +214,7 @@ impl Daemon {
     }
     /// The host's policy file.
     fn host_policy_path(&self) -> PathBuf {
-        self.home.join("policy.toml")
+        self.home.join(agentdocker_core::paths::POLICY_FILE)
     }
 
     /// A project's, inside its checkout.

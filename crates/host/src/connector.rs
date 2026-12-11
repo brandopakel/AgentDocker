@@ -74,7 +74,8 @@ impl FunnelRecord {
 }
 
 pub fn funnel_path(home: &Path) -> PathBuf {
-    home.join("connector").join("funnel.json")
+    home.join(agentdocker_core::paths::CONNECTOR_DIR)
+        .join("funnel.json")
 }
 
 pub fn write_funnel(home: &Path, record: &FunnelRecord) -> std::io::Result<()> {
@@ -110,7 +111,8 @@ impl Serving {
 
 /// Where the serving connector describes itself.
 pub fn status_path(home: &Path) -> PathBuf {
-    home.join("connector").join("serve.json")
+    home.join(agentdocker_core::paths::CONNECTOR_DIR)
+        .join("serve.json")
 }
 
 pub fn write_status(home: &Path, serving: &Serving) -> std::io::Result<()> {
@@ -175,7 +177,8 @@ pub fn serving(home: &Path) -> Option<Serving> {
 
 /// The lock a serving connector holds for its life, and records itself in.
 pub fn lock_path(home: &Path) -> PathBuf {
-    home.join("connector").join("serve.lock")
+    home.join(agentdocker_core::paths::CONNECTOR_DIR)
+        .join("serve.lock")
 }
 
 /// The largest record file read: far more than any connector writes.
