@@ -62,9 +62,8 @@ pub(super) struct LaunchGrant {
 /// Whether a session of `runtime` can stand by on this platform: its
 /// turn-end hook may wait, and is installed here.
 pub(super) fn stands_by(runtime: &str) -> bool {
-    runtime == "antigravity"
-        && agentdocker_core::runtime::spec(runtime)
-            .is_some_and(agentdocker_host::runtimes::hooks_supported)
+    agentdocker_core::runtime::spec(runtime)
+        .is_some_and(|spec| spec.standby && agentdocker_host::runtimes::hooks_supported(spec))
 }
 
 /// Ends a waiting standby whose request goes without an answer: the
@@ -423,6 +422,7 @@ impl State {
                     Some(launch_role.role),
                     grant.pid,
                     LaunchGrantExpiry::ProjectMismatch,
+                    None,
                     now,
                 );
             } else if let Err(response) = self.apply_role_assignment(
@@ -431,11 +431,23 @@ impl State {
                 &[],
                 &launch_role.replace,
             ) {
+                let detail = match response.as_ref() {
+                    Response::Error { message, .. } => message.clone(),
+                    other => format!("{other:?}"),
+                };
                 info!(
                     agent = %registered.id,
                     role = %launch_role.role,
-                    ?response,
+                    detail = %detail,
                     "pre-launch role grant could not be applied"
+                );
+                self.record_launch_grant_expired(
+                    grant.project.or(registered_project),
+                    Some(launch_role.role),
+                    grant.pid,
+                    LaunchGrantExpiry::ApplyFailed,
+                    Some(detail),
+                    now,
                 );
             }
         }
@@ -504,6 +516,7 @@ impl State {
                 grant.role.map(|r| r.role),
                 grant.pid,
                 reason,
+                None,
                 now,
             );
         }
@@ -515,6 +528,7 @@ impl State {
         role: Option<String>,
         pid: u32,
         reason: LaunchGrantExpiry,
+        detail: Option<String>,
         now: DateTime<Utc>,
     ) {
         let event = Event::new(
@@ -566,16 +580,19 @@ impl State {
             Some(p) => format!(" in project {p}"),
             None => String::new(),
         };
-        let text = format!(
-            "Launch grant for {what}{where_text} (pid {pid}) was never applied: {}.",
-            reason.word()
-        );
+        let suffix = match &detail {
+            Some(why) if !why.is_empty() => format!("{}: {why}", reason.word()),
+            _ => reason.word().to_owned(),
+        };
+        let text =
+            format!("Launch grant for {what}{where_text} (pid {pid}) was never applied: {suffix}.");
         let payload = serde_json::json!({
             "text": text,
             "pid": pid,
             "project": project,
             "role": role,
             "reason": reason,
+            "detail": detail,
         });
         let _ = self.send(
             agentdocker_core::conversation::DAEMON.to_owned(),
@@ -2884,6 +2901,29 @@ mod tests {
             "old lead must lose role atomically: {:?}",
             refreshed_old.roles()
         );
+        // The displaced holder was removed from the role room in the same
+        // commit, so it must receive a direct notice naming the role and new holder.
+        let displaced_inbox = match daemon
+            .handle(Request::Inbox {
+                agent: old_lead.id.to_string(),
+                drain: false,
+            })
+            .await
+        {
+            Response::Messages { messages } => messages,
+            other => panic!("expected old-lead inbox, got {other:?}"),
+        };
+        assert!(
+            displaced_inbox.iter().any(|m| {
+                m.payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| {
+                        t.contains("You no longer hold lead") && t.contains("new-lead")
+                    })
+            }),
+            "displaced holder must receive direct replacement notice: {displaced_inbox:?}"
+        );
 
         // Concurrent-picker case: a second session prepared with `replace: []`
         // shares `lead` instead of stripping `newcomer`, and the room notice says so.
@@ -2956,6 +2996,39 @@ mod tests {
                     .is_some_and(|t| t.contains("shared with new-lead"))
             }),
             "role room notice must name shared holder: {inbox:?}"
+        );
+
+        // Explicit `remove` must also notify the stripped holder directly.
+        assert!(matches!(
+            daemon
+                .handle(Request::RoleAssign {
+                    from: HUMAN.into(),
+                    agent: newcomer.id.to_string(),
+                    add: Vec::new(),
+                    remove: vec!["lead".into()],
+                    replace: Vec::new(),
+                })
+                .await,
+            Response::Agent { .. }
+        ));
+        let removed_inbox = match daemon
+            .handle(Request::Inbox {
+                agent: newcomer.id.to_string(),
+                drain: false,
+            })
+            .await
+        {
+            Response::Messages { messages } => messages,
+            other => panic!("expected newcomer inbox, got {other:?}"),
+        };
+        assert!(
+            removed_inbox.iter().any(|m| {
+                m.payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.contains("You no longer hold lead"))
+            }),
+            "removed holder must receive direct notice: {removed_inbox:?}"
         );
     }
 
@@ -3050,6 +3123,59 @@ mod tests {
             "mismatched project must not receive role"
         );
 
+        // 4. Role removed from palette between PrepareLaunch and Register -> ApplyFailed.
+        let mut child_apply = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let apply_pid = child_apply.id();
+        let apply_born = agentdocker_host::procinfo::start_time(apply_pid).unwrap();
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    pid: apply_pid,
+                    born: apply_born,
+                    role: Some(LaunchRole {
+                        role: "tester".into(),
+                        replace: Vec::new(),
+                    }),
+                    standby_secs: None,
+                })
+                .await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            daemon
+                .handle(Request::RoleDelete {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    role: "tester".into(),
+                })
+                .await,
+            Response::Ok
+        ));
+        let apply_failed = match daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "role-gone".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(project_dir.clone()),
+                    ..AgentSpec::default()
+                },
+                pid: Some(apply_pid),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected agent, got {other:?}"),
+        };
+        let _ = child_apply.kill();
+        let _ = child_apply.wait();
+        assert!(apply_failed.roles().is_empty());
+
         let events = lock(&daemon.state).store.recent_events(100).unwrap();
         let expired: Vec<_> = events
             .into_iter()
@@ -3076,6 +3202,14 @@ mod tests {
             expired.contains(&(Some("lead".into()), pid, LaunchGrantExpiry::ProjectMismatch)),
             "missing ProjectMismatch event: {expired:?}"
         );
+        assert!(
+            expired.contains(&(
+                Some("tester".into()),
+                apply_pid,
+                LaunchGrantExpiry::ApplyFailed
+            )),
+            "missing ApplyFailed event: {expired:?}"
+        );
 
         let human_inbox = match daemon
             .handle(Request::Inbox {
@@ -3088,17 +3222,29 @@ mod tests {
             other => panic!("expected human inbox, got {other:?}"),
         };
         assert!(
-            human_inbox.len() >= 3,
-            "human must receive notices for all three unused grants: {human_inbox:?}"
+            human_inbox.len() >= 4,
+            "human must receive notices for all four unapplied grants: {human_inbox:?}"
+        );
+        assert!(
+            human_inbox.iter().any(|m| {
+                m.payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| {
+                        t.contains("role `tester`") && t.contains("role could not be applied")
+                    })
+            }),
+            "human inbox must carry ApplyFailed notice with failure detail: {human_inbox:?}"
         );
     }
 
-    /// Fold-in #3 (AD-168): Codex `OwnedLauncher` runs in the person's process
-    /// tree while registering its child Codex process (`record.pid != launcher`),
-    /// so its immediate `RoleAssign` traces as the person (`actor.human`) and
-    /// is never attributed to the Codex record it just registered.
+    /// Codex `OwnedLauncher` registers the child Codex process (`record.pid != launcher`)
+    /// and immediately applies the chosen role through `RoleAssign` (with no bearer
+    /// secret). The ancestry-walk proof that the launcher traces as the person while
+    /// the child Codex process is refused lives in
+    /// `daemon::person::tests::owned_launcher_role_assign_traces_as_person_while_child_codex_is_refused`.
     #[tokio::test]
-    async fn owned_launcher_role_assign_after_register_traces_as_person() {
+    async fn owned_launcher_role_assign_applies_role_to_registered_codex_record() {
         let dir = tempfile::tempdir().unwrap();
         let daemon = open(&dir);
         let project_dir = dir.path().join("proj");

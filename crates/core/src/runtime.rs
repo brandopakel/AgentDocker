@@ -410,6 +410,9 @@ pub struct RuntimeSpec {
     pub mcp: McpWiring,
     /// AgentDocker ships a hooks adapter for it.
     pub hooks: bool,
+    /// Its turn-end hook can stand by for messages (with an idle-wake standby
+    /// fallback option in `agentdocker start` and `agentdocker standby`).
+    pub standby: bool,
     /// How `agentdocker start` binds a person's pre-launch role grant to a
     /// session it launches; `None` for runtimes without guided terminal launch.
     pub launch_binding: Option<LaunchBinding>,
@@ -436,6 +439,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".claude.json",
         },
         hooks: true,
+        standby: false,
         launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
         linux_capabilities: None,
@@ -458,6 +462,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             McpWiring::None
         },
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: Some(&[]),
@@ -477,6 +482,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
@@ -495,6 +501,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codex/config.toml",
         },
         hooks: true,
+        standby: false,
         launch_binding: Some(LaunchBinding::OwnedLauncher),
         capabilities: Capability::ALL,
         linux_capabilities: None,
@@ -511,6 +518,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: Some(&[]),
@@ -527,6 +535,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: Some(&[]),
@@ -546,6 +555,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
@@ -564,6 +574,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/settings.json",
         },
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
@@ -586,6 +597,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/config/mcp_config.json",
         },
         hooks: true,
+        standby: true,
         launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
         linux_capabilities: None,
@@ -604,6 +616,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".cursor/mcp.json",
         },
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
@@ -622,6 +635,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codeium/windsurf/mcp_config.json",
         },
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
@@ -638,6 +652,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".copilot"),
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
@@ -659,6 +674,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         // An editor bundle does not prove an agent extension is installed.
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
@@ -675,6 +691,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
@@ -691,6 +708,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/goose"),
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
@@ -707,6 +725,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/amp"),
         mcp: McpWiring::None,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
         linux_capabilities: None,
@@ -725,6 +744,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".config/opencode/opencode.json",
         },
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: OPENCODE_CAPABILITIES,
         linux_capabilities: None,
@@ -746,6 +766,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/cagent"),
         mcp: McpWiring::AgentConfig,
         hooks: false,
+        standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
         linux_capabilities: None,
@@ -1348,6 +1369,9 @@ mod tests {
         let spec = spec("antigravity").unwrap();
         assert_eq!((spec.vendor, spec.clis), ("Google", &["agy"][..]));
         assert_eq!(spec.launch_binding, Some(LaunchBinding::ExecPid));
+        assert!(spec.standby);
+        assert!(!crate::runtime::spec("claude-code").unwrap().standby);
+        assert!(!crate::runtime::spec("codex").unwrap().standby);
         assert_eq!(
             crate::runtime::spec("claude-code").unwrap().launch_binding,
             Some(LaunchBinding::ExecPid)

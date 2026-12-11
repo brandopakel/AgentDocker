@@ -695,11 +695,38 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
                     replace,
                 };
                 match crate::codex_input::call(&client, assign).await {
-                    Ok(_) => console.say(format_args!("assigned launch role {role} to {}", binding.agent)),
-                    Err(err) => console.say(format_args!(
-                        "could not assign launch role {role} to {}: {err:#}",
+                    Ok(_) => console.say(format_args!(
+                        "assigned launch role {role} to {}",
                         binding.agent
                     )),
+                    Err(err) => {
+                        let detail = format!("{err:#}");
+                        console.say(format_args!(
+                            "could not assign launch role {role} to {}: {detail}",
+                            binding.agent
+                        ));
+                        // Codex owns the terminal screen, so surface the failure
+                        // to the person's inbox instead of leaving it only in
+                        // launcher.log.
+                        let notice = Request::Send {
+                            from: agentdocker_core::HUMAN.into(),
+                            to: agentdocker_core::HUMAN.into(),
+                            kind: "notice".into(),
+                            payload: serde_json::json!({
+                                "text": format!(
+                                    "Codex session {} started, but launch role `{role}` could not be applied: {detail}",
+                                    binding.agent
+                                ),
+                                "agent": binding.agent,
+                                "role": role,
+                                "detail": detail,
+                            }),
+                            reply_to: None,
+                            links: Vec::new(),
+                            idempotency_key: None,
+                        };
+                        let _ = crate::codex_input::call(&client, notice).await;
+                    }
                 }
             }
             // Codex has the screen: readiness is the INPUT column's, the

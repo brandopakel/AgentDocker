@@ -19,6 +19,9 @@ pub enum LaunchGrantExpiry {
     ProcessExited,
     /// The process registered in a different project than the grant named.
     ProjectMismatch,
+    /// The pre-launch role grant failed to apply to the registered session
+    /// (for example, the role was removed from the palette after launch prep).
+    ApplyFailed,
     #[serde(other)]
     Unknown,
 }
@@ -29,6 +32,7 @@ impl LaunchGrantExpiry {
             Self::Timeout => "timed out waiting for registration",
             Self::ProcessExited => "process exited before registering",
             Self::ProjectMismatch => "session registered in a different project",
+            Self::ApplyFailed => "role could not be applied to the registered session",
             Self::Unknown => "unknown reason",
         }
     }

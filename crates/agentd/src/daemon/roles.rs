@@ -345,7 +345,7 @@ impl State {
         let now = Utc::now();
         let mut records_to_commit = Vec::new();
         let mut kinds = Vec::new();
-        let mut replaced_notices: Vec<(String, String)> = Vec::new();
+        let mut replaced_notices: Vec<(AgentId, String, String)> = Vec::new();
         let mut leaving_by_role: HashMap<String, Vec<AgentId>> = HashMap::new();
 
         // Any live agent named in `replace` in the same project gives up every
@@ -393,7 +393,7 @@ impl State {
                     .entry(role.clone())
                     .or_default()
                     .push(old_id.clone());
-                replaced_notices.push((role.clone(), old_record.spec.name.clone()));
+                replaced_notices.push((old_id.clone(), role.clone(), old_record.spec.name.clone()));
             }
             kinds.push(EventKind::RoleSet {
                 agent: old_id.clone(),
@@ -463,11 +463,29 @@ impl State {
             self.commit_roles(records_to_commit, rooms, kinds, now)?;
         }
 
-        for (role, old_name) in replaced_notices {
+        for (old_id, role, old_name) in replaced_notices {
             self.role_notice(
                 &project,
                 &role,
                 format!("{old_name} no longer holds {role}"),
+            );
+            // The commit above already removed `old_id` from the role's room,
+            // so `role_notice` does not reach the displaced holder. Tell it
+            // directly so it does not keep acting in a role it no longer holds.
+            let _ = self.send(
+                agentdocker_core::conversation::DAEMON.to_owned(),
+                Destination::Agent(old_id),
+                "notice".to_owned(),
+                serde_json::json!({
+                    "text": format!(
+                        "You no longer hold {role} (now held by {})",
+                        updated.spec.name
+                    ),
+                    "role": role,
+                    "replaced_by": updated.id.as_str(),
+                    "replaced_by_name": updated.spec.name,
+                }),
+                None,
             );
         }
         for role in &gained {
@@ -505,6 +523,18 @@ impl State {
                 &project,
                 role,
                 format!("{} no longer holds {role}", updated.spec.name),
+            );
+            // Same direct notice when a role is explicitly removed: `id` was
+            // removed from the role's room in the commit above.
+            let _ = self.send(
+                agentdocker_core::conversation::DAEMON.to_owned(),
+                Destination::Agent(id.clone()),
+                "notice".to_owned(),
+                serde_json::json!({
+                    "text": format!("You no longer hold {role}"),
+                    "role": role,
+                }),
+                None,
             );
         }
         Ok(self.registry.get(id).cloned().unwrap_or(updated))

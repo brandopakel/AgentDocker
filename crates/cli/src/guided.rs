@@ -1033,13 +1033,17 @@ mod unix {
                     }
                 }
                 Step::Standby(tool) => {
-                    if tool.spec.name == "antigravity" {
+                    if tool.spec.standby {
+                        let default_span =
+                            crate::format::span_secs(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
                         let header = vec![format!(
                             "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 3: Idle wake ({})",
                             tool.spec.label
                         )];
                         let items = vec![
-                            "Live terminal channel + 8h standby fallback (recommended)".to_owned(),
+                            format!(
+                                "Live terminal channel + {default_span} standby fallback (recommended)"
+                            ),
                             "Live terminal channel (standby fallback off)".to_owned(),
                             "Back".to_owned(),
                         ];
@@ -1163,9 +1167,16 @@ mod unix {
                         .as_deref()
                         .map(PathBuf::from)
                         .context("Codex CLI path unavailable")?;
-                    eprintln!(
-                        "AgentDocker: starting plain `codex resume` (pass a session UUID to resume with live receiver)."
-                    );
+                    if let Some(dropped) = &role {
+                        eprintln!(
+                            "AgentDocker: starting plain `codex resume` — chosen role `{}` was not applied (pass a session UUID to resume with live receiver and role, or run `agentdocker role` after it starts).",
+                            dropped.role
+                        );
+                    } else {
+                        eprintln!(
+                            "AgentDocker: starting plain `codex resume` (pass a session UUID to resume with live receiver)."
+                        );
+                    }
                     let error = std::process::Command::new(&program).args(&arguments).exec();
                     bail!("cannot start {}: {error}", program.display())
                 }
@@ -1366,24 +1377,25 @@ mod unix {
         let found = project::discover(&cwd);
         let project_root = found.root.display().to_string();
         let (live_agents, _) = fetch_project_context(client, &project_root).await?;
-        let agy_agents: Vec<AgentRecord> = live_agents
+        let standby_agents: Vec<AgentRecord> = live_agents
             .into_iter()
-            .filter(|a| a.spec.runtime == "antigravity")
+            .filter(|a| {
+                agentdocker_core::runtime::spec(&a.spec.runtime).is_some_and(|spec| spec.standby)
+            })
             .collect();
         let mut term = PickerTerm::enter().context("cannot open interactive terminal menu")?;
         let target_id = if let Some(agent_ref) = preselected_agent {
             agent_ref.to_owned()
         } else {
             ensure!(
-                !agy_agents.is_empty(),
-                "no live Antigravity CLI sessions in this project"
+                !standby_agents.is_empty(),
+                "no live standby-capable sessions in this project"
             );
-            if agy_agents.len() == 1 {
-                agy_agents[0].id.to_string()
+            if standby_agents.len() == 1 {
+                standby_agents[0].id.to_string()
             } else {
-                let header =
-                    vec!["\x1b[1mPick an Antigravity CLI session for standby\x1b[0m".to_owned()];
-                let items: Vec<String> = agy_agents
+                let header = vec!["\x1b[1mPick a session for standby\x1b[0m".to_owned()];
+                let items: Vec<String> = standby_agents
                     .iter()
                     .map(|a| {
                         let bound = a
@@ -1396,7 +1408,7 @@ mod unix {
                     })
                     .collect();
                 match run_menu(&mut term, &header, &items, 0, false, &[])? {
-                    MenuOutcome::Selected(idx) => agy_agents[idx].id.to_string(),
+                    MenuOutcome::Selected(idx) => standby_agents[idx].id.to_string(),
                     _ => {
                         term.finish();
                         return Ok(());
@@ -1405,17 +1417,22 @@ mod unix {
             }
         };
 
-        let choices: &[(&str, u64)] = &[
-            ("8h (default)", 8 * 3600),
-            ("1h", 3600),
-            ("24h (max)", 24 * 3600),
-            ("Off (disable standby)", 0),
+        let default_secs = agentdocker_core::agent::STANDBY_LAUNCH_SECS;
+        let max_secs = agentdocker_core::agent::STANDBY_MAX_SECS;
+        let choices = [
+            (
+                format!("{} (default)", crate::format::span_secs(default_secs)),
+                default_secs,
+            ),
+            ("1h".to_owned(), 3600),
+            (
+                format!("{} (max)", crate::format::span_secs(max_secs)),
+                max_secs,
+            ),
+            ("Off (disable standby)".to_owned(), 0),
         ];
         let header = vec!["\x1b[1mStandby bound\x1b[0m".to_owned()];
-        let items: Vec<String> = choices
-            .iter()
-            .map(|(label, _)| (*label).to_owned())
-            .collect();
+        let items: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
         let selected = match run_menu(&mut term, &header, &items, 0, false, &[])? {
             MenuOutcome::Selected(idx) => choices[idx].1,
             _ => {
