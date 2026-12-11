@@ -17,6 +17,7 @@ mod server;
 #[cfg(windows)]
 mod sqlite_windows;
 mod store;
+pub use store::{StateDbSummary, inspect_state_db};
 mod supervisor;
 mod sync;
 #[cfg(unix)]

@@ -112,6 +112,167 @@ async fn observe_daemon(home: &Path, socket: Option<&Path>) -> DaemonPresence {
     }
 }
 
+/// One repository with AgentDocker footprints surfaced before uninstall/purge.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RepoLeftoverSummary {
+    pub(crate) project_root: PathBuf,
+    pub(crate) items: Vec<String>,
+}
+
+/// Inspect every repository tracked in `<home>/repos/*.json` ledgers (plus any
+/// project the running daemon knows, without autostarting it) before
+/// `desktop uninstall` or `desktop uninstall --purge`.
+///
+/// Refuses when `!(preview || keep_repos)` and any repository has leftovers or
+/// a ledger cannot be read. Under `purge && keep_repos`, warns explicitly that
+/// `<home>/repos/` ledgers are about to be removed so footprints will need to
+/// be cleaned by hand later.
+pub(crate) async fn before_uninstall_repos(
+    home: &Path,
+    preview: bool,
+    keep_repos: bool,
+    purge: bool,
+    socket: Option<PathBuf>,
+) -> Result<Vec<RepoLeftoverSummary>> {
+    let ledgers = match host_repo::list_ledgers(home) {
+        Ok(ledgers) => ledgers,
+        Err(why) => {
+            eprintln!(
+                "repository ledgers under {} could not be read: {why}",
+                host_repo::repos_dir(home).display()
+            );
+            ensure!(
+                preview || keep_repos,
+                "whether repositories still hold AgentDocker footprints is not known: fix what stopped the ledger check or pass `--keep-repos` to uninstall anyway"
+            );
+            return Ok(Vec::new());
+        }
+    };
+
+    // Deduplicate candidate repositories by canonical common_git.
+    let mut repos: std::collections::BTreeMap<PathBuf, PathBuf> = std::collections::BTreeMap::new();
+    for ledger in ledgers {
+        let common = project::canonical(&ledger.common_git);
+        repos.entry(common).or_insert(ledger.project_root);
+    }
+
+    // Also include projects the daemon already knows (never autostarting it).
+    if matches!(
+        observe_daemon(home, socket.as_deref()).await,
+        DaemonPresence::Ready
+    ) {
+        let client = Client::new(socket.clone()).with_start_timeout(None);
+        if let Ok(Response::Agents { agents, .. }) = client
+            .call(&Request::List {
+                all: true,
+                project: None,
+                labels: Default::default(),
+            })
+            .await
+        {
+            for agent in agents {
+                let candidate = agent
+                    .project
+                    .as_ref()
+                    .map(|p| p.dir().to_path_buf())
+                    .or_else(|| agent.spec.workdir.clone());
+                if let Some(dir) = candidate
+                    && dir.exists()
+                    && let Ok((root, common)) = host_repo::resolve_repo(&dir)
+                {
+                    repos.entry(project::canonical(&common)).or_insert(root);
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for (common_git, project_root) in repos {
+        if !project_root.exists() || !common_git.exists() {
+            continue;
+        }
+        let fp = match host_repo::inspect_repo(home, &project_root, &[], &HashMap::new()) {
+            Ok(mut fp) => {
+                if let Ok((entries, _kept)) =
+                    crate::setup::guided::repo_setup_entries(&fp.project_root, &fp.common_git)
+                {
+                    fp.repo_setup = entries;
+                }
+                fp
+            }
+            Err(why) => {
+                eprintln!(
+                    "repository {} could not be checked for AgentDocker footprints: {why}",
+                    project_root.display()
+                );
+                ensure!(
+                    preview || keep_repos,
+                    "whether {} still holds AgentDocker footprints is not known: run `agentdocker repo {}` or pass `--keep-repos`",
+                    project_root.display(),
+                    project_root.display()
+                );
+                continue;
+            }
+        };
+        let mut items = Vec::new();
+        if let Some(hook) = &fp.witness_hook
+            && (hook.hook_is_ours
+                || hook.chained_present
+                || hook.lock_present
+                || !hook.stale_temps.is_empty())
+        {
+            items.push("git post-commit witness hook".to_owned());
+        }
+        if let Some(ex) = &fp.exclude
+            && !ex.rules.is_empty()
+        {
+            items.push(format!("{} info/exclude rule(s)", ex.rules.len()));
+        }
+        if !fp.worktrees.is_empty() {
+            items.push(format!("{} AgentDocker worktree(s)", fp.worktrees.len()));
+        }
+        if !fp.probes.is_empty() {
+            items.push(format!("{} probe file(s)", fp.probes.len()));
+        }
+        for entry in &fp.repo_setup {
+            if !entry.is_agentfile_upgrade {
+                items.push(format!("repo setup: {}", entry.path.display()));
+            }
+        }
+        if !items.is_empty() {
+            found.push(RepoLeftoverSummary {
+                project_root: fp.project_root,
+                items,
+            });
+        }
+    }
+
+    if found.is_empty() {
+        return Ok(found);
+    }
+
+    eprintln!("Repositories still hold AgentDocker footprints:");
+    for repo in &found {
+        eprintln!(
+            "  {} ({}) — run `agentdocker repo clean {}`",
+            repo.project_root.display(),
+            repo.items.join(", "),
+            repo.project_root.display()
+        );
+    }
+    if purge && (preview || keep_repos) {
+        eprintln!(
+            "note: `--purge` removes {}/repos/ ledgers; any kept repository footprints must be cleaned by hand afterward (the witness post-commit hook still lets commits through once the binary is gone)",
+            home.display()
+        );
+    }
+    ensure!(
+        preview || keep_repos,
+        "repositories still hold AgentDocker footprints: run `agentdocker repo clean <path>` first, or pass `--keep-repos` to uninstall and leave them"
+    );
+    Ok(found)
+}
+
 pub async fn run(args: RepoArgs, socket: Option<PathBuf>) -> Result<()> {
     match args.command {
         Some(RepoCommand::Clean(clean_args)) => run_clean(clean_args, socket).await,

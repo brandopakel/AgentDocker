@@ -580,6 +580,16 @@ class InstallerTests(unittest.TestCase):
                 cask,
                 "an ad-hoc signed app says how to open it",
             )
+            self.assertIn('"dev.agentdocker.agentd"', cask)
+            self.assertIn('"dev.agentdocker.connector"', cask)
+            self.assertIn('"~/.agentdocker"', cask)
+            self.assertIn('"~/.local/share/agentdocker"', cask)
+            self.assertIn(
+                '"~/Library/LaunchAgents/dev.agentdocker.agentd.plist"', cask
+            )
+            self.assertIn(
+                '"~/Library/LaunchAgents/dev.agentdocker.connector.plist"', cask
+            )
 
     def test_formula_requires_real_hashes_for_every_target(self):
         spec = importlib.util.spec_from_file_location("formula", ROOT / "packaging/homebrew/generate.py")

@@ -455,9 +455,16 @@ pub(super) fn run(args: DesktopArgs, socket: Option<PathBuf>) -> Result<()> {
             }
             DesktopCommand::Uninstall {
                 preview,
+                purge,
                 keep_setup,
+                keep_repos,
                 expect_plan,
             } => {
+                ensure!(
+                    !purge,
+                    "desktop uninstall --purge is not yet available on Windows"
+                );
+                let _ = keep_repos;
                 crate::setup::guided::before_uninstall(preview, keep_setup)?;
                 return maintenance::run(&layout, None, preview, expect_plan.as_deref());
             }

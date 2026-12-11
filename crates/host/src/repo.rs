@@ -172,6 +172,42 @@ pub fn read_ledger(home: &Path, common_git: &Path) -> Result<Option<RepoLedger>,
     RepoLedger::parse(&text).map(Some)
 }
 
+/// Read every repository ledger stored under `<home>/repos/*.json`.
+/// Skips `receipts/` and `.lock` files; fails closed if a ledger file cannot
+/// be read or parsed so callers never silently overlook tracked repositories.
+pub fn list_ledgers(home: &Path) -> Result<Vec<RepoLedger>, String> {
+    let dir = repos_dir(home);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    let mut ledgers = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(text) = read_private_text(&path, MAX_LEDGER_BYTES)? else {
+            continue;
+        };
+        let ledger = RepoLedger::parse(&text)
+            .map_err(|e| format!("unreadable repository ledger {}: {e}", path.display()))?;
+        ledgers.push(ledger);
+    }
+    Ok(ledgers)
+}
+
 /// Write (or remove, when empty) the repository ledger while holding its lock.
 pub fn write_ledger_locked(
     home: &Path,

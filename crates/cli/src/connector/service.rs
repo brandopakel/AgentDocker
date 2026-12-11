@@ -356,6 +356,12 @@ pub fn install(args: &ServeArgs, dry_run: bool) -> Result<()> {
         );
     }
     let layout = layout(args)?;
+    let def_path = if macos {
+        layout.plist_path()
+    } else {
+        layout.unit_path()
+    };
+    crate::service::ownership::verify_existing_file(&def_path, macos, true)?;
     let _registration = if dry_run {
         Vec::new()
     } else {
@@ -462,13 +468,66 @@ pub fn enable(args: &ServeArgs, dry_run: bool) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn uninstall(dry_run: bool) -> Result<()> {
+pub async fn uninstall(dry_run: bool) -> Result<()> {
     let macos = cfg!(target_os = "macos");
     if !macos && !cfg!(target_os = "linux") {
         bail!("the connector service is supported on macOS (launchd) and Linux (systemd) only");
     }
     let layout = layout(&ServeArgs::default())?;
-    execute(&uninstall_plan(&layout, macos), dry_run)
+    let def_path = if macos {
+        layout.plist_path()
+    } else {
+        layout.unit_path()
+    };
+    let owned = crate::service::ownership::verify_existing_file(&def_path, macos, true)?;
+    let explicit_tailscale = owned.as_ref().and_then(|o| o.tailscale_arg.clone());
+    let service_home = owned.as_ref().map(|o| o.home.clone());
+    execute(&uninstall_plan(&layout, macos), dry_run)?;
+    super::teardown_funnel_after_uninstall(&layout.home, explicit_tailscale.as_deref(), dry_run)
+        .await?;
+    if let Some(other_home) = service_home
+        && other_home != layout.home
+    {
+        super::teardown_funnel_after_uninstall(&other_home, explicit_tailscale.as_deref(), dry_run)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Uninstall an already-verified owned connector service during `desktop uninstall --purge`.
+#[cfg(not(windows))]
+pub(crate) async fn uninstall_for_purge(
+    user_home: &std::path::Path,
+    uid: u32,
+    home: &std::path::Path,
+    macos: bool,
+) -> Result<()> {
+    let layout = Layout {
+        agentdocker: PathBuf::from("agentdocker"),
+        home: home.to_path_buf(),
+        socket: None,
+        user_home: user_home.to_path_buf(),
+        uid,
+        serve_args: Vec::new(),
+        path_dirs: Vec::new(),
+    };
+    let def_path = if macos {
+        layout.plist_path()
+    } else {
+        layout.unit_path()
+    };
+    let owned = crate::service::ownership::verify_existing_file(&def_path, macos, true)?;
+    let explicit_tailscale = owned.as_ref().and_then(|o| o.tailscale_arg.clone());
+    let service_home = owned.as_ref().map(|o| o.home.clone());
+    execute(&uninstall_plan(&layout, macos), false)?;
+    super::teardown_funnel_after_uninstall(home, explicit_tailscale.as_deref(), false).await?;
+    if let Some(other_home) = service_home
+        && other_home != home
+    {
+        super::teardown_funnel_after_uninstall(&other_home, explicit_tailscale.as_deref(), false)
+            .await?;
+    }
+    Ok(())
 }
 
 /// A login task does not inherit the installing shell's working directory.
@@ -553,7 +612,7 @@ pub fn enable(args: &ServeArgs, dry_run: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub fn uninstall(dry_run: bool) -> Result<()> {
+pub async fn uninstall(dry_run: bool) -> Result<()> {
     windows::uninstall(&layout(&ServeArgs::default())?, dry_run)
 }
 

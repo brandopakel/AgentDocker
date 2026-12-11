@@ -23,6 +23,7 @@ use crate::format;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod windows;
 
+pub(crate) mod ownership;
 pub(crate) mod systemd;
 
 pub(crate) const LABEL: &str = "dev.agentdocker.agentd";
@@ -398,6 +399,25 @@ pub fn uninstall_plan(layout: &Layout, macos: bool) -> Plan {
     }
 }
 
+/// Uninstall an already-verified owned daemon user service during `desktop uninstall --purge`.
+#[cfg(not(windows))]
+pub(crate) fn uninstall_for_purge(user_home: &Path, uid: u32, macos: bool) -> Result<()> {
+    let layout = Layout {
+        agentd: PathBuf::from("agentd"),
+        home: PathBuf::new(),
+        socket: None,
+        user_home: user_home.to_path_buf(),
+        uid,
+    };
+    let def_path = if macos {
+        layout.plist_path()
+    } else {
+        layout.unit_path()
+    };
+    ownership::verify_existing_file(&def_path, macos, false)?;
+    execute(&uninstall_plan(&layout, macos), false)
+}
+
 /// systemd needs the definition while stopping/disabling a service. Keep it
 /// available if that operation fails, then reload only after removing it.
 pub(crate) fn systemd_uninstall_plan(unit: &str, path: PathBuf) -> Plan {
@@ -698,8 +718,7 @@ pub(crate) fn execute(plan: &Plan, dry_run: bool) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, contents)
-            .with_context(|| format!("cannot write {}", path.display()))?;
+        ownership::write_atomic(path, contents)?;
         println!("wrote {}", path.display());
     }
     execute_commands(&plan.commands, dry_run)?;
@@ -913,6 +932,12 @@ pub async fn run(socket: Option<PathBuf>, args: DaemonArgs) -> Result<()> {
         }
         DaemonCommand::Run { .. } => unreachable!("refused before layout discovery"),
         DaemonCommand::Install { dry_run } => {
+            let def_path = if macos {
+                layout.plist_path()
+            } else {
+                layout.unit_path()
+            };
+            ownership::verify_existing_file(&def_path, macos, false)?;
             if !dry_run {
                 retire(&client).await?;
             }
@@ -922,6 +947,12 @@ pub async fn run(socket: Option<PathBuf>, args: DaemonArgs) -> Result<()> {
             }
         }
         DaemonCommand::Uninstall { dry_run } => {
+            let def_path = if macos {
+                layout.plist_path()
+            } else {
+                layout.unit_path()
+            };
+            ownership::verify_existing_file(&def_path, macos, false)?;
             execute(&uninstall_plan(&layout, macos), dry_run)?;
         }
         DaemonCommand::Start => {

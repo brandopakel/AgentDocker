@@ -43,6 +43,12 @@ cask "agentdocker-app" do
     Update with `brew upgrade --cask agentdocker-app`; the app's own
     `agentdocker desktop update` does not manage a Homebrew installation.
 
+    If you enabled a Tailscale Funnel for the remote connector or set a
+    custom AGENTDOCKER_HOME, run `agentdocker connector uninstall` (and
+    `agentdocker desktop uninstall --purge` or remove that folder) before
+    removing the cask, as Homebrew zap cannot run `tailscale funnel off`
+    or clear custom state homes.
+
     Until the release is signed with an Apple Developer ID, macOS refuses
     the quarantined app and the `agentdocker` and `agentd` commands inside
     it alike. Reinstall with --no-quarantine to run them:
@@ -50,13 +56,19 @@ cask "agentdocker-app" do
       brew install --cask --no-quarantine brandopakel/tap/agentdocker-app
   CAVEATS
 
-  # Stop the login service this user may have installed before the
-  # binaries it points at go away; sessions and settings stay in
+  # Stop both login services this user may have installed before the
+  # binaries they point at go away; sessions and settings stay in
   # ~/.agentdocker until zap.
-  uninstall launchctl: "dev.agentdocker.agentd"
+  uninstall launchctl: [
+    "dev.agentdocker.agentd",
+    "dev.agentdocker.connector",
+  ]
 
   zap trash: [
     "~/.agentdocker",
+    "~/.local/share/agentdocker",
+    "~/Library/LaunchAgents/dev.agentdocker.agentd.plist",
+    "~/Library/LaunchAgents/dev.agentdocker.connector.plist",
     "~/Library/Saved Application State/dev.agentdocker.desktop.savedState",
   ]
 end

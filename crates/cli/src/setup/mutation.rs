@@ -61,7 +61,7 @@ impl Guard {
 /// Where configuration locks live: a per-user namespace under /tmp on
 /// Unix (named by the effective uid), and the user's own temporary
 /// directory on Windows, which is per-user already.
-fn lock_directory() -> PathBuf {
+pub(crate) fn lock_directory() -> PathBuf {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no preconditions.
