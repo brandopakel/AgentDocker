@@ -885,18 +885,194 @@ enum Undone {
     NextLine,
 }
 
-/// The bytes that end a sequence [`Undone`] names: output is handed to the
-/// parser up to each one, so the cursor is where the sequence found it.
-const UNDONE_FINALS: &[u8] = b"ZI`aefbsuDE";
+/// A control sequence as both the parser's report and this module's own
+/// reading of the bytes give it: its private marker (`<`, `=`, `>`, `?`), its
+/// last intermediate byte, the first value of each parameter and the byte
+/// that ends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Csi {
+    private: Option<u8>,
+    intermediate: Option<u8>,
+    params: Vec<u16>,
+    last: u8,
+}
 
-/// What the parser reports as not implemented. A sequence [`Undone`] names is
-/// kept for `feed` to apply; one that only asks, or sets a mode or a colour,
-/// changes no cell and is passed over; any other could have drawn or moved
-/// something this model did not, and the screen is no longer taken as known.
+/// DEC private modes that swap the screen, move the cursor or change where
+/// drawing lands. Every other private mode changes no cell: the cursor's
+/// look, the mouse, focus, paste, the keyboard, held output.
+const LAYOUT_MODES: &[u16] = &[3, 6, 45, 47, 69, 1047, 1048, 1049];
+
+impl Csi {
+    fn from_bytes(buf: &[u8], last: u8) -> Self {
+        let private = buf
+            .first()
+            .copied()
+            .filter(|byte| (b'<'..=b'?').contains(byte));
+        let intermediate = buf
+            .last()
+            .copied()
+            .filter(|byte| (0x20..=0x2f).contains(byte));
+        let digits = &buf[usize::from(private.is_some())..];
+        let digits = &digits[..digits.len() - usize::from(intermediate.is_some())];
+        let params = digits
+            .split(|byte| *byte == b';')
+            .map(|param| {
+                param
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .fold(0u16, |value, digit| {
+                        value
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(digit - b'0'))
+                    })
+            })
+            .collect();
+        Self {
+            private,
+            intermediate,
+            params,
+            last,
+        }
+    }
+
+    fn modes(&self) -> Vec<Mode> {
+        let private = self.private.is_some();
+        self.params
+            .iter()
+            .filter(|number| !private || LAYOUT_MODES.contains(number))
+            .map(|number| Mode {
+                private,
+                number: *number,
+            })
+            .collect()
+    }
+
+    /// Whether a sequence with a private marker or an intermediate byte
+    /// draws or moves. Most only ask, or set how keys, the mouse or the
+    /// cursor behave; these few erase, shift, fill or reset.
+    fn marked_draws(&self) -> bool {
+        match (self.private, self.intermediate, self.last) {
+            (Some(b'?'), None, b'J' | b'K') => true,
+            (Some(b'?'), None, b'h' | b'l') => self
+                .params
+                .iter()
+                .any(|number| LAYOUT_MODES.contains(number)),
+            (_, Some(b' '), b'@' | b'A') | (_, Some(b'!'), b'p') | (_, Some(b'\''), _) => true,
+            (_, Some(b'$'), last) => last != b'p',
+            _ => false,
+        }
+    }
+
+    /// What the parser left undone when it reported this sequence as not
+    /// implemented, if that is anything the screen would show.
+    fn unhandled(&self) -> Option<Unhandled> {
+        let n = |at: usize| {
+            self.params
+                .get(at)
+                .copied()
+                .filter(|value| *value != 0)
+                .unwrap_or(1)
+        };
+        if self.private.is_some() || self.intermediate.is_some() {
+            return match (self.private, self.intermediate, self.last) {
+                (Some(b'?'), None, b'h') => Some(self.modes())
+                    .filter(|modes| !modes.is_empty())
+                    .map(Unhandled::ModesSet),
+                (Some(b'?'), None, b'l') => Some(self.modes())
+                    .filter(|modes| !modes.is_empty())
+                    .map(Unhandled::ModesReset),
+                _ => self.marked_draws().then_some(Unhandled::Unknown),
+            };
+        }
+        Some(match self.last {
+            b'Z' => Unhandled::Undone(Undone::TabBack(n(0))),
+            b'I' => Unhandled::Undone(Undone::TabForward(n(0))),
+            b'`' => Unhandled::Undone(Undone::Column(n(0))),
+            b'a' => Unhandled::Undone(Undone::Right(n(0))),
+            b'e' => Unhandled::Undone(Undone::Down(n(0))),
+            b'f' => Unhandled::Undone(Undone::Position(n(0), n(1))),
+            b'b' => Unhandled::Undone(Undone::Repeat(n(0))),
+            b's' => Unhandled::Undone(Undone::SaveCursor),
+            b'u' => Unhandled::Undone(Undone::RestoreCursor),
+            b'h' => Unhandled::ModesSet(self.modes()),
+            b'l' => Unhandled::ModesReset(self.modes()),
+            b'g' => Unhandled::TabStops,
+            // A colour or style this parser has no name for, a report asked
+            // of the terminal, a window operation.
+            b'm' | b'n' | b'c' | b't' => return None,
+            // The lines scrolled off the top erased: none is on the screen.
+            b'J' if self.params == [3] => return None,
+            _ => Unhandled::Unknown,
+        })
+    }
+
+    /// What this sequence did to the screen, whoever carried it out.
+    fn passed(&self) -> Passed {
+        if self.private.is_some() || self.intermediate.is_some() {
+            return match (self.private, self.intermediate, self.last) {
+                (Some(b'?'), None, b'W') if self.params == [5] => Passed::TabStopsDefault,
+                _ if self.marked_draws() => Passed::Drew,
+                _ => Passed::Neutral,
+            };
+        }
+        match self.last {
+            b'J' if self.params == [2] => Passed::ErasedAll,
+            b'J' if self.params == [3] => Passed::Neutral,
+            b'H' | b'f' => Passed::Placed,
+            b'm' | b'n' | b'c' | b't' | b'h' | b'l' => Passed::Neutral,
+            _ => Passed::Drew,
+        }
+    }
+}
+
+/// A mode set with `CSI Pm h` that this model does not have: insert mode,
+/// or a private one of [`LAYOUT_MODES`] the parser does not implement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Mode {
+    private: bool,
+    number: u16,
+}
+
+/// What the parser reported as not implemented, at the byte that ended it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unhandled {
+    /// A move or a repeat `feed` makes itself.
+    Undone(Undone),
+    /// Modes set that change where what is drawn next lands.
+    ModesSet(Vec<Mode>),
+    /// Modes put back.
+    ModesReset(Vec<Mode>),
+    /// A tab stop set or cleared: the tab moves above count in eights.
+    TabStops,
+    /// Anything else that could have drawn or moved.
+    Unknown,
+}
+
+/// What one byte of output did to the screen, as far as ending a doubt goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Passed {
+    /// Nothing yet, or nothing that draws or moves: the inside of a
+    /// sequence, a colour, a query, a mode that changes no cell.
+    Neutral,
+    /// The whole screen erased (`CSI 2 J`).
+    ErasedAll,
+    /// The cursor put at a row and column counted from the top left.
+    Placed,
+    /// Tab stops put back to every eighth column (`CSI ? 5 W`).
+    TabStopsDefault,
+    /// The terminal reset (`ESC c`).
+    Reset,
+    /// Text, a control character, a move counted from the cursor, or
+    /// anything else that draws or moves.
+    Drew,
+}
+
+/// The parser's callbacks: what it reports as not implemented is kept for
+/// [`ComposerTracker::feed`], which hands it one byte at a time and so
+/// knows which byte ended the sequence.
 #[derive(Debug, Default)]
 struct Unmodelled {
-    pending: Option<Undone>,
-    doubt: bool,
+    seen: Option<Unhandled>,
 }
 
 impl vt100::Callbacks for Unmodelled {
@@ -904,58 +1080,109 @@ impl vt100::Callbacks for Unmodelled {
         &mut self,
         _: &mut vt100::Screen,
         i1: Option<u8>,
-        _i2: Option<u8>,
+        i2: Option<u8>,
         params: &[&[u16]],
         c: char,
     ) {
-        // Marked private or with an intermediate byte: modes, queries, the
-        // cursor's shape, the keyboard's protocol. None of them draws.
-        if i1.is_some() {
-            return;
+        let marker = |byte: &u8| (b'<'..=b'?').contains(byte);
+        self.seen = Csi {
+            private: i1.filter(marker),
+            intermediate: i2.or(i1).filter(|byte| !marker(byte)),
+            params: params
+                .iter()
+                .map(|param| param.first().copied().unwrap_or(0))
+                .collect(),
+            last: u8::try_from(c).unwrap_or(0),
         }
-        let n = |at: usize| {
-            params
-                .get(at)
-                .and_then(|param| param.first())
-                .copied()
-                .filter(|value| *value != 0)
-                .unwrap_or(1)
-        };
-        self.pending = Some(match c {
-            'Z' => Undone::TabBack(n(0)),
-            'I' => Undone::TabForward(n(0)),
-            '`' => Undone::Column(n(0)),
-            'a' => Undone::Right(n(0)),
-            'e' => Undone::Down(n(0)),
-            'f' => Undone::Position(n(0), n(1)),
-            'b' => Undone::Repeat(n(0)),
-            's' => Undone::SaveCursor,
-            'u' => Undone::RestoreCursor,
-            // A colour or style this parser has no name for, a report asked
-            // of the terminal, a window operation, a mode set back to the
-            // default this model already assumes.
-            'm' | 'n' | 'c' | 't' | 'l' => return,
-            // The lines scrolled off the top erased: none is on the screen.
-            'J' if params.first().and_then(|param| param.first()) == Some(&3) => return,
-            _ => {
-                self.doubt = true;
-                return;
-            }
-        });
+        .unhandled();
     }
 
     fn unhandled_escape(&mut self, _: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, b: u8) {
-        // With an intermediate byte: a character set chosen.
-        if i1.is_some() {
-            return;
+        self.seen = match (i1, b) {
+            (None, b'D') => Some(Unhandled::Undone(Undone::Index)),
+            (None, b'E') => Some(Unhandled::Undone(Undone::NextLine)),
+            (None, b'H') => Some(Unhandled::TabStops),
+            // The end of a string; with an intermediate byte, a character
+            // set chosen, but for the one that fills the screen (`ESC # 8`).
+            (None, b'\\') => None,
+            (Some(intermediate), _) if intermediate != b'#' => None,
+            _ => Some(Unhandled::Unknown),
+        };
+    }
+}
+
+/// Why the model may not hold the screen the terminal shows, and what ends
+/// each reason. While any stands the screen reads as unrecognised.
+#[derive(Debug, Default)]
+struct Doubt {
+    /// Something drew or moved that the model did not follow. Ends when the
+    /// whole screen is erased with the cursor put at an absolute position
+    /// beside it, in either order and with nothing drawn between: from
+    /// there the model and the terminal start level again.
+    drawn: bool,
+    /// Modes set that the model does not have. Each ends when it is reset.
+    modes: std::collections::BTreeSet<Mode>,
+    /// Nothing has been drawn since those modes were set, or since the
+    /// screen was last erased whole: resetting them then leaves no trace.
+    modes_unused: bool,
+    /// A tab stop was set or cleared. Ends when the stops are put back.
+    tab_stops: bool,
+    /// The two halves of a whole repaint's start, each standing until
+    /// something draws.
+    erased: bool,
+    placed: bool,
+}
+
+impl Doubt {
+    fn any(&self) -> bool {
+        self.drawn || self.tab_stops || !self.modes.is_empty()
+    }
+
+    /// Take one byte's account: what it did to the screen, and what the
+    /// parser reported undone at it. Returns a move for `feed` to make.
+    fn step(&mut self, passed: Passed, seen: Option<Unhandled>) -> Option<Undone> {
+        // As it stood before this byte: the reset of a mode is not itself
+        // something drawn under it.
+        let modes_unused = self.modes_unused;
+        match passed {
+            Passed::Neutral => {}
+            Passed::ErasedAll => self.erased = true,
+            Passed::Placed => self.placed = true,
+            Passed::TabStopsDefault => self.tab_stops = false,
+            Passed::Reset => *self = Self::default(),
+            Passed::Drew => {
+                self.erased = false;
+                self.placed = false;
+                self.modes_unused = false;
+            }
         }
-        match b {
-            b'D' => self.pending = Some(Undone::Index),
-            b'E' => self.pending = Some(Undone::NextLine),
-            // The end of a string.
-            b'\\' => {}
-            _ => self.doubt = true,
+        if self.erased && self.placed {
+            self.drawn = false;
+            self.modes_unused = true;
         }
+        match seen? {
+            Unhandled::Undone(undone) => return Some(undone),
+            Unhandled::ModesSet(modes) => {
+                if self.modes.is_empty() {
+                    self.modes_unused = true;
+                }
+                self.modes.extend(modes);
+            }
+            Unhandled::ModesReset(modes) => {
+                let stood = self.modes.len();
+                for mode in &modes {
+                    self.modes.remove(mode);
+                }
+                // What was drawn while a mode stood is where that mode put
+                // it, not where the model did.
+                if self.modes.len() < stood && !modes_unused {
+                    self.drawn = true;
+                }
+            }
+            Unhandled::TabStops => self.tab_stops = true,
+            Unhandled::Unknown => self.drawn = true,
+        }
+        None
     }
 }
 
@@ -963,8 +1190,10 @@ impl vt100::Callbacks for Unmodelled {
 /// Surface B (`cli/src/pty_channel.rs`).
 pub struct ComposerTracker {
     parser: vt100::Parser<Unmodelled>,
+    doubt: Doubt,
     size: (u16, u16),
     escape: EscapeState,
+    escape_marked: bool,
     csi_buf: Vec<u8>,
     sync_output_open: bool,
     awaiting_resize_repaint: bool,
@@ -977,8 +1206,10 @@ impl ComposerTracker {
         let rows = rows.max(1);
         Self {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Unmodelled::default()),
+            doubt: Doubt::default(),
             size: (cols, rows),
             escape: EscapeState::Ground,
+            escape_marked: false,
             csi_buf: Vec::with_capacity(32),
             sync_output_open: false,
             awaiting_resize_repaint: false,
@@ -1003,13 +1234,17 @@ impl ComposerTracker {
         if bytes.is_empty() {
             return;
         }
-        for run in bytes.split_inclusive(|byte| UNDONE_FINALS.contains(byte)) {
-            self.parser.process(run);
-            if let Some(undone) = self.parser.callbacks_mut().pending.take() {
+        // One byte at a time: what the parser reports undone is then known
+        // at the byte that ended it, with the cursor where the sequence
+        // found it, and in step with this module's own reading of the bytes.
+        for &byte in bytes {
+            self.parser.process(&[byte]);
+            let seen = self.parser.callbacks_mut().seen.take();
+            let passed = self.scan_framing(byte);
+            if let Some(undone) = self.doubt.step(passed, seen) {
                 self.apply(undone);
             }
         }
-        self.scan_framing(bytes);
         self.awaiting_resize_repaint = false;
         self.last_output_at = Some(now);
     }
@@ -1050,7 +1285,7 @@ impl ComposerTracker {
                     .map(vt100::Cell::contents)
                     .filter(|text| !text.is_empty());
                 let Some(drawn) = drawn else {
-                    self.parser.callbacks_mut().doubt = true;
+                    self.doubt.drawn = true;
                     return;
                 };
                 drawn.repeat(usize::from(times.min(self.size.0)))
@@ -1059,10 +1294,11 @@ impl ComposerTracker {
         self.parser.process(done.as_bytes());
     }
 
-    /// Whether the CLI has sent something this model could not follow: the
-    /// screen it holds may no longer be the one the terminal shows.
+    /// Whether the CLI has sent something this model could not follow, and
+    /// nothing since has made the screen known again: the screen it holds
+    /// may not be the one the terminal shows.
     pub fn unmodelled(&self) -> bool {
-        self.parser.callbacks().doubt
+        self.doubt.any()
     }
 
     /// Record a `TIOCSWINSZ` / `AttachResize` change: fails closed until at
@@ -1124,60 +1360,94 @@ impl ComposerTracker {
         })
     }
 
-    fn scan_framing(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            match self.escape {
-                EscapeState::Ground => {
-                    if b == 0x1b {
-                        self.escape = EscapeState::Esc;
+    /// Follow one byte through escape framing, and say what it did to the
+    /// screen.
+    fn scan_framing(&mut self, b: u8) -> Passed {
+        match self.escape {
+            EscapeState::Ground => match b {
+                0x1b => {
+                    self.escape = EscapeState::Esc;
+                    self.escape_marked = false;
+                    Passed::Neutral
+                }
+                0x00 | 0x07 => Passed::Neutral,
+                _ => Passed::Drew,
+            },
+            EscapeState::Esc => match b {
+                b'[' => {
+                    self.csi_buf.clear();
+                    self.escape = EscapeState::Csi;
+                    Passed::Neutral
+                }
+                b']' => {
+                    self.escape = EscapeState::Osc;
+                    Passed::Neutral
+                }
+                0x20..=0x2f => {
+                    // `ESC # 8` fills the screen; the others choose a
+                    // character set.
+                    self.escape_marked = b != b'#';
+                    Passed::Neutral
+                }
+                0x1b => Passed::Neutral,
+                _ => {
+                    self.escape = EscapeState::Ground;
+                    match b {
+                        _ if self.escape_marked => Passed::Neutral,
+                        b'c' => Passed::Reset,
+                        b'\\' | b'=' | b'>' => Passed::Neutral,
+                        _ => Passed::Drew,
                     }
                 }
-                EscapeState::Esc => match b {
-                    b'[' => {
-                        self.csi_buf.clear();
-                        self.escape = EscapeState::Csi;
-                    }
-                    b']' => {
-                        self.escape = EscapeState::Osc;
-                    }
-                    0x20..=0x2f => {}
-                    _ => {
-                        self.escape = EscapeState::Ground;
-                    }
-                },
-                EscapeState::Csi => {
-                    if (0x40..=0x7e).contains(&b) {
-                        if (b == b'h' || b == b'l') && self.csi_buf.starts_with(b"?") {
-                            for param in self.csi_buf[1..].split(|&c| c == b';') {
-                                if param == b"2026" {
-                                    self.sync_output_open = b == b'h';
-                                }
+            },
+            EscapeState::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    if (b == b'h' || b == b'l') && self.csi_buf.starts_with(b"?") {
+                        for param in self.csi_buf[1..].split(|&c| c == b';') {
+                            if param == b"2026" {
+                                self.sync_output_open = b == b'h';
                             }
                         }
-                        self.csi_buf.clear();
-                        self.escape = EscapeState::Ground;
-                    } else if self.csi_buf.len() < 64 {
+                    }
+                    // A sequence too long to have been kept whole is not
+                    // one to judge by its start.
+                    let passed = if self.csi_buf.len() < CSI_KEPT {
+                        Csi::from_bytes(&self.csi_buf, b).passed()
+                    } else {
+                        Passed::Drew
+                    };
+                    self.csi_buf.clear();
+                    self.escape = EscapeState::Ground;
+                    passed
+                } else {
+                    if self.csi_buf.len() < CSI_KEPT {
                         self.csi_buf.push(b);
                     }
+                    Passed::Neutral
                 }
-                EscapeState::Osc => {
-                    if b == 0x07 {
-                        self.escape = EscapeState::Ground;
-                    } else if b == 0x1b {
-                        self.escape = EscapeState::OscEsc;
-                    }
+            }
+            EscapeState::Osc => {
+                if b == 0x07 {
+                    self.escape = EscapeState::Ground;
+                } else if b == 0x1b {
+                    self.escape = EscapeState::OscEsc;
                 }
-                EscapeState::OscEsc => {
-                    self.escape = if b == b'\\' {
-                        EscapeState::Ground
-                    } else {
-                        EscapeState::Osc
-                    };
-                }
+                Passed::Neutral
+            }
+            EscapeState::OscEsc => {
+                self.escape = if b == b'\\' {
+                    EscapeState::Ground
+                } else {
+                    EscapeState::Osc
+                };
+                Passed::Neutral
             }
         }
     }
 }
+
+/// How many bytes of a control sequence's parameters are kept to judge it.
+const CSI_KEPT: usize = 64;
 
 /// Combined decision for whether a controller may inject [`PTY_WAKE_BYTES`] on
 /// the current tick (`D1`–`D4`).
@@ -1424,6 +1694,96 @@ mod tests {
         ] {
             assert!(!feed_settled(cols, rows, bytes).0.unmodelled());
         }
+    }
+
+    /// A doubt ends when the screen is known again, and not before: the
+    /// channel must not stay shut for a session's life over one sequence.
+    #[test]
+    fn a_doubt_ends_when_the_screen_is_known_again() {
+        let idle = include_bytes!("../tests/fixtures/agy_1_5_21/idle_100x28.bin");
+        // The CLI's own whole repaint: the cursor put home, the screen
+        // erased, and everything drawn from there.
+        let home_then_erase = b"\x1b[H\x1b[2J";
+        let from = idle
+            .windows(home_then_erase.len())
+            .position(|bytes| bytes == home_then_erase)
+            .expect("the fixture starts with a whole repaint");
+        let repaint = &idle[from..];
+        let erase_then_home = [b"\x1b[2J\x1b[H", &repaint[home_then_erase.len()..]].concat();
+        let read = |tracker: &ComposerTracker, at| tracker.settled_match(at + COMPOSER_SETTLE);
+        let idle_again = |tracker: &ComposerTracker, at| {
+            matches!(read(tracker, at), Some(ScreenMatch::EmptyIdle { .. }))
+        };
+
+        // A move the model cannot follow (`ESC 6`), then a whole repaint, in
+        // either order of its two halves.
+        for repaint in [repaint, erase_then_home.as_slice()] {
+            let (mut tracker, now) = feed_settled(100, 28, idle);
+            let at = now + Duration::seconds(1);
+            tracker.feed(b"\x1b6", at);
+            assert_eq!(read(&tracker, at), Some(ScreenMatch::Unrecognised));
+            // A resize alone, an erase with the cursor left where it was,
+            // and a placement with text before the erase make nothing known.
+            tracker.feed(b"\x1b[2J> ", at);
+            tracker.feed(b"\x1b[H> \x1b[2J", at);
+            assert!(tracker.unmodelled());
+            tracker.feed(repaint, at);
+            assert!(!tracker.unmodelled());
+            assert!(idle_again(&tracker, at), "{:?}", read(&tracker, at));
+        }
+
+        // A reset of the terminal ends every doubt.
+        let (mut tracker, now) = feed_settled(100, 28, idle);
+        tracker.feed(b"\x1b6\x1b[4h\x1bH", now);
+        assert!(tracker.unmodelled());
+        tracker.feed(b"\x1bc", now);
+        assert!(!tracker.unmodelled());
+        tracker.feed(idle, now);
+        assert!(idle_again(&tracker, now));
+
+        // A mode set stands through a whole repaint: what the repaint drew
+        // went where the mode put it.
+        let (mut tracker, now) = feed_settled(100, 28, idle);
+        tracker.feed(b"\x1b[4h", now);
+        tracker.feed(repaint, now);
+        assert_eq!(read(&tracker, now), Some(ScreenMatch::Unrecognised));
+        // Reset, it leaves what was drawn under it in doubt...
+        tracker.feed(b"\x1b[4l", now);
+        assert_eq!(read(&tracker, now), Some(ScreenMatch::Unrecognised));
+        // ...until that is repainted too.
+        tracker.feed(repaint, now);
+        assert!(idle_again(&tracker, now), "{:?}", read(&tracker, now));
+
+        // Set and reset with nothing drawn between, it leaves no trace; so
+        // does one set, the screen erased whole, and reset.
+        let (mut tracker, now) = feed_settled(100, 28, idle);
+        tracker.feed(b"\x1b[4h\x1b[?2004h\x1b[m\x1b[4l", now);
+        assert!(idle_again(&tracker, now));
+        tracker.feed(b"\x1b[4hx\x1b[H\x1b[2J\x1b[4l", now);
+        assert!(!tracker.unmodelled());
+        // A private mode that changes the layout and that the parser does
+        // not have is such a mode; one that changes no cell is not.
+        tracker.feed(b"\x1b[?69h", now);
+        assert!(tracker.unmodelled());
+        tracker.feed(b"\x1b[?69l", now);
+        assert!(!tracker.unmodelled());
+        tracker.feed(b"\x1b[?2031h\x1b[?1016h", now);
+        assert!(!tracker.unmodelled());
+
+        // A changed tab stop is not undone by a repaint, only by the stops
+        // being put back.
+        tracker.feed(b"\x1bH", now);
+        tracker.feed(repaint, now);
+        assert!(tracker.unmodelled());
+        tracker.feed(b"\x1b[?5W", now);
+        assert!(!tracker.unmodelled());
+
+        // What draws by an intermediate byte is a draw (a filled rectangle),
+        // and what asks by one is not.
+        tracker.feed(b"\x1b[?1$p\x1b[>c\x1b[ q", now);
+        assert!(!tracker.unmodelled());
+        tracker.feed(b"\x1b[88;1;1;2;2$x", now);
+        assert!(tracker.unmodelled());
     }
 
     fn feed_settled(cols: u16, rows: u16, bytes: &[u8]) -> (ComposerTracker, DateTime<Utc>) {

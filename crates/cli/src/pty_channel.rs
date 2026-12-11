@@ -97,12 +97,15 @@ mod unix {
     }
 
     /// Whether a reading says a wake would go now: mail waits, the hooks'
-    /// gates are open and the channel is not paused.
+    /// gates are open, the channel is not paused and the record holds no
+    /// wake still out (one left by a wrapper that is gone stands there until
+    /// it times out, and `decide_wake` refuses while it does).
     fn wake_ready(check: &VerifiedWakeCheck) -> bool {
         !check.deliverable_messages.is_empty()
             && check.lifecycle.allows_wake()
             && check.turn_end.allows_wake()
             && !check.paused
+            && !check.wake_in_flight_on_record
     }
 
     /// Whether the relay asks the poller for a reading now, ahead of its next
@@ -1553,6 +1556,19 @@ mod unix {
                 !owes_wake_check(true, false, true, false),
                 "not the idle composer"
             );
+            // A wake left on the record by a wrapper that is gone is refused
+            // until it times out: no reading is asked for ahead of the poll
+            // while it stands.
+            let reading = |wake_in_flight_on_record| VerifiedWakeCheck {
+                fetched_at: Utc::now(),
+                lifecycle: PtyLifecycle::Idle,
+                turn_end: PtyTurnEnd::Allow,
+                paused: false,
+                wake_in_flight_on_record,
+                deliverable_messages: vec![daemon.waiting[0].id.clone()],
+            };
+            assert!(wake_ready(&reading(false)));
+            assert!(!wake_ready(&reading(true)));
         }
 
         /// A wake is forgotten only on the daemon's word about that wake. A
