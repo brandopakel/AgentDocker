@@ -15,6 +15,8 @@ pub async fn run_owned(
     _arguments: &[String],
     _profile_dir: &std::path::Path,
     _standby_secs: u64,
+    _launch_project: Option<String>,
+    _launch_role: Option<agentdocker_core::LaunchRole>,
 ) -> anyhow::Result<i32> {
     anyhow::bail!("the Antigravity CLI owned-PTY wrapper runs only on macOS and Linux")
 }
@@ -411,6 +413,8 @@ mod unix {
         arguments: &[String],
         profile_dir: &Path,
         standby_secs: u64,
+        launch_project: Option<String>,
+        launch_role: Option<agentdocker_core::LaunchRole>,
     ) -> Result<i32> {
         let stdin = io::stdin();
         let stdout = io::stdout();
@@ -445,26 +449,34 @@ mod unix {
         let child_pid = child.id();
         let child_born = agentdocker_host::procinfo::start_time(child_pid).unwrap_or_else(Utc::now);
 
-        if standby_secs > 0 {
-            let launch_req = Request::StandbyLaunch {
-                agent: HUMAN.into(),
+        if standby_secs > 0 || launch_role.is_some() {
+            let launch_req = Request::PrepareLaunch {
+                from: HUMAN.into(),
+                project: launch_project,
                 pid: child_pid,
                 born: child_born,
-                bound_secs: standby_secs,
+                role: launch_role.clone(),
+                standby_secs: (standby_secs > 0).then_some(standby_secs),
             };
             // The channel does not depend on the fallback, so a refusal does
             // not stop the session; it is said, since a paused channel then
             // has nothing behind it.
             match tokio::time::timeout(DAEMON_RPC_TIMEOUT, client.call(&launch_req)).await {
-                Ok(Ok(_)) => eprintln!(
-                    "AgentDocker: live terminal channel active (with {} standby fallback).",
-                    crate::format::span_secs(standby_secs)
-                ),
+                Ok(Ok(_)) => {
+                    if standby_secs > 0 {
+                        eprintln!(
+                            "AgentDocker: live terminal channel active (with {} standby fallback).",
+                            crate::format::span_secs(standby_secs)
+                        );
+                    } else {
+                        eprintln!("AgentDocker: live terminal channel active.");
+                    }
+                }
                 Ok(Err(err)) => eprintln!(
-                    "AgentDocker: live terminal channel active; its standby fallback was not armed: {err:#}"
+                    "AgentDocker: live terminal channel active; pre-launch grant was not armed: {err:#}"
                 ),
                 Err(_) => eprintln!(
-                    "AgentDocker: live terminal channel active; its standby fallback was not armed: the daemon did not answer in time"
+                    "AgentDocker: live terminal channel active; pre-launch grant was not armed: the daemon did not answer in time"
                 ),
             }
         }

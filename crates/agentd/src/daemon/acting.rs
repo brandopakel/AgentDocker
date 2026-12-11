@@ -201,6 +201,7 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         | R::RoleSave { from, .. }
         | R::RoleAssign { from, .. }
         | R::RoleDelete { from, .. }
+        | R::PrepareLaunch { from, .. }
         | R::CrewSave { from, .. }
         | R::CrewAccept { from, .. }
         | R::MemoryAdd { from, .. }
@@ -3440,6 +3441,7 @@ mod tests {
                         agent: record.id.to_string(),
                         add: vec!["reviewer".into()],
                         remove: Vec::new(),
+                        replace: Vec::new(),
                     })
                     .await;
                 assert!(!matches!(roles, Response::Error { .. }), "{roles:?}");

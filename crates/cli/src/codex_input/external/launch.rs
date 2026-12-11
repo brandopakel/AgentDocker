@@ -41,6 +41,13 @@ pub struct Args {
     /// Reopen this exact persisted root conversation UUID without a new prompt.
     #[arg(long)]
     resume: Option<uuid::Uuid>,
+    /// Optional role assigned right after Register from the person's launcher
+    /// (`OwnedLauncher`, AD-168 — no bearer token).
+    #[arg(long, hide = true)]
+    role: Option<String>,
+    /// Optional existing role holders replaced atomically when `--role` is applied.
+    #[arg(long, hide = true)]
+    replace_role: Vec<String>,
     /// Provider configuration flags; --resume preserves saved permissions. No initial prompt.
     #[arg(last = true, allow_hyphen_values = true)]
     arguments: Vec<String>,
@@ -61,9 +68,24 @@ impl Args {
             cwd: None,
             name,
             resume: None,
+            role: None,
+            replace_role: Vec::new(),
             arguments,
             resolved: true,
         }
+    }
+
+    pub fn with_resume(mut self, resume: Option<uuid::Uuid>) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    pub fn with_role(mut self, role: Option<agentdocker_core::LaunchRole>) -> Self {
+        if let Some(lr) = role {
+            self.role = Some(lr.role);
+            self.replace_role = lr.replace.into_iter().map(|id| id.to_string()).collect();
+        }
+        self
     }
 
     /// The lifetime owner's command line for this launch: `codex-native`
@@ -85,6 +107,12 @@ impl Args {
         }
         if let Some(resume) = &self.resume {
             argv.extend(["--resume".into(), resume.to_string().into()]);
+        }
+        if let Some(role) = &self.role {
+            argv.extend(["--role".into(), role.into()]);
+        }
+        for replace in &self.replace_role {
+            argv.extend(["--replace-role".into(), replace.into()]);
         }
         if !self.arguments.is_empty() {
             argv.push("--".into());
@@ -653,6 +681,54 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
             } else {
                 receiver = Some(bind(&client,&binding,&directory).await?);
             }
+            if let Some(role) = args.role.as_ref() {
+                let replace: Vec<agentdocker_core::AgentId> = args
+                    .replace_role
+                    .iter()
+                    .map(|id| agentdocker_core::AgentId::from(id.clone()))
+                    .collect();
+                let assign = Request::RoleAssign {
+                    from: agentdocker_core::HUMAN.into(),
+                    agent: binding.agent.clone(),
+                    add: vec![role.clone()],
+                    remove: Vec::new(),
+                    replace,
+                };
+                match crate::codex_input::call(&client, assign).await {
+                    Ok(_) => console.say(format_args!(
+                        "assigned launch role {role} to {}",
+                        binding.agent
+                    )),
+                    Err(err) => {
+                        let detail = format!("{err:#}");
+                        console.say(format_args!(
+                            "could not assign launch role {role} to {}: {detail}",
+                            binding.agent
+                        ));
+                        // Codex owns the terminal screen, so surface the failure
+                        // to the person's inbox instead of leaving it only in
+                        // launcher.log.
+                        let notice = Request::Send {
+                            from: agentdocker_core::HUMAN.into(),
+                            to: agentdocker_core::HUMAN.into(),
+                            kind: "notice".into(),
+                            payload: serde_json::json!({
+                                "text": format!(
+                                    "Codex session {} started, but launch role `{role}` could not be applied: {detail}",
+                                    binding.agent
+                                ),
+                                "agent": binding.agent,
+                                "role": role,
+                                "detail": detail,
+                            }),
+                            reply_to: None,
+                            links: Vec::new(),
+                            idempotency_key: None,
+                        };
+                        let _ = crate::codex_input::call(&client, notice).await;
+                    }
+                }
+            }
             // Codex has the screen: readiness is the INPUT column's, the
             // app's and this log's to show, never a line under Codex's.
             console.say(format_args!("native input ready: {}", binding.agent));
@@ -774,6 +850,8 @@ mod tests {
                         resume: Some(
                             uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap(),
                         ),
+                        role: None,
+                        replace_role: Vec::new(),
                         arguments,
                         resolved: false,
                     },

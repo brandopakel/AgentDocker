@@ -2817,6 +2817,50 @@ pub fn apply_saved_setup_plan(plan_id: &str) -> Result<RepoSetupRemoval> {
     })
 }
 
+/// Preview the setup plan for a single runtime (used by `agentdocker start`'s
+/// inline setup step without saving or writing any file). Returns
+/// `(channel, action, path)` lines from the standard guided setup planner.
+pub(crate) fn preview_runtime_setup(runtime: &str) -> Result<Vec<(String, String, String)>> {
+    let mut roots = Roots::from_env();
+    roots.versions = false;
+    let names = vec![runtime.to_owned()];
+    let plan = prepare_install_for(&roots, &names, &crate::desktop::setup_executable()?, None)?;
+    let view = plan.view();
+    let mut items = Vec::new();
+    if let Some(changes) = view["changes"].as_array() {
+        for change in changes {
+            let channel = change["channel"].as_str().unwrap_or("config").to_owned();
+            let action = change["action"].as_str().unwrap_or("update").to_owned();
+            let path = change["path"].as_str().unwrap_or("").to_owned();
+            items.push((channel, action, path));
+        }
+    }
+    Ok(items)
+}
+
+/// Apply standard guided setup for a single runtime, saving its Format-2
+/// receipt under `<home>/setup/` under `setup.lock`, and return the plan id.
+pub(crate) fn apply_runtime_setup(runtime: &str) -> Result<String> {
+    let mut roots = Roots::from_env();
+    roots.versions = false;
+    let home = dirs::home();
+    let directory = directory(&home)?;
+    let lock_path = directory.join("setup.lock");
+    dirs::private_file(&lock_path, true, false)?;
+    let _lock = agentdocker_host::lock::try_exclusive(&lock_path)?
+        .context("another setup operation is in progress")?;
+    let names = vec![runtime.to_owned()];
+    let mut plan = prepare_install_for(&roots, &names, &crate::desktop::setup_executable()?, None)?;
+    save(&directory, &plan)?;
+    if let Err(error) = apply(&directory, &mut plan, false) {
+        bail!(
+            "{error:#}; plan {} is retained for review/resume or undo",
+            plan.id
+        );
+    }
+    Ok(plan.id)
+}
+
 /// One mutually exclusive guided setup operation.
 pub enum Action<'a> {
     Preview,

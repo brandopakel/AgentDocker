@@ -2784,6 +2784,7 @@ impl App {
                             agent,
                             add,
                             remove,
+                            replace: Vec::new(),
                         },
                     );
                 }

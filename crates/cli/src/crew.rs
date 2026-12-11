@@ -552,7 +552,7 @@ mod tests {
                     panic!("`{}` should reach gated variant, got {e}", argv.join(" "))
                 });
             assert!(
-                matches!(cli.command, crate::Command::Team { .. }),
+                matches!(cli.command, Some(crate::Command::Team { .. })),
                 "`{}` must parse as Command::Team",
                 argv.join(" ")
             );

@@ -433,6 +433,7 @@ pub(crate) async fn give_roles(client: &Client, agent: &str, roles: &str) {
         agent: agent.to_owned(),
         add,
         remove: Vec::new(),
+        replace: Vec::new(),
     };
     if let Err(error) = client.call(&request).await {
         eprintln!(

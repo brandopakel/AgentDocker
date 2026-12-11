@@ -2791,6 +2791,7 @@ impl Daemon {
             | Request::ReportConversation { .. }
             | Request::StandbySet { .. }
             | Request::StandbyLaunch { .. }
+            | Request::PrepareLaunch { .. }
             | Request::Standby { .. }
             | Request::StandbyEnd { .. }
             | Request::StandbyTold { .. }
@@ -3134,9 +3135,11 @@ impl Daemon {
             }
             Request::RestartContainer { agent } => self.restart_container(&agent).await,
             Request::Register { spec, pid, session } => {
-                let registered = self.register(spec, pid, session, authorized.take()).await;
-                if let Response::Agent { agent } = &registered {
-                    lock(&self.state).arm_launched(agent);
+                let mut registered = self.register(spec, pid, session, authorized.take()).await;
+                if let Response::Agent { agent } = &mut registered
+                    && let Some(updated) = lock(&self.state).apply_launch_grant(agent)
+                {
+                    *agent = updated;
                 }
                 self.trace_starter(&registered);
                 self.note_team(&registered).await;
@@ -3224,6 +3227,24 @@ impl Daemon {
                 born,
                 bound_secs,
             } => lock(&self.state).standby_launch(&agent, pid, born, bound_secs),
+            Request::PrepareLaunch {
+                from,
+                project,
+                pid,
+                born,
+                role,
+                standby_secs,
+            } => {
+                let project_id = if project.is_some() || role.is_some() {
+                    match self.named_project(project.as_deref(), None).await {
+                        Ok(id) => Some(id),
+                        Err(response) => return *response,
+                    }
+                } else {
+                    None
+                };
+                lock(&self.state).prepare_launch(&from, project_id, pid, born, role, standby_secs)
+            }
             Request::Standby {
                 agent,
                 until,
@@ -3265,7 +3286,8 @@ impl Daemon {
                 agent,
                 add,
                 remove,
-            } => lock(&self.state).role_assign(&from, &agent, &add, &remove),
+                replace,
+            } => lock(&self.state).role_assign(&from, &agent, &add, &remove, &replace),
             Request::Rename { agent, name } => lock(&self.state).rename(&agent, name, Utc::now()),
             Request::ReportAdapter {
                 agent,

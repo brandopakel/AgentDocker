@@ -65,6 +65,33 @@ pub struct Args {
 }
 
 pub async fn run(client: Client, args: Args) -> Result<()> {
+    run_with_launch(client, args, None, None).await
+}
+
+/// Start Antigravity CLI from `agentdocker start`, carrying an optional
+/// pre-launch role grant (`PrepareLaunch`) beside standby.
+pub(crate) async fn run_guided(
+    client: Client,
+    standby: u64,
+    arguments: Vec<String>,
+    project: Option<String>,
+    role: Option<agentdocker_core::LaunchRole>,
+) -> Result<()> {
+    let args = Args {
+        standby,
+        no_prompt: false,
+        allow_agentdocker_tools: false,
+        arguments,
+    };
+    run_with_launch(client, args, project, role).await
+}
+
+async fn run_with_launch(
+    client: Client,
+    args: Args,
+    launch_project: Option<String>,
+    launch_role: Option<agentdocker_core::LaunchRole>,
+) -> Result<()> {
     let spec = agentdocker_core::runtime::spec(antigravity::RUNTIME)
         .context("this build knows no Antigravity CLI")?;
     ensure!(
@@ -137,27 +164,33 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
                 &arguments,
                 &profile_dir,
                 args.standby,
+                launch_project,
+                launch_role,
             )
             .await?;
             std::process::exit(code);
         }
     }
-    if args.standby > 0 {
+    if args.standby > 0 || launch_role.is_some() {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
             .context("this process's start cannot be read")?;
         client
-            .call(&Request::StandbyLaunch {
-                agent: HUMAN.into(),
+            .call(&Request::PrepareLaunch {
+                from: HUMAN.into(),
+                project: launch_project,
                 pid,
                 born,
-                bound_secs: args.standby,
+                role: launch_role,
+                standby_secs: (args.standby > 0).then_some(args.standby),
             })
             .await?;
-        eprintln!(
-            "AgentDocker: this session stands by for messages for up to {} at the end of each turn. Press Esc to have the prompt back at once; a line you type ends a standby too.",
-            crate::format::span_secs(args.standby)
-        );
+        if args.standby > 0 {
+            eprintln!(
+                "AgentDocker: this session stands by for messages for up to {} at the end of each turn. Press Esc to have the prompt back at once; a line you type ends a standby too.",
+                crate::format::span_secs(args.standby)
+            );
+        }
     }
     exec(&program, &arguments)
 }

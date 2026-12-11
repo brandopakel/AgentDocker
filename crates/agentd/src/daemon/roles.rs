@@ -61,10 +61,25 @@ impl State {
         holders_needed: bool,
         now: DateTime<Utc>,
     ) -> Result<(Channel, Vec<EventKind>), Box<Response>> {
+        self.stage_role_room_with_leaving(project, role, guest, joining, &[], holders_needed, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_role_room_with_leaving(
+        &mut self,
+        project: &ProjectId,
+        role: &str,
+        guest: Option<&AgentId>,
+        joining: Option<&AgentId>,
+        leaving: &[AgentId],
+        holders_needed: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(Channel, Vec<EventKind>), Box<Response>> {
         let mut holders: Vec<AgentId> = self
             .registry
             .holders(role, Some(project))
             .into_iter()
+            .filter(|a| !leaving.contains(&a.id))
             .map(|a| a.id.clone())
             .collect();
         holders.extend(joining.cloned());
@@ -116,7 +131,9 @@ impl State {
         // Who wrote to it and still runs. A holder that put the role down was
         // taken out of the members when it did, so it is never one of these.
         let guests = room.members.iter().filter(|m| {
-            !holders.contains(m) && self.registry.get(m).is_some_and(|a| a.status.is_live())
+            !holders.contains(m)
+                && !leaving.contains(m)
+                && self.registry.get(m).is_some_and(|a| a.status.is_live())
         });
         let mut members: Vec<AgentId> = holders.iter().chain(guests).cloned().collect();
         if let Some(guest) = guest
@@ -148,11 +165,11 @@ impl State {
         Ok((room, events))
     }
 
-    /// Commit an agent's record (when it changed), the rooms that follow it
-    /// and their events, as one.
+    /// Commit changed agent records, the rooms that follow them and their
+    /// events, as one transaction.
     fn commit_roles(
         &mut self,
-        record: Option<AgentRecord>,
+        records: Vec<AgentRecord>,
         rooms: Vec<Channel>,
         kinds: Vec<EventKind>,
         now: DateTime<Utc>,
@@ -164,9 +181,9 @@ impl State {
         let committed = self.commit(
             "role",
             events,
-            |store, events| store.roles_change(record.as_ref(), &rooms, events),
+            |store, events| store.roles_change(&records, &rooms, events),
             |state, _, ()| {
-                if let Some(record) = &record {
+                for record in &records {
                     *state.registry.get_mut(&record.id).expect("resolved agent") = record.clone();
                 }
                 for room in &rooms {
@@ -257,50 +274,39 @@ impl State {
                 }
             }
         }
-        self.commit_roles(Some(record.clone()), rooms, kinds, now)?;
+        self.commit_roles(vec![record.clone()], rooms, kinds, now)?;
         Ok(record)
     }
 
-    /// Give an agent roles from its project's palette, or take some away:
-    /// the person's to do. Each role it takes up or puts down is said in
-    /// that role's room, so the agent hears what it now holds.
-    pub(super) fn role_assign(
+    /// Apply role additions, removals, and optional atomic holder replacement
+    /// for `id` in one SQLite commit, followed by room notices. Shared by
+    /// `role_assign` and `apply_launch_grant`.
+    pub(super) fn apply_role_assignment(
         &mut self,
-        from: &str,
-        reference: &str,
+        id: &AgentId,
         add: &[String],
         remove: &[String],
-    ) -> Response {
-        let actor = match self.actor(from) {
-            Ok(actor) => actor,
-            Err(response) => return *response,
-        };
-        if !actor.human {
-            return Response::error(ErrorCode::Forbidden, "giving roles is the person's to do");
-        }
+        replace: &[AgentId],
+    ) -> Result<AgentRecord, Box<Response>> {
         for role in add.iter().chain(remove) {
             if let Err(reason) = check_role(role) {
-                return Response::error(ErrorCode::Invalid, reason);
+                return Err(Box::new(Response::error(ErrorCode::Invalid, reason)));
             }
         }
-        let id = match self.resolve(reference) {
-            Ok(id) => id,
-            Err(response) => return *response,
-        };
-        let record = self.registry.get(&id).expect("resolved agent").clone();
+        let record = self.registry.get(id).expect("resolved agent").clone();
         if !record.status.is_live() {
-            return Response::error(ErrorCode::Invalid, "a finished agent has no roles");
+            return Err(Box::new(Response::error(
+                ErrorCode::Invalid,
+                "a finished agent has no roles",
+            )));
         }
         let Some(project) = record.project.as_ref().map(ProjectRef::id) else {
-            return Response::error(
+            return Err(Box::new(Response::error(
                 ErrorCode::Invalid,
                 "an agent outside any project has no roles",
-            );
+            )));
         };
-        let catalog = match self.project_roles(&project) {
-            Ok(catalog) => catalog,
-            Err(response) => return *response,
-        };
+        let catalog = self.project_roles(&project)?;
         let unknown: Vec<&str> = add
             .iter()
             .filter(|r| !catalog.iter().any(|c| &c.role == *r))
@@ -308,7 +314,7 @@ impl State {
             .collect();
         if !unknown.is_empty() {
             let names: Vec<&str> = catalog.iter().map(|r| r.role.as_str()).collect();
-            return Response::Error {
+            return Err(Box::new(Response::Error {
                 code: ErrorCode::Invalid,
                 message: format!(
                     "the project has no role called {}; its roles are {}",
@@ -316,7 +322,7 @@ impl State {
                     names.join(", ")
                 ),
                 details: Some(json!({ "roles": names })),
-            };
+            }));
         }
         let held: Vec<&str> = record.roles();
         let gained: Vec<String> = add
@@ -329,16 +335,159 @@ impl State {
             .filter(|r| held.contains(&r.as_str()) && !add.contains(r))
             .cloned()
             .collect();
-        let roles = join_roles(
+        let new_roles = join_roles(
             held.iter()
                 .copied()
                 .filter(|r| !lost.iter().any(|l| l == r))
                 .chain(gained.iter().map(String::as_str)),
         );
-        let record = match self.write_roles(&id, roles, Utc::now()) {
-            Ok(record) => record,
-            Err(response) => return *response,
-        };
+
+        let now = Utc::now();
+        let mut records_to_commit = Vec::new();
+        let mut kinds = Vec::new();
+        let mut replaced_notices: Vec<(AgentId, String, String)> = Vec::new();
+        let mut leaving_by_role: HashMap<String, Vec<AgentId>> = HashMap::new();
+
+        // Any live agent named in `replace` in the same project gives up every
+        // role in `add` in the same commit.
+        for old_id in replace {
+            if old_id == id {
+                continue;
+            }
+            let Some(mut old_record) = self.registry.get(old_id).cloned() else {
+                continue;
+            };
+            if !old_record.status.is_live()
+                || old_record.project.as_ref().map(ProjectRef::id).as_ref() != Some(&project)
+            {
+                continue;
+            }
+            let old_held: Vec<String> = old_record.roles().into_iter().map(str::to_owned).collect();
+            let stripped: Vec<String> = add
+                .iter()
+                .filter(|r| old_held.contains(r))
+                .cloned()
+                .collect();
+            if stripped.is_empty() {
+                continue;
+            }
+            let kept = join_roles(
+                old_held
+                    .iter()
+                    .filter(|r| !stripped.contains(r))
+                    .map(String::as_str),
+            );
+            match &kept {
+                Some(roles) => {
+                    old_record
+                        .spec
+                        .labels
+                        .insert(ROLE_LABEL.to_owned(), roles.clone());
+                }
+                None => {
+                    old_record.spec.labels.remove(ROLE_LABEL);
+                }
+            }
+            for role in &stripped {
+                leaving_by_role
+                    .entry(role.clone())
+                    .or_default()
+                    .push(old_id.clone());
+                replaced_notices.push((old_id.clone(), role.clone(), old_record.spec.name.clone()));
+            }
+            kinds.push(EventKind::RoleSet {
+                agent: old_id.clone(),
+                project: Some(project.clone()),
+                role: kept,
+            });
+            records_to_commit.push(old_record);
+        }
+
+        let mut updated = record;
+        let target_changed = updated.spec.labels.get(ROLE_LABEL) != new_roles.as_ref();
+        if target_changed {
+            match &new_roles {
+                Some(roles) => {
+                    updated
+                        .spec
+                        .labels
+                        .insert(ROLE_LABEL.to_owned(), roles.clone());
+                }
+                None => {
+                    updated.spec.labels.remove(ROLE_LABEL);
+                }
+            }
+            kinds.push(EventKind::RoleSet {
+                agent: id.clone(),
+                project: Some(project.clone()),
+                role: new_roles,
+            });
+            records_to_commit.push(updated.clone());
+        }
+
+        let mut rooms = Vec::new();
+        for role in &gained {
+            let leaving = leaving_by_role.remove(role).unwrap_or_default();
+            let (room, events) = self.stage_role_room_with_leaving(
+                &project,
+                role,
+                None,
+                Some(id),
+                &leaving,
+                false,
+                now,
+            )?;
+            rooms.push(room);
+            kinds.extend(events);
+        }
+        // Any role only stripped from a replaced holder (when target already held it).
+        for (role, leaving) in leaving_by_role {
+            if let Some(mut room) = self.role_room(&project, &role).cloned() {
+                let before_len = room.members.len();
+                room.members.retain(|m| !leaving.contains(m));
+                if room.members.len() != before_len {
+                    rooms.push(room);
+                }
+            }
+        }
+        for role in &lost {
+            if let Some(mut room) = self.role_room(&project, role).cloned()
+                && room.members.contains(id)
+            {
+                room.members.retain(|m| m != id);
+                rooms.push(room);
+            }
+        }
+
+        if !records_to_commit.is_empty() || !rooms.is_empty() || !kinds.is_empty() {
+            self.commit_roles(records_to_commit, rooms, kinds, now)?;
+        }
+
+        for (old_id, role, old_name) in replaced_notices {
+            self.role_notice(
+                &project,
+                &role,
+                format!("{old_name} no longer holds {role}"),
+            );
+            // The commit above already removed `old_id` from the role's room,
+            // so `role_notice` does not reach the displaced holder. Tell it
+            // directly so it does not keep acting in a role it no longer holds.
+            let _ = self.send(
+                agentdocker_core::conversation::DAEMON.to_owned(),
+                Destination::Agent(old_id),
+                "notice".to_owned(),
+                serde_json::json!({
+                    "text": format!(
+                        "You no longer hold {role} (now held by {})",
+                        updated.spec.name
+                    ),
+                    "role": role,
+                    "replaced_by": updated.id.as_str(),
+                    "replaced_by_name": updated.spec.name,
+                }),
+                None,
+            );
+        }
         for role in &gained {
             let words = catalog
                 .iter()
@@ -351,21 +500,71 @@ impl State {
                     }
                 })
                 .unwrap_or_else(|| role.clone());
-            self.role_notice(
-                &project,
-                role,
-                format!("{} now holds {words}", record.spec.name),
-            );
+            let peers: Vec<String> = self
+                .registry
+                .holders(role, Some(&project))
+                .into_iter()
+                .filter(|other| &other.id != id)
+                .map(|other| other.spec.name.clone())
+                .collect();
+            let notice = if peers.is_empty() {
+                format!("{} now holds {words}", updated.spec.name)
+            } else {
+                format!(
+                    "{} now holds {words} (shared with {})",
+                    updated.spec.name,
+                    peers.join(", ")
+                )
+            };
+            self.role_notice(&project, role, notice);
         }
         for role in &lost {
             self.role_notice(
                 &project,
                 role,
-                format!("{} no longer holds {role}", record.spec.name),
+                format!("{} no longer holds {role}", updated.spec.name),
+            );
+            // Same direct notice when a role is explicitly removed: `id` was
+            // removed from the role's room in the commit above.
+            let _ = self.send(
+                agentdocker_core::conversation::DAEMON.to_owned(),
+                Destination::Agent(id.clone()),
+                "notice".to_owned(),
+                serde_json::json!({
+                    "text": format!("You no longer hold {role}"),
+                    "role": role,
+                }),
+                None,
             );
         }
-        Response::Agent {
-            agent: self.registry.get(&id).cloned().unwrap_or(record),
+        Ok(self.registry.get(id).cloned().unwrap_or(updated))
+    }
+
+    /// Give an agent roles from its project's palette, or take some away:
+    /// the person's to do. Each role it takes up or puts down is said in
+    /// that role's room, so the agent hears what it now holds.
+    pub(super) fn role_assign(
+        &mut self,
+        from: &str,
+        reference: &str,
+        add: &[String],
+        remove: &[String],
+        replace: &[AgentId],
+    ) -> Response {
+        let actor = match self.actor(from) {
+            Ok(actor) => actor,
+            Err(response) => return *response,
+        };
+        if !actor.human {
+            return Response::error(ErrorCode::Forbidden, "giving roles is the person's to do");
+        }
+        let id = match self.resolve(reference) {
+            Ok(id) => id,
+            Err(response) => return *response,
+        };
+        match self.apply_role_assignment(&id, add, remove, replace) {
+            Ok(agent) => Response::Agent { agent },
+            Err(response) => *response,
         }
     }
 
@@ -459,6 +658,6 @@ impl State {
             channel: room.id.clone(),
             resolution: room.resolution.clone(),
         };
-        self.commit_roles(None, vec![room], vec![event], now)
+        self.commit_roles(Vec::new(), vec![room], vec![event], now)
     }
 }

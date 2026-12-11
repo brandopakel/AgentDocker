@@ -95,7 +95,7 @@ fn task_tag(words: &str) -> String {
 }
 
 impl Daemon {
-    pub(super) async fn named_project(
+    pub(in crate::daemon) async fn named_project(
         self: &Arc<Self>,
         project: Option<&str>,
         from: Option<&str>,

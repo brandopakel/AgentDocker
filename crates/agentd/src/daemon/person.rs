@@ -2357,4 +2357,74 @@ mod tests {
         assert!(mine.is_none(), "{mine:?}");
         serving.abort();
     }
+
+    /// Fold-in #3 (AD-168): `OwnedLauncher` (`codex-native`) spawns `codex` as
+    /// a child and registers the child's PID on the Codex record, then sends
+    /// `RoleAssign` as `HUMAN`. Walking up from the launcher finds no agent
+    /// (it traces as the person), while walking up from the child `codex`
+    /// process finds the registered record and refuses `from: HUMAN`.
+    #[test]
+    fn owned_launcher_role_assign_traces_as_person_while_child_codex_is_refused() {
+        let now = Utc::now();
+        let shell_born = now - chrono::Duration::seconds(60);
+        let launcher_born = now - chrono::Duration::seconds(5);
+        let child_born = now - chrono::Duration::seconds(2);
+        let table = vec![
+            procinfo::Process {
+                pid: 10,
+                ppid: 1,
+                argv: vec!["zsh".into()],
+            },
+            procinfo::Process {
+                pid: 20,
+                ppid: 10,
+                argv: vec!["agentdocker".into(), "codex-native".into()],
+            },
+            procinfo::Process {
+                pid: 30,
+                ppid: 20,
+                argv: vec![
+                    "codex".into(),
+                    "--remote".into(),
+                    "ws://127.0.0.1:9999".into(),
+                ],
+            },
+        ];
+        let mut agents = HashMap::new();
+        agents.insert(30, child_born);
+        let born = |pid: u32| match pid {
+            10 => Some(shell_born),
+            20 => Some(launcher_born),
+            30 => Some(child_born),
+            _ => None,
+        };
+        assert!(
+            matches!(
+                walk(20, &table, &agents, born, |_| Unseen::Ended),
+                Ok(Walk::Outside(_))
+            ),
+            "OwnedLauncher parent must trace outside the child codex record it registered"
+        );
+        assert!(
+            matches!(
+                walk(30, &table, &agents, born, |_| Unseen::Ended),
+                Ok(Walk::Inside(_))
+            ),
+            "child codex process must trace inside its own registered record"
+        );
+        // Also verify `PrepareLaunch` is classified as acting on `from: HUMAN` and mutating.
+        let prep = Request::PrepareLaunch {
+            from: HUMAN.into(),
+            project: Some("/work/app".into()),
+            pid: 20,
+            born: launcher_born,
+            role: Some(agentdocker_core::LaunchRole {
+                role: "reviewer".into(),
+                replace: Vec::new(),
+            }),
+            standby_secs: None,
+        };
+        assert!(mutates(&prep));
+        assert!(acting(&prep).contains(&HUMAN.to_owned()));
+    }
 }
