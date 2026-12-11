@@ -148,12 +148,15 @@ installed on the machine when asked: owned daemon and connector user services
 store (`versions/`, `generations/`, `downloads/`, `retired/`, `pins/`,
 `launcher.json` and locks), all owned command links and launchers, temporary files
 (`$TMPDIR/agentdocker-files`, config lock files, and distinct socket or workspace
-directories), and the verified state home (`$AGENTDOCKER_HOME`, removing the exact AgentDocker
-files and folders defined in `agentdocker_core::paths` only after verifying
-`state.db`, `.agentdocker-home` or verified receipts, ledgers or connector records;
-an unverified custom home, any foreign files, and legacy git checkouts under
-`<home>/worktrees/` or sibling `<home>.worktrees` stay and are named with
-`git worktree remove` / `agentdocker repo clean` hints). Purge is always previewed first:
+directories), and the verified state home (`$AGENTDOCKER_HOME`, removing AgentDocker's
+own files and folders — `state.db` and its SQLite sidecars, daemon socket and lock,
+logs, config, connector state, setup receipts, repository ledgers, hook stamps, and
+runtime session, channel and draft folders; see [ARCHITECTURE.md](ARCHITECTURE.md)
+for the exact inventory — only after verifying `state.db`, `.agentdocker-home` or
+verified receipts, ledgers or connector records; an unverified custom home, any
+foreign files, and legacy git checkouts under `<home>/worktrees/` or sibling
+`<home>.worktrees` stay and are named with `git worktree remove` /
+`agentdocker repo clean` hints). Purge is always previewed first:
 
 ```sh
 agentdocker desktop uninstall --purge --preview

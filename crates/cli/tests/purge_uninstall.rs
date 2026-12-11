@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -33,6 +34,13 @@ fn base_env(
                     | "CODEX_HOME"
                     | "CODEX_THREAD_ID"
                     | "ANTIGRAVITY_CONVERSATION_ID"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "XDG_RUNTIME_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_DATA_DIRS"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_STATE_HOME"
             )
         {
             continue;
@@ -41,6 +49,9 @@ fn base_env(
     }
     env.insert("HOME".into(), user_home.display().to_string());
     env.insert("TMPDIR".into(), tmpdir.display().to_string());
+    // Keep PATH restricted to standard system utilities (`ps`, `git`, `sh`) so
+    // purge tests stay independent of host provider CLIs or user-bus helpers.
+    env.insert("PATH".into(), "/usr/bin:/bin".into());
     env.insert("AGENTDOCKER_HOME".into(), state_home.display().to_string());
     env.insert("AGENTDOCKER_SOCKET".into(), socket.display().to_string());
     env.insert("AGENTDOCKER_NO_AUTOSTART".into(), "1".into());
@@ -127,8 +138,9 @@ struct ScratchInstall {
 }
 
 /// Build a structurally valid managed desktop installation under `prefix` using
-/// the compiled `agentdocker` binary so both `checked_version` and spawning
-/// `<prefix>/.local/bin/agentdocker mcp` work end to end.
+/// lightweight executable stubs so `checked_version` and `tree_hash` verify the
+/// full release layout without hashing multi-hundred-MiB unoptimized debug
+/// binaries on every preview/apply pass.
 fn populate_managed_install(prefix: &Path) -> ScratchInstall {
     let prefix = fs::canonicalize(prefix).unwrap();
     let root = prefix.join(".local/share/agentdocker/desktop");
@@ -153,21 +165,11 @@ fn populate_managed_install(prefix: &Path) -> ScratchInstall {
     let bin_dir = stage.join(bin_subdir);
     fs::create_dir_all(&bin_dir).unwrap();
 
-    let real_cli = PathBuf::from(env!("CARGO_BIN_EXE_agentdocker"));
-    fs::copy(&real_cli, bin_dir.join("agentdocker")).unwrap();
-    fs::set_permissions(
-        bin_dir.join("agentdocker"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    fs::copy(&real_cli, bin_dir.join("agentd")).unwrap();
-    fs::set_permissions(bin_dir.join("agentd"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(bin_dir.join("agentdocker-ui"), b"#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(
-        bin_dir.join("agentdocker-ui"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    for name in ["agentdocker", "agentd", "agentdocker-ui"] {
+        let p = bin_dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\n# stub {name}\nexit 0\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let target = if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
@@ -458,7 +460,7 @@ fn purge_requires_preview_plan_id_reports_d3_counts_and_cleans_owned_while_prese
 }
 
 #[test]
-fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
+fn d1_purge_refuses_live_mcp_process() {
     let tmp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(tmp.path()).unwrap();
     let user_home = base.join("user-home");
@@ -466,7 +468,8 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
     let state_home = base.join("state-home");
     let socket = state_home.join("agentd.sock");
     let tmpdir = base.join("tmp");
-    for d in [&user_home, &prefix, &state_home, &tmpdir] {
+    let scratch_bin = base.join("scratch-bin");
+    for d in [&user_home, &prefix, &state_home, &tmpdir, &scratch_bin] {
         fs::create_dir_all(d).unwrap();
     }
 
@@ -475,10 +478,13 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
     dirs::mark_state_home(&state_home);
     let prefix_str = prefix.to_str().unwrap();
 
-    // Start a real scratch `agentd` so `agentdocker mcp` registers and enters its
-    // live stdio pump loop, then stop `agentd` so ONLY `agentdocker mcp` stays alive
-    // (reproducing the exact D1 race where no daemon runs, only an MCP process).
-    let mut daemon_cmd = Command::new(install.bin.join("agentd"));
+    // Start a real scratch `agentd` (via symlink outside the store) so
+    // `agentdocker mcp` registers and enters its live stdio pump loop, then
+    // stop `agentd` so ONLY `agentdocker mcp` stays alive (reproducing the
+    // exact D1 race where no daemon runs, only an MCP process).
+    let scratch_agentd = scratch_bin.join("agentd");
+    symlink(env!("CARGO_BIN_EXE_agentdocker"), &scratch_agentd).unwrap();
+    let mut daemon_cmd = Command::new(&scratch_agentd);
     daemon_cmd
         .args([
             "--home",
@@ -500,10 +506,12 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
     }
     assert!(socket.exists(), "scratch agentd did not bind socket");
 
-    // Start a real live `agentdocker mcp` process from the installed managed bin link
-    // in a clean non-git directory so registration completes promptly and reliably.
-    let mut mcp_cmd = Command::new(install.bin.join("agentdocker"));
+    // Start a real live `agentdocker mcp` process with argv[0] set to the
+    // installed managed bin link in a clean non-git directory so registration
+    // completes promptly and reliably.
+    let mut mcp_cmd = Command::new(env!("CARGO_BIN_EXE_agentdocker"));
     mcp_cmd
+        .arg0(install.bin.join("agentdocker"))
         .args(["mcp", "--name", "trial-mcp"])
         .current_dir(&user_home)
         .env_clear()
@@ -539,7 +547,7 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
         "agentdocker mcp exited prematurely"
     );
 
-    // Stop the scratch daemon cleanly while leaving `agentdocker mcp` running!
+    // Stop the scratch daemon cleanly while leaving `agentdocker mcp` running.
     let _ = run_cli(
         &user_home,
         &state_home,
@@ -584,7 +592,8 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["pid"].as_u64() == Some(u64::from(mcp_pid))),
+            .any(|p| p["pid"].as_u64() == Some(u64::from(mcp_pid))
+                && p["role"].as_str() == Some("agentdocker mcp")),
         "preview must list live MCP pid {mcp_pid}: {}",
         prev.stdout
     );
@@ -617,11 +626,10 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
     );
     assert!(install.version_dir.exists());
 
-    // Stop MCP and wait for exit.
+    // Stop MCP, re-preview clean, and verify purge completes.
     let _ = mcp.kill();
     let _ = mcp.wait();
 
-    // Now test Step 2 daemon.lock contention: preview clean, hold daemon.lock exclusively, then apply.
     let prev_clean = run_cli(
         &user_home,
         &state_home,
@@ -640,11 +648,53 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
     assert_eq!(prev_clean.code, 0, "stderr: {}", prev_clean.stderr);
     let clean_report: Value = serde_json::from_str(&prev_clean.stdout).unwrap();
     assert_eq!(clean_report["blocked_by_live_processes"], false);
+    let clean_plan_id = clean_report["plan_id"].as_str().unwrap();
 
+    let applied = run_cli(
+        &user_home,
+        &state_home,
+        &socket,
+        &tmpdir,
+        &[
+            "desktop",
+            "--prefix",
+            prefix_str,
+            "uninstall",
+            "--purge",
+            "--expect-plan",
+            clean_plan_id,
+        ],
+        &[],
+    );
+    assert_eq!(applied.code, 0, "stderr: {}", applied.stderr);
+    assert!(!install.root.exists());
+    assert!(!state_home.exists());
+}
+
+#[test]
+fn d1_purge_refuses_held_daemon_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let user_home = base.join("user-home");
+    let prefix = base.join("prefix");
+    let state_home = base.join("state-home");
+    let socket = state_home.join("agentd.sock");
+    let tmpdir = base.join("tmp");
+    for d in [&user_home, &prefix, &state_home, &tmpdir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let install = populate_managed_install(&prefix);
+    dirs::secure_state_dir(&state_home).unwrap();
+    dirs::mark_state_home(&state_home);
+    let prefix_str = prefix.to_str().unwrap();
+
+    // Hold daemon.lock exclusively, preview so plan_id includes the lock file,
+    // then verify Step 2 refuses before touching the store or state home.
     let lock_path = paths::daemon_lock(&state_home, &socket);
     dirs::private_file(&lock_path, true, false).unwrap();
     let held_daemon = lock::try_exclusive(&lock_path).unwrap().unwrap();
-    // Re-preview now that daemon.lock exists on disk so plan_id matches.
+
     let prev_with_lock = run_cli(
         &user_home,
         &state_home,
@@ -690,7 +740,7 @@ fn d1_purge_refuses_live_mcp_process_and_held_daemon_lock() {
     );
     assert!(install.version_dir.exists());
 
-    // Drop daemon lock -> purge now succeeds!
+    // Drop daemon lock -> purge now succeeds.
     drop(held_daemon);
     let applied = run_cli(
         &user_home,
@@ -1066,11 +1116,7 @@ fn d2_e2_service_ownership_refuses_edited_and_accepts_other_version_and_funnel_d
     let fake_bin = tmp.path().join("bin");
     fs::create_dir_all(&fake_bin).unwrap();
     symlink(env!("CARGO_BIN_EXE_agentdocker"), fake_bin.join("agentd")).unwrap();
-    let path_env = format!(
-        "{}:{}",
-        fake_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
     let extra = [("PATH", path_env.as_str())];
 
     // 1. Hand-edited service files must be refused by install --dry-run and uninstall --dry-run.

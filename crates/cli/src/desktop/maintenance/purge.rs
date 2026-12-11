@@ -222,8 +222,11 @@ fn scan_services(
 }
 
 /// Ask launchd or systemd for the currently running PID of our daemon or
-/// connector service (best effort; returns None if not loaded or stopped).
+/// connector service (best effort, bounded by a short timeout so a slow or
+/// unavailable user service manager never stalls purge; returns None if not
+/// loaded, stopped, or unreachable).
 fn running_service_pid(macos: bool, connector: bool) -> Option<u32> {
+    const SERVICE_PID_TIMEOUT: Duration = Duration::from_secs(5);
     if macos {
         let uid = crate::service::current_uid_for_service();
         let label = if connector {
@@ -232,15 +235,13 @@ fn running_service_pid(macos: bool, connector: bool) -> Option<u32> {
             crate::service::LABEL
         };
         let target = format!("gui/{uid}/{label}");
-        let out = std::process::Command::new("launchctl")
-            .args(["print", &target])
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        let argv = ["launchctl".to_owned(), "print".to_owned(), target];
+        let out =
+            agentdocker_host::command::run(Path::new("/"), &argv, SERVICE_PID_TIMEOUT).ok()?;
+        if !out.success {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
+        for line in out.stdout.lines() {
             if let Some(raw) = line.trim().strip_prefix("pid = ")
                 && let Ok(pid) = raw.trim().parse::<u32>()
                 && pid > 0
@@ -255,18 +256,21 @@ fn running_service_pid(macos: bool, connector: bool) -> Option<u32> {
         } else {
             crate::service::UNIT
         };
-        let out = std::process::Command::new("systemctl")
-            .args(["--user", "show", unit, "-p", "MainPID", "--value"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        let argv = [
+            "systemctl".to_owned(),
+            "--user".to_owned(),
+            "show".to_owned(),
+            unit.to_owned(),
+            "-p".to_owned(),
+            "MainPID".to_owned(),
+            "--value".to_owned(),
+        ];
+        let out =
+            agentdocker_host::command::run(Path::new("/"), &argv, SERVICE_PID_TIMEOUT).ok()?;
+        if !out.success {
             return None;
         }
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|&pid| pid > 0)
+        out.stdout.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
     }
 }
 
