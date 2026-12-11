@@ -922,6 +922,7 @@ mod tests {
             agent: "recipient".into(),
             add: add.iter().map(|r| (*r).to_owned()).collect(),
             remove: remove.iter().map(|r| (*r).to_owned()).collect(),
+            replace: Vec::new(),
         };
         assert!(matches!(
             daemon.handle(assign("sender", &["reviewer"], &[])).await,
@@ -1002,6 +1003,7 @@ mod tests {
                 agent: "other".into(),
                 add: vec!["reviewer".into()],
                 remove: Vec::new(),
+                replace: Vec::new(),
             })
             .await
         else {
@@ -1034,6 +1036,7 @@ mod tests {
             agent: agent.into(),
             add: add.iter().map(|r| (*r).to_owned()).collect(),
             remove: remove.iter().map(|r| (*r).to_owned()).collect(),
+            replace: Vec::new(),
         };
         assert!(matches!(
             daemon.handle(give("recipient", &["reviewer"], &[])).await,

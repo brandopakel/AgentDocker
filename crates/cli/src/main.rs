@@ -22,6 +22,7 @@ mod gate_runs;
 mod git_hook;
 #[cfg(test)]
 mod guide_lists;
+mod guided;
 mod hooks;
 mod input_status;
 mod mcp;
@@ -69,11 +70,14 @@ struct Cli {
     socket: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Guided arrow-key terminal launcher: pick a role and tool, set up
+    /// wiring if needed, and start the session with its role and idle wake.
+    Start(guided::StartArgs),
     /// Report provider availability or resume delivery after checking a limit.
     Provider(provider_status::ProviderArgs),
     /// Preview a legacy identity repair; apply its exact plan only with daemon and sessions stopped.
@@ -658,10 +662,10 @@ enum Command {
     /// an agent may shorten or end its own, and arm itself only in a
     /// session launched to stand by (`agentdocker agy`).
     Standby {
-        /// Agent id, name or unique prefix.
-        agent: String,
+        /// Agent id, name or unique prefix (omitted interactively opens the picker).
+        agent: Option<String>,
         #[arg(value_name = "DURATION|off", value_parser = parse_standby)]
-        bound: u64,
+        bound: Option<u64>,
         #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
         from: Option<String>,
     },
@@ -2362,8 +2366,8 @@ struct ReconnectArgs {
 #[derive(Args)]
 struct RoleArgs {
     #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-    /// Agent id, name or unique prefix (defaults to this session).
-    agent: String,
+    /// Agent id, name or unique prefix (defaults to this session; omitted interactively opens the picker).
+    agent: Option<String>,
     /// The roles it holds from now on, from its project's palette
     /// (`agentdocker roles`): `reviewer`, or `reviewer tester`.
     #[arg(conflicts_with_all = ["clear", "add", "remove"])]
@@ -2627,7 +2631,12 @@ async fn run() -> Result<()> {
     let socket = cli.socket.clone();
     let client = Client::new(cli.socket);
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return guided::run_bare(client).await;
+    };
+
+    match command {
+        Command::Start(args) => guided::run_start(client, args).await?,
         Command::IdentityRepair {
             home,
             keep,
@@ -3192,6 +3201,27 @@ async fn run() -> Result<()> {
                 // is a terminal with colour, whatever stdout is.
                 let stderr = out::Caps::stderr(look);
                 if caps.human && stderr.color {
+                    eprintln!("{}", out::paint(&note, out::FAINT, stderr));
+                } else {
+                    eprintln!("{note}");
+                }
+            }
+            let roleless = agents
+                .iter()
+                .filter(|a| {
+                    a.status.is_live()
+                        && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME
+                        && a.roles().is_empty()
+                })
+                .count();
+            if roleless > 0 && caps.human && !input_details {
+                let note = if roleless == 1 {
+                    "1 live session holds no role; `agentdocker role` assigns one".to_owned()
+                } else {
+                    format!("{roleless} live sessions hold no role; `agentdocker role` assigns one")
+                };
+                let stderr = out::Caps::stderr(look);
+                if stderr.color {
                     eprintln!("{}", out::paint(&note, out::FAINT, stderr));
                 } else {
                     eprintln!("{note}");
@@ -5186,8 +5216,20 @@ async fn run() -> Result<()> {
             clear,
         }) => {
             if roles.is_empty() && add.is_empty() && remove.is_empty() && !clear {
+                if guided::is_person_interactive(false) {
+                    guided::pick_role(client, agent).await?;
+                    return Ok(());
+                }
+                if agent.is_none() {
+                    bail!(
+                        "name the agent (--as) and roles it holds, or use --add, --remove or --clear"
+                    );
+                }
                 bail!("name the roles it holds, or use --add, --remove or --clear");
             }
+            let Some(agent) = agent else {
+                bail!("--as <agent> is required when assigning roles directly");
+            };
             // Naming its roles, or clearing them, takes away the rest.
             let (add, remove) = if add.is_empty() && remove.is_empty() {
                 let held = match client
@@ -5217,6 +5259,7 @@ async fn run() -> Result<()> {
                 agent,
                 add,
                 remove,
+                replace: Vec::new(),
             };
             if let Response::Agent { agent } = client.call(&request).await? {
                 match agent.roles().as_slice() {
@@ -5340,6 +5383,13 @@ async fn run() -> Result<()> {
             }
         }
         Command::Standby { agent, bound, from } => {
+            let (agent, bound) = match (agent, bound) {
+                (Some(agent), Some(bound)) => (agent, bound),
+                (agent, _) => {
+                    guided::pick_standby(client, agent, from).await?;
+                    return Ok(());
+                }
+            };
             let asker = sender::resolve(&client, from)
                 .await?
                 .unwrap_or_else(|| HUMAN.into());
@@ -8036,7 +8086,7 @@ mod tests {
     /// from; a change of title or status takes none.
     #[test]
     fn a_plan_edit_names_the_revision_it_read() {
-        let revision_of = |parsed: super::Cli| match parsed.command {
+        let revision_of = |parsed: super::Cli| match parsed.command.expect("command") {
             super::Command::Plan(args) => match args.action {
                 super::PlanAction::Edit { revision, body, .. } => (revision, body.is_some()),
                 _ => panic!("not plan edit"),
@@ -8070,7 +8120,7 @@ mod tests {
     /// taken when given.
     #[test]
     fn a_worktree_is_created_with_or_without_a_path() {
-        let path_of = |parsed: super::Cli| match parsed.command {
+        let path_of = |parsed: super::Cli| match parsed.command.expect("command") {
             super::Command::WorktreeCreate { path, branch, .. } => {
                 assert_eq!(branch, "agent/fix");
                 path
@@ -8110,12 +8160,12 @@ mod tests {
             "review_gate,get_task",
         ])
         .unwrap();
-        let Command::Roles {
+        let Some(Command::Roles {
             action: Some(RolesAction::Set {
                 tools, all_tools, ..
             }),
             ..
-        } = parsed.command
+        }) = parsed.command
         else {
             panic!("expected roles set")
         };
@@ -8126,12 +8176,12 @@ mod tests {
         );
 
         let parsed = parse_cli(["agentdocker", "roles", "set", "reviewer", "--all-tools"]).unwrap();
-        let Command::Roles {
+        let Some(Command::Roles {
             action: Some(RolesAction::Set {
                 tools, all_tools, ..
             }),
             ..
-        } = parsed.command
+        }) = parsed.command
         else {
             panic!("expected roles set")
         };
@@ -8155,10 +8205,10 @@ mod tests {
 
         let parsed =
             parse_cli(["agentdocker", "roles", "add", "Docs", "--tools", "put_file"]).unwrap();
-        let Command::Roles {
+        let Some(Command::Roles {
             action: Some(RolesAction::Add { tools, .. }),
             ..
-        } = parsed.command
+        }) = parsed.command
         else {
             panic!("expected roles add")
         };
@@ -8271,18 +8321,55 @@ mod tests {
             "agent-a",
         ])
         .unwrap();
-        let Command::History { read, agent, .. } = parsed.command else {
+        let Some(Command::History { read, agent, .. }) = parsed.command else {
             panic!("expected history")
         };
         assert!(read);
         assert_eq!(agent.as_deref(), Some("agent-a"));
         // Without --as or the environment, the person reads.
         let parsed = parse_cli(["agentdocker", "history", "dm:a:b", "--read"]).unwrap();
-        let Command::History { agent, .. } = parsed.command else {
+        let Some(Command::History { agent, .. }) = parsed.command else {
             panic!("expected history")
         };
         // The test process may itself run inside an agent's shell.
         assert_eq!(agent, std::env::var("AGENTDOCKER_AGENT_ID").ok());
+    }
+
+    #[test]
+    fn guided_start_bare_role_and_standby_parse_as_designed() {
+        let bare = parse_cli(["agentdocker"]).unwrap();
+        assert!(bare.command.is_none());
+
+        let start = parse_cli([
+            "agentdocker",
+            "start",
+            "--tool",
+            "claude-code",
+            "--no-guide",
+            "--",
+            "--model",
+            "chosen-model",
+        ])
+        .unwrap();
+        let Some(Command::Start(args)) = start.command else {
+            panic!("expected start");
+        };
+        assert_eq!(args.tool.as_deref(), Some("claude-code"));
+        assert!(args.no_guide);
+        assert_eq!(args.arguments, ["--model", "chosen-model"]);
+
+        let role_zero = parse_cli(["agentdocker", "role"]).unwrap();
+        let Some(Command::Role(role_args)) = role_zero.command else {
+            panic!("expected role");
+        };
+        assert!(role_args.roles.is_empty());
+
+        let standby_zero = parse_cli(["agentdocker", "standby"]).unwrap();
+        let Some(Command::Standby { agent, bound, .. }) = standby_zero.command else {
+            panic!("expected standby");
+        };
+        assert!(agent.is_none());
+        assert!(bound.is_none());
     }
 
     #[test]
@@ -8300,7 +8387,7 @@ mod tests {
             "chosen-model",
         ])
         .unwrap();
-        let Command::Run(args) = parsed.command else {
+        let Some(Command::Run(args)) = parsed.command else {
             panic!("expected launch")
         };
         assert!(args.claude_channel && args.tty);

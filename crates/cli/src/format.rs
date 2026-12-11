@@ -1141,6 +1141,22 @@ pub fn event_line(event: &Event) -> String {
             agent.short(),
             reason.word()
         ),
+        EventKind::LaunchGrantExpired {
+            project,
+            role,
+            pid,
+            reason,
+        } => {
+            let what = role.as_deref().unwrap_or("standby");
+            let where_text = project
+                .as_ref()
+                .map(|p| format!(" in {p}"))
+                .unwrap_or_default();
+            format!(
+                "launch grant     {what}{where_text} pid {pid} expired: {}",
+                reason.word()
+            )
+        }
         EventKind::AgentThreadLearned {
             agent,
             role,
