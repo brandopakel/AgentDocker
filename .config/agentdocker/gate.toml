@@ -1,0 +1,8 @@
+# Required GitHub Actions check runs on a pull request's head before merge.
+# `agentdocker gate <PR>` reads this file from the pull request's base branch
+# so an unmerged pull request cannot waive its own checks.
+required_checks = [
+  "documentation is current",
+  "fmt + clippy + test (ubuntu-latest)",
+  "fmt + clippy + test (macos-latest)",
+]
