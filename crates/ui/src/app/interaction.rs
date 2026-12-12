@@ -384,18 +384,30 @@ fn a_press_on_a_half_hidden_row_does_not_scroll_the_list() {
         .map(|n| session(&mut app, &format!("worker-{n}"), &fixture_root("keel")))
         .collect();
     project_page(&mut app, &fixture_root("keel"));
-    let mut window = window(&app);
-    let bottom = app.shell.height / app.scale_factor() - 24.0;
+    // Fit the viewport to a real row. A fixed height can land in the
+    // gap between two rows, depending on the fonts and row padding.
+    let mut initial = window(&app);
+    let (list, _) = initial.scrollable(&app, "workspace-scroll").unwrap();
     let (id, row) = ids
         .iter()
         .find_map(|id| {
-            let row = window.bounds(&app, &format!("session-{id}"))?;
-            (row.y < bottom - 4.0 && row.y + row.height > bottom + 4.0).then(|| (id.clone(), row))
+            let row = initial.bounds(&app, &format!("session-{id}"))?;
+            (row.center_y() >= list.center_y() && row.center_y() < list.y + list.height)
+                .then_some((id, row))
         })
-        .expect("a row cut by the list's edge");
-    let before = window.scrolled(&app, "workspace-scroll");
+        .expect("a row in the lower half of the list");
+    app.shell.height += (row.center_y() - list.y - list.height) * app.scale_factor();
+
+    let mut window = window(&app);
+    let row = window.bounds(&app, &format!("session-{id}")).unwrap();
+    let (list, before) = window.scrollable(&app, "workspace-scroll").unwrap();
+    let bottom = list.y + list.height;
+    assert!(row.y < bottom - 4.0 && row.y + row.height > bottom + 4.0);
     let heard = window.click(&mut app, iced::Point::new(row.center_x(), row.y + 2.0));
-    assert_eq!(window.scrolled(&app, "workspace-scroll"), before);
+    assert_eq!(
+        window.scrollable(&app, "workspace-scroll").unwrap().1,
+        before
+    );
     assert!(
         heard.iter().any(|m| m == &format!("SelectSession({id:?})")),
         "the click landed: {heard:?}"

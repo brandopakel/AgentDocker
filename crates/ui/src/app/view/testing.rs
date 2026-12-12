@@ -184,9 +184,13 @@ impl Window {
         })
     }
 
-    /// How far the scrollable with this id is scrolled from its top.
-    pub fn scrolled(&mut self, app: &crate::app::App, id: &str) -> Option<iced::Vector> {
-        struct Find<'a>(&'a str, Option<iced::Vector>);
+    /// The scrollable's viewport and the offset of its content.
+    pub fn scrollable(
+        &mut self,
+        app: &crate::app::App,
+        id: &str,
+    ) -> Option<(iced::Rectangle, iced::Vector)> {
+        struct Find<'a>(&'a str, Option<(iced::Rectangle, iced::Vector)>);
         impl Operation for Find<'_> {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
                 operate(self);
@@ -194,13 +198,13 @@ impl Window {
             fn scrollable(
                 &mut self,
                 id: Option<&iced::advanced::widget::Id>,
-                _: iced::Rectangle,
+                viewport: iced::Rectangle,
                 _: iced::Rectangle,
                 translation: iced::Vector,
                 _: &mut dyn iced::advanced::widget::operation::Scrollable,
             ) {
                 if id == Some(&iced::advanced::widget::Id::from(self.0.to_owned())) {
-                    self.1 = Some(translation);
+                    self.1 = Some((viewport, translation));
                 }
             }
         }
