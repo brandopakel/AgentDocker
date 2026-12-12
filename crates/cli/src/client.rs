@@ -740,6 +740,11 @@ pub trait Backend {
     fn delivery_undecided(&self) -> Option<String> {
         None
     }
+    /// Look up another agent (for example, an ended message sender) without
+    /// treating the returned record as the caller's own session.
+    fn inspect_other(&self, agent: String) -> impl Future<Output = Result<Response>> {
+        self.call(Request::Inspect { agent })
+    }
 }
 
 impl Backend for Client {
