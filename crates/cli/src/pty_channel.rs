@@ -23,6 +23,8 @@ pub async fn run_owned(
 
 #[cfg(unix)]
 pub use unix::run_owned;
+#[cfg(unix)]
+pub(crate) use unix::{open_pty, run_owned_with_pty};
 
 #[cfg(unix)]
 mod unix {
@@ -407,6 +409,10 @@ mod unix {
         }
     }
 
+    pub(crate) fn open_pty() -> Result<Pty> {
+        Pty::open().context("cannot open terminal pair for Antigravity CLI")
+    }
+
     pub async fn run_owned(
         client: Client,
         program: &Path,
@@ -415,6 +421,30 @@ mod unix {
         standby_secs: u64,
         launch_project: Option<String>,
         launch_role: Option<agentdocker_core::LaunchRole>,
+    ) -> Result<i32> {
+        run_owned_with_pty(
+            client,
+            program,
+            arguments,
+            profile_dir,
+            standby_secs,
+            launch_project,
+            launch_role,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_owned_with_pty(
+        client: Client,
+        program: &Path,
+        arguments: &[String],
+        profile_dir: &Path,
+        standby_secs: u64,
+        launch_project: Option<String>,
+        launch_role: Option<agentdocker_core::LaunchRole>,
+        preopened_pty: Option<Pty>,
     ) -> Result<i32> {
         let stdin = io::stdin();
         let stdout = io::stdout();
@@ -430,7 +460,10 @@ mod unix {
             .or_else(|| pty::window_size(stdout_fd))
             .unwrap_or((80, 24));
 
-        let mut pty = Pty::open().context("cannot open terminal pair for Antigravity CLI")?;
+        let mut pty = match preopened_pty {
+            Some(pty) => pty,
+            None => open_pty()?,
+        };
         let _ = pty.resize(cols, rows);
         let slave = pty.take_slave().context("missing PTY slave")?;
 

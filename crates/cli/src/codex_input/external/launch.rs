@@ -709,7 +709,7 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
                         // to the person's inbox instead of leaving it only in
                         // launcher.log.
                         let notice = Request::Send {
-                            from: agentdocker_core::HUMAN.into(),
+                            from: binding.agent.clone(),
                             to: agentdocker_core::HUMAN.into(),
                             kind: "notice".into(),
                             payload: serde_json::json!({
@@ -725,7 +725,36 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
                             links: Vec::new(),
                             idempotency_key: None,
                         };
-                        let _ = crate::codex_input::call(&client, notice).await;
+                        if let Err(first_err) =
+                            crate::codex_input::call(&client, notice.clone()).await
+                        {
+                            // A fresh state home may have no `user` record yet;
+                            // register the person's record once and retry, and
+                            // always log any remaining failure to launcher.log.
+                            let ensured = crate::codex_input::call(
+                                &client,
+                                Request::Me {
+                                    workdir: Some(cwd.clone()),
+                                },
+                            )
+                            .await;
+                            match ensured {
+                                Ok(_) => {
+                                    if let Err(retry_err) =
+                                        crate::codex_input::call(&client, notice).await
+                                    {
+                                        console.say(format_args!(
+                                            "could not deliver launch-role failure notice to user: {retry_err:#}"
+                                        ));
+                                    }
+                                }
+                                Err(me_err) => {
+                                    console.say(format_args!(
+                                        "could not deliver launch-role failure notice to user (send: {first_err:#}; me: {me_err:#})"
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }

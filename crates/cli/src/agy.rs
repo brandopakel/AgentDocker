@@ -68,22 +68,109 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
     run_with_launch(client, args, None, None).await
 }
 
-/// Start Antigravity CLI from `agentdocker start`, carrying an optional
-/// pre-launch role grant (`PrepareLaunch`) beside standby.
-pub(crate) async fn run_guided(
-    client: Client,
+pub(crate) struct PreparedGuidedAgy {
+    program: std::path::PathBuf,
+    arguments: Vec<String>,
+    standby: u64,
+    launch_project: Option<String>,
+    launch_role: Option<agentdocker_core::LaunchRole>,
+    #[cfg(unix)]
+    owned_pty: Option<(std::path::PathBuf, agentdocker_host::pty::Pty)>,
+}
+
+/// Validate every pre-spawn requirement for a guided Antigravity launch
+/// (runtime catalog, `agy` binary on `PATH`, standby Stop-hook timeout room,
+/// and PTY allocation when attached to a terminal) before spawning anything,
+/// so `start --from-shell` can fail open to plain `agy` on any pre-spawn error.
+pub(crate) fn prepare_guided(
     standby: u64,
     arguments: Vec<String>,
-    project: Option<String>,
-    role: Option<agentdocker_core::LaunchRole>,
-) -> Result<()> {
-    let args = Args {
-        standby,
-        no_prompt: false,
-        allow_agentdocker_tools: false,
-        arguments,
+    launch_project: Option<String>,
+    launch_role: Option<agentdocker_core::LaunchRole>,
+) -> Result<PreparedGuidedAgy> {
+    let spec = agentdocker_core::runtime::spec(antigravity::RUNTIME)
+        .context("this build knows no Antigravity CLI")?;
+    ensure!(
+        agentdocker_host::runtimes::hooks_supported(spec),
+        "the Antigravity CLI's hooks are not installed on Windows, so a session there cannot stand by"
+    );
+    let roots = agentdocker_host::runtimes::Roots::from_env();
+    let program = agentdocker_host::runtimes::find_cli(spec, &roots)
+        .context("the Antigravity CLI (agy) is not on PATH")?;
+    if standby > 0 {
+        let room = antigravity::installed_stop_timeout(&roots.home).or_else(|| {
+            let here = std::env::current_dir().ok()?;
+            antigravity::stop_timeout_in(&here.join(".agents"))
+        });
+        ensure!(
+            room.is_some_and(|seconds| {
+                seconds >= agentdocker_core::runtime::ANTIGRAVITY_STOP_TIMEOUT_SECONDS
+            }),
+            "the Antigravity CLI's hooks are not set up with room for a standby: run `agentdocker setup antigravity` first"
+        );
+    }
+    let arguments = prepare_arguments(arguments, standby, false, None);
+    #[cfg(unix)]
+    let owned_pty = {
+        use std::io::IsTerminal as _;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            let profile_dir = roots.home.join(".gemini").join("antigravity-cli");
+            let pty = crate::pty_channel::open_pty()?;
+            Some((profile_dir, pty))
+        } else {
+            None
+        }
     };
-    run_with_launch(client, args, project, role).await
+    Ok(PreparedGuidedAgy {
+        program,
+        arguments,
+        standby,
+        launch_project,
+        launch_role,
+        #[cfg(unix)]
+        owned_pty,
+    })
+}
+
+/// Spawn and run a pre-validated guided Antigravity session.
+pub(crate) async fn run_prepared_guided(client: Client, prepared: PreparedGuidedAgy) -> Result<()> {
+    #[cfg(unix)]
+    if let Some((profile_dir, pty)) = prepared.owned_pty {
+        let code = crate::pty_channel::run_owned_with_pty(
+            client,
+            &prepared.program,
+            &prepared.arguments,
+            &profile_dir,
+            prepared.standby,
+            prepared.launch_project,
+            prepared.launch_role,
+            Some(pty),
+        )
+        .await?;
+        std::process::exit(code);
+    }
+    if prepared.standby > 0 || prepared.launch_role.is_some() {
+        let pid = std::process::id();
+        let born = agentdocker_host::procinfo::start_time(pid)
+            .context("this process's start cannot be read")?;
+        client
+            .call(&Request::PrepareLaunch {
+                from: HUMAN.into(),
+                project: prepared.launch_project,
+                pid,
+                born,
+                role: prepared.launch_role,
+                standby_secs: (prepared.standby > 0).then_some(prepared.standby),
+            })
+            .await?;
+        if prepared.standby > 0 {
+            eprintln!(
+                "AgentDocker: this session stands by for messages for up to {} at the end of each turn. Press Esc to have the prompt back at once; a line you type ends a standby too.",
+                crate::format::span_secs(prepared.standby)
+            );
+        }
+    }
+    exec(&prepared.program, &prepared.arguments)
 }
 
 async fn run_with_launch(
