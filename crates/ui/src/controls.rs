@@ -603,7 +603,7 @@ pub enum Kind {
     /// A word in a line — a name to hand to, an archive link: the quiet
     /// look at its own width, so several sit side by side.
     Inline,
-    /// A section switch: an underline rather than a surface.
+    /// A project switch in the black header.
     Tab,
     /// An action with a cost that has already been armed once: solid red.
     Danger,
@@ -624,7 +624,7 @@ fn label<'a>(value: String, size: f32) -> iced::widget::Text<'a> {
     iced::widget::text(value)
         .size(size)
         .line_height(iced::Pixels(LABEL_LINE))
-        .font(crate::app::style::weight(iced::font::Weight::Medium))
+        .font(crate::app::style::UI)
 }
 
 fn button_style(
@@ -645,8 +645,10 @@ fn button_style(
         (Kind::Primary, _) => (c.primary, c.on_primary, clear),
         (Kind::Danger, _) => (c.danger, iced::Color::WHITE, clear),
         (Kind::Destructive, _) => (clear, c.red, clear),
-        (Kind::Tab, true) => (clear, c.text, clear),
-        (Kind::Tab, false) => (clear, c.muted, clear),
+        (Kind::Tab, _) => {
+            let (fill, ink) = c.tab(selected);
+            (fill, ink, clear)
+        }
         (Kind::Segment, true) => (
             if c.dark { c.raised } else { c.card },
             c.text,
@@ -668,7 +670,8 @@ fn button_style(
             (Kind::Primary, _) => c.primary_hover,
             (Kind::Danger, _) => mix(c.danger, iced::Color::BLACK, amount * 1.6),
             (Kind::Destructive, _) => alpha(c.red, amount * 2.0),
-            (Kind::Tab, _) | (Kind::Segment, true) => background,
+            (Kind::Tab, _) => mix(background, text, amount * 2.0),
+            (Kind::Segment, true) => background,
             (Kind::Nav, true) => mix(c.raised, c.text, amount * 0.5),
             (Kind::Secondary | Kind::Quiet | Kind::Inline | Kind::Ghost, true) => {
                 mix(c.raised, c.text, amount)
@@ -680,7 +683,7 @@ fn button_style(
         Status::Active => {}
         Status::Hovered | Status::Pressed => {
             background = lift(status == Status::Pressed);
-            if matches!(kind, Kind::Ghost | Kind::Tab | Kind::Segment | Kind::Nav) && !selected {
+            if matches!(kind, Kind::Ghost | Kind::Segment | Kind::Nav) && !selected {
                 text = c.text;
             }
         }
@@ -696,7 +699,9 @@ fn button_style(
         border: Border {
             color: border,
             width: if border.a > 0.0 { 1.0 } else { 0.0 },
-            radius: if kind == Kind::Nav {
+            radius: if kind == Kind::Tab {
+                0.0
+            } else if kind == Kind::Nav {
                 RADIUS_MD
             } else {
                 RADIUS_SM
@@ -801,7 +806,7 @@ pub fn segment<'a>(
     let label_text = label_text.into();
     let content = iced::widget::text(label_text.clone())
         .size(13)
-        .font(crate::app::style::weight(iced::font::Weight::Medium));
+        .font(crate::app::style::UI);
     custom(
         id,
         label_text,
@@ -812,8 +817,7 @@ pub fn segment<'a>(
         [5, 12],
     )
 }
-/// A section switch drawn as an underline: the label, then a 2-point bar
-/// in the accent under the selected one, sitting on the tab row's rule.
+/// A 44-point header tab with its optional waiting count.
 pub fn tab<'a>(
     id: impl Into<String>,
     label_text: impl Into<String>,
@@ -822,47 +826,24 @@ pub fn tab<'a>(
     selected: bool,
 ) -> Element<'a, Message> {
     let label_text = label_text.into();
-    let mut title = iced::widget::row![].spacing(7).align_y(iced::Center);
+    let mut title = iced::widget::row![
+        iced::widget::text(label_text.clone())
+            .size(16)
+            .font(crate::app::style::HEADING)
+    ]
+    .spacing(7)
+    .align_y(iced::Center);
     if let Some(glyph) = glyph {
         title = title.push(glyph);
     }
-    title = title.push(
-        iced::widget::text(label_text.clone())
-            .size(14)
-            .font(crate::app::style::weight(iced::font::Weight::Medium)),
-    );
-    let content = iced::widget::column![
-        iced::widget::container(title).padding([0, 2]),
-        iced::widget::container(iced::widget::Space::new().width(Length::Fill).height(2)).style(
-            move |theme: &iced::Theme| {
-                let c = crate::app::style::Colors::of(theme);
-                iced::widget::container::Style {
-                    background: Some(
-                        if selected {
-                            c.text
-                        } else {
-                            iced::Color::TRANSPARENT
-                        }
-                        .into(),
-                    ),
-                    border: Border {
-                        radius: 1.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            }
-        )
-    ]
-    .spacing(9);
     custom(
         id,
         label_text,
-        content,
+        iced::widget::container(title).center_y(44),
         message,
         selected,
         Kind::Tab,
-        [7, 6],
+        [0, 16],
     )
 }
 /// Any content as a keyboard-focusable, accessible button. `label` is what

@@ -9,7 +9,7 @@
 //! one when it is the row that needs doing.
 use super::chip::{Chip, Tone, chip, sentence};
 use super::icons::{Icon, icon};
-use super::style::{Colors, RADIUS_LG, RADIUS_MD, RADIUS_SM, UI, alpha, mix, weight};
+use super::style::{Colors, RADIUS_LG, RADIUS_MD, RADIUS_SM, UI, alpha, mix};
 use super::view::{
     dot, empty, heading, kv_list, note, rule, section, segmented, small, status_word,
 };
@@ -19,12 +19,10 @@ use agentdocker_core::readiness::State;
 use agentdocker_core::runtime::{McpWiring, SupportTier, Wiring};
 use agentdocker_core::setup::{self, Phase};
 use iced::{
-    Border, Center, Element, Fill, Font, Length, Padding,
+    Border, Center, Element, Fill, Length, Padding,
     widget::{Space, column, container, row, scrollable, text},
 };
 
-const MEDIUM: Font = weight(iced::font::Weight::Medium);
-const SEMIBOLD: Font = weight(iced::font::Weight::Semibold);
 type ButtonStyle = iced::widget::button::Style;
 type ButtonStatus = iced::widget::button::Status;
 
@@ -68,7 +66,7 @@ fn tilde(path: &std::path::Path) -> String {
 fn mono<'a>(value: impl Into<String>, size: u32, color: iced::Color) -> iced::widget::Text<'a> {
     text(value.into())
         .size(size)
-        .font(Font::MONOSPACE)
+        .font(style::MONO)
         .color(color)
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
 }
@@ -127,9 +125,7 @@ fn form_section<'a>(
     body: impl Into<Element<'a, Message>>,
     c: Colors,
 ) -> Element<'a, Message> {
-    let head = text(title_text)
-        .size(13)
-        .font(weight(iced::font::Weight::Semibold));
+    let head = text(title_text).size(13).font(style::HEADING);
     column![
         container(head).padding([0, 4]),
         container(body).width(Fill).style(move |_| c.card_style()),
@@ -270,7 +266,7 @@ fn stepper<'a>(
         bare(
             id,
             label,
-            text(glyph).size(16).font(MEDIUM).center().width(Fill),
+            text(glyph).size(16).font(UI).center().width(Fill),
             message,
             [5, 0],
             iced::Size::new(Length::Fixed(32.0), Length::Fixed(30.0)),
@@ -306,7 +302,7 @@ fn stepper<'a>(
             half(down, "−", true),
             text(shown)
                 .size(13)
-                .font(MEDIUM)
+                .font(UI)
                 .center()
                 .width(Length::Fixed(52.0)),
             half(up, "+", false)
@@ -341,7 +337,7 @@ fn disclosure<'a>(
             text(words)
                 .size(13)
                 .line_height(iced::Pixels(crate::controls::LABEL_LINE))
-                .font(MEDIUM),
+                .font(UI),
             icon(
                 if open {
                     Icon::ChevronUp
@@ -369,7 +365,7 @@ fn tool_mark<'a>(label: &str, seed: &str, c: Colors) -> Element<'a, Message> {
     }
     let (tint, ink) = super::style::identity(seed, c.dark);
     let letters = mark_letters(label);
-    container(text(letters).size(13).font(SEMIBOLD).color(ink))
+    container(text(letters).size(13).font(style::HEADING).color(ink))
         .center(32)
         .style(move |_| fill_style(tint, RADIUS_MD))
         .into()
@@ -758,7 +754,7 @@ impl App {
                         text(words)
                             .size(13)
                             .line_height(iced::Pixels(crate::controls::LABEL_LINE))
-                            .font(MEDIUM)
+                            .font(UI)
                             .color(c.muted),
                         icon(
                             if self.shell.other_tools {
@@ -913,7 +909,7 @@ impl App {
         }
         head = head.push(
             column![
-                row![text(runtime.label.clone()).size(14).font(MEDIUM), status]
+                row![text(runtime.label.clone()).size(14).font(UI), status]
                     .spacing(8)
                     .align_y(Center),
                 small(runtime.support_label(), c),
@@ -1183,10 +1179,7 @@ impl App {
                 let readiness = self.input_readiness(agent);
                 let mut entry = column![
                     row![
-                        text(self.display_name(agent))
-                            .size(13)
-                            .font(MEDIUM)
-                            .width(Fill),
+                        text(self.display_name(agent)).size(13).font(UI).width(Fill),
                         readiness
                             .chip(format!("tool-session-readiness-{}", agent.id))
                             .view(c)
@@ -1302,7 +1295,7 @@ impl App {
             } else {
                 super::view::alert_mark(format!("health-{label}"), problems.join("\n"), c)
             };
-            let line = row![text(label).size(14).font(MEDIUM).width(Fill), mark]
+            let line = row![text(label).size(14).font(UI).width(Fill), mark]
                 .spacing(12)
                 .align_y(Center);
             rows.push(container(line).padding([10, 16]).width(Fill).into());
@@ -1660,7 +1653,7 @@ impl App {
                         text("Manage")
                             .size(13)
                             .line_height(iced::Pixels(crate::controls::LABEL_LINE))
-                            .font(MEDIUM),
+                            .font(UI),
                         icon(Icon::ChevronRight, c.muted, 13.0)
                     ]
                     .spacing(4)
@@ -1684,9 +1677,36 @@ impl App {
             );
         }
         let installation = form_section("Installation", rows_body(installation_rows, c), c);
-        column![appearance, terminal, installation]
-            .spacing(20)
-            .into()
+        let mut fonts = column![setting(
+            "Overpass and Overpass Mono",
+            ghost(
+                "font-license",
+                if self.shell.font_license {
+                    "Hide licence"
+                } else {
+                    "Show licence"
+                },
+                Some(Message::ToggleFontLicense)
+            ),
+        )];
+        if self.shell.font_license {
+            fonts = fonts.push(
+                container(
+                    text(include_str!("../fonts/LICENSE-Overpass.txt"))
+                        .size(13)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                )
+                .padding(16),
+            );
+        }
+        column![
+            appearance,
+            terminal,
+            installation,
+            form_section("Fonts", fonts, c)
+        ]
+        .spacing(20)
+        .into()
     }
 
     /// A terminal palette as a swatch: a small preview drawn in its own
@@ -1708,7 +1728,7 @@ impl App {
                 row![
                     text("$")
                         .size(10)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .color(prompt_ink(palette)),
                     container(Space::new().width(18).height(3))
                         .style(move |_| fill_style(alpha(ink, 0.85), 1.5))
@@ -1767,7 +1787,7 @@ impl App {
             ring,
             text(palette.name)
                 .size(12)
-                .font(if selected { MEDIUM } else { UI })
+                .font(if selected { style::HEADING } else { UI })
                 .color(if selected { c.text } else { c.muted })
         ]
         .spacing(6)
@@ -1796,7 +1816,7 @@ impl App {
             .find(|agent| agent.id.as_str() == terminal.agent)
             .and_then(|agent| agent.spec.workdir.as_deref())
             .map(tilde);
-        let mut who = column![text(self.name_of(&terminal.agent)).size(14).font(MEDIUM)]
+        let mut who = column![text(self.name_of(&terminal.agent)).size(14).font(UI)]
             .spacing(1)
             .width(Fill);
         if let Some(workdir) = workdir {
@@ -1806,7 +1826,7 @@ impl App {
                 container(
                     text(workdir)
                         .size(11)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .color(c.faint)
                         .wrapping(iced::widget::text::Wrapping::None),
                 )
@@ -1821,7 +1841,7 @@ impl App {
             controls = controls.push(custom(
                 "terminal-live",
                 "Return to live output",
-                text("Return to live output").size(12).font(MEDIUM),
+                text("Return to live output").size(12).font(UI),
                 Some(Message::TerminalScroll(-2000)),
                 false,
                 Kind::Ghost,
@@ -1831,7 +1851,7 @@ impl App {
         controls = controls.push(custom(
             "detach-terminal",
             "Detach",
-            text("Detach").size(12).font(MEDIUM),
+            text("Detach").size(12).font(UI),
             Some(Message::Detach),
             false,
             Kind::Secondary,
@@ -1893,7 +1913,7 @@ impl App {
         // No heading: the More tab names the screen. A command running is
         // said beside the button that runs another.
         let mut line = row![
-            text("$").size(15).font(Font::MONOSPACE).color(c.amber),
+            text("$").size(15).font(style::MONO).color(c.amber),
             input(
                 "console-command",
                 "Command",
@@ -1950,7 +1970,7 @@ impl App {
                 lines.push(
                     text(words.trim_end_matches('\n').to_owned())
                         .size(size)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .color(ink)
                         .wrapping(iced::widget::text::Wrapping::None),
                 )
@@ -1963,10 +1983,10 @@ impl App {
                     }
                     lines = lines.push(
                         row![
-                            text("$").size(size).font(Font::MONOSPACE).color(prompt),
+                            text("$").size(size).font(style::MONO).color(prompt),
                             text(command.trim_end_matches('\n').to_owned())
                                 .size(size)
-                                .font(Font::MONOSPACE)
+                                .font(style::MONO)
                                 .color(ink)
                                 .wrapping(iced::widget::text::Wrapping::None)
                         ]
@@ -2240,7 +2260,7 @@ impl App {
             .center(36)
             .style(move |_| c.dot(alpha(tone, if c.dark { 0.16 } else { 0.12 })))
             .into();
-        let mut words = row![text(version_line).size(14).font(MEDIUM)]
+        let mut words = row![text(version_line).size(14).font(UI)]
             .spacing(8)
             .align_y(Center)
             .width(Fill);
@@ -2572,7 +2592,7 @@ fn diff_block<'a>(
         row![
             icon(Icon::File, c.faint, 13.0),
             mono(path, 12, c.text).width(Fill),
-            text(count).size(12).font(Font::MONOSPACE).color(tone)
+            text(count).size(12).font(style::MONO_BOLD).color(tone)
         ]
         .spacing(8)
         .align_y(Center),
@@ -2599,7 +2619,7 @@ fn diff_block<'a>(
                     row![
                         text(sign)
                             .size(12)
-                            .font(Font::MONOSPACE)
+                            .font(style::MONO)
                             .color(tone)
                             .width(Length::Fixed(14.0)),
                         mono(line, 12, c.text).width(Fill)
@@ -2702,7 +2722,11 @@ fn stage_list<'a>(stages: Vec<(Step, &str, Option<String>)>, c: Colors) -> Eleme
         let mut words = row![
             text(label.to_owned())
                 .size(13)
-                .font(if step == Step::Next { MEDIUM } else { UI })
+                .font(if step == Step::Next {
+                    style::HEADING
+                } else {
+                    UI
+                })
                 .color(match step {
                     Step::Done => c.muted,
                     Step::Next | Step::Unsure => c.text,
@@ -3367,7 +3391,7 @@ mod tests {
         use crate::app::view::testing::seen;
         let (tx, _commands) = crate::app::queue::channel();
         let (_sender, rx) = std::sync::mpsc::channel();
-        let app = crate::app::App::bare(tx, rx);
+        let mut app = crate::app::App::bare(tx, rx);
         let view = seen(app.settings_view(Colors::new(false)));
         let count = |words: &str| view.texts.iter().filter(|t| *t == words).count();
         assert_eq!(count("Installation"), 1, "{:?}", view.texts);
@@ -3376,6 +3400,21 @@ mod tests {
             view.control("installation").map(|c| c.1.as_str()),
             Some("Manage installation and retained versions")
         );
+        assert!(!view.reads("SIL OPEN FONT LICENSE"));
+        for visible in [true, false] {
+            let _ = app.update(Message::ToggleFontLicense);
+            let shown = seen(app.settings_view(Colors::new(false)));
+            assert_eq!(shown.reads("SIL OPEN FONT LICENSE"), visible);
+            let label = &shown.control("font-license").unwrap().1;
+            assert_eq!(
+                label,
+                if visible {
+                    "Hide licence"
+                } else {
+                    "Show licence"
+                }
+            );
+        }
     }
 
     #[test]

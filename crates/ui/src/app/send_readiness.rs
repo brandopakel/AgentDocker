@@ -7,13 +7,13 @@ use super::{
     icons::{Icon, icon},
     messages::look::{link, status_line},
     shell::{DeliveryTarget, TextDraft},
-    style::{Colors, RADIUS_MD, alpha, mix, weight},
+    style::{self, Colors, RADIUS_MD, alpha, mix},
     view::{small, tip},
 };
 use crate::controls::{Kind, button as action, custom_sized};
 use agentdocker_core::readiness::{Fix, State};
 use iced::{
-    Element, Fill, Font,
+    Element, Fill,
     widget::{column, container, row, scrollable, text},
 };
 
@@ -178,7 +178,7 @@ fn notice_content(
                 row![
                     text(format!("{} · {}", recipient.name, recipient.label()))
                         .size(13)
-                        .font(weight(iced::font::Weight::Medium))
+                        .font(style::UI)
                         .width(Fill),
                     link(
                         format!("delivery-session-{key}-{}", recipient.agent),
@@ -299,12 +299,12 @@ fn command_well(id: String, command: String, c: Colors) -> Element<'static, Mess
             text("$")
                 .size(13)
                 .line_height(iced::Pixels(20.0))
-                .font(Font::MONOSPACE)
+                .font(style::MONO)
                 .color(c.amber),
             text(command.clone())
                 .size(12)
                 .line_height(iced::Pixels(20.0))
-                .font(Font::MONOSPACE)
+                .font(style::MONO)
                 .color(c.text)
                 .width(Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),

@@ -334,7 +334,8 @@ def zip_app(app, archive):
 
 def copy_licenses(destination):
     destination.mkdir(parents=True)
-    shutil.copyfile(ROOT / "crates/ui/src/fonts/LICENSE-IBMPlexSans.txt", destination / "LICENSE-IBMPlexSans.txt")
+    for notice in ("LICENSE-IBMPlexSans.txt", "LICENSE-Overpass.txt"):
+        shutil.copyfile(ROOT / "crates/ui/src/fonts" / notice, destination / notice)
 
 
 def notarize(artifact, profile, report):

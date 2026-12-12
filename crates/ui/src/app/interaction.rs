@@ -186,6 +186,72 @@ fn project_page(app: &mut App, root: &str) {
     app.screen = Screen::Agents;
 }
 
+#[test]
+fn header_and_rosters_keep_names_and_actions_at_both_widths() {
+    use super::view::testing::seen;
+    let mut app = app();
+    let root = fixture_root("garden");
+    project_page(&mut app, &root);
+    let id = session(&mut app, "reader", &root);
+    app.activity
+        .insert(id.clone(), Activity::Working { since: Utc::now() });
+    let tool = agent_tool_label(&app.agents[0]);
+    for width in [1400.0, 760.0] {
+        app.shell.width = width;
+        app.panes.window_width(width);
+        for (screen, prefix) in [(Screen::Agents, "session"), (Screen::Chat, "chat-agent")] {
+            app.screen = screen;
+            let mut window = window(&app);
+            for control in [
+                "history-back",
+                "project-tab-Chat",
+                "project-tab-Agents",
+                "project-tab-Board",
+                "project-more",
+            ] {
+                let bounds = window.bounds(&app, control).expect(control);
+                assert!(
+                    bounds.y >= 0. && bounds.y + bounds.height <= 64.,
+                    "{control}: {bounds:?}"
+                );
+            }
+            let view = seen(app.view());
+            assert!(
+                view.texts.contains(&tool),
+                "missing {tool} on {screen:?} at {width}"
+            );
+            let label = &view.control(&format!("{prefix}-{id}")).unwrap().1;
+            assert!(
+                label.contains("reader") && label.contains("Working"),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn working_rows_only_schedule_while_visible_focused_and_motion_is_allowed() {
+    use iced::window::RedrawRequest;
+    let mut app = app();
+    let root = fixture_root("garden");
+    project_page(&mut app, &root);
+    let id = session(&mut app, "reader", &root);
+    let mut window = window(&app);
+    app.shell.motion_allowed = true;
+    assert_eq!(window.redraw(&app), RedrawRequest::Wait);
+    app.activity
+        .insert(id.clone(), Activity::Working { since: Utc::now() });
+    assert!(matches!(window.redraw(&app), RedrawRequest::At(_)));
+    app.shell.unfocused = true;
+    assert_eq!(window.redraw(&app), RedrawRequest::Wait);
+    app.shell.unfocused = false;
+    let _ = app.update(Message::MotionAllowed(false));
+    assert_eq!(window.redraw(&app), RedrawRequest::Wait);
+    let _ = app.update(Message::MotionAllowed(true));
+    app.screen = Screen::Settings;
+    assert_eq!(window.redraw(&app), RedrawRequest::Wait);
+}
+
 fn named(key: iced::keyboard::key::Named) -> iced::keyboard::Key {
     iced::keyboard::Key::Named(key)
 }

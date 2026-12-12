@@ -100,8 +100,10 @@ Code), and three or more letters in order find what nothing else did.
 Agents in a forgotten project stay out of Jump to and out of **Next agent that
 needs you** until that project is listed again.
 
-**Back** and **Forward**, the two arrows beside the mark at the top of the
-sidebar, go through the places you went in this window, as a browser does: a
+The black window header holds the cube, **Back** and **Forward**. When
+a project is open its tabs sit beside the arrows. Scroll sideways to reach
+them in a narrow window. The sidebar below keeps your projects, To-do and
+other destinations. The arrows revisit places you opened in this window, including a
 project's Chat, Agents with the session that was open, Board with the board
 and the card that were open, an agent's terminal (ready to type into), a
 thread beside a chat, a conversation in Messages or, in a narrow window,
@@ -190,9 +192,13 @@ such chips. Its terminal action is named for it (**Go to Terminal**, **Go to
 tmux pane**). Nothing is typed into the agent, and no second copy is started.
 An agent without a terminal to reach opens its details instead.
 
-An agent's row, in the chat's agent list, the session list, the command
-palette and a board card's holder, is one line: its mark, its name, then its
-**standing** chip, the same everywhere it appears — **Needs you** (amber; a
+In the chat roster and session list, the ring beside a name holds the
+initial of the first role shown for that agent. An empty ring means no role.
+The tool name appears beside the five bars. While an agent works, the ring
+pulses and the bars bounce. A listening agent has a grey ring and flat bars.
+With reduced motion or the window out of focus, a working agent keeps a
+solid ink ring and uneven bars. The **standing** chip uses the same words in
+these rows, the command palette and on the board — **Needs you** (amber; a
 question, its own prompt, or messages it cannot take, which the chip's detail
 names), **Failed** (red, until you look), **Working**, **Waiting on a lease**,
 **Starting**, **Finished** (the accent, *finished since you looked* in its
@@ -440,9 +446,7 @@ Search applies to the
 selected project, both filters and the Earlier group. Switching projects
 returns to Current. Nothing is deleted when a row moves to Earlier.
 
-Session rows show the session's small mark — its tool's logo (Claude, OpenAI,
-Gemini, Copilot, Cursor, Windsurf, VS Code, OpenCode), or a letter tile for a
-tool without one — and its name, then its standing chip and one more chip
+Session rows show the ring, name, meter and tool, then the standing chip and one more chip
 (the time left to answer while it waits on you, else the pull request chip). Pointing at the name shows its tool, branch and the tokens
 its provider reported over the last 24 hours when collection is on
 (`1.23M tokens in 24h`, `~` where some samples did not say, nothing where
@@ -1109,8 +1113,8 @@ failure retains the last snapshot and clearly pauses daemon actions.
 
 Settings is a column of names beside their controls: Appearance (Theme, Text
 size, Notifications, Roomy rows and, on macOS, Menu bar item), Terminal (Terminal text, Terminal colours)
-and Installation (Update checks, Installation), with no line of explanation
-under any of them. Preferences are stored privately in the AgentDocker state directory.
+and Installation (Update checks, Installation). In **Fonts**, **Show licence**
+opens the licence for Overpass and Overpass Mono in place. Preferences are stored privately in the AgentDocker state directory.
 A malformed preference file is preserved and reported rather than silently reset.
 **Update checks** (its switch read aloud *Daily update checks*) is off by default. Enable it to check once per day while
 the app is open; a known update appears at the foot of the sidebar. Download and installation

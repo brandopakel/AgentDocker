@@ -157,6 +157,7 @@ pub(super) fn moved(message: &Message) -> Moved {
     match message {
         Message::GoBack | Message::GoForward => Moved::Travel,
         Message::Tick
+        | Message::MotionAllowed(_)
         | Message::DraftsSaved(..)
         | Message::CatalogSaved(..)
         | Message::ExclusionsSynced(..)
@@ -662,10 +663,10 @@ impl App {
         }
     }
 
-    /// Back and Forward, beside the mark at the top of the rail: two
+    /// Back and Forward, beside the mark in the header: two
     /// arrows, each disabled while there is nowhere to go, named *Back*
     /// and *Forward* to a reader and saying where they go when pointed at.
-    pub(super) fn travel_controls(&self, r: Colors, c: Colors) -> Element<'_, Message> {
+    pub(super) fn travel_controls(&self, c: Colors) -> Element<'_, Message> {
         let arrow = |ahead: bool| -> Element<'_, Message> {
             let (id, word, glyph, message) = if ahead {
                 (
@@ -679,7 +680,8 @@ impl App {
             };
             let destination = self.destination(ahead);
             let open = destination.is_some();
-            let ink = if open { r.muted } else { alpha(r.muted, 0.45) };
+            let ink = c.header().1;
+            let ink = if open { ink } else { alpha(ink, 0.45) };
             super::view::tip(
                 custom_sized(
                     id,
@@ -687,7 +689,7 @@ impl App {
                     container(icon(glyph, ink, 14.0)).center(16),
                     open.then_some(message),
                     false,
-                    Kind::Nav,
+                    Kind::Tab,
                     [4, 4],
                     Length::Shrink,
                 ),

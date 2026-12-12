@@ -2,7 +2,7 @@
 //! dividers, the notice disc, a link and one-line status. Presentation
 //! only; what each one says is decided by the screens that use them.
 use super::super::icons::{Icon, icon};
-use super::super::style::{Colors, RADIUS_SM, mix, weight};
+use super::super::style::{Colors, RADIUS_SM, mix};
 use super::super::view::dot;
 use crate::app::Message;
 use crate::controls::{Kind, custom};
@@ -144,7 +144,7 @@ pub(in crate::app) fn link<'a>(
         text(words.into())
             .size(12)
             .line_height(iced::Pixels(16.0))
-            .font(weight(iced::font::Weight::Medium))
+            .font(crate::app::style::UI)
             .color(tone),
         message,
         false,
@@ -167,7 +167,7 @@ pub(in crate::app) fn flush_link<'a>(
         text(words.to_owned())
             .size(12)
             .line_height(iced::Pixels(16.0))
-            .font(weight(iced::font::Weight::Medium))
+            .font(crate::app::style::UI)
             .color(tone),
         message,
         false,

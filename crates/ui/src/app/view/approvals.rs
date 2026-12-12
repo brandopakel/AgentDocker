@@ -22,7 +22,7 @@ use crate::accessibility::Semantic;
 use crate::controls::Control;
 use agentdocker_core::{QuestionKind, QuestionOption, QuestionPresentation};
 use iced::widget::{Space, column, container, row, scrollable, text};
-use iced::{Center, Element, Fill, Font};
+use iced::{Center, Element, Fill};
 
 /// Below this share of its window, time left is said in red.
 const URGENT: f32 = 0.2;
@@ -102,7 +102,7 @@ fn compact<'a>(
         text(label)
             .size(13)
             .line_height(iced::Pixels(crate::controls::LABEL_LINE))
-            .font(weight(iced::font::Weight::Medium)),
+            .font(style::UI),
         message,
         false,
         kind,
@@ -159,7 +159,7 @@ fn choice<'a>(
     let words = text(label.clone())
         .size(14)
         .line_height(iced::Pixels(20.0))
-        .font(weight(iced::font::Weight::Medium));
+        .font(style::UI);
     let content: Element<'a, Message> = if detail.is_empty() {
         words.width(Fill).into()
     } else if detail.chars().count() <= SIDE_DETAIL {
@@ -291,7 +291,7 @@ fn receipt<'a>(label: String, detail: Option<String>, c: Colors) -> Element<'a, 
         text(label)
             .size(14)
             .line_height(iced::Pixels(20.0))
-            .font(weight(iced::font::Weight::Medium))
+            .font(style::UI)
             .color(ink)
     ]
     .spacing(8)
@@ -429,10 +429,7 @@ fn receipt_chip<'a>(label: String, c: Colors) -> Element<'a, Message> {
     container(
         row![
             icon(Icon::Check, ink, 12.0),
-            text(label)
-                .size(12)
-                .font(weight(iced::font::Weight::Medium))
-                .color(ink)
+            text(label).size(12).font(style::UI).color(ink)
         ]
         .spacing(6)
         .align_y(Center),
@@ -480,7 +477,7 @@ fn waiting_words<'a>(
     let mut who = row![
         text(subject)
             .size(13)
-            .font(weight(iced::font::Weight::Medium))
+            .font(style::UI)
             .wrapping(iced::widget::text::Wrapping::None)
     ]
     .spacing(6)
@@ -892,13 +889,9 @@ impl App {
                 let authority = agentdocker_core::mcp_url_authority(url).unwrap_or_default();
                 // The server and the address are the card; what consenting
                 // means is Accept's tooltip, an encoded name the alert mark.
-                let mut site = row![
-                    text(authority.to_string())
-                        .size(14)
-                        .font(weight(iced::font::Weight::Semibold))
-                ]
-                .spacing(6)
-                .align_y(Center);
+                let mut site = row![text(authority.to_string()).size(14).font(style::HEADING)]
+                    .spacing(6)
+                    .align_y(Center);
                 if authority
                     .to_ascii_lowercase()
                     .split('.')
@@ -914,7 +907,7 @@ impl App {
                     row![
                         text(server.clone())
                             .size(15)
-                            .font(weight(iced::font::Weight::Semibold))
+                            .font(style::HEADING)
                             .width(Fill),
                         self.answer_window(question, c)
                     ]
@@ -924,7 +917,7 @@ impl App {
                     site,
                     text(url.clone())
                         .size(13)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(12)
@@ -1098,7 +1091,7 @@ impl App {
             row![
                 text(server.to_owned())
                     .size(15)
-                    .font(weight(iced::font::Weight::Semibold))
+                    .font(style::HEADING)
                     .width(Fill),
                 self.answer_window(question, c)
             ]
@@ -1244,7 +1237,7 @@ impl App {
             text(title_text)
                 .size(15)
                 .line_height(iced::Pixels(22.0))
-                .font(weight(iced::font::Weight::Semibold)),
+                .font(style::HEADING),
         ]
         .spacing(2)
         .width(Fill);
@@ -1408,7 +1401,7 @@ impl App {
                 super::tip(icon(glyph, c.muted, 14.0), wants, c),
                 text(self.name_of(&question.from))
                     .size(12)
-                    .font(weight(iced::font::Weight::Medium))
+                    .font(style::UI)
                     .color(c.text)
                     .width(Fill),
                 state
@@ -1433,7 +1426,7 @@ impl App {
             text(value)
                 .size(12)
                 .line_height(iced::Pixels(18.0))
-                .font(Font::MONOSPACE)
+                .font(style::MONO)
                 .color(ink)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         };
@@ -1442,12 +1435,12 @@ impl App {
                 text("$")
                     .size(13)
                     .line_height(iced::Pixels(20.0))
-                    .font(Font::MONOSPACE)
+                    .font(style::MONO)
                     .color(c.amber),
                 text(command.to_owned())
                     .size(13)
                     .line_height(iced::Pixels(20.0))
-                    .font(Font::MONOSPACE)
+                    .font(style::MONO)
                     .color(c.text)
                     .width(Fill)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
@@ -1691,9 +1684,7 @@ impl App {
         let total_waiting: usize = threads.iter().map(|t| t.2).sum();
         let mut header = row![
             icon(Icon::Inbox, c.faint, 15.0),
-            text("Conversations")
-                .size(15)
-                .font(weight(iced::font::Weight::Semibold))
+            text("Conversations").size(15).font(style::HEADING)
         ]
         .spacing(8)
         .align_y(Center);
@@ -1703,10 +1694,7 @@ impl App {
         let mut list = column![].spacing(2).width(Fill);
         let mut everyone = row![
             monogram("Everyone", "everyone", 28.0, c),
-            text("Everyone")
-                .size(14)
-                .font(weight(iced::font::Weight::Medium))
-                .width(Fill)
+            text("Everyone").size(14).font(style::UI).width(Fill)
         ]
         .spacing(10)
         .align_y(Center);
@@ -1741,10 +1729,7 @@ impl App {
                 self.agent_mark_for(id, &name, 28.0, c),
                 column![
                     row![
-                        text(name.clone())
-                            .size(14)
-                            .font(weight(iced::font::Weight::Medium))
-                            .width(Fill),
+                        text(name.clone()).size(14).font(style::UI).width(Fill),
                         text(ago(now, *at)).size(12).color(c.faint)
                     ]
                     .spacing(6)
@@ -1886,9 +1871,7 @@ impl App {
                     "Conversations",
                     row![
                         icon(Icon::ChevronLeft, c.muted, 14.0),
-                        text("Conversations")
-                            .size(13)
-                            .font(weight(iced::font::Weight::Medium))
+                        text("Conversations").size(13).font(style::UI)
                     ]
                     .spacing(4)
                     .align_y(Center),
@@ -1935,11 +1918,7 @@ impl App {
         let name = self.name_of(&message.from);
         let mut head = row![].spacing(8).align_y(Center);
         if show_name {
-            head = head.push(
-                text(name.clone())
-                    .size(13)
-                    .font(weight(iced::font::Weight::Semibold)),
-            );
+            head = head.push(text(name.clone()).size(13).font(style::HEADING));
         }
         if message.kind != "chat" && message.kind != "message" {
             head = head.push(text(message.kind.to_string()).size(12).color(c.faint));

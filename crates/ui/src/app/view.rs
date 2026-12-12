@@ -1,19 +1,18 @@
 //! Projects, attention and contextual tools over live daemon state.
 //!
-//! The window is a rail and a workspace. The rail carries the mark, the
-//! four destinations and the project list; the workspace leads with the
-//! project name, then the section tabs, then whatever the section shows.
+//! The window header carries the mark, travel arrows and project tabs.
+//! Below it are the navigation rail and the current workspace.
 //! A state is a labelled chip (`chip::Chip`): an icon and its word, every
 //! time, with any fix beside it.
 use super::icons::{Icon, icon};
-use super::style::{Colors, alpha, weight};
+use super::style::{Colors, alpha};
 use super::*;
 use crate::controls::{
     Kind, button as action, composer, custom, custom_sized, danger, ghost, input, input_submitting,
     primary, segment, tab,
 };
 use iced::{
-    Center, Element, Fill, Font,
+    Center, Element, Fill,
     widget::{Space, column, container, row, scrollable, text},
 };
 
@@ -38,14 +37,10 @@ pub(super) fn waiting_errand(
 }
 
 pub(super) fn heading<'a>(value: impl Into<String>, size: u32) -> iced::widget::Text<'a> {
-    text(value.into())
-        .size(size)
-        .font(weight(iced::font::Weight::Semibold))
+    text(value.into()).size(size).font(style::HEADING)
 }
 fn title<'a>(value: impl Into<String>, size: u32) -> iced::widget::Text<'a> {
-    text(value.into())
-        .size(size)
-        .font(weight(iced::font::Weight::Semibold))
+    text(value.into()).size(size).font(style::HEADING)
 }
 pub(super) fn note<'a>(value: impl Into<String>, c: Colors) -> iced::widget::Text<'a> {
     text(value.into()).size(13).color(c.muted)
@@ -94,16 +89,10 @@ pub(super) fn small<'a>(value: impl Into<String>, c: Colors) -> iced::widget::Te
 /// A section label: short, quiet, in sentence case. Tracked capitals
 /// read as generated; the words stay the size of the text they head.
 pub(super) fn eyebrow<'a>(value: impl Into<String>, c: Colors) -> iced::widget::Text<'a> {
-    text(value.into())
-        .size(12)
-        .color(c.faint)
-        .font(weight(iced::font::Weight::Medium))
+    text(value.into()).size(12).color(c.faint).font(style::UI)
 }
 fn mono<'a>(value: impl Into<String>, c: Colors) -> iced::widget::Text<'a> {
-    text(value.into())
-        .size(12)
-        .font(Font::MONOSPACE)
-        .color(c.muted)
+    text(value.into()).size(12).font(style::MONO).color(c.muted)
 }
 /// A card that holds rows rather than prose: tighter padding.
 pub(super) fn panel<'a>(
@@ -138,7 +127,7 @@ pub(super) fn pill<'a>(
         text(label.into())
             .size(11)
             .line_height(iced::Pixels(14.0))
-            .font(weight(iced::font::Weight::Medium)),
+            .font(style::UI),
     )
     .padding([2, 6])
     .style(move |_| c.pill(background, ink))
@@ -163,7 +152,7 @@ pub(super) fn monogram<'a>(name: &str, seed: &str, size: f32, c: Colors) -> Elem
     container(
         text(initial)
             .size(size * 0.55)
-            .font(weight(iced::font::Weight::Semibold))
+            .font(style::HEADING)
             .color(ink),
     )
     .center(size)
@@ -428,7 +417,7 @@ pub(super) fn spoken_payload(payload: &serde_json::Value) -> String {
 }
 
 /// The mark, decoded once. The PNG is the cube alone on transparency,
-/// downscaled for a 30-point slot at two-times density.
+/// shared by the header and empty states.
 fn mark() -> iced::widget::image::Handle {
     static MARK: std::sync::OnceLock<iced::widget::image::Handle> = std::sync::OnceLock::new();
     MARK.get_or_init(|| {
@@ -441,10 +430,6 @@ fn mark() -> iced::widget::image::Handle {
         iced::widget::image::Handle::from_rgba(info.width, info.height, rgba)
     })
     .clone()
-}
-/// The mark alone on the rail: the window title already names the app.
-fn brand<'a>(_r: Colors) -> Element<'a, Message> {
-    iced::widget::image(mark()).width(22).height(22).into()
 }
 /// Nothing here yet: the mark in a quiet tile, or the one thing to do.
 /// No words: an empty place should not look like a thing to read.
@@ -476,10 +461,7 @@ pub(super) fn status_word<'a>(
 ) -> Element<'a, Message> {
     row![
         dot(tone, 7.0, c),
-        text(word.into())
-            .size(12)
-            .font(weight(iced::font::Weight::Medium))
-            .color(tone)
+        text(word.into()).size(12).font(style::UI).color(tone)
     ]
     .spacing(6)
     .align_y(Center)
@@ -609,13 +591,9 @@ pub(super) fn item_row<'a>(
     detail: Option<Element<'a, Message>>,
     trailing: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let mut words = column![
-        text(title_text.into())
-            .size(14)
-            .font(weight(iced::font::Weight::Medium))
-    ]
-    .spacing(2)
-    .width(Fill);
+    let mut words = column![text(title_text.into()).size(14).font(style::UI)]
+        .spacing(2)
+        .width(Fill);
     if let Some(detail) = detail {
         words = words.push(detail);
     }
@@ -771,10 +749,7 @@ pub(super) fn notice_line<'a>(
 ) -> Element<'a, Message> {
     let mut line = row![
         dot(tone, 7.0, c),
-        text(word.into())
-            .size(13)
-            .font(weight(iced::font::Weight::Medium))
-            .color(tone)
+        text(word.into()).size(13).font(style::UI).color(tone)
     ]
     .spacing(8)
     .align_y(Center);
@@ -837,7 +812,7 @@ pub(super) fn team_chip<'a>(agent: &AgentRecord, c: Colors) -> Option<Element<'a
             text(words.clone())
                 .size(11)
                 .line_height(iced::Pixels(14.0))
-                .font(weight(iced::font::Weight::Medium))
+                .font(style::UI)
                 .color(ink)
                 .wrapping(iced::widget::text::Wrapping::None),
         ]
@@ -1194,7 +1169,7 @@ impl App {
         };
         // The bottom strip is there only while a daemon restart is being
         // confirmed or done; the service's state lives at the rail's foot.
-        let mut window = column![workspace];
+        let mut window = column![self.header(c), workspace];
         if let Some(notice) = self.daemon_notice(c) {
             window = window.push(notice);
         }
@@ -1257,7 +1232,90 @@ impl App {
         self.palette_keys(iced::widget::Stack::with_children(layers).into())
     }
 
-    /// The page beside the rail: the header, the tabs and the screen.
+    fn header(&self, c: Colors) -> Element<'_, Message> {
+        let (background, ink) = c.header();
+        let mut header = row![
+            iced::widget::image(mark()).width(36).height(36),
+            self.travel_controls(c),
+        ]
+        .spacing(14)
+        .align_y(Center);
+        if self.in_project() && !self.all_projects() {
+            let mut tabs = row![].spacing(2);
+            for (screen, label) in [
+                (Screen::Chat, "Chat"),
+                (Screen::Agents, "Agents"),
+                (Screen::Board, "Board"),
+            ] {
+                let selected = self.screen == screen
+                    || (screen == Screen::Agents && self.screen == Screen::Terminal);
+                // The Board tab counts the cards waiting for the person.
+                let waiting = if screen == Screen::Board {
+                    self.board_waiting()
+                } else {
+                    0
+                };
+                tabs = tabs.push(tab(
+                    format!("project-tab-{screen:?}"),
+                    label,
+                    (waiting > 0)
+                        .then(|| pill(waiting.to_string(), style::LAMPS[1], style::INK, c)),
+                    Some(Message::Navigate(screen)),
+                    selected,
+                ));
+            }
+            // Opening the More menu must leave the current tab selected.
+            let more_selected = matches!(
+                self.screen,
+                Screen::Journal | Screen::Leases | Screen::Console | Screen::Usage | Screen::Plans
+            );
+            let more_label = match self.screen {
+                Screen::Plans => "Plans",
+                Screen::Journal => "History",
+                Screen::Leases => "Files in use",
+                Screen::Console => "Commands",
+                Screen::Usage => "Usage",
+                _ => "More",
+            };
+            let more_tab = tab(
+                "project-more",
+                more_label,
+                None,
+                Some(Message::More),
+                more_selected,
+            );
+            let more_menu = self.shell.menu_is(&Menu::More).then(|| self.more_menu(c));
+            tabs = tabs.push(
+                crate::controls::popover(more_tab, more_menu)
+                    .width(232.0)
+                    .on_dismiss(Message::More),
+            );
+            let tabs: Element<'_, Message> = if self.narrow() {
+                scrollable(tabs)
+                    .id("project-tabs")
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::default(),
+                    ))
+                    .into()
+            } else {
+                tabs.into()
+            };
+            header = header.push(tabs);
+        }
+        container(header)
+            .width(Fill)
+            .height(64)
+            .align_y(Center)
+            .padding([0, if self.narrow() { 10 } else { 28 }])
+            .style(move |_| container::Style {
+                background: Some(background.into()),
+                text_color: Some(ink),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// The page beside the rail: the project, its actions and the screen.
     fn page(&self, c: Colors) -> Element<'_, Message> {
         let in_project = self.in_project();
         let narrow = self.narrow();
@@ -1402,81 +1460,6 @@ impl App {
                 c.amber,
                 c,
             ));
-        }
-        if in_project && !self.all_projects() {
-            let mut tabs = row![].spacing(18);
-            for (screen, label, glyph) in [
-                (Screen::Chat, "Chat", Icon::Channels),
-                (Screen::Agents, "Agents", Icon::Sessions),
-                (Screen::Board, "Board", Icon::Board),
-            ] {
-                let selected = self.screen == screen
-                    || (screen == Screen::Agents && self.screen == Screen::Terminal);
-                // The Board tab counts the cards waiting for the person.
-                let mark = icon(glyph, if selected { c.text } else { c.muted }, 15.0);
-                let waiting = if screen == Screen::Board {
-                    self.board_waiting()
-                } else {
-                    0
-                };
-                let mark: Element<'_, Message> = if waiting > 0 {
-                    row![mark, count_chip(waiting, true, c)]
-                        .spacing(5)
-                        .align_y(Center)
-                        .into()
-                } else {
-                    mark
-                };
-                tabs = tabs.push(tab(
-                    format!("project-tab-{screen:?}"),
-                    label,
-                    Some(mark),
-                    Some(Message::Navigate(screen)),
-                    selected,
-                ));
-            }
-            // Underlined only on one of its own screens: with its menu open
-            // over Agents, two tabs read as selected at once.
-            let more_selected = matches!(
-                self.screen,
-                Screen::Journal | Screen::Leases | Screen::Console | Screen::Usage | Screen::Plans
-            );
-            let more_label = match self.screen {
-                Screen::Plans => "Plans",
-                Screen::Journal => "History",
-                Screen::Leases => "Files in use",
-                Screen::Console => "Commands",
-                Screen::Usage => "Usage",
-                _ => "More",
-            };
-            let more_tab = tab(
-                "project-more",
-                more_label,
-                Some(icon(
-                    Icon::More,
-                    if more_selected { c.text } else { c.muted },
-                    15.0,
-                )),
-                Some(Message::More),
-                more_selected,
-            );
-            let more_menu = self.shell.menu_is(&Menu::More).then(|| self.more_menu(c));
-            tabs = tabs.push(
-                crate::controls::popover(more_tab, more_menu)
-                    .width(232.0)
-                    .on_dismiss(Message::More),
-            );
-            let tabs: Element<'_, Message> = if narrow {
-                scrollable(tabs)
-                    .id("project-tabs")
-                    .direction(iced::widget::scrollable::Direction::Horizontal(
-                        iced::widget::scrollable::Scrollbar::default(),
-                    ))
-                    .into()
-            } else {
-                tabs.into()
-            };
-            content = content.push(column![tabs, rule(c)].spacing(0));
         }
         if self.shell.adding {
             // The form is its folder field and its buttons: Add project
@@ -1649,10 +1632,7 @@ impl App {
         let r = Colors::new(self.shell.catalog.dark).rail();
         let mut content = row![
             icon(glyph, if selected { r.text } else { r.muted }, 16.0),
-            text(label)
-                .size(13.5)
-                .font(weight(iced::font::Weight::Medium))
-                .width(Fill)
+            text(label).size(13.5).font(style::UI).width(Fill)
         ]
         .spacing(10)
         .align_y(Center);
@@ -1724,11 +1704,7 @@ impl App {
         let label = column![
             text(name.clone())
                 .size(13.5)
-                .font(weight(if calls {
-                    iced::font::Weight::Semibold
-                } else {
-                    iced::font::Weight::Normal
-                }))
+                .font(if calls { style::HEADING } else { style::UI })
                 .wrapping(iced::widget::text::Wrapping::None)
         ]
         .spacing(1)
@@ -1870,16 +1846,7 @@ impl App {
     fn sidebar(&self, c: Colors) -> Element<'_, Message> {
         let r = c.rail();
         let project_page = self.in_project();
-        // The mark, and Back and Forward beside it at the window's top
-        // left (navigation.rs).
-        let top = row![brand(r), self.travel_controls(r, c)]
-            .spacing(10)
-            .align_y(Center);
-        let mut nav = column![container(top).padding([0, 8]), Space::new().height(16)].spacing(2);
-        // command palette: its way in, under the brand (palette.rs).
-        nav = nav
-            .push(self.palette_trigger(r))
-            .push(Space::new().height(14));
+        let mut nav = column![self.palette_trigger(r), Space::new().height(14)].spacing(2);
         let unviewed = self.shell.unviewed_done.len();
         nav = nav.push(self.nav_item(
             "projects",
@@ -2651,9 +2618,7 @@ impl App {
                         ),
                         // The tool; where its command lives is its tooltip.
                         container(tip(
-                            text(runtime.label.clone())
-                                .size(13)
-                                .font(weight(iced::font::Weight::Medium)),
+                            text(runtime.label.clone()).size(13).font(style::UI),
                             binary,
                             c
                         ))
@@ -2739,9 +2704,7 @@ impl App {
                 label.clone(),
                 row![
                     icon(Icon::Code, c.muted, 12.0),
-                    text(label)
-                        .size(12)
-                        .font(weight(iced::font::Weight::Medium))
+                    text(label).size(12).font(style::UI)
                 ]
                 .spacing(5)
                 .align_y(Center),
@@ -2886,7 +2849,7 @@ impl App {
                         None => icon_tile(
                             text(label.chars().next().unwrap_or('·').to_string())
                                 .size(12)
-                                .font(weight(iced::font::Weight::Semibold))
+                                .font(style::HEADING)
                                 .color(c.cyan),
                             28.0,
                             c,
@@ -2896,7 +2859,7 @@ impl App {
                     process.cwd.as_ref().map(|cwd| {
                         text(shorten_home(cwd))
                             .size(12)
-                            .font(Font::MONOSPACE)
+                            .font(style::MONO)
                             .color(c.faint)
                             .into()
                     }),
@@ -2968,10 +2931,7 @@ impl App {
                         c.muted,
                         12.0
                     ),
-                    text("Earlier")
-                        .size(13)
-                        .font(weight(iced::font::Weight::Medium))
-                        .color(c.muted),
+                    text("Earlier").size(13).font(style::UI).color(c.muted),
                     text(earlier.len().to_string()).size(12).color(c.faint),
                 ]
                 .spacing(8)
@@ -3068,7 +3028,8 @@ impl App {
                 .map(|t| format!("{} tokens in 24h", t.label()));
             // One line: everything else is a point away, in the name's
             // hint and in the session's details.
-            let mut facts = vec![activity.clone(), super::agent_tool_label(agent)];
+            let tool = super::agent_tool_label(agent);
+            let mut facts = vec![activity.clone(), tool.clone()];
             if let Some(branch) = branch {
                 facts.push(branch.to_owned());
             }
@@ -3085,7 +3046,8 @@ impl App {
                 facts.push(roles.join(", "));
             }
             let spoken = format!(
-                "{name}\n{}{}",
+                "{name} · {}\n{}{}",
+                standing.label(),
                 facts.join(" · "),
                 if matches!(
                     standing,
@@ -3101,20 +3063,22 @@ impl App {
             let attention = standing.calls_for_attention();
             let name_text = text(name.clone())
                 .size(13.5)
-                .font(weight(if attention {
-                    iced::font::Weight::Semibold
-                } else {
-                    iced::font::Weight::Normal
-                }))
+                .font(if attention { style::HEADING } else { style::UI })
                 .color(if attention || agent.status.is_live() {
                     c.text
                 } else {
                     c.muted
                 })
                 .wrapping(iced::widget::text::Wrapping::None);
-            let mut named = row![hint(name_text, facts[1..].join(" · "), c)]
-                .spacing(6)
-                .align_y(Center);
+            let mut named = row![self.metered_name(
+                agent,
+                standing,
+                hint(name_text, facts[1..].join(" · "), c),
+                iced::Length::Shrink,
+                c
+            )]
+            .spacing(6)
+            .align_y(Center);
             if let Some(chips) = self.role_chips(agent, Some(2), c) {
                 named = named.push(chips);
             }
@@ -3123,8 +3087,8 @@ impl App {
             }
             // The name is cut before the chips are: the state always shows.
             let mut content = row![
-                agent_mark(Some(agent.spec.runtime.as_str()), &name, &id, 20.0, c),
                 container(named).width(Fill).clip(true),
+                small(tool, c),
                 standing_chip(format!("session-standing-{id}"), standing, c),
             ]
             .spacing(8)
@@ -3173,7 +3137,7 @@ impl App {
                         "Reconnect here"
                     })
                     .size(12.5)
-                    .font(weight(iced::font::Weight::Medium)),
+                    .font(style::UI),
                     (!self.shell.starting() && self.link.is_up())
                         .then_some(Message::Reconnect(id.clone())),
                     false,
@@ -3192,7 +3156,7 @@ impl App {
                 }),
                 self.shell.selected.as_deref() == Some(id.as_str()),
                 Kind::Quiet,
-                [if self.settings.roomy { 10 } else { 6 }, 10],
+                [if self.settings.roomy { 5 } else { 1 }, 6],
             ));
         }
         rows_card(items, c)
@@ -3660,7 +3624,7 @@ impl App {
                     "Details"
                 })
                 .size(13)
-                .font(weight(iced::font::Weight::Medium))
+                .font(style::UI)
             ]
             .spacing(6)
             .align_y(Center),
@@ -3705,7 +3669,7 @@ impl App {
             let mono_value = |value: String| -> Element<'_, Message> {
                 text(value)
                     .size(12)
-                    .font(Font::MONOSPACE)
+                    .font(style::MONO)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .into()
             };
@@ -3714,7 +3678,7 @@ impl App {
                 row![
                     text(agent.id.short().to_string())
                         .size(12)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .width(Fill),
                     crate::controls::custom_sized(
                         "copy-session-id",
@@ -3865,17 +3829,14 @@ impl App {
                 match super::logos::Logo::for_runtime(&runtime.name) {
                     Some(logo) => logo_tile(logo, 18.0, c),
                     None => icon_tile(
-                        text(initial)
-                            .size(10)
-                            .font(weight(iced::font::Weight::Semibold))
-                            .color(c.muted),
+                        text(initial).size(10).font(style::HEADING).color(c.muted),
                         18.0,
                         c,
                     ),
                 },
                 text(runtime.label.clone())
                     .size(13)
-                    .font(weight(iced::font::Weight::Medium))
+                    .font(style::UI)
                     .color(if chosen { c.text } else { c.muted }),
             ]
             .spacing(7)
@@ -4004,7 +3965,7 @@ impl App {
                     "More options"
                 })
                 .size(13)
-                .font(weight(iced::font::Weight::Medium))
+                .font(style::UI)
             ]
             .spacing(6)
             .align_y(Center),
@@ -4230,7 +4191,7 @@ impl App {
         let mut detail = row![small(kind, c)].spacing(0).align_y(Center);
         let mut part = |value: String, code: bool| {
             let shown = if code {
-                text(value).size(11).font(Font::MONOSPACE).color(c.muted)
+                text(value).size(11).font(style::MONO).color(c.muted)
             } else {
                 small(value, c)
             };
@@ -4268,7 +4229,7 @@ impl App {
                 column![
                     text(line)
                         .size(13)
-                        .font(weight(iced::font::Weight::Medium))
+                        .font(style::UI)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     detail.wrap(),
                 ]
@@ -4336,7 +4297,7 @@ impl App {
                     self.selected_root()
                 ))
                 .size(12)
-                .font(Font::MONOSPACE)
+                .font(style::MONO)
                 .color(c.text)
                 .width(Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
@@ -4655,6 +4616,8 @@ mod tests {
         );
         app.agents[0] = agent.clone();
         assert_eq!(app.role_names(&agent), ["Reviewer", "Tester"]);
+        let rows = seen(app.session_rows(&[&agent], c));
+        assert!(rows.texts.iter().any(|s| s == "R") && !rows.texts.iter().any(|s| s == "T"));
         let row = seen(app.role_chips(&agent, Some(1), c).unwrap());
         assert!(row.reads("Reviewer") && row.reads("+1") && !row.reads("Tester"));
         let view = seen(app.roles_control(&agent, c).unwrap());

@@ -14,7 +14,7 @@
 //! Nothing animates: the palette is a layer over a flat scrim, placed high
 //! in the window so the field stays put while the list changes length.
 use super::icons::{Icon, icon};
-use super::style::{Colors, RADIUS_MD, alpha, weight};
+use super::style::{Colors, RADIUS_MD, alpha};
 use super::view::monogram;
 use super::*;
 use crate::controls::{Kind, custom, custom_sized};
@@ -628,7 +628,7 @@ fn item_view<'a>(item: &Item, active: bool, c: Colors) -> Element<'a, Message> {
         text(item.label.clone())
             .size(13.5)
             .line_height(iced::Pixels(20.0))
-            .font(weight(iced::font::Weight::Medium))
+            .font(style::UI)
             .wrapping(iced::widget::text::Wrapping::None)
     ]
     .spacing(8)

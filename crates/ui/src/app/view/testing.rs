@@ -129,6 +129,32 @@ impl Window {
         self.with(app, |_, _| ());
     }
 
+    /// Run a frame without user input. Timed widgets can ask for a
+    /// deadline, but a redraw alone must not drive the application.
+    pub fn redraw(&mut self, app: &crate::app::App) -> iced::window::RedrawRequest {
+        self.with(app, |ui, renderer| {
+            let mut messages = Vec::new();
+            let (state, _) = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                ))],
+                iced::mouse::Cursor::Unavailable,
+                renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            assert!(messages.is_empty());
+            match state {
+                iced_runtime::user_interface::State::Updated { redraw_request, .. } => {
+                    redraw_request
+                }
+                iced_runtime::user_interface::State::Outdated => {
+                    panic!("redraw invalidated the UI")
+                }
+            }
+        })
+    }
+
     /// Where the control with this id is, before any scrolling.
     pub fn bounds(&mut self, app: &crate::app::App, id: &str) -> Option<iced::Rectangle> {
         struct Find<'a>(&'a str, Option<iced::Rectangle>);

@@ -1,18 +1,5 @@
-//! Shared visual roles.
-//!
-//! One neutral family, a step apart from surface to surface, with colour
-//! spent only on state. The one primary action is filled with ink, not a
-//! hue, so the page reads as type and space first; blue is the signal for
-//! "new to you", "active" and focus, and green, amber and red are standing.
-//! A state is never a colour alone: it is a chip (`chip::Chip`) whose word
-//! says it, in one of five [`Tone`]s.
-//! Light and dark keep the same roles so the hierarchy reads identically;
-//! the rail is the sidebar step of either (`Colors::rail`).
-//!
-//! Depth comes from tone steps, never from blur: rail under ground under
-//! card under raised, with `overlay` the only surface above a card.
-//! Radii follow one scale (`RADIUS_*`): keycaps and checkboxes 4, controls
-//! 6, menus and tracks 8, cards and panels 10.
+//! The line. The same ink, rules, type and signal colours on every screen.
+//! A line has a colour and a contrasting label. A standing always has a word.
 use iced::{Border, Color, Font, Theme, color, widget::container};
 
 /// Keycaps, checkboxes, menu items.
@@ -24,16 +11,59 @@ pub const RADIUS_MD: f32 = 8.0;
 /// Cards and panels.
 pub const RADIUS_LG: f32 = 10.0;
 
-/// The interface face. IBM Plex Sans is bundled (Regular, Medium, SemiBold;
-/// SIL OFL), so weights and glyph coverage are the same on every host. The
-/// system sans on macOS has no Bold face for the default family and borrows
-/// heavier glyphs from a monospace fallback, which is why one is bundled.
-pub const UI: Font = Font::with_name("IBM Plex Sans");
+pub const FACES: [&[u8]; 4] = [
+    include_bytes!("../fonts/Overpass-SemiBold.ttf"),
+    include_bytes!("../fonts/Overpass-ExtraBold.ttf"),
+    include_bytes!("../fonts/OverpassMono-Medium.ttf"),
+    include_bytes!("../fonts/OverpassMono-Bold.ttf"),
+];
+pub const UI: Font = Font {
+    weight: iced::font::Weight::Semibold,
+    ..Font::with_name("Overpass")
+};
+pub const HEADING: Font = Font {
+    weight: iced::font::Weight::ExtraBold,
+    ..UI
+};
+pub const MONO: Font = Font {
+    weight: iced::font::Weight::Medium,
+    ..Font::with_name("Overpass Mono")
+};
+pub const MONO_BOLD: Font = Font {
+    weight: iced::font::Weight::Bold,
+    ..MONO
+};
 
-/// `UI` at a weight.
-pub const fn weight(weight: iced::font::Weight) -> Font {
-    Font { weight, ..UI }
-}
+pub const LISTENING: Color = color!(0x8a8a85);
+pub const INK: Color = color!(0x111111);
+const PAPER: Color = color!(0xf2f1ec);
+const ALARM: Color = color!(0xd4002a);
+const SIGNAL_RED: Color = color!(0xff4b3e);
+const SIGNAL_AMBER: Color = color!(0xffb000);
+const SIGNAL_GREEN: Color = color!(0x2bd67b);
+/// Signal housing lights in order, followed by the unlit colour.
+pub const LAMPS: [Color; 4] = [SIGNAL_RED, SIGNAL_AMBER, SIGNAL_GREEN, color!(0x3a3a3a)];
+/// Normal, alarm and cancelled lettering on black tiles.
+pub const DARK_LETTERS: [Color; 3] = [PAPER, color!(0xff8a7a), color!(0xa8a8a8)];
+
+/// Blue, green, purple, teal, magenta, orange. Neither done nor alarm is
+/// part of the cycle.
+const LIGHT_LINES: [Color; 6] = [
+    color!(0x0057b8),
+    color!(0x00783a),
+    color!(0x6f2c91),
+    color!(0x00727a),
+    color!(0xb5127a),
+    color!(0xe87200),
+];
+const DARK_LINES: [Color; 6] = [
+    color!(0x4d9bff),
+    color!(0x35c27a),
+    color!(0xb58cf0),
+    color!(0x2fc4cc),
+    color!(0xf06cb8),
+    color!(0xff9a3d),
+];
 
 /// How a state's chip is coloured: core's five tones, which say which
 /// tone a state has for the terminal as well; the colours are this file's.
@@ -74,6 +104,7 @@ pub struct Colors {
     pub primary_hover: Color,
     /// The label on `primary`.
     pub on_primary: Color,
+    pub done: Color,
     pub cyan: Color,
     pub green: Color,
     pub amber: Color,
@@ -84,59 +115,80 @@ pub struct Colors {
 
 impl Colors {
     pub fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                dark,
-                ground: color!(0x151514),
-                sidebar: color!(0x1a1a18),
-                card: color!(0x1c1c1a),
-                raised: color!(0x272724),
-                overlay: color!(0x242421),
-                text: color!(0xecece8),
-                muted: color!(0xa3a39c),
-                faint: color!(0x94948d),
-                line: color!(0x2c2c29),
-                line_strong: color!(0x3c3c38),
-                accent: color!(0x7096e6),
-                accent_hover: color!(0x86a6eb),
-                accent_soft: color!(0x1d2638),
-                accent_ink: color!(0xb9cbf3),
-                primary: color!(0xecece8),
-                primary_hover: color!(0xd4d4cf),
-                on_primary: color!(0x151514),
-                cyan: color!(0x2fc4dd),
-                green: color!(0x4cbf8c),
-                amber: color!(0xe0aa3e),
-                red: color!(0xec6c66),
-                danger: color!(0xc23c38),
-            }
+        let ground = if dark {
+            color!(0x16171a)
         } else {
-            Self {
-                dark,
-                ground: color!(0xf6f6f4),
-                sidebar: color!(0xefefec),
-                card: Color::WHITE,
-                raised: color!(0xe9e9e5),
-                overlay: Color::WHITE,
-                text: color!(0x1b1b19),
-                muted: color!(0x565651),
-                faint: color!(0x62625c),
-                line: color!(0xe4e4df),
-                line_strong: color!(0xcfcfc9),
-                accent: color!(0x2d5bb9),
-                accent_hover: color!(0x264fa3),
-                accent_soft: color!(0xe9eefa),
-                accent_ink: color!(0x234894),
-                primary: color!(0x1b1b19),
-                primary_hover: color!(0x34342f),
-                on_primary: color!(0xf9f9f7),
-                cyan: color!(0x0a7c96),
-                green: color!(0x1b7a4d),
-                amber: color!(0x94590f),
-                red: color!(0xbf3a36),
-                danger: color!(0xbf3a36),
-            }
+            color!(0xf4f4f1)
+        };
+        let text = if dark { PAPER } else { INK };
+        let muted = if dark {
+            color!(0xa3a29b)
+        } else {
+            color!(0x55554f)
+        };
+        let line = if dark {
+            color!(0x3a3b40)
+        } else {
+            color!(0xc9c9c4)
+        };
+        let raised = if dark {
+            color!(0x202226)
+        } else {
+            color!(0xeaeae5)
+        };
+        let blue = Self::route(dark, 0).0;
+        let green = Self::route(dark, 1).0;
+        let teal = Self::route(dark, 3).0;
+        Self {
+            dark,
+            ground,
+            text,
+            muted,
+            faint: muted,
+            line,
+            raised,
+            sidebar: ground,
+            card: if dark { ground } else { Color::WHITE },
+            overlay: if dark { raised } else { Color::WHITE },
+            line_strong: mix(line, text, 0.25),
+            accent: blue,
+            accent_hover: mix(blue, text, 0.15),
+            accent_soft: mix(ground, blue, 0.08),
+            accent_ink: mix(blue, text, 0.25),
+            primary: text,
+            primary_hover: mix(text, ground, 0.15),
+            on_primary: ground,
+            done: if dark { color!(0x8c8b85) } else { muted },
+            cyan: teal,
+            green,
+            amber: if dark { SIGNAL_AMBER } else { color!(0x94590f) },
+            red: if dark { LAMPS[0] } else { ALARM },
+            danger: ALARM,
         }
+    }
+
+    pub fn header(self) -> (Color, Color) {
+        if self.dark {
+            (Color::BLACK, DARK_LETTERS[0])
+        } else {
+            (INK, Color::WHITE)
+        }
+    }
+
+    pub fn tab(self, selected: bool) -> (Color, Color) {
+        let (black, white) = self.header();
+        if selected {
+            (white, INK)
+        } else {
+            (black, white)
+        }
+    }
+
+    /// The pigments used together in the map and its renderer sample.
+    pub fn route(dark: bool, index: usize) -> (Color, Color) {
+        let lines = if dark { DARK_LINES } else { LIGHT_LINES };
+        let i = index % lines.len();
+        (lines[i], if dark || i == 5 { INK } else { Color::WHITE })
     }
 
     /// The roles for whatever theme a style closure was handed.
@@ -144,18 +196,11 @@ impl Colors {
         Self::new(theme.palette().background.r < 0.5)
     }
 
-    /// The roles inside the navigation rail: the page's own ink on the
-    /// sidebar step, so a view drawn in the rail reads the same as on the
-    /// page. Every rail colour comes from here: `ground` is the rail
-    /// itself and `raised` the selected row, a wash of the ink rather
-    /// than a new hue.
+    /// The sidebar shares the page ground and its hover colour.
     pub fn rail(self) -> Self {
         Self {
             ground: self.sidebar,
             card: self.sidebar,
-            raised: mix(self.sidebar, self.text, 0.07),
-            line: mix(self.sidebar, self.text, 0.10),
-            line_strong: mix(self.sidebar, self.text, 0.18),
             ..self
         }
     }
@@ -273,7 +318,13 @@ impl Colors {
     pub fn chip(self, tone: Tone) -> (Color, Color) {
         let hue = match tone {
             Tone::Neutral => return (alpha(self.text, 0.07), self.muted),
-            Tone::Positive => self.green,
+            Tone::Positive => {
+                if self.dark {
+                    SIGNAL_GREEN
+                } else {
+                    self.green
+                }
+            }
             Tone::Attention => self.amber,
             Tone::Alert => self.red,
             Tone::Info => self.accent,
@@ -409,6 +460,51 @@ mod tests {
     fn contrast(a: Color, b: Color) -> f32 {
         let (l1, l2) = (luma(a) + 0.05, luma(b) + 0.05);
         l1.max(l2) / l1.min(l2)
+    }
+
+    #[test]
+    fn line_labels_and_header_controls_carry_their_ink() {
+        for dark in [false, true] {
+            let c = Colors::new(dark);
+            for index in 0..6 {
+                let (fill, ink) = Colors::route(dark, index);
+                assert_ne!(fill, c.red);
+                assert!(contrast(ink, fill) >= 4.5, "line {index}, dark={dark}");
+                if dark {
+                    assert!(contrast(fill, c.ground) >= 6.3);
+                    assert_eq!(ink, INK);
+                }
+            }
+            for (fill, ink) in [c.header(), c.tab(true), c.tab(false)] {
+                assert!(contrast(fill, ink) > 16.);
+            }
+            assert!(contrast(c.done, c.ground) >= 4.5);
+            assert!(contrast(c.red, c.ground) >= 4.5);
+            assert!(contrast(LISTENING, c.ground) >= 3.);
+        }
+    }
+
+    #[test]
+    fn dark_signs_and_rules_keep_their_contrast() {
+        let c = Colors::new(true);
+        let black = c.header().0;
+        for letter in DARK_LETTERS {
+            assert!(contrast(letter, black) >= 7.5);
+        }
+        for lamp in &LAMPS[..3] {
+            assert!(contrast(*lamp, black) >= 6.);
+        }
+        for fill in [c.done, c.red] {
+            assert!(contrast(INK, fill) >= 5.5);
+        }
+        assert!(contrast(c.text, c.ground) >= 15.8);
+        assert!(contrast(c.muted, c.ground) >= 6.9);
+        assert!(contrast(LISTENING, c.ground) >= 5.);
+        // Unlit lamps and dividers are deliberately subdued, never text.
+        assert!(contrast(LAMPS[3], black) >= 1.8);
+        assert!(contrast(c.line, c.ground) >= 1.59);
+        assert!(contrast(c.line, black) >= 1.8);
+        assert!(contrast(c.raised, c.ground) >= 1.1);
     }
 
     #[test]

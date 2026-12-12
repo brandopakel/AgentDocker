@@ -222,7 +222,7 @@ fn main() -> iced::Result {
     rgba.truncate(info.buffer_size());
     let icon = iced::window::icon::from_rgba(rgba, info.width, info.height).expect("RGBA icon");
     let beneath = smoke.is_some();
-    let result = iced::application(
+    let desktop = iced::application(
         move || {
             let (app, task) = app::App::boot();
             (app.with_smoke(smoke.clone()), task)
@@ -230,33 +230,33 @@ fn main() -> iced::Result {
         app::App::update,
         app::App::view,
     )
-    .title("AgentDocker")
-    .font(include_bytes!("fonts/IBMPlexSans-Regular.ttf").as_slice())
-    .font(include_bytes!("fonts/IBMPlexSans-Medium.ttf").as_slice())
-    .font(include_bytes!("fonts/IBMPlexSans-SemiBold.ttf").as_slice())
-    .default_font(app::style::UI)
-    .theme(app::App::theme)
-    .scale_factor(app::App::scale_factor)
-    .subscription(app::App::subscription)
-    .window(iced::window::Settings {
-        size: iced::Size::new(1180.0, 760.0),
-        min_size: Some(iced::Size::new(720.0, 540.0)),
-        visible: false,
-        exit_on_close_request: false,
-        icon: Some(icon),
-        // A smoke run is not for the person at the desk: its window, with
-        // fixture data, stays beneath their own so it is never mistaken for
-        // the installed app. Captures come from the renderer, not the
-        // screen, so they are unaffected.
-        level: if beneath {
-            iced::window::Level::AlwaysOnBottom
-        } else {
-            iced::window::Level::Normal
-        },
-        ..Default::default()
-    })
-    .centered()
-    .run();
+    .title("AgentDocker");
+    let result = app::style::FACES
+        .into_iter()
+        .fold(desktop, |app, face| app.font(face))
+        .default_font(app::style::UI)
+        .theme(app::App::theme)
+        .scale_factor(app::App::scale_factor)
+        .subscription(app::App::subscription)
+        .window(iced::window::Settings {
+            size: iced::Size::new(1180.0, 760.0),
+            min_size: Some(iced::Size::new(720.0, 540.0)),
+            visible: false,
+            exit_on_close_request: false,
+            icon: Some(icon),
+            // A smoke run is not for the person at the desk: its window, with
+            // fixture data, stays beneath their own so it is never mistaken for
+            // the installed app. Captures come from the renderer, not the
+            // screen, so they are unaffected.
+            level: if beneath {
+                iced::window::Level::AlwaysOnBottom
+            } else {
+                iced::window::Level::Normal
+            },
+            ..Default::default()
+        })
+        .centered()
+        .run();
     if outcome.is_some_and(|state| state.load(std::sync::atomic::Ordering::Relaxed) != 1) {
         std::process::exit(1);
     }

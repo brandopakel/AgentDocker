@@ -9,7 +9,7 @@
 use super::*;
 use agentdocker_core::review::{Blocker, Review};
 use iced::widget::{Space, column, container, row, scrollable, text};
-use iced::{Center, Element, Fill, Font};
+use iced::{Center, Element, Fill};
 
 /// At most this many lines of one file's diff are drawn.
 const FILE_LINES: usize = 300;
@@ -238,7 +238,7 @@ impl App {
                     ),
                     text(file.status.clone())
                         .size(12)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .color(match file.status.as_str() {
                             "A" => c.green,
                             "D" => c.red,
@@ -247,11 +247,11 @@ impl App {
                         .width(14),
                     text(file.path.clone())
                         .size(12)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .color(c.text)
                         .width(Fill)
                         .wrapping(iced::widget::text::Wrapping::None),
-                    text(counts).size(12).font(Font::MONOSPACE).color(c.muted),
+                    text(counts).size(12).font(style::MONO).color(c.muted),
                 ]
                 .spacing(6)
                 .align_y(Center),
@@ -389,7 +389,7 @@ impl App {
                 container(
                     text((*line).to_owned())
                         .size(11.5)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .color(tone)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 )
@@ -406,7 +406,7 @@ impl App {
                 container(
                     text(format!("+{}", lines.len() - FILE_LINES))
                         .size(11.5)
-                        .font(Font::MONOSPACE)
+                        .font(style::MONO)
                         .color(c.faint),
                 )
                 .padding([4, 8]),
