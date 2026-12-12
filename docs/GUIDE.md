@@ -985,7 +985,7 @@ turn. A copied instruction is not executed by AgentDocker.
 | `verdicts <branch\|PR> [--project <id>] [--json]` | Every retained verdict on a branch, oldest first: its word, commit, reviewer, counts (or that none were stated), and what it kept of the reviewer's model: what was configured at launch (marked as of which launch is not known, for evidence kept before it was: a session that came back carried an earlier launch's), the model its provider's hook last reported for one of its turns, with when (said to come before the window when it did; `no model reported` for a Codex reviewer whose hook reported none), and which providers and models the retained usage data showed for its own session, with the window it was read in (from the stated start, from the reviewer's earlier verdict it names, or from its record's start), the samples attributed to it from other sessions, and each reason it may be incomplete. Strings a record or a usage source supplied are shown with any control characters and direction marks written out; `--json` keeps them as they are. Only retained verdicts are listed, so an absent round proves nothing |
 | `authorship <branch\|PR> [--project <id>] [--after <seq>] [--limit <n>] [--json]` | The retained receipts of commits the daemon made or witnessed on a branch, oldest first, labelled with the project and the full ref: each commit, who wrote it (name, runtime, the model their record was configured with, when captured, marked where of which launch it is not known, and the model their provider last reported, with when), and how the daemon named them (made by the daemon for it, reported from its own session, or reported unauthenticated, which shows whose worktree it was and not who committed). Then what the page cannot establish: how many receipts a project keeps, when capture began, whether the bound pruned receipts and when the project's oldest retained one was kept, and how many commits recorded on the branch have no receipt. A branch's receipts do not by themselves identify a pull request's commits, since a branch reused, force-pushed or named alike in a fork can put others under it. A pull request number is read in the repository of the project read, as the daemon names it: the root given as `--project`; for a project named by id or prefix, this checkout when it is that project's, else the one root its records give that still is (clones of one repository are one project: with several, the read is refused and names them); else the asking agent's own project's, or for the person this checkout's. `GH_REPO` and Git's own repository variables (`GIT_DIR` among them, which Git sets for its hooks) are not followed (the same holds for `verdicts`). `--after` takes the `next` a page printed |
 | `verdict --supersede <verdict id> [--reason <text>]` | Set a verdict aside so it counts at no gate (the person only): the way out when a reviewer asked for changes and is gone |
-| `gate <PR\|branch> [--head <commit>] [--role <role>] [--publish] [--json]` | Whether it may land: passed at its head as it is now (exit 0), else changes asked, stale (commits since the pass) or unreviewed (exit 1). Prints what it said, then a line a job can gate on: `gate=approved branch=… head=… verdict=pass head=… important=0 nit=1 pre_existing=0 runtime=codex by=…`, then one line per verdict set aside and by whom. `--publish` sets the `agentdocker/review` commit status on GitHub, whose text carries the word, the reviewer, its runtime and the counts |
+| `gate <PR\|branch> [--head <commit>] [--role <role>] [--require-check <name>] [--publish] [--json]` | Whether a branch or pull request may land at its head. For a **branch**, answers from the daemon's review gate alone (exit 0 when approved at that commit, else 1) and prints `gate=approved branch=… head=… verdict=pass …`. For a **pull request** (`#N` or `N`), combines the daemon's review gate with GitHub open review threads (unresolved and not outdated) and required GitHub Actions check runs on that exact head commit, reading `required_checks` from `.config/agentdocker/gate.toml` on the pull request's base branch (`--require-check` adds extra names, never replacing or waiving base checks; an absent file reads `ci=unconfigured` and takes no part in merge, while an invalid or unreadable file fails closed as `ci=unknown`). Prints one human line naming any missing part, then `gate=<approved\|changes\|stale\|missing> merge=<ready\|waiting> ci=<green\|pending\|failed\|cancelled\|missing\|unknown\|unconfigured> threads=<n\|unknown> branch=… head=… [verdict=… by=…]`, then one line per verdict set aside; exits 0 only for `merge=ready` (review approved, `0` open threads, and CI `green` or `unconfigured`). `--publish` sets the `agentdocker/review` commit status on GitHub from the review gate alone |
 | `gate-run record --file <json> [--as <agent> \| --infer-caller] [--runner <agent>]` | Record a local gate run from the report `scripts/verify.sh` wrote; verify.sh does this itself when a `check`, `quick` or `test` run ends |
 | `gate-runs [<branch>] [--head <commit>] [--project <id>] [--limit <n>] [--json]` | The local gate runs recorded, newest first: mode, outcome, branch and head, whether the tree was clean at both ends, who it was for, and the counts its own reports established. Each is its runner's report, not independent verification |
 | `contest` / `contests` | Several agents attempt one task, ranked by a measure declared first; `contest close <id> [--winner <agent>]` declares the answer, by the ranking when the metric separated the entries |
@@ -1651,19 +1651,32 @@ Current behaviour that the sections above do not already state, by area.
   # <branch> verdict=changes head=<commit> important=1 nit=2 pre_existing=0 runtime=codex by=reviewer-1
 
   agentdocker gate <PR> --publish
-  # changes asked: <branch> by reviewer-1 (codex; important 1, nit 2, pre-existing 0) at <commit>
-  # gate=changes branch=<branch> head=<commit> verdict=changes head=<commit> important=1 nit=2 pre_existing=0 runtime=codex by=reviewer-1
+  # waiting: #<PR> <branch> at <commit> — review: changes asked: <branch> by reviewer-1 (codex; important 1, nit 2, pre-existing 0) at <commit>; CI pending (fmt + clippy + test (macos-latest): in_progress)
+  # gate=changes merge=waiting ci=pending threads=0 branch=<branch> head=<commit> verdict=changes head=<commit> important=1 nit=2 pre_existing=0 runtime=codex by=reviewer-1
   ```
 
-  A job reads the second line (`gate=approved` is the only pass; every
-  field before `by=` is one `key=value` token, the runtime
-  percent-encoded if it has a space in it) or `--json`; the commit
-  status `agentdocker/review` says `changes by reviewer-1 (codex;
-  important 1, nit 2, pre-existing 0)`. `--approve` and `--comment` are
-  still accepted for `--pass` and `--none`, and in JSON (`--json`, the
-  tools' replies, `events`) the word is written `approve`, `changes` or
-  `comment`, the spelling older clients read: `pass` is `approve` and
-  `none` is `comment`.
+  For a branch target, `agentdocker gate <branch>` reads only the daemon's
+  review gate and exits 0 for `gate=approved` (unchanged). For a pull request
+  target (`#N` or `N`), `agentdocker gate <PR>` checks all three merge
+  conditions on that exact head commit: the daemon's review gate
+  (`gate=approved`), zero open review threads (`threads=0`, unresolved and not
+  outdated), and required GitHub Actions checks (`ci=green`, or
+  `ci=unconfigured` when the base branch has no `.config/agentdocker/gate.toml`
+  and no `--require-check` was passed). A repository configures its required
+  checks in `.config/agentdocker/gate.toml` under the `required_checks` key,
+  read from the pull request's base branch commit so a pull request cannot
+  waive its own checks; a present file that fails to parse or cannot be read
+  fails closed (`ci=unknown`). `--require-check <name>` is additive only and
+  never replaces the base list. `agentdocker gate <PR>` exits 0 only for
+  `merge=ready` (all three satisfied); every field before `by=` on the second
+  line is one `key=value` token (the runtime percent-encoded if it has a space
+  in it), and `--json` reports the same fields. `--publish` still sets the
+  commit status `agentdocker/review` from the review gate alone (`changes by
+  reviewer-1 (codex; important 1, nit 2, pre-existing 0)`). `--approve` and
+  `--comment` are still accepted for `--pass` and `--none`, and in JSON
+  (`--json`, the tools' replies, `events`) the word is written `approve`,
+  `changes` or `comment`, the spelling older clients read: `pass` is `approve`
+  and `none` is `comment`.
 
 - **A departed reviewer does not hold the gate for good.** A request for
   changes blocks until the same reviewer says otherwise, and a verdict
