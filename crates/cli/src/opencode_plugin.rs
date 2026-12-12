@@ -44,7 +44,8 @@ mod tests {
         );
         assert!(!installed.contains("__AGENTDOCKER__"));
         assert!(unmodified_install(&installed));
-        let edited = installed.replace("timeout: 5000", "timeout: 9000");
+        let edited = installed.replace("timeout: 8000", "timeout: 9000");
+        assert_ne!(edited, installed);
         assert!(!unmodified_install(&edited), "a person's edit is theirs");
         assert!(!unmodified_install(
             "export const Mine = async () => ({})\n"

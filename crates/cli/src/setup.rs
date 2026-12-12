@@ -760,7 +760,8 @@ mod tests {
         assert_eq!(written, crate::opencode_plugin::document(exe));
         install(false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
-        let edited = written.replace("timeout: 5000", "timeout: 9000");
+        let edited = written.replace("timeout: 8000", "timeout: 9000");
+        assert_ne!(edited, written);
         std::fs::write(&path, &edited).unwrap();
         install(false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);

@@ -52,6 +52,124 @@ mod told;
 
 pub use told::Telling;
 
+/// Hook coordination deadlines for one provider runtime, sized inside each
+/// provider's own hook timeout so the adapter always finishes or fails cleanly
+/// before the provider kills the process.
+///
+/// Long budgets apply only where a miss loses orientation, edit-lease
+/// protection, or message/turn-start hand-over. Observe-only and activity
+/// hooks keep a one-second bound so builds do not add multi-second latency to
+/// every tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HookBudgets {
+    /// Cold or warm `SessionStart` orientation.
+    pub(crate) session_start: std::time::Duration,
+    /// `PreToolUse` write-tool staleness check and exclusive edit-lease claim.
+    pub(crate) pre_tool_write: std::time::Duration,
+    /// `UserPromptSubmit`, Antigravity `PreInvocation`, `Stop`, and `SessionEnd`
+    /// hand-over.
+    pub(crate) prompt_handover: std::time::Duration,
+    /// Observe-only and activity-only hooks (`PostToolUse`, reads, reports,
+    /// excluded-directory cleanup).
+    pub(crate) observe: std::time::Duration,
+    /// Daemon autostart ceiling for non-write hooks (capped by the active event
+    /// budget; write-lease hooks grant the full `pre_tool_write` budget).
+    pub(crate) autostart: std::time::Duration,
+    /// Reserve window for flushing stdout after coordination finishes or times
+    /// out, so a timed-out hook still writes its fail-open or retry-deny answer.
+    pub(crate) stdout_reserve: std::time::Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookBudgetKind {
+    SessionStart,
+    PreToolWrite,
+    PromptHandover,
+    Observe,
+    Interrupt,
+}
+
+impl HookBudgets {
+    pub(crate) const fn for_runtime(runtime: &str) -> Self {
+        use std::time::Duration;
+        match runtime.as_bytes() {
+            b"opencode" => Self {
+                // Shipped plugin allows 8 s; earlier installs allow 5 s.
+                session_start: Duration::from_millis(3_500),
+                pre_tool_write: Duration::from_millis(3_500),
+                prompt_handover: Duration::from_secs(3),
+                observe: Duration::from_secs(1),
+                autostart: Duration::from_millis(2_500),
+                stdout_reserve: Duration::from_millis(250),
+            },
+            b"codex" => Self {
+                // Codex hooks allow 15 s (`Interrupt` allows 3 s).
+                session_start: Duration::from_secs(4),
+                pre_tool_write: Duration::from_secs(4),
+                prompt_handover: Duration::from_secs(4),
+                observe: Duration::from_secs(1),
+                autostart: Duration::from_secs(3),
+                stdout_reserve: Duration::from_millis(250),
+            },
+            // Claude Code (15 s) and Antigravity CLI (10 s; `Stop` 3600 s).
+            _ => Self {
+                session_start: Duration::from_secs(4),
+                pre_tool_write: Duration::from_secs(4),
+                prompt_handover: Duration::from_secs(3),
+                observe: Duration::from_secs(1),
+                autostart: Duration::from_secs(3),
+                stdout_reserve: Duration::from_millis(250),
+            },
+        }
+    }
+
+    pub(crate) const fn coordination(&self, kind: HookBudgetKind) -> std::time::Duration {
+        match kind {
+            HookBudgetKind::SessionStart => self.session_start,
+            HookBudgetKind::PreToolWrite => self.pre_tool_write,
+            HookBudgetKind::PromptHandover => self.prompt_handover,
+            HookBudgetKind::Observe => self.observe,
+            HookBudgetKind::Interrupt => std::time::Duration::from_secs(2),
+        }
+    }
+
+    pub(crate) fn autostart_for(&self, kind: HookBudgetKind) -> std::time::Duration {
+        match kind {
+            HookBudgetKind::PreToolWrite => self.pre_tool_write,
+            _ => self.autostart.min(self.coordination(kind)),
+        }
+    }
+
+    /// Guarantee a bounded reserve for writing stdout even when coordination
+    /// reached or exhausted `deadline`.
+    pub(crate) fn stdout_deadline(&self, deadline: tokio::time::Instant) -> tokio::time::Instant {
+        deadline.max(tokio::time::Instant::now() + self.stdout_reserve)
+    }
+}
+
+pub(crate) fn format_budget(duration: std::time::Duration) -> String {
+    let millis = duration.as_millis();
+    if millis.is_multiple_of(1000) {
+        let secs = duration.as_secs();
+        if secs == 1 {
+            "one-second".to_owned()
+        } else {
+            format!("{secs}-second")
+        }
+    } else {
+        format!("{}.{}s", millis / 1000, (millis % 1000) / 100)
+    }
+}
+
+fn budget_kind_for(input: &HookInput) -> HookBudgetKind {
+    match input.hook_event_name.as_str() {
+        "SessionStart" => HookBudgetKind::SessionStart,
+        "PreToolUse" if !edited_paths(input).is_empty() => HookBudgetKind::PreToolWrite,
+        "UserPromptSubmit" | "Stop" | "SessionEnd" => HookBudgetKind::PromptHandover,
+        _ => HookBudgetKind::Observe,
+    }
+}
+
 const RUNTIME: &str = "claude-code";
 /// How much of a transcript's end is read for the `Stop` summary.
 const TRANSCRIPT_TAIL: u64 = 64 * 1024;
@@ -128,6 +246,18 @@ impl ClaudeCodeArgs {
     /// The list of what `me` has been told, when there is a home for it.
     fn told(&self, me: &AgentRecord) -> Option<told::Told> {
         told::Told::at(self.memory_home.as_deref()?, me.id.as_str())
+    }
+
+    /// Whether `me` still needs its `SessionStart` orientation delivered for
+    /// `conversation` (e.g., `SessionStart` missed its budget or failed before
+    /// stdout delivery, or the session resumed / switched conversations).
+    fn needs_orientation(&self, me: &AgentRecord, conversation: &str) -> bool {
+        let Some(told) = self.told(me) else {
+            return false;
+        };
+        let key = told::orientation_key(me, conversation);
+        let born = me.process_started_at.or(me.started_at);
+        !told.oriented(&key, born)
     }
 }
 
@@ -246,6 +376,12 @@ pub struct HookInput {
     /// it: Claude Code unless another adapter translated it.
     #[serde(skip)]
     pub runtime: Option<&'static str>,
+    /// The conversation or session id used to track whether orientation was
+    /// delivered. Defaults to `session_id`; Antigravity keeps the current
+    /// `conversation_id` here even when `session_id` is rewritten to the
+    /// process's original conversation after `/clear`.
+    #[serde(skip)]
+    pub orientation_session: Option<String>,
     /// Every file a tool call writes, where the adapter that translated
     /// the event worked them out itself (a runtime whose tools name
     /// their files their own way): what [`edited_paths`] answers then.
@@ -280,6 +416,12 @@ pub struct Delivered {
 impl HookInput {
     pub fn runtime(&self) -> &'static str {
         self.runtime.unwrap_or(RUNTIME)
+    }
+
+    fn orientation_id(&self) -> &str {
+        self.orientation_session
+            .as_deref()
+            .unwrap_or(self.session_id.as_str())
     }
 
     /// The model and turn identifier a root Claude Code event reports:
@@ -402,18 +544,21 @@ async fn uncoordinated_cleanup<B: Backend>(backend: &B, input: &HookInput) -> Re
 }
 
 pub async fn run(client: Client, args: HookArgs) -> Result<()> {
-    // A hook that has to start the daemon may wait a moment, not stall
-    // the editor: it fails open past this.
-    let client = client.with_start_timeout(Some(std::time::Duration::from_secs(1)));
     match args.command {
         HookCommand::PreCommit => {
+            let budgets = HookBudgets::for_runtime(RUNTIME);
+            let client = client.with_start_timeout(Some(budgets.observe));
             let status = crate::git_hook::run(client).await?;
             if status != 0 {
                 std::process::exit(status);
             }
             Ok(())
         }
-        HookCommand::ClaudeReceipt(args) => channel_receipt::deferred::run(client, args).await,
+        HookCommand::ClaudeReceipt(args) => {
+            let budgets = HookBudgets::for_runtime(RUNTIME);
+            let client = client.with_start_timeout(Some(budgets.observe));
+            channel_receipt::deferred::run(client, args).await
+        }
         HookCommand::Codex => {
             if let Err(error) = codex::run(&client).await {
                 eprintln!("agentdocker hook codex: {error:#}");
@@ -424,9 +569,11 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
         HookCommand::Uninstall(install) => install_hooks(&install, true),
         HookCommand::Opencode(mut opts) => {
             // The plugin runs this for each event and acts on its answer;
-            // failing open, as the Claude Code hook does, never blocks it.
+            // failing open on unreachable/observe events never blocks it, while
+            // a timed-out write-lease claim refuses the edit with a retry prompt.
             opts.memory_home = Some(agentdocker_host::dirs::home());
-            let mut input = match read_event() {
+            let budgets = HookBudgets::for_runtime("opencode");
+            let mut input = match read_event(budgets.observe) {
                 Ok(input) => input,
                 Err(err) => {
                     eprintln!("agentdocker hook opencode: {err:#}");
@@ -435,15 +582,17 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             };
             input.runtime = Some("opencode");
             if uncoordinated(&input) {
+                let client = client.with_start_timeout(Some(budgets.observe));
                 let cleanup = uncoordinated_cleanup(&client, &input);
-                if let Ok(Err(error)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), cleanup).await
-                {
+                if let Ok(Err(error)) = tokio::time::timeout(budgets.observe, cleanup).await {
                     eprintln!("agentdocker hook opencode: {error:#}");
                 }
                 return Ok(());
             }
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            let budget_kind = budget_kind_for(&input);
+            let budget = budgets.coordination(budget_kind);
+            let client = client.with_start_timeout(Some(budgets.autostart_for(budget_kind)));
+            let deadline = tokio::time::Instant::now() + budget;
             if input.hook_event_name == "Delivered" {
                 // What those turns told of memory is the session's now.
                 if let Some(home) = &opts.memory_home {
@@ -473,7 +622,8 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
             };
-            let result = bounded_claude_code_at(&delivery, &input, &opts, deadline).await;
+            let (result, timed_out) =
+                run_bounded_claude_code(&delivery, &input, &opts, deadline, budget).await;
             if let Err(err) = &result {
                 eprintln!(
                     "agentdocker hook opencode ({}): {err:#}",
@@ -488,13 +638,18 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // the messages, to be handed back once a turn carried it.
             let told = opencode_tellings(output.as_mut().and_then(take_telling));
             // The session's agent, for the plugin's idle watch.
-            let agent = if matches!(input.hook_event_name.as_str(), "SessionStart" | "Stop") {
-                tokio::time::timeout_at(deadline, session_agent(&client, &input))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                    .map(|agent| agent.id.to_string())
+            let agent = if !timed_out
+                && matches!(input.hook_event_name.as_str(), "SessionStart" | "Stop")
+            {
+                tokio::time::timeout_at(
+                    budgets.stdout_deadline(deadline),
+                    session_agent(&client, &input),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .map(|agent| agent.id.to_string())
             } else {
                 None
             };
@@ -503,8 +658,9 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 output["agentdocker"] =
                     json!({ "agent": agent, "delivered": delivered, "told": told });
                 let bytes = format!("{output}\n");
-                if write_output_before(1, bytes.as_bytes(), deadline).is_ok() {
-                    let _ = tokio::time::timeout_at(deadline, async {
+                let flush_deadline = budgets.stdout_deadline(deadline);
+                if write_output_before(1, bytes.as_bytes(), flush_deadline).is_ok() && !timed_out {
+                    let _ = tokio::time::timeout_at(flush_deadline, async {
                         if let Some(agent) = session_agent(&client, &input).await? {
                             crate::emission::record(
                                 &client,
@@ -524,23 +680,27 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
         HookCommand::Antigravity(mut opts) => {
             opts.memory_home = Some(agentdocker_host::dirs::home());
             let observed_at = chrono::Utc::now();
-            // Fail open all the way down, and silently on stdout: for this
-            // CLI's pre-tool event nothing printed is what passes the
-            // tool, and a non-zero exit would block it, so every path
-            // from here returns `Ok` and prints only an answer it means.
-            let event: antigravity::Event = match input::read(0, std::time::Duration::from_secs(1))
-            {
+            let budgets = HookBudgets::for_runtime(antigravity::RUNTIME);
+            // Fail open on unreachable daemons and non-write events, and exit 0
+            // always: for this CLI's pre-tool event nothing printed passes the
+            // tool, and a non-zero exit would block it, so every path from here
+            // returns `Ok` and prints only an answer it means.
+            let event: antigravity::Event = match input::read(0, budgets.observe) {
                 Ok(event) => event,
                 Err(err) => {
                     eprintln!("agentdocker hook antigravity: {err:#}");
                     return Ok(());
                 }
             };
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            let plain_deadline = tokio::time::Instant::now() + budgets.observe;
             // What the CLI is answered where there is nothing to carry.
             let plain = |event: &antigravity::Event| {
                 if let Some(answer) = event.answer(None) {
-                    let _ = write_output_before(1, format!("{answer}\n").as_bytes(), deadline);
+                    let _ = write_output_before(
+                        1,
+                        format!("{answer}\n").as_bytes(),
+                        budgets.stdout_deadline(plain_deadline),
+                    );
                 }
             };
             // The hooks file is every Antigravity surface's, not the
@@ -567,21 +727,50 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 antigravity::Step::Observe(input) => (input, true, false),
                 antigravity::Step::Activity(input) => (input, false, true),
             };
+            let budget_kind = match event.hook_event_name.as_str() {
+                "SessionStart" => HookBudgetKind::SessionStart,
+                "PreInvocation" | "Stop" => HookBudgetKind::PromptHandover,
+                "PreToolUse" if !activity_only_step && !edited_paths(&input).is_empty() => {
+                    HookBudgetKind::PreToolWrite
+                }
+                _ => HookBudgetKind::Observe,
+            };
+            let budget = budgets.coordination(budget_kind);
+            let client = client.with_start_timeout(Some(budgets.autostart_for(budget_kind)));
+            let deadline = tokio::time::Instant::now() + budget;
             // The session is the process, not the conversation it is in:
             // where the process already has a record, the event is that
             // session's, under the conversation it began with. A lookup
             // that fails leaves the conversation's own id, which starts
             // a record where there is none.
-            let found = tokio::time::timeout_at(deadline, async {
-                let pid = host_pid()?;
-                let born = agentdocker_host::procinfo::start_time(pid)?;
-                let agents = all_agents(&client).await.ok()?;
-                let began = antigravity::session_of(&agents, pid, born)?;
-                Some((began, antigravity::record_of(&agents, pid, born).cloned()))
+            let mut found_timed_out = false;
+            let found = match tokio::time::timeout_at(deadline, async {
+                let Some(pid) = host_pid() else {
+                    return Ok(None);
+                };
+                let Some(born) = agentdocker_host::procinfo::start_time(pid) else {
+                    return Ok(None);
+                };
+                let agents = all_agents(&client).await?;
+                Ok::<_, anyhow::Error>(
+                    antigravity::session_of(&agents, pid, born)
+                        .map(|began| (began, antigravity::record_of(&agents, pid, born).cloned())),
+                )
             })
             .await
-            .ok()
-            .flatten();
+            {
+                Ok(Ok(found)) => found,
+                Ok(Err(err)) => {
+                    if crate::client::is_start_timed_out(&err) {
+                        found_timed_out = true;
+                    }
+                    None
+                }
+                Err(_) => {
+                    found_timed_out = true;
+                    None
+                }
+            };
             let found = match found {
                 Some((began, record)) => {
                     input.session_id = began;
@@ -625,9 +814,10 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             }
             // A new conversation in the same process (a /clear, a switch)
             // is what a relaunch resumes: the record learns it.
-            if let Some(report) = record
-                .as_ref()
-                .and_then(|record| antigravity::moved_conversation(record, &event.conversation_id))
+            if !found_timed_out
+                && let Some(report) = record.as_ref().and_then(|record| {
+                    antigravity::moved_conversation(record, &event.conversation_id)
+                })
             {
                 let _ = tokio::time::timeout_at(deadline, Backend::call(&client, report)).await;
             }
@@ -635,7 +825,8 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // was read: a continuation of the turn acknowledges it before
             // its own delivery, so nothing is told twice; the person's
             // prompt drops it, to be told again there.
-            if event.hook_event_name == "PreInvocation"
+            if !found_timed_out
+                && event.hook_event_name == "PreInvocation"
                 && let Some(record) = &record
             {
                 let _ = tokio::time::timeout_at(
@@ -652,9 +843,7 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             }
             if uncoordinated(&input) {
                 let cleanup = uncoordinated_cleanup(&client, &input);
-                if let Ok(Err(error)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), cleanup).await
-                {
+                if let Ok(Err(error)) = tokio::time::timeout(budgets.observe, cleanup).await {
                     eprintln!("agentdocker hook antigravity: {error:#}");
                 }
                 plain(&event);
@@ -668,16 +857,39 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
             };
-            let ran = if activity_only_step {
-                Ok(None)
+            let (ran, timed_out) = if found_timed_out {
+                let err = anyhow::anyhow!(
+                    "coordination exceeded the {} hook budget: deadline has elapsed",
+                    format_budget(budget)
+                );
+                if budget_kind == HookBudgetKind::PreToolWrite {
+                    eprintln!(
+                        "agentdocker hook antigravity ({}): {err:#}; denying write for retry",
+                        event.hook_event_name
+                    );
+                    (Ok(Some(deny_timeout_output(&edited_paths(&input)))), true)
+                } else {
+                    (Err(err), true)
+                }
+            } else if activity_only_step {
+                (Ok(None), false)
             } else if observe_only_step {
-                tokio::time::timeout_at(deadline, observe_only(&delivery, &input))
-                    .await
-                    .context("coordination exceeded the one-second hook budget")
-                    .and_then(|observed| observed)
-                    .map(|()| None::<Value>)
+                match tokio::time::timeout_at(deadline, observe_only(&delivery, &input)).await {
+                    Ok(Ok(())) => (Ok(None::<Value>), false),
+                    Ok(Err(err)) => {
+                        let start_timed_out = crate::client::is_start_timed_out(&err);
+                        (Err(err), start_timed_out)
+                    }
+                    Err(_) => (
+                        Err(anyhow::anyhow!(
+                            "coordination exceeded the {} hook budget: deadline has elapsed",
+                            format_budget(budget)
+                        )),
+                        true,
+                    ),
+                }
             } else {
-                bounded_claude_code_at(&delivery, &input, &opts, deadline).await
+                run_bounded_claude_code(&delivery, &input, &opts, deadline, budget).await
             };
             let mut output = match ran {
                 Ok(output) => output,
@@ -716,10 +928,12 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 observed_at
             };
             let deadline = refreshed.unwrap_or(deadline);
+            let timed_out = timed_out && refreshed.is_none();
+            let flush_deadline = budgets.stdout_deadline(deadline);
             let mut emitted_bytes = 0;
             if let Some(answer) = answer {
                 let bytes = format!("{answer}\n");
-                if let Err(error) = write_output_before(1, bytes.as_bytes(), deadline) {
+                if let Err(error) = write_output_before(1, bytes.as_bytes(), flush_deadline) {
                     eprintln!("agentdocker hook antigravity: output delivery failed: {error}");
                     return Ok(());
                 }
@@ -733,36 +947,42 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                     if let (Some(telling), Some(home)) = (&telling, &opts.memory_home) {
                         telling.delivered(home);
                     }
-                    for request in delivery.pending.take() {
-                        let _ = tokio::time::timeout_at(deadline, client.call_raw(&request)).await;
+                    if !timed_out {
+                        for request in delivery.pending.take() {
+                            let _ =
+                                tokio::time::timeout_at(flush_deadline, client.call_raw(&request))
+                                    .await;
+                        }
                     }
                 }
             }
-            let _ = tokio::time::timeout_at(deadline, async {
-                if let Some(agent) = session_agent(&client, &input).await? {
-                    // The model this turn runs on, at the turn's first
-                    // call to it. A refusal (an older daemon's included)
-                    // leaves it unsaid and changes nothing else.
-                    if let Some((model, turn)) = event.reported_model() {
-                        let report = Request::ReportModel {
-                            agent: agent.id.to_string(),
-                            // The session's own id, which is what the
-                            // record carries: the conversation it began
-                            // with, whichever it is in now.
-                            session: input.session_id.clone(),
-                            process_started_at: agent.process_started_at,
-                            turn,
-                            model,
-                            observed_at: report_at,
-                        };
-                        let _ = Backend::call(&client, report).await;
+            if !timed_out {
+                let _ = tokio::time::timeout_at(flush_deadline, async {
+                    if let Some(agent) = session_agent(&client, &input).await? {
+                        // The model this turn runs on, at the turn's first
+                        // call to it. A refusal (an older daemon's included)
+                        // leaves it unsaid and changes nothing else.
+                        if let Some((model, turn)) = event.reported_model() {
+                            let report = Request::ReportModel {
+                                agent: agent.id.to_string(),
+                                // The session's own id, which is what the
+                                // record carries: the conversation it began
+                                // with, whichever it is in now.
+                                session: input.session_id.clone(),
+                                process_started_at: agent.process_started_at,
+                                turn,
+                                model,
+                                observed_at: report_at,
+                            };
+                            let _ = Backend::call(&client, report).await;
+                        }
+                        report_hook_completion(&client, &agent, observed, report_at, emitted_bytes)
+                            .await?;
                     }
-                    report_hook_completion(&client, &agent, observed, report_at, emitted_bytes)
-                        .await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await;
+            }
             Ok(())
         }
         HookCommand::ClaudeCode(mut opts) => {
@@ -771,9 +991,10 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // report can land after the next event's, and the daemon keeps
             // the later observation by this time, not by arrival.
             let observed_at = chrono::Utc::now();
-            // Fail open all the way down: an unreadable or malformed event is
-            // reported on stderr and Claude Code carries on.
-            let input = match read_event() {
+            let budgets = HookBudgets::for_runtime(RUNTIME);
+            // Fail open on unreadable/malformed input and unreachable daemons;
+            // a timed-out write-lease claim refuses the edit with a retry prompt.
+            let input = match read_event(budgets.observe) {
                 Ok(input) => input,
                 Err(err) => {
                     eprintln!("agentdocker hook: {err:#}");
@@ -781,15 +1002,17 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 }
             };
             if uncoordinated(&input) {
+                let client = client.with_start_timeout(Some(budgets.observe));
                 let cleanup = uncoordinated_cleanup(&client, &input);
-                if let Ok(Err(error)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), cleanup).await
-                {
+                if let Ok(Err(error)) = tokio::time::timeout(budgets.observe, cleanup).await {
                     eprintln!("agentdocker hook: {error:#}");
                 }
                 return Ok(());
             }
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            let budget_kind = budget_kind_for(&input);
+            let budget = budgets.coordination(budget_kind);
+            let client = client.with_start_timeout(Some(budgets.autostart_for(budget_kind)));
+            let deadline = tokio::time::Instant::now() + budget;
             // Receipt recovery is independent of hook context delivery. It only
             // accepts provider-recorded channel input followed by a real model
             // response, never a successful notification write or queue removal.
@@ -825,8 +1048,9 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
             };
-            let mut output = match bounded_claude_code_at(&delivery, &input, &opts, deadline).await
-            {
+            let (ran, timed_out) =
+                run_bounded_claude_code(&delivery, &input, &opts, deadline, budget).await;
+            let mut output = match ran {
                 Ok(output) => output,
                 Err(err) => {
                     eprintln!("agentdocker hook ({}): {err:#}", input.hook_event_name);
@@ -838,10 +1062,11 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // an older daemon or failed activity report cannot discard a
             // lease denial or acknowledge undelivered messages.
             let observed = observation(&input, output.as_ref());
+            let flush_deadline = budgets.stdout_deadline(deadline);
             let mut emitted_bytes = 0;
             if let Some(output) = output {
                 let bytes = format!("{output}\n");
-                if let Err(error) = write_output_before(1, bytes.as_bytes(), deadline) {
+                if let Err(error) = write_output_before(1, bytes.as_bytes(), flush_deadline) {
                     eprintln!("agentdocker hook: output delivery failed: {error}");
                     return Ok(());
                 }
@@ -851,16 +1076,20 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                     telling.delivered(home);
                 }
                 // Lost acknowledgements cause duplicates, never lost messages.
-                let pending = delivery.pending.take();
-                for request in pending {
-                    let _ = tokio::time::timeout_at(deadline, client.call_raw(&request)).await;
+                if !timed_out {
+                    let pending = delivery.pending.take();
+                    for request in pending {
+                        let _ = tokio::time::timeout_at(flush_deadline, client.call_raw(&request))
+                            .await;
+                    }
                 }
             }
-            if agentdocker_core::runtime::CLAUDE_CODE_HOOKS
-                .iter()
-                .any(|(event, _)| *event == input.hook_event_name)
+            if !timed_out
+                && agentdocker_core::runtime::CLAUDE_CODE_HOOKS
+                    .iter()
+                    .any(|(event, _)| *event == input.hook_event_name)
             {
-                let _ = tokio::time::timeout_at(deadline, async {
+                let _ = tokio::time::timeout_at(flush_deadline, async {
                     if let Some(agent) = session_agent(&client, &input).await? {
                         report_hook_completion(
                             &client,
@@ -1342,24 +1571,76 @@ async fn bounded_claude_code<B: Backend>(
     input: &HookInput,
     opts: &ClaudeCodeArgs,
 ) -> Result<Option<Value>> {
-    bounded_claude_code_at(
-        backend,
-        input,
-        opts,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-    )
-    .await
+    let budget = HookBudgets::for_runtime(input.runtime()).observe;
+    bounded_claude_code_at(backend, input, opts, tokio::time::Instant::now() + budget).await
 }
 
+#[cfg(test)]
 async fn bounded_claude_code_at<B: Backend>(
     backend: &B,
     input: &HookInput,
     opts: &ClaudeCodeArgs,
     deadline: tokio::time::Instant,
 ) -> Result<Option<Value>> {
+    let budget = HookBudgets::for_runtime(input.runtime()).observe;
     tokio::time::timeout_at(deadline, claude_code(backend, input, opts))
         .await
-        .context("coordination exceeded the one-second hook budget")?
+        .with_context(|| {
+            format!(
+                "coordination exceeded the {} hook budget",
+                format_budget(budget)
+            )
+        })?
+}
+
+/// Run [`claude_code`] within `deadline`, returning `(outcome, timed_out)`.
+///
+/// For a `PreToolUse` write edit, either hitting `deadline` (`Elapsed`) or
+/// receiving a typed [`crate::client::StartTimedOut`] denies the write with a
+/// retry message rather than letting an unleased edit proceed. Unreachable or
+/// fatally broken daemons, read tools, and all non-write hooks stay fail-open.
+async fn run_bounded_claude_code<B: Backend>(
+    backend: &B,
+    input: &HookInput,
+    opts: &ClaudeCodeArgs,
+    deadline: tokio::time::Instant,
+    budget: std::time::Duration,
+) -> (Result<Option<Value>>, bool) {
+    let write_paths = if input.hook_event_name == "PreToolUse" {
+        edited_paths(input)
+    } else {
+        Vec::new()
+    };
+    match tokio::time::timeout_at(deadline, claude_code(backend, input, opts)).await {
+        Ok(Ok(output)) => (Ok(output), false),
+        Ok(Err(err)) if crate::client::is_start_timed_out(&err) => {
+            if !write_paths.is_empty() {
+                eprintln!(
+                    "agentdocker hook ({}): {err:#}; denying write for retry",
+                    input.hook_event_name
+                );
+                (Ok(Some(deny_timeout_output(&write_paths))), true)
+            } else {
+                (Err(err), true)
+            }
+        }
+        Ok(Err(err)) => (Err(err), false),
+        Err(_) => {
+            let err = anyhow::anyhow!(
+                "coordination exceeded the {} hook budget: deadline has elapsed",
+                format_budget(budget)
+            );
+            if !write_paths.is_empty() {
+                eprintln!(
+                    "agentdocker hook ({}): {err:#}; denying write for retry",
+                    input.hook_event_name
+                );
+                (Ok(Some(deny_timeout_output(&write_paths))), true)
+            } else {
+                (Err(err), true)
+            }
+        }
+    }
 }
 
 /// Deliver output within the hook deadline. Windows has no nonblocking
@@ -1448,9 +1729,8 @@ fn write_output_before(
     Ok(())
 }
 
-fn read_event() -> Result<HookInput> {
-    input::read(0, std::time::Duration::from_secs(1))
-        .context("stdin is not a bounded Claude Code hook event")
+fn read_event(timeout: std::time::Duration) -> Result<HookInput> {
+    input::read(0, timeout).context("stdin is not a bounded Claude Code hook event")
 }
 
 /// Handle one event. `Some(value)` is JSON for Claude Code's stdout.
@@ -1477,86 +1757,21 @@ pub async fn claude_code<B: Backend>(
         }
         "SessionStart" => {
             let me = ensure_registered(backend, input).await?;
-            let agents = all_agents(backend).await?;
-            let inbox = drain_inbox(backend, &me, input).await?;
-            report_vcs(backend, &me, input).await;
-            let mut text = orientation(&me, &agents);
-            // Told with the orientation, so every allowance below leaves
-            // room for it: nobody can say who delivers this session's
-            // messages, and they stay queued.
-            if let Some(why) = backend.delivery_undecided() {
-                text.push_str("\n\n");
-                text.push_str(&undecided_line(&why));
-            }
-            // The whole text stays within what Claude Code takes as context
-            // ([`CONTEXT_BYTES`]), and gives way in order. The orientation
-            // is always told, and so is the memory block, whose full
-            // allowance is kept for it: what it admits is what `memory_add`
-            // and `memory profile --session` say a session is told. The
-            // brief of where the work stands has its own allowance, less
-            // only when the orientation leaves less, and within it its
-            // lower sections give way to its cards and checkpoints. The
-            // journal digest gives way first: it is asked for only the room
-            // the allowances and every waiting message leave, before it is
-            // read, since reading it moves this reader past it. The messages
-            // then have what is left, and those that do not fit stay queued.
-            let waiting_heading = |count: &str| format!("\nMessages waiting ({count}):\n");
-            let all_waiting = messages_within(&inbox, &agents, usize::MAX, waiting_heading).0;
-            let memory_allowance = MEMORY_CONTEXT_BYTES + 4;
-            let brief_room = agentdocker_core::brief::SESSION_BYTES.min(
-                CONTEXT_BYTES.saturating_sub(text.len() + memory_allowance + MESSAGES_FRAME + 2),
-            );
-            let room = CONTEXT_BYTES.saturating_sub(
-                text.len() + brief_room + 2 + memory_allowance + all_waiting.len() + 2,
-            );
-            let digest =
-                journal_within(backend, &me, opts.digest_entries, opts.digest_chars, room).await;
-            let (memory, mut said) = memory_profile(backend, &me, MEMORY_PROFILE_CHARS).await;
-            let (recalled, also) = compact_memory(
-                backend,
-                &me,
-                input.source.as_deref(),
-                input.transcript_path.as_deref(),
-                (&memory, &said),
-            )
-            .await;
-            let brief = work_brief(backend, &me, brief_room).await;
-            let journal = if digest.is_empty() {
-                String::new()
-            } else {
-                journal_text(&digest)
-            };
-            // Where the work stands comes first after the orientation.
-            for part in [brief, journal, memory, recalled] {
-                if !part.is_empty() {
-                    text.push_str("\n\n");
-                    text.push_str(&part);
-                }
-            }
-            said.extend(also);
-            // The messages come last. The OpenCode plugin keeps everything
-            // before them in the session's system prompt for every request
-            // and tells the messages once, cutting at their heading.
-            let (waiting, withheld) = messages_within(
-                &inbox,
-                &agents,
-                CONTEXT_BYTES.saturating_sub(text.len()),
-                waiting_heading,
-            );
-            backend.withhold(&withheld);
-            text.push_str(&waiting);
-            let telling = Telling {
-                agent: me.id.to_string(),
-                start: true,
-                memories: said,
-            };
-            Ok(Some(telling_with(
-                context_output("SessionStart", text),
-                telling,
-            )))
+            session_orientation(backend, &me, input, opts, "SessionStart", false)
+                .await
+                .map(Some)
         }
         "UserPromptSubmit" | "PostToolUse" => {
             let me = ensure_registered(backend, input).await?;
+            if input.hook_event_name == "UserPromptSubmit"
+                && input.agent_id.is_none()
+                && input.runtime() != "opencode"
+                && opts.needs_orientation(&me, input.orientation_id())
+            {
+                return session_orientation(backend, &me, input, opts, "UserPromptSubmit", true)
+                    .await
+                    .map(Some);
+            }
             if input.hook_event_name == "PostToolUse" {
                 observe_edits(backend, &me, input).await?;
             }
@@ -1644,6 +1859,7 @@ pub async fn claude_code<B: Backend>(
             let telling = Telling {
                 agent: me.id.to_string(),
                 start: false,
+                orientation: None,
                 memories: said,
             };
             Ok(Some(telling_with(output, telling)))
@@ -1885,8 +2101,9 @@ where
             answer = Some(woken);
         }
         // The wait took its time: the answer and the reports after
-        // it get a second of their own.
-        refreshed_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+        // it get an observe window of their own.
+        let refresh = HookBudgets::for_runtime(antigravity::RUNTIME).observe;
+        refreshed_deadline = Some(tokio::time::Instant::now() + refresh);
     } else if event.hook_event_name == "Stop"
         && input.unfinished
         && let Some(record) = armed
@@ -1894,8 +2111,9 @@ where
         // A turn that did not finish (it failed, met a provider
         // limit, or the person stopped it) is followed by no
         // standby: the session no longer listens, and says so. With
-        // a second of its own, as the answer after it has.
-        let second = || tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        // an observe window of its own, as the answer after it has.
+        let refresh = HookBudgets::for_runtime(antigravity::RUNTIME).observe;
+        let second = || tokio::time::Instant::now() + refresh;
         standby_stopped(backend, record, second()).await;
         refreshed_deadline = Some(second());
     }
@@ -3418,6 +3636,111 @@ fn take_telling(output: &mut Value) -> Option<Telling> {
     serde_json::from_value(ours.get("told")?.clone()).ok()
 }
 
+/// Build the full orientation payload for `SessionStart` or for a fallback
+/// `UserPromptSubmit` / `PreInvocation(0)` when `SessionStart` could not
+/// deliver orientation.
+async fn session_orientation<B: Backend>(
+    backend: &B,
+    me: &AgentRecord,
+    input: &HookInput,
+    opts: &ClaudeCodeArgs,
+    event_name: &str,
+    include_prompt_recall: bool,
+) -> Result<Value> {
+    let agents = all_agents(backend).await?;
+    let inbox = drain_inbox(backend, me, input).await?;
+    report_vcs(backend, me, input).await;
+    let mut text = orientation(me, &agents);
+    // Told with the orientation, so every allowance below leaves room for it:
+    // nobody can say who delivers this session's messages, and they stay queued.
+    if let Some(why) = backend.delivery_undecided() {
+        text.push_str("\n\n");
+        text.push_str(&undecided_line(&why));
+    }
+    // The whole text stays within what Claude Code takes as context
+    // ([`CONTEXT_BYTES`]), and gives way in order. The orientation is always
+    // told, and so is the memory block, whose full allowance is kept for it:
+    // what it admits is what `memory_add` and `memory profile --session` say a
+    // session is told. The brief of where the work stands has its own
+    // allowance, less only when the orientation leaves less, and within it its
+    // lower sections give way to its cards and checkpoints. The journal digest
+    // gives way first: it is asked for only the room the allowances and every
+    // waiting message leave, before it is read, since reading it moves this
+    // reader past it. The messages then have what is left, and those that do
+    // not fit stay queued.
+    let waiting_heading = |count: &str| format!("\nMessages waiting ({count}):\n");
+    let all_waiting = messages_within(&inbox, &agents, usize::MAX, waiting_heading).0;
+    let memory_allowance = MEMORY_CONTEXT_BYTES + 4;
+    let brief_room = agentdocker_core::brief::SESSION_BYTES
+        .min(CONTEXT_BYTES.saturating_sub(text.len() + memory_allowance + MESSAGES_FRAME + 2));
+    let room = CONTEXT_BYTES
+        .saturating_sub(text.len() + brief_room + 2 + memory_allowance + all_waiting.len() + 2);
+    let digest = journal_within(backend, me, opts.digest_entries, opts.digest_chars, room).await;
+    let (memory, mut said) = memory_profile(backend, me, MEMORY_PROFILE_CHARS).await;
+    let (recalled, also) = if include_prompt_recall {
+        match input.prompt.as_deref() {
+            Some(prompt) if me.project.is_some() && person_prompt(prompt) => {
+                let already: std::collections::HashSet<String> = said.iter().cloned().collect();
+                let room = MEMORY_CONTEXT_BYTES.saturating_sub(memory.len() + 2);
+                recall(
+                    backend,
+                    me,
+                    &prompt
+                        .chars()
+                        .take(PROMPT_MEMORY_QUERY_CHARS)
+                        .collect::<String>(),
+                    &already,
+                    "Project memory that may bear on this prompt",
+                    room,
+                )
+                .await
+            }
+            _ => (String::new(), Vec::new()),
+        }
+    } else {
+        compact_memory(
+            backend,
+            me,
+            input.source.as_deref(),
+            input.transcript_path.as_deref(),
+            (&memory, &said),
+        )
+        .await
+    };
+    let brief = work_brief(backend, me, brief_room).await;
+    let journal = if digest.is_empty() {
+        String::new()
+    } else {
+        journal_text(&digest)
+    };
+    // Where the work stands comes first after the orientation.
+    for part in [brief, journal, memory, recalled] {
+        if !part.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&part);
+        }
+    }
+    said.extend(also);
+    // The messages come last. The OpenCode plugin keeps everything before them
+    // in the session's system prompt for every request and tells the messages
+    // once, cutting at their heading.
+    let (waiting, withheld) = messages_within(
+        &inbox,
+        &agents,
+        CONTEXT_BYTES.saturating_sub(text.len()),
+        waiting_heading,
+    );
+    backend.withhold(&withheld);
+    text.push_str(&waiting);
+    let telling = Telling {
+        agent: me.id.to_string(),
+        start: true,
+        orientation: Some(told::orientation_key(me, input.orientation_id())),
+        memories: said,
+    };
+    Ok(telling_with(context_output(event_name, text), telling))
+}
+
 fn context_output(event: &str, text: String) -> Value {
     json!({
         "hookSpecificOutput": {
@@ -3447,6 +3770,30 @@ fn deny_output(path: &Path, message: &str, details: Option<&Value>) -> Value {
          `request_release` tool (`agentdocker request-release <resource>` where that tool \
          is not connected) and wait for its `release_response`, message the holder with \
          `send_message`, wait for the lease to expire, or work on something else.",
+    );
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    })
+}
+
+/// Refusal returned when a `PreToolUse` write hook could not verify staleness
+/// or claim its edit lease within the hook budget because the daemon is
+/// starting or busy. Retrying renews any late-granted lease for the same
+/// holder without conflict.
+pub(crate) fn deny_timeout_output(paths: &[PathBuf]) -> Value {
+    let target = match paths {
+        [single] => single.display().to_string(),
+        [first, rest @ ..] => format!("{} (+{} more)", first.display(), rest.len()),
+        [] => "the edited file".to_owned(),
+    };
+    let reason = format!(
+        "AgentDocker: could not check or claim the edit lease for {target} in time \
+         (the daemon is starting or busy). Retry the edit; if this keeps happening, \
+         check `agentdocker daemon status`."
     );
     json!({
         "hookSpecificOutput": {
@@ -4117,6 +4464,7 @@ mod tests {
         let telling = |start| Telling {
             agent: "a".into(),
             start,
+            orientation: None,
             memories: vec!["m1".into()],
         };
         assert_eq!(opencode_tellings(Some(telling(true))), [telling(true)]);
@@ -9090,5 +9438,549 @@ mod tests {
         .await;
         assert_eq!(out, None);
         assert_eq!(input_waiting.standby_ends(), vec![StandbyEnd::Stopped]);
+    }
+
+    #[test]
+    fn per_runtime_budgets_bound_critical_paths_and_keep_observe_hooks_short() {
+        use std::time::Duration;
+        let claude = HookBudgets::for_runtime(RUNTIME);
+        let agy = HookBudgets::for_runtime(antigravity::RUNTIME);
+        let codex = HookBudgets::for_runtime("codex");
+        let opencode = HookBudgets::for_runtime("opencode");
+
+        assert_eq!(
+            claude.coordination(HookBudgetKind::SessionStart),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            claude.coordination(HookBudgetKind::PreToolWrite),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            claude.coordination(HookBudgetKind::PromptHandover),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            claude.coordination(HookBudgetKind::Observe),
+            Duration::from_secs(1)
+        );
+
+        assert_eq!(agy, claude);
+        assert_eq!(
+            codex.coordination(HookBudgetKind::PromptHandover),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            codex.coordination(HookBudgetKind::Interrupt),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            codex.coordination(HookBudgetKind::Observe),
+            Duration::from_secs(1)
+        );
+
+        assert_eq!(
+            opencode.coordination(HookBudgetKind::SessionStart),
+            Duration::from_millis(3_500)
+        );
+        assert_eq!(
+            opencode.coordination(HookBudgetKind::PreToolWrite),
+            Duration::from_millis(3_500)
+        );
+        assert_eq!(
+            opencode.coordination(HookBudgetKind::Observe),
+            Duration::from_secs(1)
+        );
+        assert_eq!(opencode.stdout_reserve, Duration::from_millis(250));
+        assert!(
+            opencode.session_start + opencode.stdout_reserve < Duration::from_secs(5),
+            "OpenCode stays safely inside already-installed 5s plugins"
+        );
+        assert_eq!(
+            claude.autostart_for(HookBudgetKind::PreToolWrite),
+            claude.pre_tool_write,
+            "write-lease hooks give a starting daemon the full write budget"
+        );
+        assert_eq!(
+            claude.autostart_for(HookBudgetKind::Observe),
+            Duration::from_secs(1),
+            "observe hooks keep autostart capped at 1s"
+        );
+    }
+
+    /// Cold SessionStart times out via a deterministic delayed Backend mock:
+    /// no told file is written, stdout reserve still writes the plain `{}`
+    /// answer cleanly, the turn's next hook (`PreInvocation(0)` /
+    /// `UserPromptSubmit`) delivers full orientation exactly once, a `/clear`
+    /// conversation change re-orients, and OpenCode never steals `SessionStart`
+    /// on `UserPromptSubmit`.
+    #[tokio::test]
+    async fn cold_session_start_timeout_falls_back_to_next_prompt_and_orients_once() {
+        struct DelayedStart;
+        impl Backend for DelayedStart {
+            async fn call(&self, _: Request) -> Result<Response> {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                unreachable!()
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let mut me = agent("agy-conv1111", true);
+        me.spec.runtime = antigravity::RUNTIME.into();
+        me.spec.labels.insert("session_id".into(), "conv-1".into());
+        let born = me.process_started_at.or(me.started_at);
+        let opts = ClaudeCodeArgs {
+            memory_home: Some(home.path().to_owned()),
+            ..opts()
+        };
+
+        // 1. Cold SessionStart misses its budget: no orientation delivered and
+        //    no told file written.
+        let start_event = antigravity::Event {
+            conversation_id: "conv-1".into(),
+            cwd: Some(std::env::temp_dir()),
+            hook_event_name: "SessionStart".into(),
+            ..antigravity::Event::default()
+        };
+        let antigravity::Step::Engine(start_input) = start_event.step().unwrap() else {
+            panic!("SessionStart must be an Engine step");
+        };
+        let budget = std::time::Duration::from_millis(25);
+        let deadline = tokio::time::Instant::now() + budget;
+        let (ran, timed_out) =
+            run_bounded_claude_code(&DelayedStart, &start_input, &opts, deadline, budget).await;
+        assert!(timed_out);
+        assert!(ran.unwrap_err().to_string().contains("hook budget"));
+        let told = told::Told::at(home.path(), me.id.as_str()).unwrap();
+        assert!(
+            !told.oriented(&told::orientation_key(&me, "conv-1"), born),
+            "timed-out SessionStart must not mark session oriented"
+        );
+        // Plain `{}` answer still flushes through the stdout reserve even after
+        // `deadline` has elapsed.
+        let budgets = HookBudgets::for_runtime(antigravity::RUNTIME);
+        let plain = start_event.answer(None).expect("SessionStart answers {}");
+        assert_eq!(plain, json!({}));
+        assert!(
+            budgets.stdout_deadline(deadline) > tokio::time::Instant::now(),
+            "stdout reserve keeps a write window open after coordination timeout"
+        );
+
+        // 2. First PreInvocation(0) of the same turn delivers orientation.
+        let prompt_event = antigravity::Event {
+            conversation_id: "conv-1".into(),
+            cwd: Some(std::env::temp_dir()),
+            hook_event_name: "PreInvocation".into(),
+            invocation_num: Some(0),
+            last_user_input: Some(crate::agy::FIRST_PROMPT_STANDBY.into()),
+            ..antigravity::Event::default()
+        };
+        let antigravity::Step::Engine(prompt_input) = prompt_event.step().unwrap() else {
+            panic!("PreInvocation(0) must be an Engine step");
+        };
+        let mock_orientation = || {
+            Mock::with(vec![
+                Response::Agent { agent: me.clone() },
+                Response::Agents {
+                    aliases: Default::default(),
+                    agents: vec![me.clone()],
+                },
+                Response::Messages {
+                    messages: Vec::new(),
+                },
+            ])
+        };
+        let backend = mock_orientation();
+        let mut fallback = claude_code(&backend, &prompt_input, &opts)
+            .await
+            .unwrap()
+            .expect("PreInvocation(0) must deliver missed orientation");
+        let text = fallback["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.contains("AgentDocker: this session is agent `agy-conv1111`"),
+            "{text}"
+        );
+        let agy_answer = prompt_event.answer(Some(&fallback)).unwrap();
+        assert!(
+            agy_answer["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("agy-conv1111"),
+            "{agy_answer}"
+        );
+        let telling = take_telling(&mut fallback).expect("fallback emits start telling");
+        assert!(telling.start);
+        assert_eq!(
+            telling.orientation.as_deref(),
+            Some(told::orientation_key(&me, "conv-1").as_str())
+        );
+
+        // 3. Once stdout delivery records `telling`, a second PreInvocation(0)
+        //    must NOT repeat orientation.
+        telling.delivered(home.path());
+        assert!(told.oriented(&told::orientation_key(&me, "conv-1"), born));
+        let second_backend = Mock::with(vec![
+            Response::Agent { agent: me.clone() },
+            Response::Messages {
+                messages: Vec::new(),
+            },
+        ]);
+        let second = claude_code(&second_backend, &prompt_input, &opts)
+            .await
+            .unwrap();
+        assert!(
+            second.is_none(),
+            "oriented session must not repeat orientation on subsequent prompts: {second:?}"
+        );
+
+        // 4. Switching conversations (`/clear`) in the same process changes
+        //    `orientation_session`, so a missed SessionStart re-orients once.
+        let mut cleared_event = prompt_event.clone();
+        cleared_event.conversation_id = "conv-2".into();
+        let antigravity::Step::Engine(mut cleared_input) = cleared_event.step().unwrap() else {
+            panic!("PreInvocation(0) must be an Engine step");
+        };
+        // Antigravity rewrites `session_id` back to the process's original
+        // conversation while keeping `orientation_session` on `conv-2`.
+        cleared_input.session_id = "conv-1".into();
+        let cleared_backend = mock_orientation();
+        let mut cleared = claude_code(&cleared_backend, &cleared_input, &opts)
+            .await
+            .unwrap()
+            .expect("/clear with missed SessionStart must re-orient on PreInvocation(0)");
+        assert!(
+            cleared["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("AgentDocker: this session is agent `agy-conv1111`")
+        );
+        let cleared_telling = take_telling(&mut cleared).unwrap();
+        assert_eq!(
+            cleared_telling.orientation.as_deref(),
+            Some(told::orientation_key(&me, "conv-2").as_str())
+        );
+
+        // 5. OpenCode fires UserPromptSubmit before experimental.chat.system.transform
+        //    (SessionStart), so UserPromptSubmit must NOT steal orientation there.
+        let opencode_input = HookInput {
+            hook_event_name: "UserPromptSubmit".into(),
+            session_id: "oc-1".into(),
+            cwd: Some(std::env::temp_dir()),
+            runtime: Some("opencode"),
+            ..HookInput::default()
+        };
+        let mut oc_me = agent("opencode-oc-1", true);
+        oc_me.spec.runtime = "opencode".into();
+        oc_me.spec.labels.insert("session_id".into(), "oc-1".into());
+        let oc_backend = Mock::with(vec![
+            Response::Agent { agent: oc_me },
+            Response::Messages {
+                messages: Vec::new(),
+            },
+        ]);
+        assert!(
+            claude_code(&oc_backend, &opencode_input, &opts)
+                .await
+                .unwrap()
+                .is_none(),
+            "OpenCode UserPromptSubmit leaves orientation to SessionStart"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_tool_write_denies_on_slow_or_starting_daemon_and_keeps_reads_and_unreachable_open()
+    {
+        struct Slow;
+        impl Backend for Slow {
+            async fn call(&self, _: Request) -> Result<Response> {
+                std::future::pending().await
+            }
+        }
+        struct Starting;
+        impl Backend for Starting {
+            async fn call(&self, _: Request) -> Result<Response> {
+                Err(crate::client::StartTimedOut("agentd is still starting".into()).into())
+            }
+        }
+        struct Unreachable;
+        impl Backend for Unreachable {
+            async fn call(&self, _: Request) -> Result<Response> {
+                bail!("cannot reach agentd: connection refused")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        let write_input = HookInput {
+            hook_event_name: "PreToolUse".into(),
+            session_id: "s1".into(),
+            cwd: Some(dir.path().to_owned()),
+            tool_name: Some("Edit".into()),
+            tool_input: Some(json!({"file_path": file.to_string_lossy()})),
+            ..HookInput::default()
+        };
+        let read_input = HookInput {
+            tool_name: Some("Read".into()),
+            ..write_input.clone()
+        };
+        let budget = std::time::Duration::from_millis(20);
+
+        // Slow daemon on write -> deny with retry message.
+        let (ran, timed_out) = run_bounded_claude_code(
+            &Slow,
+            &write_input,
+            &opts(),
+            tokio::time::Instant::now() + budget,
+            budget,
+        )
+        .await;
+        assert!(timed_out);
+        let denied = ran
+            .unwrap()
+            .expect("slow PreToolUse write must return deny output");
+        assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+        let reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("Retry the edit"), "{reason}");
+        assert!(reason.contains("agentdocker daemon status"), "{reason}");
+
+        // Antigravity translates the same deny into `{decision: "deny", reason}`.
+        let agy_event = antigravity::Event {
+            hook_event_name: "PreToolUse".into(),
+            ..antigravity::Event::default()
+        };
+        let agy_denied = agy_event.answer(Some(&denied)).unwrap();
+        assert_eq!(agy_denied["decision"], "deny");
+        assert!(
+            agy_denied["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Retry the edit")
+        );
+
+        // Typed StartTimedOut on write -> deny with retry message.
+        let (ran, timed_out) = run_bounded_claude_code(
+            &Starting,
+            &write_input,
+            &opts(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(timed_out);
+        assert_eq!(
+            ran.unwrap().unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // Unreachable daemon on write -> fail open.
+        let (ran, timed_out) = run_bounded_claude_code(
+            &Unreachable,
+            &write_input,
+            &opts(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(!timed_out);
+        assert!(ran.is_err(), "unreachable daemon must stay fail-open");
+
+        // Slow and starting daemons on Read -> stay fail-open.
+        let (ran, timed_out) = run_bounded_claude_code(
+            &Slow,
+            &read_input,
+            &opts(),
+            tokio::time::Instant::now() + budget,
+            budget,
+        )
+        .await;
+        assert!(timed_out);
+        assert!(ran.is_err(), "slow PreToolUse Read stays fail-open");
+
+        let (ran, timed_out) = run_bounded_claude_code(
+            &Starting,
+            &read_input,
+            &opts(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(timed_out);
+        assert!(ran.is_err(), "starting PreToolUse Read stays fail-open");
+    }
+
+    /// A claim that the daemon grants after the hook's deadline leaves the
+    /// lease held by this agent while the first write is denied. Retrying the
+    /// edit renews that same lease cleanly with no self-conflict.
+    #[tokio::test]
+    async fn late_granted_edit_lease_renews_cleanly_on_retry_without_self_conflict() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LateClaimDaemon {
+            daemon: Arc<agentd::daemon::Daemon>,
+            delay_claim: AtomicBool,
+            claim_reached: Arc<tokio::sync::Notify>,
+            proceed_late_claim: Arc<tokio::sync::Notify>,
+            late_done: Arc<tokio::sync::Notify>,
+        }
+
+        impl Backend for LateClaimDaemon {
+            async fn call(&self, request: Request) -> Result<Response> {
+                if matches!(request, Request::Claim { .. })
+                    && self.delay_claim.swap(false, Ordering::SeqCst)
+                {
+                    let daemon = Arc::clone(&self.daemon);
+                    let proceed = Arc::clone(&self.proceed_late_claim);
+                    let done = Arc::clone(&self.late_done);
+                    self.claim_reached.notify_one();
+                    tokio::spawn(async move {
+                        proceed.notified().await;
+                        let resp = daemon.handle(request).await;
+                        assert!(
+                            matches!(resp, Response::Lease { .. }),
+                            "late claim must succeed on daemon: {resp:?}"
+                        );
+                        done.notify_one();
+                    });
+                    return std::future::pending().await;
+                }
+                Ok(self.daemon.handle(request).await)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        agentdocker_host::dirs::secure_state_dir(&home).unwrap();
+        let socket = home.join("agentd.sock");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let file = work.join("edit.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let daemon = Arc::new(agentd::daemon::Daemon::open(home, socket).unwrap());
+        let session_id = "late-grant-session";
+        let claim_reached = Arc::new(tokio::sync::Notify::new());
+        let proceed_late_claim = Arc::new(tokio::sync::Notify::new());
+        let late_done = Arc::new(tokio::sync::Notify::new());
+        let backend = LateClaimDaemon {
+            daemon: Arc::clone(&daemon),
+            delay_claim: AtomicBool::new(false),
+            claim_reached: Arc::clone(&claim_reached),
+            proceed_late_claim: Arc::clone(&proceed_late_claim),
+            late_done: Arc::clone(&late_done),
+        };
+        let edit_input = HookInput {
+            hook_event_name: "PreToolUse".into(),
+            session_id: session_id.into(),
+            cwd: Some(work.clone()),
+            tool_name: Some("Edit".into()),
+            tool_input: Some(json!({"file_path": file.to_string_lossy()})),
+            ..HookInput::default()
+        };
+        // Register the session up front so the timed-out attempt reaches
+        // `Request::Claim` deterministically without racing initial registration.
+        let me = ensure_registered(&backend, &edit_input).await.unwrap();
+        backend.delay_claim.store(true, Ordering::SeqCst);
+
+        // 1. First attempt reaches `Request::Claim` and hits its hook budget:
+        //    the write is denied for retry while the in-flight claim waits.
+        let budget = std::time::Duration::from_millis(50);
+        let (ran, timed_out) = run_bounded_claude_code(
+            &backend,
+            &edit_input,
+            &opts(),
+            tokio::time::Instant::now() + budget,
+            budget,
+        )
+        .await;
+        assert!(timed_out);
+        assert_eq!(
+            ran.unwrap().unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // Let the late grant commit on the real daemon after the hook denied.
+        proceed_late_claim.notify_one();
+        late_done.notified().await;
+        let canonical = agentdocker_host::project::canonical(&file);
+        let resource = format!("path:{}", canonical.display());
+        let Response::Leases { leases } = daemon
+            .handle(Request::Leases {
+                agent: None,
+                resource: None,
+            })
+            .await
+        else {
+            panic!("expected leases");
+        };
+        assert!(
+            leases
+                .iter()
+                .any(|lease| lease.holder == me.id && lease.resource.to_string() == resource),
+            "late grant must be held by this agent: {leases:?}"
+        );
+
+        // 2. Retry succeeds without self-conflict and keeps the lease held.
+        let (retry, retry_timed_out) = run_bounded_claude_code(
+            &backend,
+            &edit_input,
+            &opts(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(!retry_timed_out);
+        assert_eq!(
+            retry.unwrap(),
+            None,
+            "retrying after a late grant must renew the same lease without conflict"
+        );
+
+        // 3. Another agent is still blocked by the renewed lease.
+        let Response::Agent { agent: other } = daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "other-editor".into(),
+                    runtime: RUNTIME.into(),
+                    workdir: Some(work),
+                    ..AgentSpec::default()
+                },
+                pid: None,
+                session: None,
+            })
+            .await
+        else {
+            panic!("failed to register other agent");
+        };
+        let conflict = daemon
+            .handle(Request::Claim {
+                agent: other.id.to_string(),
+                resource,
+                mode: LeaseMode::Exclusive,
+                amount: None,
+                ttl_secs: 600,
+                note: None,
+                wait_secs: 0,
+                priority: 0,
+                automatic: true,
+                actor: None,
+                fresh: false,
+            })
+            .await;
+        assert!(
+            matches!(
+                conflict,
+                Response::Error {
+                    code: ErrorCode::Conflict,
+                    ..
+                }
+            ),
+            "another agent must still see the conflict: {conflict:?}"
+        );
     }
 }

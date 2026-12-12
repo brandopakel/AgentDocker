@@ -648,6 +648,7 @@ impl Event {
     pub fn step(&self) -> Option<Step> {
         let base = || HookInput {
             session_id: self.conversation_id.clone(),
+            orientation_session: Some(self.conversation_id.clone()),
             cwd: self.cwd.clone(),
             runtime: Some(RUNTIME),
             ..HookInput::default()

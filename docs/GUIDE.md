@@ -1193,7 +1193,20 @@ should be told before it starts — the journal since it last looked, the
 project's memory, and anything it read that has gone stale. Codex's
 `SessionStart` hook and the OpenCode plugin tell a new session the
 project's memory too. Before an edit, `PreToolUse` refuses
-one to a file changed since the session read it. A folder observation
+one to a file changed since the session read it, and claims an exclusive edit lease
+for the session (`Stop` gives those edit leases back when the turn ends; a lease the
+session claimed itself — a worktree, a branch, the build campaign — is not touched
+until the session releases it, its TTL runs out, or the session ends). If `agentd` is
+starting up or busy under heavy load and the write-lease check cannot finish within
+the hook budget, `PreToolUse` denies the edit and asks the session to retry rather
+than letting an unleased write proceed (retrying renews any lease that landed late
+with no conflict; if retries keep timing out, check `agentdocker daemon status`).
+Reads and observe-only hooks always fail open, and if `agentd` is unreachable (for
+example with `AGENTDOCKER_NO_AUTOSTART=1` and no running daemon), edits still proceed
+rather than locking you out. If a cold `SessionStart` misses its budget before
+delivering orientation, the turn's next prompt hook (`UserPromptSubmit` in Claude
+Code and Codex, `PreInvocation` in `agy`, or the next request in OpenCode) delivers
+the orientation once instead. A folder observation
 remembers children that were deleted; reread their absence before writing
 one back. A target that was and remains absent, or whose content is unchanged
 despite sibling edits, stays fresh while the directory baseline is retained.
@@ -1201,11 +1214,7 @@ An own edit clears only when its current identity matches recorded evidence.
 Unknown or expired evidence requires a reread; a watcher flush alone cannot
 prove that all operating-system events arrived. In a folder removed from the desktop's project list the
 hooks do nothing at all until it is listed again: added back, or one of its
-sessions opened in the desktop. `PreToolUse` takes a lease on the
-file about to be edited and `Stop` gives those edit leases back when the
-turn ends; a lease the session claimed itself — a worktree, a branch, the
-build campaign — is not touched until the session releases it, its TTL runs
-out, or the session ends.
+sessions opened in the desktop.
 
 For the Antigravity CLI (`agy`), `agentdocker setup antigravity` adds one
 named hook, `agentdocker`, to `~/.gemini/config/hooks.json`, and leaves every

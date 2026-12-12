@@ -19,7 +19,7 @@
 //! hook. A child's prompt, which carries its parent's `session_id`, is
 //! told apart by its `agent_id` and reports nothing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentdocker_core::{
     ActivityObservation, AgentRecord, AgentSpec, Envelope, MessageId, ReportedActivity, Request,
@@ -387,9 +387,10 @@ fn nearest_codex_host(table: &[agentdocker_host::procinfo::Process], mut pid: u3
 }
 
 pub(super) async fn run(client: &Client) -> Result<()> {
+    let budgets = super::HookBudgets::for_runtime("codex");
     // stdin is a provider-owned pipe. Poll before every read, with bounded
     // retained bytes; a malformed or never-closed stream cannot hang a turn.
-    let input = read_input(0, std::time::Duration::from_secs(1))?;
+    let input = read_input(0, budgets.observe)?;
     // Word that Codex ran this hook, as it does only once the person has
     // trusted it: `setup --health` reads it. Only for an input Codex sent.
     agentdocker_host::runtimes::hook_ran("codex");
@@ -409,6 +410,12 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         return Ok(());
     }
     let observed_at = Utc::now();
+    let write_paths = codex_write_paths(&input);
+    let budget_kind = codex_budget_kind(&input, !write_paths.is_empty());
+    let budget = budgets.coordination(budget_kind);
+    let client = client
+        .clone()
+        .with_start_timeout(Some(budgets.autostart_for(budget_kind)));
     let table = agentdocker_host::procinfo::processes().context("cannot inspect hook parent")?;
     #[cfg(unix)]
     let parent = std::os::unix::process::parent_id();
@@ -417,11 +424,16 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     let pid = nearest_codex_host(&table, parent).context("hook has no Codex CLI ancestor")?;
     if std::env::var(agentdocker_host::provider_input::CODEX_INPUT_ENV).as_deref() == Ok("1") {
         let id = std::env::var("AGENTDOCKER_AGENT_ID").context("Codex bridge hook has no owner")?;
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            client.call(&Request::Inspect { agent: id }),
-        )
-        .await??;
+        let deadline = tokio::time::Instant::now() + budget;
+        let response =
+            tokio::time::timeout_at(deadline, client.call(&Request::Inspect { agent: id }))
+                .await
+                .with_context(|| {
+                    format!(
+                        "coordination exceeded the {} hook budget",
+                        super::format_budget(budget)
+                    )
+                })??;
         let Response::Agent { agent } = response else {
             bail!("Codex bridge owner is unavailable");
         };
@@ -430,7 +442,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
             "Codex bridge hook does not belong to the managed provider"
         );
         crate::input_status::adapter_contact(
-            client,
+            &client,
             agent.id.as_str(),
             agent.process_started_at,
             agentdocker_core::AdapterKind::Hooks,
@@ -438,15 +450,28 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         .await;
         // The bridge reports activity and supplies the next ordinary input turn.
         // Running legacy stop continuations here would compete with that queue.
-        // The project's memory is no input, so its session start is told it.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-        let start = tokio::time::timeout_at(deadline, session_start(client, &input, &agent))
-            .await
-            .unwrap_or_else(|_| Delivery::empty());
+        // The project's memory is no input, so its session start (or its first
+        // root prompt if SessionStart did not deliver) is told it.
+        let home = agentdocker_host::dirs::home();
+        let start = tokio::time::timeout_at(deadline, async {
+            if input.hook_event_name == "SessionStart" {
+                session_start(&client, &input, &agent).await
+            } else if input.is_root()
+                && input.hook_event_name == "UserPromptSubmit"
+                && needs_orientation(&home, &agent, &input.session_id)
+            {
+                session_start_for_event(&client, &input, &agent, "UserPromptSubmit").await
+            } else {
+                Delivery::empty()
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Delivery::empty());
+        let flush_deadline = budgets.stdout_deadline(deadline);
         if !start.is_empty() {
-            deliver(client, Some(agent.id.as_str()), start, 1, deadline).await?;
+            deliver(&client, Some(agent.id.as_str()), start, 1, flush_deadline).await?;
         }
-        report_model(client, &input, &agent, observed_at, deadline).await;
+        report_model(&client, &input, &agent, observed_at, flush_deadline).await;
         return Ok(());
     }
     let started_at =
@@ -459,15 +484,17 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         if !plain_codex_host(&table, pid) {
             return Ok(());
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            end_session(client, &input, pid, started_at),
-        )
-        .await
-        .context("session end exceeded the four-second hook budget")??;
+        tokio::time::timeout(budget, end_session(&client, &input, pid, started_at))
+            .await
+            .with_context(|| {
+                format!(
+                    "session end exceeded the {} hook budget",
+                    super::format_budget(budget)
+                )
+            })??;
         return Ok(());
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + budget;
     let mut emission_agent = None;
     // A terminal conversation's hooks deliver through its queue directly: the
     // native receiver proves its hooks descend from the terminal, and these
@@ -479,25 +506,25 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     let mut shared = None;
     // The record a root prompt's model is reported for, once delivered.
     let mut reporting = None;
-    let delivery = tokio::time::timeout_at(deadline, async {
+    let ran = tokio::time::timeout_at(deadline, async {
         let checkout = input.cwd.canonicalize()?;
         let native = crate::mcp::native_identity::Context::from_host(pid, checkout.clone(), &table)?;
         let agent = if let Some(context) = native {
             shared = context.shared_profile().map(std::path::Path::to_path_buf);
             let meta = json!({"threadId":input.session_id, "sessionId":input.session_id});
             let mut keyed = false;
-            let agent = match context.resolve(client, &meta).await {
+            let agent = match context.resolve(&client, &meta).await {
                 Ok(agent) => agent,
                 Err(error) if crate::mcp::native_identity::unbound(&error) => {
                     terminal = true;
                     // Its terminal, when one proves it; else the
                     // conversation itself, by its key.
-                    match context.resolve_terminal(client, &meta).await {
+                    match context.resolve_terminal(&client, &meta).await {
                         Ok(agent) => agent,
                         Err(error) if crate::mcp::native_identity::unbound(&error) => {
                             keyed = true;
                             context
-                                .attach(client, &meta, agentdocker_core::AdapterKind::Hooks)
+                                .attach(&client, &meta, agentdocker_core::AdapterKind::Hooks)
                                 .await?
                         }
                         Err(error) => return Err(error),
@@ -508,11 +535,11 @@ pub(super) async fn run(client: &Client) -> Result<()> {
             // What the attach answered decides, not which resolver ran: a
             // record of the conversation with a process is reported as one.
             if keyed && agent.keyed_only() {
-                report_keyed(client, &input, agent, observed_at).await?
+                report_keyed(&client, &input, agent, observed_at).await?
             } else {
                 let owner = agent.pid.context("native hook binding lacks a terminal PID")?;
                 let birth = agent.process_started_at.context("native hook binding lacks a process birth")?;
-                finish_report(client, &input, agent, &checkout, owner, birth, observed_at).await?
+                finish_report(&client, &input, agent, &checkout, owner, birth, observed_at).await?
             }
         } else {
             ensure!(
@@ -520,7 +547,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                     agentdocker_host::procinfo::runtime_of(&p.argv) == Some("codex")),
                 "Codex hook host has no supported native binding"
             );
-            report(client, &input, pid, started_at, observed_at).await?
+            report(&client, &input, pid, started_at, observed_at).await?
         };
         emission_agent = agent.as_ref().map(|a| a.id.to_string());
         // A subagent's start and stop report and nothing more: what a hook
@@ -536,7 +563,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
             .filter(|_| input.hook_event_name == "SessionStart");
         if input.hook_event_name == "PreToolUse"
             && let Some(agent) = &agent
-            && let Some(denied) = claim_edits(client, &input, agent).await?
+            && let Some(denied) = claim_edits(&client, &input, agent).await?
         {
             return Ok(Delivery {
                 output: denied,
@@ -545,7 +572,8 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                 told: None,
             });
         }
-        // A root prompt is told the memories that bear on it too.
+        // A root prompt is told the memories that bear on it too (and any
+        // missed SessionStart orientation if SessionStart did not deliver).
         let prompting = agent
             .clone()
             .filter(|_| input.is_root() && input.hook_event_name == "UserPromptSubmit");
@@ -561,7 +589,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                 let bound = match shared.as_deref() {
                     Some(profile) if agent.pid.is_some() => {
                         match crate::codex_input::external::ensure_started_control(
-                            client, &agent, profile,
+                            &client, &agent, profile,
                         )
                         .await
                         {
@@ -577,10 +605,10 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                 if bound {
                     Ok(Delivery::empty())
                 } else {
-                    prepare(client, &input, agent.id.to_string()).await
+                    prepare(&client, &input, agent.id.to_string()).await
                 }
             }
-            Some(agent) => match crate::codex_input::external::ensure_started(client, &agent).await
+            Some(agent) => match crate::codex_input::external::ensure_started(&client, &agent).await
             {
                 Ok(true) => {
                     let context = crate::codex_input::external::hooks::context(&agent, &input.hook_event_name, &input.session_id, deadline).await?;
@@ -588,46 +616,136 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                         "hookEventName": input.hook_event_name, "additionalContext": text
                     }})), acknowledgement: None, continuation: None, told: None })
                 },
-                Ok(false) => prepare(client, &input, agent.id.to_string()).await,
+                Ok(false) => prepare(&client, &input, agent.id.to_string()).await,
                 Err(error) => {
                     eprintln!("Native Codex input could not start: {error}");
-                    prepare(client, &input, agent.id.to_string()).await
+                    prepare(&client, &input, agent.id.to_string()).await
                 }
             },
             None => Ok(Delivery::empty()),
         }?;
-        let delivery = match (&prompting, input.prompt.as_deref()) {
-            (Some(agent), Some(prompt)) => {
-                // What the session has been told, listed under AgentDocker's home.
-                let known = super::told::Told::at(&agentdocker_host::dirs::home(), agent.id.as_str())
-                    .as_ref()
-                    .map(super::told::Told::read)
-                    .unwrap_or_default();
-                let (memory, said) = super::prompt_memory(client, agent, prompt, &known).await;
-                let telling = super::Telling {
-                    agent: agent.id.to_string(),
-                    start: false,
-                    memories: said,
-                };
-                with_memory(delivery, memory, telling)
+        let delivery = match &prompting {
+            Some(agent) => {
+                let home = agentdocker_host::dirs::home();
+                prompt_delivery(&client, &input, agent, delivery, Some(&home)).await
             }
-            _ => delivery,
+            None => delivery,
         };
         match starting {
             // No path answers a session start with anything of its own.
             Some(agent) if delivery.is_empty() => {
-                Ok(session_start(client, &input, &agent).await)
+                Ok(session_start(&client, &input, &agent).await)
             }
             _ => Ok(delivery),
         }
     })
-    .await
-    .context("coordination exceeded the four-second hook budget")??;
-    let delivered = deliver(client, emission_agent.as_deref(), delivery, 1, deadline).await;
+    .await;
+    let flush_deadline = budgets.stdout_deadline(deadline);
+    let delivery = match ran {
+        Ok(Ok(delivery)) => delivery,
+        Ok(Err(err)) if crate::client::is_start_timed_out(&err) && !write_paths.is_empty() => {
+            eprintln!("agentdocker hook codex (PreToolUse): {err:#}; denying write for retry");
+            let denied = Delivery {
+                output: super::deny_timeout_output(&write_paths),
+                acknowledgement: None,
+                continuation: None,
+                told: None,
+            };
+            return deliver(&client, None, denied, 1, flush_deadline).await;
+        }
+        Err(_) if !write_paths.is_empty() => {
+            eprintln!(
+                "agentdocker hook codex (PreToolUse): coordination exceeded the {} hook budget; denying write for retry",
+                super::format_budget(budget)
+            );
+            let denied = Delivery {
+                output: super::deny_timeout_output(&write_paths),
+                acknowledgement: None,
+                continuation: None,
+                told: None,
+            };
+            return deliver(&client, None, denied, 1, flush_deadline).await;
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "coordination exceeded the {} hook budget",
+                super::format_budget(budget)
+            ));
+        }
+    };
+    let delivered = deliver(
+        &client,
+        emission_agent.as_deref(),
+        delivery,
+        1,
+        flush_deadline,
+    )
+    .await;
     if let Some(agent) = &reporting {
-        report_model(client, &input, agent, observed_at, deadline).await;
+        report_model(&client, &input, agent, observed_at, flush_deadline).await;
     }
     delivered
+}
+
+fn codex_write_paths(input: &Input) -> Vec<PathBuf> {
+    if input.hook_event_name != "PreToolUse" {
+        return Vec::new();
+    }
+    let Some(tool_input) = input.tool_input.as_ref().filter(|_| {
+        matches!(
+            input.tool_name.as_deref(),
+            Some("apply_patch" | "Edit" | "Write")
+        )
+    }) else {
+        return Vec::new();
+    };
+    super::patch_paths(tool_input, Some(&input.cwd))
+}
+
+fn codex_budget_kind(input: &Input, is_write: bool) -> super::HookBudgetKind {
+    use super::HookBudgetKind;
+    match input.hook_event_name.as_str() {
+        "SessionStart" => HookBudgetKind::SessionStart,
+        "PreToolUse" if is_write => HookBudgetKind::PreToolWrite,
+        "UserPromptSubmit" | "Stop" | "SessionEnd" => HookBudgetKind::PromptHandover,
+        "Interrupt" => HookBudgetKind::Interrupt,
+        _ => HookBudgetKind::Observe,
+    }
+}
+
+fn needs_orientation(home: &Path, agent: &AgentRecord, session_id: &str) -> bool {
+    if agent.project.is_none() {
+        return false;
+    }
+    let Some(told) = super::told::Told::at(home, agent.id.as_str()) else {
+        return false;
+    };
+    let key = super::told::orientation_key(agent, session_id);
+    let born = agent.process_started_at.or(agent.started_at);
+    !told.oriented(&key, born)
+}
+
+/// Bound Codex's write-edit lease claim to `deadline`, denying the write with a
+/// retry message if coordination times out or autostart returns `StartTimedOut`,
+/// while leaving unreachable/non-timeout errors fail-open.
+#[cfg(test)]
+async fn bounded_claim_edits<B: Backend>(
+    backend: &B,
+    input: &Input,
+    agent: &AgentRecord,
+    deadline: tokio::time::Instant,
+) -> Result<Option<Value>> {
+    let write_paths = codex_write_paths(input);
+    match tokio::time::timeout_at(deadline, claim_edits(backend, input, agent)).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(err)) if crate::client::is_start_timed_out(&err) && !write_paths.is_empty() => {
+            Ok(Some(super::deny_timeout_output(&write_paths)))
+        }
+        Err(_) if !write_paths.is_empty() => Ok(Some(super::deny_timeout_output(&write_paths))),
+        Ok(Err(err)) => Err(err),
+        Err(_) => bail!("coordination exceeded the hook budget"),
+    }
 }
 
 /// Whether the hook's host is a `codex` command itself, its hooks run
@@ -858,8 +976,53 @@ async fn session_start<B: Backend>(backend: &B, input: &Input, agent: &AgentReco
     if !input.is_root() || input.hook_event_name != "SessionStart" {
         return Delivery::empty();
     }
-    if agent.project.is_none() {
+    session_start_for_event(backend, input, agent, "SessionStart").await
+}
+
+/// Build Codex's `SessionStart` context (brief + memory profile + compact
+/// recall) under `event_name`, carrying a `start: true` [`super::Telling`]
+/// keyed by this session's incarnation and conversation.
+async fn session_start_for_event<B: Backend>(
+    backend: &B,
+    input: &Input,
+    agent: &AgentRecord,
+    event_name: &str,
+) -> Delivery {
+    if !input.is_root() || agent.project.is_none() {
         return Delivery::empty();
+    }
+    let orientation = Some(super::told::orientation_key(agent, &input.session_id));
+    let (memory, said) = session_start_parts(backend, input, agent).await;
+    let told = Some(super::Telling {
+        agent: agent.id.to_string(),
+        start: true,
+        orientation,
+        memories: said,
+    });
+    if memory.is_empty() {
+        return Delivery {
+            told,
+            ..Delivery::empty()
+        };
+    }
+    Delivery {
+        output: json!({"hookSpecificOutput": {
+            "hookEventName": event_name,
+            "additionalContext": memory
+        }}),
+        acknowledgement: None,
+        continuation: None,
+        told,
+    }
+}
+
+async fn session_start_parts<B: Backend>(
+    backend: &B,
+    input: &Input,
+    agent: &AgentRecord,
+) -> (String, Vec<String>) {
+    if agent.project.is_none() {
+        return (String::new(), Vec::new());
     }
     let (mut memory, mut said) =
         super::memory_profile(backend, agent, super::MEMORY_PROFILE_CHARS).await;
@@ -891,26 +1054,62 @@ async fn session_start<B: Backend>(backend: &B, input: &Input, agent: &AgentReco
             format!("{brief}\n\n{memory}")
         };
     }
-    let told = Some(super::Telling {
-        agent: agent.id.to_string(),
-        start: true,
-        memories: said,
-    });
-    if memory.is_empty() {
-        return Delivery {
-            told,
-            ..Delivery::empty()
+    (memory, said)
+}
+
+/// Attach prompt memory recall to a root `UserPromptSubmit` delivery, and if
+/// `SessionStart` orientation has not been delivered for this incarnation yet,
+/// prepend the `SessionStart` brief + profile block and mark `start: true` so
+/// it is recorded once stdout is written.
+async fn prompt_delivery<B: Backend>(
+    backend: &B,
+    input: &Input,
+    agent: &AgentRecord,
+    mut delivery: Delivery,
+    home: Option<&Path>,
+) -> Delivery {
+    let fallback = home.is_some_and(|h| needs_orientation(h, agent, &input.session_id));
+    if fallback {
+        let (mut combined, mut said) = session_start_parts(backend, input, agent).await;
+        if let Some(prompt) = input.prompt.as_deref() {
+            let known: std::collections::HashSet<String> = said.iter().cloned().collect();
+            let (recalled, also) = super::prompt_memory(backend, agent, prompt, &known).await;
+            if !recalled.is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str("\n\n");
+                }
+                combined.push_str(&recalled);
+                said.extend(also);
+            }
+        }
+        let telling = super::Telling {
+            agent: agent.id.to_string(),
+            start: true,
+            orientation: Some(super::told::orientation_key(agent, &input.session_id)),
+            memories: said,
         };
+        if combined.is_empty() {
+            delivery.told = Some(telling);
+            return delivery;
+        }
+        return with_memory(delivery, combined, telling);
     }
-    Delivery {
-        output: json!({"hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": memory
-        }}),
-        acknowledgement: None,
-        continuation: None,
-        told,
-    }
+    let Some(prompt) = input.prompt.as_deref() else {
+        return delivery;
+    };
+    let known = home
+        .and_then(|h| super::told::Told::at(h, agent.id.as_str()))
+        .as_ref()
+        .map(super::told::Told::read)
+        .unwrap_or_default();
+    let (memory, said) = super::prompt_memory(backend, agent, prompt, &known).await;
+    let telling = super::Telling {
+        agent: agent.id.to_string(),
+        start: false,
+        orientation: None,
+        memories: said,
+    };
+    with_memory(delivery, memory, telling)
 }
 
 /// A prompt's delivery with the memories that bear on it after whatever it
@@ -1173,6 +1372,7 @@ mod tests {
         let telling = crate::hooks::Telling {
             agent: "agent-1".into(),
             start: false,
+            orientation: None,
             memories: vec!["m1".into()],
         };
         let empty = with_memory(Delivery::empty(), "memory".into(), telling.clone());
@@ -1652,6 +1852,7 @@ mod tests {
             Some(crate::hooks::Telling {
                 agent: record.id.to_string(),
                 start: true,
+                orientation: Some(super::super::told::orientation_key(&record, "fixture")),
                 memories: vec![rule.id.to_string(), news.id.to_string()],
             }),
             "the list begins again with what this start says, once written"
@@ -2371,5 +2572,214 @@ mod tests {
         assert_eq!(activity("PostToolUse"), Some(ReportedActivity::Working));
         assert_eq!(activity("SessionStart"), None);
         assert_eq!(activity("SessionEnd"), None);
+    }
+
+    #[tokio::test]
+    async fn codex_user_prompt_delivers_missed_session_start_orientation_once() {
+        use agentdocker_core::ProjectRef;
+        use agentdocker_core::memory::Memory;
+
+        let home = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let mut record = AgentRecord::new(
+            AgentSpec {
+                name: "codex-42".into(),
+                runtime: "codex".into(),
+                ..AgentSpec::default()
+            },
+            false,
+            now,
+        );
+        record.pid = Some(42);
+        record.process_started_at = Some(now);
+        record.project = Some(ProjectRef::directory("/work/alpha"));
+        let project = record.project.as_ref().unwrap().id();
+        let kept = Memory::new(
+            project,
+            "lead",
+            "Run verify.sh before pushing a round",
+            vec![],
+            None,
+            now,
+        )
+        .unwrap();
+
+        let prompt_input = Input {
+            hook_event_name: "UserPromptSubmit".into(),
+            session_id: "thread-cold".into(),
+            cwd: PathBuf::from("/work/alpha"),
+            stop_hook_active: false,
+            tool_name: None,
+            tool_input: None,
+            agent_id: None,
+            agent_type: None,
+            prompt: Some("how do we verify before pushing?".into()),
+            source: None,
+            transcript_path: None,
+            model: None,
+            turn_id: None,
+        };
+
+        // SessionStart missed delivery (no told file yet): UserPromptSubmit
+        // delivers the SessionStart profile and records start=true once written.
+        let backend = Mock::with(vec![
+            Response::Memories {
+                memories: vec![kept.clone()],
+                left_out: Vec::new(),
+            },
+            Response::error(
+                agentdocker_core::ErrorCode::Invalid,
+                "malformed request: unknown variant `brief`",
+            ),
+            Response::Memories {
+                memories: vec![kept.clone()],
+                left_out: Vec::new(),
+            },
+        ]);
+        let first = prompt_delivery(
+            &backend,
+            &prompt_input,
+            &record,
+            Delivery::empty(),
+            Some(home.path()),
+        )
+        .await;
+        let text = first.output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("missed SessionStart delivered on UserPromptSubmit");
+        assert!(text.contains(kept.id.as_str()), "{text}");
+        let telling = first.told.as_ref().expect("fallback carries start telling");
+        assert!(telling.start);
+        assert_eq!(
+            telling.orientation.as_deref(),
+            Some(super::super::told::orientation_key(&record, "thread-cold").as_str())
+        );
+
+        // Once stdout delivery records the telling, the next prompt must not
+        // repeat the SessionStart profile.
+        telling.delivered(home.path());
+        let second_backend = Mock::with(vec![Response::Memories {
+            memories: vec![kept.clone()],
+            left_out: Vec::new(),
+        }]);
+        let second = prompt_delivery(
+            &second_backend,
+            &prompt_input,
+            &record,
+            Delivery::empty(),
+            Some(home.path()),
+        )
+        .await;
+        assert!(
+            !second_backend
+                .requests()
+                .iter()
+                .any(|req| matches!(req, Request::MemoryProfile { .. } | Request::Brief { .. })),
+            "second prompt must not repeat SessionStart orientation"
+        );
+        assert_eq!(second.output, json!({}));
+    }
+
+    #[tokio::test]
+    async fn codex_pre_tool_write_denies_on_slow_or_starting_daemon_and_keeps_unreachable_open() {
+        struct Slow;
+        impl Backend for Slow {
+            async fn call(&self, _: Request) -> Result<Response> {
+                std::future::pending().await
+            }
+        }
+        struct Starting;
+        impl Backend for Starting {
+            async fn call(&self, _: Request) -> Result<Response> {
+                Err(crate::client::StartTimedOut("agentd is starting".into()).into())
+            }
+        }
+        struct Unreachable;
+        impl Backend for Unreachable {
+            async fn call(&self, _: Request) -> Result<Response> {
+                bail!("cannot reach agentd: connection refused")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = AgentRecord::new(
+            AgentSpec {
+                name: "codex-42".into(),
+                runtime: "codex".into(),
+                ..AgentSpec::default()
+            },
+            false,
+            Utc::now(),
+        );
+        let write_input = Input {
+            hook_event_name: "PreToolUse".into(),
+            session_id: "thread-1".into(),
+            cwd: dir.path().to_path_buf(),
+            stop_hook_active: false,
+            tool_name: Some("apply_patch".into()),
+            tool_input: Some(json!({
+                "input": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n+x\n*** End Patch\n"
+            })),
+            agent_id: None,
+            agent_type: None,
+            prompt: None,
+            source: None,
+            transcript_path: None,
+            model: None,
+            turn_id: None,
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+        let slow = bounded_claim_edits(&Slow, &write_input, &record, deadline)
+            .await
+            .unwrap()
+            .expect("slow daemon must deny write for retry");
+        assert_eq!(slow["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(
+            slow["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("Retry the edit")
+        );
+
+        let starting = bounded_claim_edits(
+            &Starting,
+            &write_input,
+            &record,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("starting daemon must deny write for retry");
+        assert_eq!(starting["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        assert!(
+            bounded_claim_edits(
+                &Unreachable,
+                &write_input,
+                &record,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await
+            .is_err(),
+            "unreachable daemon stays fail-open"
+        );
+
+        let read_input = Input {
+            tool_name: Some("shell".into()),
+            tool_input: Some(json!({"command": "ls"})),
+            ..write_input
+        };
+        assert_eq!(
+            bounded_claim_edits(
+                &Slow,
+                &read_input,
+                &record,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(20),
+            )
+            .await
+            .unwrap(),
+            None,
+            "non-write PreToolUse stays open"
+        );
     }
 }

@@ -60,6 +60,26 @@ impl StreamRetries {
     }
 }
 
+/// Autostart spawned a daemon (or observed one already starting) and the wait
+/// ran out before it answered. Distinct from an unreachable or fatally broken
+/// daemon so `PreToolUse` write hooks can deny with a retry message rather than
+/// failing open without a lease.
+#[derive(Debug)]
+pub struct StartTimedOut(pub String);
+
+impl std::fmt::Display for StartTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartTimedOut {}
+
+/// Whether `error` carries [`StartTimedOut`] anywhere in its cause chain.
+pub fn is_start_timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<StartTimedOut>())
+}
+
 #[derive(Clone)]
 pub struct Client {
     socket: PathBuf,
@@ -237,13 +257,14 @@ impl Client {
                 .checked_duration_since(Instant::now())
                 .filter(|rest| !rest.is_zero())
             else {
-                bail!(
+                return Err(StartTimedOut(format!(
                     "agentd did not come up at {} within {timeout:?}: {} (see {}):\n{}",
                     self.socket.display(),
                     observation.words(),
                     log_path.display(),
                     log_tail(&log_path, 6)
-                );
+                ))
+                .into());
             };
             tokio::time::sleep(rest.min(Duration::from_millis(50))).await;
         }
@@ -575,6 +596,15 @@ async fn wait_for_start(
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) if absent(&err) => {
+                return Err(StartTimedOut(format!(
+                    "agentd did not come up at {} within {timeout:?} (see {}):\n{}",
+                    socket.display(),
+                    log_path.display(),
+                    log_tail(log_path, 6)
+                ))
+                .into());
             }
             Err(err) => {
                 return Err(err).with_context(|| {
@@ -1399,6 +1429,24 @@ mod stream_tests {
             format!("{error:#}").contains("did not come up"),
             "{error:#}"
         );
+        assert!(
+            is_start_timed_out(&error),
+            "startup timeout must carry typed StartTimedOut: {error:#}"
+        );
+        // A daemon that exits fatally before listening is unreachable, not slow.
+        let exited = client
+            .start_with(&home, Duration::from_secs(1), || {
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", "exit 1"])
+                    .spawn()
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            !is_start_timed_out(&exited),
+            "non-zero daemon exit must not read as StartTimedOut: {exited:#}"
+        );
         assert_eq!(
             unsafe { libc::kill(pid as i32, 0) },
             -1,
@@ -1432,7 +1480,12 @@ mod stream_tests {
         let long = PathBuf::from(format!("/tmp/{}.sock", "x".repeat(paths::SOCKET_PATH_MAX)));
         let client = Client::new(Some(long));
         let started = Instant::now();
-        let err = client.call(&Request::Ping).await.unwrap_err().to_string();
+        let err = client.call(&Request::Ping).await.unwrap_err();
+        assert!(
+            !is_start_timed_out(&err),
+            "path error is unreachable: {err:#}"
+        );
+        let err = err.to_string();
         assert!(err.contains("bytes"), "{err}");
         assert!(err.contains("AGENTDOCKER_SOCKET"), "{err}");
         assert!(

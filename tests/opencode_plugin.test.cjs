@@ -47,7 +47,9 @@ async function start({ answers, prompt, opening = orientation }) {
     spawnSync(_binary, _args, options) {
       const event = JSON.parse(options.input)
       calls.push(event)
-      const answer = event.hook_event_name === "SessionStart" ? opening : answers(event) ?? {}
+      const resolved = typeof opening === "function" ? opening(event) : opening
+      const answer = event.hook_event_name === "SessionStart" ? resolved : answers(event) ?? {}
+      if (answer === null) return { status: 1, stdout: "" }
       return { status: 0, stdout: JSON.stringify(answer) }
     },
   }
@@ -353,6 +355,30 @@ const tests = {
     await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, { system: [] })
     await t.event("session.idle")
     assert.equal(t.delivered().length, 1)
+  },
+
+  // A SessionStart that failed or timed out (no context) is never cached empty:
+  // the next request retries SessionStart and delivers orientation once.
+  async "a failed SessionStart is not cached empty and retries on the next request"() {
+    let starts = 0
+    const t = await start({
+      answers: () => null,
+      prompt: () => Promise.resolve(),
+      opening: () => {
+        starts++
+        return starts === 1 ? null : orientation
+      },
+    })
+    assert.deepEqual(Array.from(t.first.system), [], "failed start adds nothing")
+    assert.equal(starts, 1)
+    const second = { system: [] }
+    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, second)
+    assert.deepEqual(Array.from(second.system), ["Orientation."], "retried and oriented")
+    assert.equal(starts, 2)
+    const third = { system: [] }
+    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, third)
+    assert.deepEqual(Array.from(third.system), ["Orientation."], "cached once delivered")
+    assert.equal(starts, 2, "never re-fetches after successful orientation")
   },
 }
 
