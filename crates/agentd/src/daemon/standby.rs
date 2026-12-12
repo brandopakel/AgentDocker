@@ -3296,4 +3296,139 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn register_applies_launch_grant_before_releasing_state_lock_for_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = open(&dir);
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("Agentfile.toml"), "").unwrap();
+
+        let old_lead = match daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "old-lead".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(project_dir.clone()),
+                    ..AgentSpec::default()
+                },
+                pid: None,
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("expected old-lead agent, got {other:?}"),
+        };
+        assert!(matches!(
+            daemon
+                .handle(Request::RoleAssign {
+                    from: HUMAN.into(),
+                    agent: old_lead.id.to_string(),
+                    add: vec!["lead".into()],
+                    remove: Vec::new(),
+                    replace: Vec::new(),
+                })
+                .await,
+            Response::Agent { .. }
+        ));
+
+        let pid = std::process::id();
+        let born = agentdocker_host::procinfo::start_time(pid).unwrap();
+        assert!(matches!(
+            daemon
+                .handle(Request::PrepareLaunch {
+                    from: HUMAN.into(),
+                    project: Some(project_dir.display().to_string()),
+                    pid,
+                    born,
+                    role: Some(LaunchRole {
+                        role: "lead".into(),
+                        replace: vec![old_lead.id.clone()],
+                    }),
+                    standby_secs: Some(3600),
+                })
+                .await,
+            Response::Ok
+        ));
+
+        daemon.expect_watcher();
+        let (sender, mut pending) = tokio::sync::mpsc::channel(8);
+        daemon.set_watcher_attach(sender);
+
+        let registering = {
+            let daemon = daemon.clone();
+            let project_dir = project_dir.clone();
+            tokio::spawn(async move {
+                daemon
+                    .handle(Request::Register {
+                        spec: AgentSpec {
+                            name: "new-lead".into(),
+                            runtime: "antigravity".into(),
+                            workdir: Some(project_dir),
+                            ..AgentSpec::default()
+                        },
+                        pid: Some(pid),
+                        session: None,
+                    })
+                    .await
+            })
+        };
+
+        let attachment = tokio::time::timeout(std::time::Duration::from_secs(2), pending.recv())
+            .await
+            .unwrap()
+            .expect("register requests checkout watcher attachment");
+
+        // While `Register` is parked awaiting checkout-watcher attachment (after
+        // dropping the registration state lock), any concurrent reader must
+        // already observe the pre-launch role replacement and standby grant.
+        let agents = match daemon
+            .handle(Request::List {
+                all: false,
+                project: None,
+                labels: Default::default(),
+            })
+            .await
+        {
+            Response::Agents { agents, .. } => agents,
+            other => panic!("expected agents list, got {other:?}"),
+        };
+        let listed_new = agents
+            .iter()
+            .find(|a| a.spec.name == "new-lead")
+            .expect("new-lead already visible in registry during watcher attach");
+        assert_eq!(listed_new.roles(), vec!["lead"]);
+        assert_eq!(
+            listed_new
+                .standby
+                .as_ref()
+                .map(|s| (s.bound_secs, s.launched)),
+            Some((3600, true))
+        );
+        let listed_old = agents
+            .iter()
+            .find(|a| a.id == old_lead.id)
+            .expect("old-lead present");
+        assert!(
+            listed_old.roles().is_empty(),
+            "old-lead must already be displaced before state lock drops: {:?}",
+            listed_old.roles()
+        );
+
+        attachment.ack.send(Ok(())).unwrap();
+        let registered = match registering.await.unwrap() {
+            Response::Agent { agent } => agent,
+            other => panic!("expected registered agent, got {other:?}"),
+        };
+        assert_eq!(registered.roles(), vec!["lead"]);
+        assert_eq!(
+            registered
+                .standby
+                .as_ref()
+                .map(|s| (s.bound_secs, s.launched)),
+            Some((3600, true))
+        );
+    }
 }
