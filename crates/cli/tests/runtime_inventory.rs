@@ -162,3 +162,158 @@ fn runtimes_reads_the_daemons_own_machine_and_notes_a_closed_browser() {
         );
     }
 }
+
+#[test]
+fn runtimes_reports_unfinished_setup_from_daemon_in_json_and_table() {
+    let tmp = tempfile::Builder::new()
+        .prefix("ad-rt-setup-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = tmp.path().join("home");
+    let socket = tmp.path().join("d.sock");
+    let machine = tmp.path().join("machine");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\necho '1.0.0 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(&machine).unwrap();
+    std::fs::write(
+        machine.join(".claude.json"),
+        r#"{"mcpServers":{"agentdocker":{"command":"/bin/other","args":[]}}}"#,
+    )
+    .unwrap();
+
+    // Run plain `agentdocker setup` against the same `home` and `machine`: stops with a refusal receipt.
+    let refused = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
+        .arg("setup")
+        .env_clear()
+        .env("HOME", &machine)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("AGENTDOCKER_HOME", &home)
+        .env("AGENTDOCKER_NO_AUTOSTART", "1")
+        .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+
+    // Add a newer interrupted `applying` receipt for Codex so `runtimes` proves
+    // it distinguishes `partly written` from `never written` through the daemon.
+    std::thread::sleep(Duration::from_millis(30));
+    let codex = bin.join("codex");
+    std::fs::write(&codex, "#!/bin/sh\necho 'codex 1.0.0'\n").unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let preview = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
+        .args(["setup", "codex", "--preview", "--json"])
+        .env_clear()
+        .env("HOME", &machine)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("AGENTDOCKER_HOME", &home)
+        .env("AGENTDOCKER_NO_AUTOSTART", "1")
+        .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let codex_plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let codex_id = codex_plan["id"].as_str().unwrap().to_owned();
+    let codex_receipt = home.join("setup").join(format!("{codex_id}.json"));
+    let saved = std::fs::read_to_string(&codex_receipt).unwrap();
+    std::fs::write(
+        &codex_receipt,
+        saved.replacen(r#""phase": "prepared""#, r#""phase": "applying""#, 1),
+    )
+    .unwrap();
+
+    let daemon = RunningDaemon::start(&home, &socket, &machine, &bin);
+
+    // JSON output from `agentdocker runtimes --json` carries `unfinished_setup`.
+    let json_out = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
+        .args(["runtimes", "--json"])
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .env_clear()
+        .env("HOME", &machine)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("AGENTDOCKER_HOME", &home)
+        .env("AGENTDOCKER_NO_AUTOSTART", "1")
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let runtimes: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let claude_rt = runtimes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "claude-code")
+        .expect("claude-code in runtimes");
+    assert_eq!(claude_rt["unfinished_setup"]["phase"], "refused");
+    assert_eq!(
+        claude_rt["unfinished_setup"]["write_state"],
+        "never_written"
+    );
+    assert_eq!(
+        claude_rt["unfinished_setup"]["next_command"],
+        "agentdocker setup claude-code --health"
+    );
+    let codex_rt = runtimes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "codex")
+        .expect("codex in runtimes");
+    assert_eq!(codex_rt["unfinished_setup"]["id"], codex_id);
+    assert_eq!(codex_rt["unfinished_setup"]["phase"], "applying");
+    assert_eq!(
+        codex_rt["unfinished_setup"]["write_state"],
+        "partly_written"
+    );
+
+    // Table output prints distinct callouts for `never written` and `partly written`.
+    let table_out = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
+        .arg("runtimes")
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .env_clear()
+        .env("HOME", &machine)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("AGENTDOCKER_HOME", &home)
+        .env("AGENTDOCKER_NO_AUTOSTART", "1")
+        .output()
+        .unwrap();
+    assert!(
+        table_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&table_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&table_out.stdout);
+    let refused_line = stdout
+        .lines()
+        .find(|line| line.starts_with("Unfinished setup (") && line.contains("Claude Code"))
+        .unwrap_or_else(|| panic!("expected Claude Code unfinished-setup line in:\n{stdout}"));
+    assert!(refused_line.contains("never written"), "{refused_line}");
+    assert!(
+        refused_line.contains("agentdocker setup claude-code --health"),
+        "{refused_line}"
+    );
+    let applying_line = stdout
+        .lines()
+        .find(|line| line.starts_with("Unfinished setup (Codex)"))
+        .unwrap_or_else(|| panic!("expected Codex unfinished-setup line in:\n{stdout}"));
+    assert!(applying_line.contains("partly written"), "{applying_line}");
+    assert!(
+        applying_line.contains(&format!("agentdocker setup --apply {codex_id}")),
+        "{applying_line}"
+    );
+    assert!(
+        applying_line.contains(&format!("agentdocker setup --undo {codex_id}")),
+        "{applying_line}"
+    );
+}

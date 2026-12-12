@@ -4,8 +4,27 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use agentdocker_host::{dirs, lock, project};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
+
+/// Another AgentDocker setup operation already holds a target configuration
+/// lock. Distinct from an apply failure so callers leave the saved receipt
+/// untouched.
+#[derive(Debug)]
+pub(crate) struct Contended(String);
+
+impl std::fmt::Display for Contended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Contended {}
+
+/// Whether `error` carries [`Contended`] anywhere in its cause chain.
+pub(crate) fn is_contended(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<Contended>())
+}
 
 pub(crate) struct Guard {
     targets: BTreeSet<PathBuf>,
@@ -33,14 +52,16 @@ impl Guard {
                 );
                 let path = directory.join(format!("{key}.lock"));
                 dirs::private_file(&path, true, false)?;
-                locks.push(
-                    lock::try_exclusive_existing(&path)?.with_context(|| {
-                        format!(
+                locks.push(match lock::try_exclusive_existing(&path)? {
+                    Some(lock) => lock,
+                    None => {
+                        return Err(Contended(format!(
                             "another AgentDocker setup operation is editing {}; try again after it finishes",
                             target.display()
-                        )
-                    })?,
-                );
+                        ))
+                        .into());
+                    }
+                });
             }
         }
         Ok(Self {
@@ -88,7 +109,10 @@ mod tests {
         std::os::unix::fs::symlink(&profile, &alias).unwrap();
         let target = profile.join("config.json");
         let guard = Guard::acquire([target.clone()]).unwrap();
-        assert!(Guard::acquire([alias.join("config.json")]).is_err());
+        let err = Guard::acquire([alias.join("config.json")])
+            .err()
+            .expect("alias must contend");
+        assert!(is_contended(&err), "{err:#}");
         assert!(Guard::acquire([profile.join("other.json")]).is_ok());
         std::fs::write(&target, "{}").unwrap();
         guard.covers(&alias.join("config.json")).unwrap();

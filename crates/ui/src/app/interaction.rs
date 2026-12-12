@@ -540,6 +540,7 @@ fn a_keyboard_choice_that_opens_the_dialog_leaves_the_focus_there() {
         running: 0,
         support_tier,
         missing_capabilities,
+        unfinished_setup: None,
     }];
     project_page(&mut app, &fixture_root("keel"));
     let mut window = window(&app);

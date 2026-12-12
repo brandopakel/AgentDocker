@@ -4958,7 +4958,18 @@ async fn run() -> Result<()> {
         Command::GateRun { command } => gate_runs::record(&client, command).await?,
         Command::GateRuns(args) => gate_runs::list(&client, args).await?,
         Command::Runtimes { json } => {
-            if let Response::Runtimes { runtimes } = client.call(&Request::Runtimes).await? {
+            if let Response::Runtimes { mut runtimes } = client.call(&Request::Runtimes).await? {
+                // An older daemon may predate `unfinished_setup`. When talking
+                // to the local home's daemon (no explicit `--socket` override),
+                // enrich locally if the daemon returned no unfinished attempts.
+                if socket.is_none() && runtimes.iter().all(|r| r.unfinished_setup.is_none()) {
+                    let setup_dir =
+                        agentdocker_host::dirs::home().join(agentdocker_core::paths::SETUP_DIR);
+                    agentdocker_host::runtimes::setup_receipts::attach_unfinished_setup(
+                        &mut runtimes,
+                        &setup_dir,
+                    );
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&runtimes)?);
                 } else {
@@ -7438,6 +7449,35 @@ fn hooks_column(runtime: &agentdocker_core::RuntimeInfo) -> String {
     }
 }
 
+/// Deduplicated unfinished-setup lines printed under `agentdocker runtimes`,
+/// grouping runtimes that share the same receipt ID.
+fn unfinished_setup_lines(runtimes: &[agentdocker_core::RuntimeInfo]) -> Vec<String> {
+    let mut grouped: Vec<(&agentdocker_core::setup::UnfinishedSetup, Vec<&str>)> = Vec::new();
+    for runtime in runtimes {
+        let Some(unfinished) = runtime.unfinished_setup.as_ref() else {
+            continue;
+        };
+        if let Some((_, labels)) = grouped
+            .iter_mut()
+            .find(|(existing, _)| existing.id == unfinished.id)
+        {
+            labels.push(runtime.label.as_str());
+        } else {
+            grouped.push((unfinished, vec![runtime.label.as_str()]));
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(unfinished, labels)| {
+            format!(
+                "Unfinished setup ({}): {}",
+                labels.join(", "),
+                unfinished.summary_line()
+            )
+        })
+        .collect()
+}
+
 fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
     let mut sorted: Vec<&agentdocker_core::RuntimeInfo> = runtimes.iter().collect();
     sorted.sort_by_key(|r| (!r.installed(), r.support_tier));
@@ -7506,6 +7546,9 @@ fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
             runtime.hooks_missing.join(", "),
             runtime.hooks_fix()
         );
+    }
+    for line in unfinished_setup_lines(runtimes) {
+        println!("\n{line}");
     }
     if runtimes
         .iter()
@@ -8040,6 +8083,7 @@ mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         assert_eq!(
             super::hooks_column(&runtime),
@@ -8053,6 +8097,67 @@ mod tests {
         runtime.hooks = Wiring::Wired;
         runtime.hooks_missing.clear();
         assert_eq!(super::hooks_column(&runtime), "yes");
+    }
+
+    #[test]
+    fn unfinished_setup_lines_deduplicates_receipts_and_names_write_state() {
+        use agentdocker_core::runtime::Wiring;
+        use agentdocker_core::setup::{Phase, UnfinishedSetup, WriteState};
+
+        let shared_refusal = UnfinishedSetup {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            phase: Phase::Refused,
+            write_state: WriteState::NeverWritten,
+            reason: Some("Claude Code MCP configuration needs review".into()),
+            next_command: Some("agentdocker setup claude-code --health".into()),
+        };
+        let applying = UnfinishedSetup {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            phase: Phase::Applying,
+            write_state: WriteState::PartlyWritten,
+            reason: Some("interrupted mid-write".into()),
+            next_command: Some(
+                "agentdocker setup --apply 22222222-2222-4222-8222-222222222222".into(),
+            ),
+        };
+        let mk = |name: &str, label: &str, unfinished: Option<UnfinishedSetup>| {
+            let (support_tier, missing_capabilities) = agentdocker_core::runtime::support_of(name);
+            agentdocker_core::RuntimeInfo {
+                name: name.into(),
+                vendor: "fixture".into(),
+                label: label.into(),
+                cli: Some(format!("/bin/{name}").into()),
+                mcp: Wiring::Missing,
+                hooks: Wiring::Missing,
+                support_tier,
+                missing_capabilities,
+                unfinished_setup: unfinished,
+                ..Default::default()
+            }
+        };
+        let lines = super::unfinished_setup_lines(&[
+            mk("claude-code", "Claude Code", Some(shared_refusal.clone())),
+            mk("codex", "Codex", Some(shared_refusal)),
+            mk("cursor", "Cursor", Some(applying)),
+        ]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("Claude Code, Codex")
+                && lines[0].contains("never written")
+                && lines[0].contains("agentdocker setup claude-code --health"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("Cursor")
+                && lines[1].contains("partly written")
+                && lines[1]
+                    .contains("agentdocker setup --apply 22222222-2222-4222-8222-222222222222")
+                && lines[1]
+                    .contains("agentdocker setup --undo 22222222-2222-4222-8222-222222222222"),
+            "{}",
+            lines[1]
+        );
     }
 
     /// Parse as the binary would, on a thread with room: clap's derived

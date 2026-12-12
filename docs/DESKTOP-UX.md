@@ -1055,8 +1055,7 @@ Peer input needs the opt-in adapters in [CODEX-INPUT.md](CODEX-INPUT.md) and
 **Set up**. **Details** holds the facts the tool has — Support, MCP, Hooks, Shell,
 Version, Command, Browser, URL, Code — and each live session as its name with
 its readiness chip and its contact chips (*MCP · recent*, *Hooks · none*), plus **Review setup**,
-**Check connections** and **Setup history**; an incomplete inventory is the
-alert mark. A tool that declares its MCP servers in each agent's file rather
+**Check connections** and **Setup history**; an unfinished setup attempt and an incomplete inventory each appear as an alert mark. A tool that declares its MCP servers in each agent's file rather
 than in one of its own (Docker Agent) shows MCP as *In each agent's YAML*,
 with the `setup … --agent <file>` command that adds AgentDocker's as its tip;
 its row reads *Set up per agent file* rather than *Integration unavailable*,
@@ -1091,14 +1090,17 @@ receipt was left part-way through an apply or an undo, while this window runs
 no setup operation, was interrupted, and is not shown as in progress: the chip
 reads *Apply interrupted* or *Undo interrupted* with the alert mark and no
 progress ring, its detail says what finishes it (*Connect again to finish it*,
-*Undo again to finish it*), and that button is offered. Fresh
+*Undo again to finish it*), and that button is offered. A `refused` receipt
+shows its reason and next command in the card body, reads *Refused · Nothing was
+written* in the footer, and offers neither **Connect** nor **Undo**. Fresh
 sessions load saved setup; only the provider can request its required approval.
 The connection check is one line per installed tool, a *Configuration
 checked* chip when configuration passes or the alert mark with the first
-problem printed and all of them its detail, and closes with **Close**. Busy is a *Checking…*
+problem printed and all of them its detail (unfinished setup attempts included),
+and closes with **Close**. Busy is a *Checking…*
 chip, and a failure one line beside the alert mark. Setup history lists each
-saved setup with its phase as a chip (*Applied*, *Prepared*, *Undone*), or
-with *Apply interrupted* or *Undo interrupted* for one left part-way. A connection
+saved setup with its phase as a chip (*Applied*, *Prepared*, *Undone*,
+*Refused*), or with *Apply interrupted* or *Undo interrupted* for one left part-way. A connection
 failure retains the last snapshot and clearly pauses daemon actions.
 
 ## Settings and installation
