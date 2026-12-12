@@ -1852,7 +1852,7 @@ mod tests {
             Some(crate::hooks::Telling {
                 agent: record.id.to_string(),
                 start: true,
-                orientation: Some(super::super::told::orientation_key(&record, "thread-1")),
+                orientation: Some(super::super::told::orientation_key(&record, "fixture")),
                 memories: vec![rule.id.to_string(), news.id.to_string()],
             }),
             "the list begins again with what this start says, once written"
@@ -2627,21 +2627,10 @@ mod tests {
                 memories: vec![kept.clone()],
                 left_out: Vec::new(),
             },
-            Response::Brief {
-                brief: agentdocker_core::brief::Brief {
-                    project: "alpha".into(),
-                    project_id: None,
-                    repository: None,
-                    cards: Vec::new(),
-                    checkpoints: Vec::new(),
-                    questions: Vec::new(),
-                    leases: Vec::new(),
-                    checkouts: Vec::new(),
-                    checkouts_clean: 0,
-                    checkouts_unread: 0,
-                    not_covered: Vec::new(),
-                },
-            },
+            Response::error(
+                agentdocker_core::ErrorCode::Invalid,
+                "malformed request: unknown variant `brief`",
+            ),
             Response::Memories {
                 memories: vec![kept.clone()],
                 left_out: Vec::new(),

@@ -876,7 +876,10 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             } else if observe_only_step {
                 match tokio::time::timeout_at(deadline, observe_only(&delivery, &input)).await {
                     Ok(Ok(())) => (Ok(None::<Value>), false),
-                    Ok(Err(err)) => (Err(err), crate::client::is_start_timed_out(&err)),
+                    Ok(Err(err)) => {
+                        let start_timed_out = crate::client::is_start_timed_out(&err);
+                        (Err(err), start_timed_out)
+                    }
                     Err(_) => (
                         Err(anyhow::anyhow!(
                             "coordination exceeded the {} hook budget: deadline has elapsed",
@@ -9522,12 +9525,10 @@ mod tests {
         }
 
         let home = tempfile::tempdir().unwrap();
-        let now = chrono::Utc::now();
         let mut me = agent("agy-conv1111", true);
         me.spec.runtime = antigravity::RUNTIME.into();
         me.spec.labels.insert("session_id".into(), "conv-1".into());
-        me.process_started_at = Some(now);
-        me.started_at = Some(now);
+        let born = me.process_started_at.or(me.started_at);
         let opts = ClaudeCodeArgs {
             memory_home: Some(home.path().to_owned()),
             ..opts()
@@ -9552,7 +9553,7 @@ mod tests {
         assert!(ran.unwrap_err().to_string().contains("hook budget"));
         let told = told::Told::at(home.path(), me.id.as_str()).unwrap();
         assert!(
-            !told.oriented(&told::orientation_key(&me, "conv-1"), Some(now)),
+            !told.oriented(&told::orientation_key(&me, "conv-1"), born),
             "timed-out SessionStart must not mark session oriented"
         );
         // Plain `{}` answer still flushes through the stdout reserve even after
@@ -9620,7 +9621,7 @@ mod tests {
         // 3. Once stdout delivery records `telling`, a second PreInvocation(0)
         //    must NOT repeat orientation.
         telling.delivered(home.path());
-        assert!(told.oriented(&told::orientation_key(&me, "conv-1"), Some(now)));
+        assert!(told.oriented(&told::orientation_key(&me, "conv-1"), born));
         let second_backend = Mock::with(vec![
             Response::Agent { agent: me.clone() },
             Response::Messages {
@@ -9667,6 +9668,7 @@ mod tests {
         let opencode_input = HookInput {
             hook_event_name: "UserPromptSubmit".into(),
             session_id: "oc-1".into(),
+            cwd: Some(std::env::temp_dir()),
             runtime: Some("opencode"),
             ..HookInput::default()
         };
