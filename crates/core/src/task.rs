@@ -130,6 +130,11 @@ impl Column {
         }
     }
 
+    /// Blocked and Cancelled hold a card at the last lane it reached.
+    pub fn is_station(&self) -> bool {
+        !matches!(self, Column::Blocked | Column::Cancelled)
+    }
+
     /// Where the work is under way: a card here is held by its lease.
     pub fn working(&self) -> bool {
         matches!(self, Column::InProgress | Column::Review)

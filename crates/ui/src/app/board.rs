@@ -1,17 +1,6 @@
-//! The board: a project's cards in the lanes its board defines, each
-//! lane one of the card categories (Backlog, Ready, In progress, Review,
-//! Done, Blocked, Cancelled). The person files a card in any lane, drags
-//! one between lanes or along one, opens it to edit what it says, talk on
-//! it and read its history, approves or sends back what waits for them,
-//! and shapes the lanes; an agent pulls from the pull source and the card
-//! says who has it.
-//!
-//! Nothing here is prose. A card's face is its key, its title and its
-//! chips: when it is due, that it waits on something, its tags by name in
-//! their colours, and the holder's mark with its standing chip, or *Ready
-//! to pull*; a red edge is high priority, said in the card's spoken name.
-//! Every control the pointer drags has a button beside it the keyboard and
-//! the workflow driver press.
+//! The board: one row per card, one station per ordinary lane. The map
+//! and Table share the board's reads, settings, filters, editor and moves.
+//! A row's actual lane supplies its actions even when its train is held.
 //!
 //! Time is words too: a card's face says how long it has been in its
 //! lane, the open card lists its stays lane by lane, and the Stats strip
@@ -20,7 +9,7 @@
 //! pull to Done, the median time in Review, and each holder's own.
 use super::chip::{Chip, Tone};
 use super::icons::{Icon, icon};
-use super::style::{Colors, RADIUS_MD, alpha, identity, mix};
+use super::style::{Colors, alpha, identity, mix};
 use super::view::{count_chip, dot, first_line, said, standing_chip, tip};
 use super::*;
 use crate::controls::{
@@ -36,12 +25,7 @@ use iced::{
     widget::{Space, column, container, mouse_area, row, text},
 };
 
-/// The least a lane needs beside the others — a card's words wrap below
-/// this rather than the lanes sharing it.
-const LANE_WIDTH: f32 = 150.0;
-
-/// The well's corner: a step past a card's, so the cards nest in it.
-const WELL_RADIUS: f32 = 12.0;
+mod map;
 
 /// A lane's own tone, for its glyph.
 fn lane_tone(kind: Column, c: Colors) -> iced::Color {
@@ -120,34 +104,6 @@ fn lane_glyph(kind: Column) -> Icon {
         Column::Done => Icon::LaneDone,
         Column::Blocked => Icon::Alert,
         Column::Cancelled => Icon::Close,
-    }
-}
-
-/// The well a lane's cards sit in: a step of tint off the page; a lane a
-/// card is dragged over takes the accent edge, one over its limit amber.
-fn well(c: Colors, target: bool, over: bool) -> container::Style {
-    container::Style {
-        background: Some(
-            if c.dark {
-                mix(c.ground, c.card, 0.6)
-            } else {
-                mix(c.ground, c.raised, 0.55)
-            }
-            .into(),
-        ),
-        text_color: Some(c.text),
-        border: iced::Border {
-            radius: WELL_RADIUS.into(),
-            width: if target || over { 1.5 } else { 0.0 },
-            color: if target {
-                c.accent
-            } else if over {
-                c.amber
-            } else {
-                iced::Color::TRANSPARENT
-            },
-        },
-        ..Default::default()
     }
 }
 
@@ -491,7 +447,7 @@ impl App {
             .iter()
             .filter(|t| t.board.as_deref().unwrap_or(board::MAIN) == board.slug)
             .collect();
-        let mut page = column![self.board_toolbar(&root, &board, c)]
+        let mut page = column![self.map_heading(c), self.board_toolbar(&root, &board, c)]
             .spacing(14)
             .width(Fill);
         // The board is a read like any other. Empty lanes used to stand
@@ -549,52 +505,7 @@ impl App {
             }
             return page.into();
         }
-        let lanes_fit = board.lanes.len() as f32 * LANE_WIDTH
-            + (board.lanes.len().saturating_sub(1)) as f32 * 12.0;
-        let narrow = self.narrow() || self.panes.workspace_width() < lanes_fit;
-        let mut lanes = column![].spacing(12).width(Fill);
-        let mut side_by_side = row![].spacing(12).align_y(Top).width(Fill);
-        for lane in &board.lanes {
-            let mut cards: Vec<&Task> = on_board
-                .iter()
-                .copied()
-                .filter(|t| board.lane_of(t).slug == lane.slug)
-                .collect();
-            cards.sort_by(|a, b| board::order(a, b));
-            let count = cards.len();
-            let shown: Vec<&Task> = cards
-                .into_iter()
-                .filter(|t| self.shown(t, &board))
-                .collect();
-            let column_view = self.lane(&board, lane, &shown, count, narrow, c);
-            if narrow {
-                lanes = lanes.push(column_view);
-            } else {
-                side_by_side = side_by_side.push(container(column_view).width(Fill));
-            }
-        }
-        if !narrow {
-            lanes = lanes.push(side_by_side);
-            if let Some(open) = self
-                .task_open
-                .as_ref()
-                .and_then(|id| on_board.iter().find(|t| &t.id == id))
-            {
-                lanes = lanes.push(self.card_detail(open, &board, c));
-            }
-        }
-        // A drag ends wherever the pointer lets go: over a lane it lands
-        // there, on the card it began at it opens it, elsewhere it is put
-        // back.
-        let lanes: Element<'_, Message> = if self.shell.dragging.is_some() {
-            mouse_area(lanes)
-                .on_release(Message::DragDrop)
-                .on_exit(Message::DragCancel)
-                .into()
-        } else {
-            lanes.into()
-        };
-        page = page.push(lanes);
+        page = page.push(self.board_map(&board, &on_board, &by_card, c));
         if more && all.len() < BOARD_KEEP {
             page = page.push(action(
                 "board-more",
@@ -773,7 +684,7 @@ impl App {
                 "Tags",
                 c,
             ))
-            .push(Space::new().width(Fill))
+            .push(Space::new().width(8))
             .push({
                 let table = self.shell.board_layout == super::shell::BoardLayout::Table;
                 let words = if table { "Lanes" } else { "Table" };
@@ -857,7 +768,7 @@ impl App {
                 "Lanes",
                 c,
             ));
-        bar.into()
+        bar.wrap().vertical_spacing(6).into()
     }
 
     /// The lanes as the person reshapes them: each its name, who it is
@@ -1031,43 +942,51 @@ impl App {
         .into()
     }
 
-    fn lane<'a>(
+    fn lane_header<'a>(
         &'a self,
         board: &agentdocker_core::Board,
         lane: &Lane,
-        cards: &[&'a Task],
         count: usize,
-        inline_detail: bool,
+        width: f32,
         c: Colors,
     ) -> Element<'a, Message> {
         let slug = lane.slug.clone();
         let over = lane.over(count);
-        let mut header = row![
-            tip(
-                icon(lane_glyph(lane.category), lane_tone(lane.category, c), 14.0),
-                format!(
-                    "{}{}",
-                    lane.category.label(),
-                    if lane.slug == board.pull_source {
-                        " · agents pull from here"
-                    } else {
-                        ""
-                    }
-                ),
-                c
+        let name = tip(
+            text(lane.name.to_uppercase())
+                .size(12)
+                .font(style::HEADING)
+                .width(Fill)
+                .align_x(Center)
+                .color(if over { c.red } else { c.text }),
+            format!(
+                "{} · {}{}",
+                lane.name,
+                lane.category.label(),
+                if lane.slug == board.pull_source {
+                    " · agents pull from here"
+                } else {
+                    ""
+                }
             ),
-            text(lane.name.clone()).size(13).font(style::UI),
-            said(
-                format!("lane-count-{slug}"),
-                match lane.wip {
-                    Some(wip) => format!("{count} of {wip}"),
-                    None => count.to_string(),
-                },
-                count_chip(count, over, c),
-            ),
-            Space::new().width(Fill),
-        ]
-        .spacing(8)
+            c,
+        );
+        let mut header = row![said(
+            format!("lane-count-{slug}"),
+            match lane.wip {
+                Some(wip) => format!("{count} of {wip}"),
+                None => count.to_string(),
+            },
+            match lane.wip {
+                Some(wip) => text(format!("{count}/{wip}"))
+                    .size(12)
+                    .font(style::HEADING)
+                    .color(if over { c.red } else { c.muted })
+                    .into(),
+                None => count_chip(count, false, c),
+            },
+        )]
+        .spacing(2)
         .align_y(Center);
         if lane.category.terminal() && count > 0 {
             header = header.push(tip(
@@ -1103,9 +1022,7 @@ impl App {
             "Add a card",
             c,
         ));
-        let mut body = column![container(header).padding([2, 4])]
-            .spacing(8)
-            .width(Fill);
+        let mut body = column![name, header].align_x(Center).spacing(3).width(Fill);
         let draft = self
             .selected_project_root()
             .and_then(|project| self.shell.task_drafts.get(&project));
@@ -1130,36 +1047,43 @@ impl App {
                 body = body.push(super::view::error_line("quick-add-error", error, c));
             }
         }
-        for card in cards {
-            body = body.push(self.card(card, board, inline_detail, c));
-        }
+        self.lane_drop(lane, container(body).width(width).padding([4, 2]).into(), c)
+    }
+
+    fn lane_drop<'a>(
+        &self,
+        lane: &Lane,
+        body: Element<'a, Message>,
+        c: Colors,
+    ) -> Element<'a, Message> {
         let target = self
             .shell
             .drag_target
             .as_ref()
-            .is_some_and(|(lane, _)| *lane == slug);
-        let well_view = container(body)
-            .padding(10)
-            .width(Fill)
-            .style(move |_| well(c, target, over));
-        if self.shell.dragging.is_some() {
-            mouse_area(well_view)
-                .on_enter(Message::DragOver(slug.clone(), None))
-                .into()
-        } else {
-            well_view.into()
-        }
+            .is_some_and(|(l, before)| *l == lane.slug && before.is_none());
+        let slug = lane.slug.clone();
+        mouse_area(container(body).style(move |_| {
+            if target {
+                container::Style::default()
+                    .background(c.accent_soft)
+                    .border(iced::Border::default().color(c.accent).width(2))
+            } else {
+                container::Style::default()
+            }
+        }))
+        .on_enter(Message::DragOver(slug.clone(), None))
+        .on_exit(Message::DragLeave(slug, None))
+        .into()
     }
 
-    /// One card: its key, title and marks; opened in place on a narrow
-    /// board, with its editor under it.
-    fn card(
-        &self,
-        task: &Task,
+    fn card<'a>(
+        &'a self,
+        task: &'a Task,
         board: &agentdocker_core::Board,
-        inline_detail: bool,
+        grid: map::Grid,
+        times: Option<&CardTimes>,
         c: Colors,
-    ) -> Element<'_, Message> {
+    ) -> Element<'a, Message> {
         let id = task.id.clone();
         let open = self.task_open.as_ref() == Some(&id);
         let lane = board.lane_of(task);
@@ -1204,7 +1128,8 @@ impl App {
             .holder()
             .map(|a| (self.name_of(a.as_str()), a.as_str()));
         let today = chrono::Local::now().date_naive();
-        // The foot is one line of chips that wraps in a narrow lane.
+        // Keep the chips with the title, even when the last stations
+        // are beyond the right edge of a narrow viewport.
         let mut foot = row![].spacing(5).align_y(Center);
         let mut words: Vec<String> = Vec::new();
         if let Some(due) = task.due {
@@ -1216,30 +1141,34 @@ impl App {
             foot = foot.push(due_chip(format!("task-due-{id}"), due, today).view(c));
             words.push(format!("{state} {}", due.format("%b %-d")));
         }
-        // How long its lane has had it: words, not a colour.
-        if let Some(secs) = in_lane_secs(
+        let loaded = self.tasks.value();
+        let route = map::Route::new(
             task,
-            self.tasks
-                .value()
-                .and_then(|b| b.times.iter().find(|t| t.task == id)),
-            chrono::Utc::now(),
-        ) {
-            let in_lane = span_words(secs);
-            foot = foot.push(text(format!("{in_lane} in lane")).size(11).color(c.muted));
-            words.push(format!("{in_lane} in lane"));
+            board,
+            times,
+            loaded.map_or(&[], |b| &b.cards),
+            matches!(hold.claim, Claim::Held { .. }),
+            c,
+        );
+        let since = in_lane_secs(task, times, chrono::Utc::now()).map(span_words);
+        if let Some(age) = &since {
+            words.push(format!("{age} in lane"));
         }
-        if !task.external_blocker.trim().is_empty() || !task.blocked_by.is_empty() {
-            let mut waiting = Chip::new(
-                format!("task-waiting-{id}"),
-                Some(Icon::Hourglass),
-                "Waiting",
-                Tone::Attention,
-            );
-            if !task.external_blocker.trim().is_empty() {
-                waiting = waiting.detail(first_line(&task.external_blocker, 120));
+        words.push(lane.name.clone());
+        if !lane.name.eq_ignore_ascii_case(route.word) {
+            words.push(route.word.to_owned());
+        }
+        if matches!(route.word, "WAITING" | "BLOCKED") {
+            if let Some(blocker) = &route.blocker {
+                let mut waiting = format!("waiting on {}", blocker.handle);
+                if blocker.additional > 0 {
+                    waiting.push_str(&format!(" and {} more", blocker.additional));
+                }
+                words.push(waiting);
             }
-            foot = foot.push(waiting.view(c));
-            words.push("waiting on something".into());
+            if !task.external_blocker.trim().is_empty() {
+                words.push(format!("waiting on {}", task.external_blocker.trim()));
+            }
         }
         if task.priority == Priority::High {
             words.push("high priority".into());
@@ -1285,7 +1214,7 @@ impl App {
                     foot = foot.push(chip);
                 }
             }
-            None if lane.slug == board.pull_source => {
+            None if lane.slug == board.pull_source && route.word == "QUEUED" => {
                 foot = foot.push(super::chip::chip(
                     format!("task-ready-{id}"),
                     None,
@@ -1296,23 +1225,40 @@ impl App {
             }
             None => {}
         }
-        let foot = foot.wrap().vertical_spacing(4);
         let dense = self.shell.board_dense;
-        let mut head = column![
-            text(task.key.clone())
-                .size(11)
-                .font(style::HEADING)
-                .color(c.faint),
-            text(first_line(&task.title, 120))
-                .size(13)
-                .font(style::UI)
-                .wrapping(iced::widget::text::Wrapping::Word),
-        ]
-        .spacing(if dense { 2 } else { 5 })
-        .width(Fill);
+        let initial = holder
+            .as_ref()
+            .filter(|_| route.word != "UNHELD")
+            .and_then(|(name, _)| name.chars().next())
+            .map(|ch| ch.to_uppercase().take(1).collect())
+            .unwrap_or_default();
+        let mut summary = column![route.title(task, grid, c)].width(grid.title);
         if !dense {
-            head = head.push(foot);
+            summary = summary.push(foot.wrap().vertical_spacing(3));
         }
+        let track = map::Track {
+            grid,
+            route,
+            initial,
+            colors: c,
+            dense,
+        };
+        // Reveal the full row height, not just the key's text bounds.
+        let key = container(row![Space::new().height(track.height()), summary].align_y(Center))
+            .id(format!("map-key-{id}"))
+            .padding([if dense { 1 } else { 3 }, 0])
+            .width(grid.title);
+        let head = row![
+            key,
+            Element::new(track),
+            text(since.unwrap_or_default())
+                .size(13)
+                .font(style::MONO)
+                .color(c.muted)
+                .width(map::SINCE)
+                .align_x(iced::Right)
+        ]
+        .align_y(Center);
         // The control's name says what the marks show, so a screen
         // reader — and the smoke — hear the card whole.
         let mut label = format!("{} {}", task.handle(), task.title);
@@ -1340,54 +1286,22 @@ impl App {
             .drag_target
             .as_ref()
             .is_some_and(|(l, before)| *l == lane.slug && before.as_ref() == Some(&id));
-        let high = task.priority == Priority::High;
-        let in_place = open && inline_detail;
-        let ready = task.assignee.is_none() && lane.slug == board.pull_source;
-        let face = container(head)
-            .padding(iced::Padding {
-                top: if dense { 5.0 } else { 9.0 },
-                right: 11.0,
-                bottom: if dense { 5.0 } else { 9.0 },
-                left: 11.0,
-            })
-            .width(Fill)
-            .style(move |_| {
-                let fill = if c.dark {
-                    mix(c.card, c.raised, 0.5)
-                } else {
-                    c.card
-                };
-                container::Style {
-                    background: Some(
-                        if flashing || open {
-                            mix(fill, c.accent, if c.dark { 0.12 } else { 0.07 })
-                        } else if dragged {
-                            alpha(fill, 0.5)
-                        } else {
-                            fill
-                        }
-                        .into(),
-                    ),
-                    text_color: Some(c.text),
-                    border: iced::Border {
-                        color: if high {
-                            c.red
-                        } else if open || ready {
-                            alpha(c.accent, if open { 1.0 } else { 0.45 })
-                        } else {
-                            c.line
-                        },
-                        width: if high { 1.5 } else { 1.0 },
-                        radius: RADIUS_MD.into(),
-                    },
-                    ..Default::default()
-                }
-            });
+        let face = container(head).style(move |_| {
+            let fill = if flashing || open {
+                c.accent_soft
+            } else if dragged {
+                alpha(c.raised, 0.5)
+            } else {
+                c.ground
+            };
+            container::Style::default().background(fill)
+        });
         // Pressed, the card is picked up; let go where it was, it opens.
         let message = Message::TaskOpen(id.clone());
         let pointer = mouse_area(face)
             .on_press(Message::DragStart(id.clone()))
             .on_enter(Message::DragOver(lane.slug.clone(), Some(id.clone())))
+            .on_exit(Message::DragLeave(lane.slug.clone(), Some(id.clone())))
             .interaction(iced::mouse::Interaction::Pointer);
         let control: Element<'_, Message> = crate::controls::Control {
             content: pointer.into(),
@@ -1399,27 +1313,28 @@ impl App {
             button: true,
         }
         .into();
-        let control: Element<'_, Message> = if marker {
-            column![
-                container(Space::new().width(Fill).height(2)).style(move |_| {
-                    container::Style {
-                        background: Some(c.accent.into()),
-                        ..Default::default()
-                    }
-                }),
-                control
-            ]
-            .spacing(3)
-            .into()
-        } else {
-            control
-        };
-        if !in_place {
+        // Keep the insertion mark out of layout. Moving a row under
+        // the pointer can otherwise make the target oscillate.
+        let control: Element<'_, Message> = iced::widget::stack![
+            control,
+            container(Space::new().width(grid.width()).height(2)).style(move |_| {
+                if marker {
+                    container::Style::default().background(c.accent)
+                } else {
+                    container::Style::default()
+                }
+            })
+        ]
+        .into();
+        if !open {
             return control;
         }
-        column![control, self.card_detail(task, board, c)]
-            .spacing(6)
-            .into()
+        column![
+            control,
+            container(self.card_detail(task, board, c)).width(grid.viewport)
+        ]
+        .spacing(6)
+        .into()
     }
 
     /// The open card: its fields to edit, its moves, the approval when it
@@ -2596,7 +2511,7 @@ mod tests {
         let today = chrono::Local::now().date_naive();
         card.due = Some(today);
         let c = Colors::new(false);
-        let view = seen(app.card(&card, &board, false, c));
+        let view = seen(app.card(&card, &board, map::Grid::new(&board, 980.), None, c));
         for words in ["frontend", "urgent", "Due today", "Ready to pull"] {
             assert!(
                 view.texts.iter().any(|t| t == words),
@@ -2684,7 +2599,7 @@ mod tests {
         };
         let c = Colors::new(false);
         let label = |app: &App, card: &Task| {
-            let view = seen(app.card(card, &board, false, c));
+            let view = seen(app.card(card, &board, map::Grid::new(&board, 980.), None, c));
             let label = view
                 .control(&format!("task-{}", card.id))
                 .unwrap()
@@ -2695,7 +2610,10 @@ mod tests {
         // Worked, no lease: not being worked on.
         let lapsed = card(Column::InProgress, "agent-1");
         let (words, texts) = label(&app, &lapsed);
-        assert!(words.contains("not being worked on"), "{words}");
+        assert!(
+            words.contains("not being worked on") && words.contains("UNHELD"),
+            "{words}"
+        );
         assert!(
             texts.iter().any(|t| t == "Not being worked on"),
             "{texts:?}"
@@ -2716,7 +2634,10 @@ mod tests {
             actor: None,
         }];
         let (words, texts) = label(&app, &lapsed);
-        assert!(words.contains("held by"), "{words}");
+        assert!(
+            words.contains("held by") && words.contains("WORKING"),
+            "{words}"
+        );
         assert!(
             !texts.iter().any(|t| t == "Not being worked on"),
             "{texts:?}"
@@ -2817,7 +2738,7 @@ mod tests {
         let c = Colors::new(false);
 
         // The face, from the card alone, then from its folded times.
-        let face = seen(app.card(&card, &board, false, c));
+        let face = seen(app.card(&card, &board, map::Grid::new(&board, 980.), None, c));
         assert!(face.reads("3h in lane"), "{:?}", face.texts);
         assert!(
             face.control(&format!("task-{}", card.id))
@@ -2831,7 +2752,7 @@ mod tests {
             more: false,
             pending_more: None,
         });
-        let face = seen(app.card(&card, &board, false, c));
+        let face = seen(app.card(&card, &board, map::Grid::new(&board, 980.), Some(&times), c));
         assert!(face.reads("3h in lane"), "{:?}", face.texts);
 
         // The open card: each stay, and the pull to Done.

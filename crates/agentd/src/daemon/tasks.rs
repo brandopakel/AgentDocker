@@ -346,8 +346,44 @@ impl State {
         let times = self.card_times(&tasks, now)?;
         let mut size = 0usize;
         let mut kept = Vec::with_capacity(times.len());
+        // Read only boards needed for exceptional stays and dependencies
+        // referenced by this page. Cache misses as well as open cards.
+        let mut boards = std::collections::BTreeMap::new();
+        let mut blockers = std::collections::BTreeMap::new();
         for (task, times) in tasks.iter().zip(times) {
-            let summary = times.summary();
+            let mut summary = times.summary();
+            if !task.column.is_station() {
+                let project = match boards.entry(&task.project) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(self.project_boards(&task.project)?)
+                    }
+                };
+                let slug = task.board.as_deref().unwrap_or(board::MAIN);
+                summary.prior_lane = project
+                    .iter()
+                    .find(|b| b.slug == slug)
+                    .and_then(|board| times.last_station(board))
+                    .map(str::to_owned);
+            }
+            if !task.blocked_by.is_empty() {
+                for id in &task.blocked_by {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = blockers.entry(id) {
+                        let card = self.read_store("card prerequisite", |store| {
+                            store.document::<Task>(DOCUMENT, id.as_str())
+                        })?;
+                        entry.insert(
+                            card.filter(Task::open)
+                                .map(|t| (t.project.clone(), t.handle())),
+                        );
+                    }
+                }
+                summary.prerequisites =
+                    Some(agentdocker_core::timing::Prerequisites::of(task, |id| {
+                        let (project, handle) = blockers.get(id)?.as_ref()?;
+                        (project == &task.project).then(|| handle.clone())
+                    }));
+            }
             let bytes = serde_json::to_vec(task).map_or(0, |b| b.len())
                 + serde_json::to_vec(&summary).map_or(0, |b| b.len());
             // A page always holds its first card.
@@ -2571,6 +2607,75 @@ mod tests {
             Response::Agent { agent } => agent,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn list_prerequisites_include_only_distinct_open_cards_in_this_project() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let mut state = lock(&daemon.state);
+        let now = Utc::now();
+        let new = |project: &str, column| {
+            Task::new(
+                ProjectId::from(project),
+                "A card",
+                "",
+                Some(column),
+                HUMAN,
+                vec![],
+                now,
+            )
+            .unwrap()
+        };
+        let mut task = new("p", Column::Ready);
+        let done = new("p", Column::Done);
+        let cancelled = new("p", Column::Cancelled);
+        let mut archived = new("p", Column::Ready);
+        archived.archived_at = Some(now);
+        let foreign = new("q", Column::Ready);
+        let first = new("p", Column::Ready);
+        let second = new("p", Column::Review);
+        let docs = [&archived, &done, &cancelled, &foreign, &second, &first].map(|card| {
+            (
+                DOCUMENT,
+                card.id.to_string(),
+                serde_json::to_string(card).unwrap(),
+            )
+        });
+        state.store.documents_change(&docs, &[], &[]).unwrap();
+        task.blocked_by = vec![
+            done.id,
+            archived.id,
+            cancelled.id,
+            foreign.id,
+            TaskId::generate(),
+        ];
+        let (_, times, _) = state
+            .timed_page(vec![task.clone()], now, TASKS_PAGE_BYTES)
+            .unwrap();
+        assert_eq!(times[0].prerequisites.as_ref().unwrap().first_open, None);
+        task.blocked_by
+            .extend([first.id.clone(), second.id.clone(), first.id.clone()]);
+        let (cards, times, more) = state
+            .timed_page(vec![task.clone()], now, TASKS_PAGE_BYTES)
+            .unwrap();
+        assert!(!more);
+        let blocker = times[0]
+            .prerequisites
+            .as_ref()
+            .unwrap()
+            .first_open
+            .as_ref()
+            .unwrap();
+        assert_eq!(blocker.id, first.id);
+        assert_eq!(blocker.handle, first.handle());
+        assert_eq!(blocker.additional, 1);
+        let bytes = serde_json::to_vec(&cards[0]).unwrap().len()
+            + serde_json::to_vec(&times[0]).unwrap().len();
+        let (cards, _, more) = state
+            .timed_page(vec![task.clone(), task], now, bytes * 2 - 1)
+            .unwrap();
+        assert_eq!((cards.len(), more), (1, true));
     }
 
     /// A card's timing is folded from its newest [`TIMING_LINES`] lines that

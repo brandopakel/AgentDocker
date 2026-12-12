@@ -97,11 +97,54 @@ pub struct LaneTime {
     pub left: u32,
 }
 
+/// The first open prerequisite in the card's order, even off its page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenBlocker {
+    pub id: TaskId,
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub additional: usize,
+}
+
+/// A missing summary means the peer did not report dependencies.
+/// An empty one means it checked them and none is open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prerequisites {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_open: Option<OpenBlocker>,
+}
+
+impl Prerequisites {
+    /// Count once, in dependency order. The caller supplies the open
+    /// cards it knows about, scoped to this card's project.
+    pub fn of(task: &Task, mut handle: impl FnMut(&TaskId) -> Option<String>) -> Self {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut open = task
+            .blocked_by
+            .iter()
+            .filter(|id| seen.insert(*id))
+            .filter_map(|id| handle(id).map(|name| (id.clone(), name)));
+        Self {
+            first_open: open.next().map(|(id, handle)| OpenBlocker {
+                id,
+                handle,
+                additional: open.count(),
+            }),
+        }
+    }
+}
+
 /// A card's time on the board: its stays in order, the time each lane
 /// has had of it, and the two moments the board's numbers are made of.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardTimes {
     pub task: TaskId,
+    /// List only. Where the card was before it was blocked or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_lane: Option<String>,
+    /// List only, on cards that name prerequisites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisites: Option<Prerequisites>,
     /// Oldest first; the last is open while the card is on the board. A
     /// list carries only the last ([`Self::summary`]), a card's detail its
     /// newest [`DETAIL_STAYS`].
@@ -128,6 +171,25 @@ pub struct CardTimes {
 }
 
 impl CardTimes {
+    /// Walk back only through a continuous run of exceptional stays.
+    /// A deleted lane, another board's slug or a missing move breaks
+    /// the chain. Display names can change without changing a slug.
+    pub fn last_station<'a>(&self, board: &'a Board) -> Option<&'a str> {
+        for stay in self.stays.iter().rev() {
+            if stay.unseen_end {
+                return None;
+            }
+            let lane = board.lane(&stay.lane)?;
+            if lane.category.is_station() {
+                return Some(&lane.slug);
+            }
+            if stay.unseen_start {
+                return None;
+            }
+        }
+        None
+    }
+
     /// The stay the card is in now, while it is on the board.
     pub fn current(&self) -> Option<&Stay> {
         self.stays.last().filter(|s| s.to.is_none())
@@ -456,6 +518,8 @@ pub fn card_times(
         .flatten();
     CardTimes {
         task: task.id.clone(),
+        prior_lane: None,
+        prerequisites: None,
         stays,
         stays_omitted: 0,
         lanes,
@@ -689,6 +753,54 @@ mod tests {
             .iter()
             .find(|l| l.lane == lane)
             .map_or(0, |l| l.seconds)
+    }
+
+    #[test]
+    fn last_station_follows_returns_and_stops_at_gaps() {
+        let mut board =
+            Board::from_template(ProjectId::from("p"), "ops", "Ops", "agents", "OP", at(0))
+                .unwrap();
+        let task = card("cancelled", Column::Cancelled, 4);
+        let history = [
+            created(&task, "in_progress"),
+            moved(&task, 1, "in_progress", "testing"),
+            moved(&task, 2, "testing", "in_progress"),
+            moved(&task, 3, "in_progress", "blocked"),
+            moved(&task, 4, "blocked", "cancelled"),
+        ];
+        let mut times = card_times(&task, &history, true, at(5));
+        assert_eq!(times.last_station(&board), Some("in_progress"));
+        board
+            .lanes
+            .iter_mut()
+            .find(|l| l.slug == "in_progress")
+            .unwrap()
+            .name = "Coding".into();
+        assert_eq!(times.last_station(&board), Some("in_progress"));
+        assert_eq!(times.last_station(&self::board()), None); // different workflow
+        assert_eq!(
+            card_times(&task, &[], false, at(5)).last_station(&board),
+            None
+        );
+        times.stays[2].unseen_end = true;
+        assert_eq!(times.last_station(&board), None);
+        times.stays[2].unseen_end = false;
+        board.lanes.retain(|l| l.slug != "in_progress");
+        assert_eq!(times.last_station(&board), None);
+    }
+
+    #[test]
+    fn older_timing_summaries_omit_list_facts() {
+        let task = card("ready", Column::Ready, 0);
+        let mut times = card_times(&task, &[], true, at(2)).summary();
+        let old = serde_json::to_value(&times).unwrap();
+        assert!(old.get("prior_lane").is_none() && old.get("prerequisites").is_none());
+        assert_eq!(serde_json::from_value::<CardTimes>(old).unwrap(), times);
+        times.prerequisites = Some(Prerequisites::default());
+        assert_eq!(
+            serde_json::to_value(times).unwrap()["prerequisites"],
+            serde_json::json!({})
+        );
     }
 
     const H: u64 = 3600;
