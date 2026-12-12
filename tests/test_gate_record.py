@@ -30,7 +30,9 @@ if cmd == "claim":
     print("lease-known"); sys.exit(0)
 if cmd == "register": print("transient-id"); sys.exit(0)
 if cmd == "renew":
-    if mode == "renew-fails": sys.stderr.write("Error: no such lease (not_found)\n"); sys.exit(4)
+    marker = os.environ.get("FAKE_RENEW_AFTER")
+    if mode == "renew-fails" and (not marker or os.path.exists(marker)):
+        sys.stderr.write("Error: no such lease (not_found)\n"); sys.exit(4)
     sys.exit(0)
 if cmd in ("release", "deregister"): sys.exit(0)
 if cmd == "gate-run":
@@ -58,11 +60,16 @@ import json, os, sys, time, tomllib
 args = sys.argv[1:]
 with open(os.environ["CARGO_LOG"], "a") as f: f.write(json.dumps(args) + "\n")
 sub = args[0] if args else ""
+phase = sub
 if sub == "nextest":
     shared = os.path.join("target", "nextest", "ci"); os.makedirs(shared, exist_ok=True)
     with open(os.path.join(shared, "junit.xml"), "w") as f:
         f.write('<testsuites>' + '<testcase name="foreign"/>' * 99 + '</testsuites>')
-    junit = os.environ.get("FAKE_JUNIT", "3,0")
+    if "-E" in args:
+        expr = args[args.index("-E") + 1]
+        phase = "nextest-rest" if expr.startswith("not (") else "nextest-touched"
+    junit = os.environ.get("FAKE_JUNIT_" + phase.upper().replace("-", "_"),
+                           os.environ.get("FAKE_JUNIT", "3,0"))
     if "--config-file" in args and junit != "none":
         store = tomllib.load(open(args[args.index("--config-file") + 1], "rb"))["store"]["dir"]
         os.makedirs(os.path.join(store, "ci"), exist_ok=True)
@@ -70,15 +77,28 @@ if sub == "nextest":
         cases = '<testcase name="ok"/>' * passed + '<testcase name="bad"><failure/></testcase>' * failed
         with open(os.path.join(store, "ci", "junit.xml"), "w") as f:
             f.write('<testsuites><testsuite>' + cases + '</testsuite></testsuites>')
-time.sleep(float(os.environ.get("CARGO_SLEEP", "0")))
+if os.environ.get("CARGO_TOUCH_ON") in (sub, phase) and os.environ.get("FAKE_RENEW_AFTER"):
+    open(os.environ["FAKE_RENEW_AFTER"], "w").close()
+sleep_spec = os.environ.get("CARGO_SLEEP", "0")
+if ":" in sleep_spec:
+    target, secs = sleep_spec.split(":", 1)
+    if target in (sub, phase):
+        time.sleep(float(secs))
+else:
+    time.sleep(float(sleep_spec))
 fail = os.environ.get("CARGO_FAIL", "")
-if fail and fail.split(":")[0] == sub: sys.exit(int(fail.split(":")[1]))
+if fail:
+    target, code = fail.split(":", 1)
+    if target in (sub, phase):
+        sys.exit(int(code))
 sys.exit(0)
 '''
 
-FIXTURE_TESTS = '''import unittest
+FIXTURE_TESTS = '''import os, unittest
 class Fixture(unittest.TestCase):
-    def test_one(self): pass
+    def test_one(self):
+        if os.environ.get("FAKE_INSTALLER_FAIL"):
+            self.fail("installer failure")
     @unittest.skip("not here")
     def test_two(self): pass
 '''
@@ -101,16 +121,20 @@ class GateRecord(unittest.TestCase):
                 shutil.copy2(REPO / "scripts" / script, root / "scripts" / script)
             (root / "scripts/build_storage.py").write_text("print('{}')\n")
             (root / "scripts/docs_check.py").write_text("print('docs ok')\n")
-            # The selection writes what FAKE_PACKAGES names.
+            # The selection writes what FAKE_PACKAGES and FAKE_FILTERSET name.
             (root / "scripts/touched_crates.py").write_text(
                 "import os, sys\n"
                 "args = sys.argv\n"
                 "names = os.environ.get('FAKE_PACKAGES', '').split()\n"
                 "open(args[args.index('--output') + 1], 'w').write(''.join(n + '\\n' for n in names))\n"
-                "open(args[args.index('--doc-output') + 1], 'w').write('')\n"
+                "if '--doc-output' in args:\n"
+                "    open(args[args.index('--doc-output') + 1], 'w').write('')\n"
                 "fuzz = os.environ.get('FAKE_FUZZ', 'false')\n"
                 "if fuzz != 'none' and '--fuzz-output' in args:\n"
-                "    open(args[args.index('--fuzz-output') + 1], 'w').write(fuzz + '\\n')\n")
+                "    open(args[args.index('--fuzz-output') + 1], 'w').write(fuzz + '\\n')\n"
+                "if '--filterset-output' in args:\n"
+                "    expr = os.environ.get('FAKE_FILTERSET', '')\n"
+                "    open(args[args.index('--filterset-output') + 1], 'w').write(expr + ('\\n' if expr else ''))\n")
             (root / ".config").mkdir()
             shutil.copy2(REPO / ".config/nextest.toml", root / ".config/nextest.toml")
             (root / "tests").mkdir()
@@ -233,7 +257,7 @@ class GateRecord(unittest.TestCase):
         self.assertEqual([s["name"] for s in run["steps"]],
                          ["docs", "fmt", "fuzz_lock", "selection", "installer"])
         self.assertEqual(run["scope"], {"base": self.head, "packages": [], "doc_packages": [], "fuzz": False})
-        self.assertEqual(run["gate_version"], 2)
+        self.assertEqual(run["gate_version"], 3)
         self.assertTrue(run["completed"])
         # unittest said OK with one skipped: no passed count is made up.
         self.assertEqual(run["steps"][-1]["counts"], {"run": 2, "failed": 0, "skipped": 1})
@@ -245,7 +269,7 @@ class GateRecord(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         run = self.only_record()["run"]
         self.assertEqual([s["name"] for s in run["steps"]],
-                         ["docs", "fmt", "fuzz_lock", "selection", "fuzz_build", "installer"])
+                         ["docs", "fmt", "fuzz_lock", "selection", "installer", "fuzz_build"])
         self.assertTrue(run["scope"]["fuzz"])
         check = next(call for call in self.cargo if call[0] == "check")
         self.assertIn("fuzz/Cargo.toml", check)
@@ -257,11 +281,125 @@ class GateRecord(unittest.TestCase):
         self.assertIn("fuzz_build", [s["name"] for s in run["steps"]])
         self.assertNotIn("fuzz", run["scope"])
 
-    def test_a_check_run_compiles_the_fuzz_targets_after_their_lockfile(self):
+    def test_a_check_run_runs_installer_before_compiling_steps(self):
         result = self.run_verify("check", {"AGENTDOCKER_AGENT_ID": "abc"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        names = [s["name"] for s in self.only_record()["run"]["steps"]]
-        self.assertEqual(names[:4], ["docs", "fmt", "fuzz_lock", "fuzz_build"])
+        run = self.only_record()["run"]
+        self.assertEqual(run["gate_version"], 3)
+        self.assertEqual(
+            [s["name"] for s in run["steps"]],
+            ["docs", "fmt", "fuzz_lock", "installer", "fuzz_build", "clippy", "nextest", "doctests"],
+        )
+
+    def test_a_split_check_sums_counts_and_requires_both_reports_on_pass(self):
+        result = self.run_verify("check", {
+            "AGENTDOCKER_AGENT_ID": "abc",
+            "FAKE_FILTERSET": "package(=agentd)",
+            "FAKE_JUNIT_NEXTEST_TOUCHED": "3,0",
+            "FAKE_JUNIT_NEXTEST_REST": "5,0",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = self.only_record()["run"]
+        self.assertEqual(run["gate_version"], 3)
+        self.assertTrue(run["completed"])
+        self.assertEqual(
+            [s["name"] for s in run["steps"]],
+            ["docs", "fmt", "fuzz_lock", "installer", "fuzz_build", "clippy", "nextest", "doctests"],
+        )
+        nextest_step = next(s for s in run["steps"] if s["name"] == "nextest")
+        self.assertEqual(nextest_step["counts"], {"run": 8, "passed": 8, "failed": 0})
+        nextest_calls = [c for c in self.cargo if c[0] == "nextest"]
+        self.assertEqual(len(nextest_calls), 2, nextest_calls)
+        self.assertIn("nextest-touched.toml", nextest_calls[0][nextest_calls[0].index("--config-file") + 1])
+        self.assertIn("nextest.toml", nextest_calls[1][nextest_calls[1].index("--config-file") + 1])
+        # Missing either report on pass leaves counts absent rather than reporting half.
+        result = self.run_verify("check", {
+            "AGENTDOCKER_AGENT_ID": "abc",
+            "FAKE_FILTERSET": "package(=agentd)",
+            "FAKE_JUNIT_NEXTEST_TOUCHED": "3,0",
+            "FAKE_JUNIT_NEXTEST_REST": "none",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        nextest_step = next(s for s in self.only_record()["run"]["steps"] if s["name"] == "nextest")
+        self.assertNotIn("counts", nextest_step)
+
+    def test_a_split_check_stopping_on_touched_failure_counts_only_touched(self):
+        result = self.run_verify("check", {
+            "AGENTDOCKER_AGENT_ID": "abc",
+            "FAKE_FILTERSET": "package(=agentd)",
+            "FAKE_JUNIT_NEXTEST_TOUCHED": "2,1",
+            "FAKE_JUNIT_NEXTEST_REST": "5,0",
+            "CARGO_FAIL": "nextest-touched:100",
+        })
+        self.assertEqual(result.returncode, 100, result.stderr)
+        run = self.only_record()["run"]
+        self.assertEqual((run["exit"], run["completed"]), (100, False))
+        self.assertEqual(
+            [(s["name"], s["status"]) for s in run["steps"]],
+            [
+                ("docs", 0), ("fmt", 0), ("fuzz_lock", 0), ("installer", 0),
+                ("fuzz_build", 0), ("clippy", 0), ("nextest", 100),
+            ],
+        )
+        self.assertEqual(run["steps"][-1]["counts"], {"run": 3, "passed": 2, "failed": 1})
+        nextest_calls = [c for c in self.cargo if c[0] == "nextest"]
+        self.assertEqual(len(nextest_calls), 1, "remaining workspace nextest never started")
+        self.assertNotIn("test", [c[0] for c in self.cargo], "doctests never started")
+
+    def test_a_split_check_failing_in_the_remaining_phase_sums_both_counts(self):
+        result = self.run_verify("check", {
+            "AGENTDOCKER_AGENT_ID": "abc",
+            "FAKE_FILTERSET": "package(=agentd)",
+            "FAKE_JUNIT_NEXTEST_TOUCHED": "3,0",
+            "FAKE_JUNIT_NEXTEST_REST": "4,1",
+            "CARGO_FAIL": "nextest-rest:100",
+        })
+        self.assertEqual(result.returncode, 100, result.stderr)
+        run = self.only_record()["run"]
+        self.assertEqual((run["exit"], run["completed"]), (100, False))
+        self.assertEqual(run["steps"][-1]["name"], "nextest")
+        self.assertEqual(run["steps"][-1]["status"], 100)
+        self.assertEqual(run["steps"][-1]["counts"], {"run": 8, "passed": 7, "failed": 1})
+
+    def test_a_lost_slot_during_split_check_stops_before_remaining_nextest(self):
+        with tempfile.TemporaryDirectory() as aside:
+            marker = str(Path(aside) / "entered-nextest")
+            result = self.run_verify("check", {
+                "AGENTDOCKER_AGENT_ID": "abc",
+                "FAKE_FILTERSET": "package(=agentd)",
+                "FAKE_MODE": "renew-fails",
+                "FAKE_RENEW_AFTER": marker,
+                "CARGO_TOUCH_ON": "nextest-touched",
+                "AGENTDOCKER_CAMPAIGN_RENEW_SECS": "1",
+                "CARGO_SLEEP": "nextest-touched:4",
+            })
+        self.assertEqual(result.returncode, 75, result.stderr)
+        run = self.only_record()["run"]
+        self.assertEqual((run["exit"], run["completed"]), (75, False))
+        self.assertEqual(run["steps"][-1]["name"], "nextest")
+        self.assertEqual(run["steps"][-1]["status"], 75)
+        nextest_calls = [c for c in self.cargo if c[0] == "nextest"]
+        self.assertEqual(len(nextest_calls), 1, "remaining workspace nextest never started after lost slot")
+        self.assertNotIn("test", [c[0] for c in self.cargo], "doctests never started after lost slot")
+
+    def test_an_installer_failure_is_recorded_before_any_compiling_step(self):
+        for mode, expected in (
+            ("check", [("docs", 0), ("fmt", 0), ("fuzz_lock", 0), ("installer", 1)]),
+            ("quick", [("docs", 0), ("fmt", 0), ("fuzz_lock", 0), ("selection", 0), ("installer", 1)]),
+        ):
+            with self.subTest(mode=mode):
+                result = self.run_verify(mode, {
+                    "AGENTDOCKER_AGENT_ID": "abc",
+                    "FAKE_PACKAGES": "-p agentd",
+                    "FAKE_FUZZ": "true",
+                    "FAKE_INSTALLER_FAIL": "1",
+                })
+                self.assertNotEqual(result.returncode, 0)
+                run = self.only_record()["run"]
+                self.assertFalse(run["completed"])
+                self.assertEqual([(s["name"], s["status"]) for s in run["steps"]], expected)
+                compiling = [c for c in self.cargo if c[0] in ("check", "clippy", "nextest", "test")]
+                self.assertEqual(compiling, [], f"{mode}: compiling cargo ran after installer failure")
 
     def test_a_quick_with_packages_names_them(self):
         result = self.run_verify("quick", {"AGENTDOCKER_AGENT_ID": "abc", "FAKE_PACKAGES": "agentd"})

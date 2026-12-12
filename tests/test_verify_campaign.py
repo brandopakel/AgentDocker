@@ -362,5 +362,263 @@ class VerifyCampaign(unittest.TestCase):
             self.assertEqual(calls, [], f"{environment}: the daemon was asked")
 
 
+class VerifyOrder(unittest.TestCase):
+    """Cheap steps run before any Cargo compile in both `check` and `quick`,
+    stopping immediately on failure; `check` runs touched packages' nextest
+    filterset before the rest over one `--workspace` build and falls back to
+    a single `--workspace` pass when no proper subset applies."""
+
+    REPO = Path(__file__).parents[1]
+    COMPILING_CARGO = ("check", "clippy", "nextest", "test")
+
+    def run_order_fixture(self, mode, changed=(), extra_env=None, prepare=None):
+        import json
+
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as aside:
+            root, aside = Path(folder).resolve(), Path(aside).resolve()
+            (root / "scripts").mkdir()
+            for script in ("verify.sh", "touched_crates.py"):
+                shutil.copy2(self.REPO / "scripts" / script, root / "scripts" / script)
+            (root / "scripts/build_storage.py").write_text("print('{}')\n")
+            timeline = aside / "timeline.log"
+            cargo_log = aside / "cargo.log"
+            (root / "scripts/docs_check.py").write_text(
+                "import os, sys\n"
+                "open(os.environ['TIMELINE_LOG'], 'a').write('docs\\n')\n"
+                "sys.exit(int(os.environ.get('DOCS_FAIL', '0')))\n"
+            )
+            (root / "tests").mkdir()
+            (root / "tests/test_fixture.py").write_text(
+                "import os, unittest\n"
+                "class Fixture(unittest.TestCase):\n"
+                "    def test_step(self):\n"
+                "        open(os.environ['TIMELINE_LOG'], 'a').write('installer\\n')\n"
+                "        if os.environ.get('INSTALLER_FAIL'):\n"
+                "            self.fail('installer failure fixture')\n"
+            )
+            for rel in (
+                "crates/alpha/src/lib.rs",
+                "crates/beta/src/lib.rs",
+                "crates/gamma/src/lib.rs",
+                "docs/note.md",
+                "Cargo.lock",
+            ):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("// initial\n", encoding="utf-8")
+
+            git_env = dict(
+                os.environ,
+                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@example.invalid",
+                GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@example.invalid",
+            )
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=git_env)
+
+            git("init", "-q", "-b", "main")
+            git("add", "-A")
+            git("commit", "-q", "-m", "root")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+            for rel in changed:
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("// changed\n", encoding="utf-8")
+
+            if prepare:
+                prepare(root, git)
+
+            lib = [{"kind": ["lib"], "name": "lib"}]
+            workspace_meta = {
+                "workspace_root": str(root),
+                "workspace_members": ["alpha 0.1.0", "beta 0.1.0", "gamma 0.1.0"],
+                "packages": [
+                    {"id": "alpha 0.1.0", "name": "alpha", "manifest_path": str(root / "crates/alpha/Cargo.toml"),
+                     "dependencies": [], "targets": lib},
+                    {"id": "beta 0.1.0", "name": "beta", "manifest_path": str(root / "crates/beta/Cargo.toml"),
+                     "dependencies": [], "targets": lib},
+                    {"id": "gamma 0.1.0", "name": "gamma", "manifest_path": str(root / "crates/gamma/Cargo.toml"),
+                     "dependencies": [], "targets": lib},
+                ],
+            }
+            fuzz_meta = {
+                "packages": [
+                    {"id": "fuzz", "name": "agentdocker-fuzz", "source": None},
+                    {"id": "alpha 0.1.0", "name": "alpha", "source": None},
+                ],
+                "resolve": {
+                    "root": "fuzz",
+                    "nodes": [
+                        {"id": "fuzz", "deps": [{"pkg": "alpha 0.1.0"}]},
+                        {"id": "alpha 0.1.0", "deps": []},
+                    ],
+                },
+            }
+            (aside / "workspace-meta.json").write_text(json.dumps(workspace_meta), encoding="utf-8")
+            (aside / "fuzz-meta.json").write_text(json.dumps(fuzz_meta), encoding="utf-8")
+
+            binary = aside / "bin"
+            binary.mkdir()
+            cargo = binary / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "with open(os.environ['CARGO_LOG'], 'a') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "sub = args[0] if args else ''\n"
+                "label = sub\n"
+                "if sub == 'metadata' and 'fuzz/Cargo.toml' in args:\n"
+                "    label = 'fuzz_lock'\n"
+                "    sys.stdout.write(open(os.environ['FUZZ_META']).read())\n"
+                "elif sub == 'metadata':\n"
+                "    label = 'selection'\n"
+                "    sys.stdout.write(open(os.environ['WORKSPACE_META']).read())\n"
+                "elif sub == 'check' and 'fuzz/Cargo.toml' in args:\n"
+                "    label = 'fuzz_build'\n"
+                "elif sub == 'nextest' and '-E' in args:\n"
+                "    expr = args[args.index('-E') + 1]\n"
+                "    label = 'nextest_rest' if expr.startswith('not (') else 'nextest_touched'\n"
+                "elif sub == 'test' and '--doc' in args:\n"
+                "    label = 'doctests'\n"
+                "with open(os.environ['TIMELINE_LOG'], 'a') as f:\n"
+                "    f.write(label + '\\n')\n"
+                "fail = os.environ.get('CARGO_FAIL_LABEL', '')\n"
+                "if fail:\n"
+                "    target, code = fail.split(':', 1)\n"
+                "    if target in (sub, label):\n"
+                "        sys.exit(int(code))\n"
+                "sys.exit(0)\n"
+            )
+            cargo.chmod(0o700)
+            nextest = binary / "cargo-nextest"
+            nextest.write_text("#!/bin/sh\n")
+            nextest.chmod(0o700)
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTDOCKER_") and k != "CI"}
+            env.update(
+                PATH=f"{binary}{os.pathsep}{os.environ['PATH']}",
+                HOME=str(root),
+                AGENTDOCKER_CAMPAIGN_LEASE="off",
+                TIMELINE_LOG=str(timeline),
+                CARGO_LOG=str(cargo_log),
+                WORKSPACE_META=str(aside / "workspace-meta.json"),
+                FUZZ_META=str(aside / "fuzz-meta.json"),
+            )
+            if extra_env:
+                env.update(extra_env)
+
+            result = subprocess.run(
+                ["bash", "scripts/verify.sh", mode],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            events = timeline.read_text().splitlines() if timeline.exists() else []
+            cargo_calls = (
+                [json.loads(line) for line in cargo_log.read_text().splitlines()]
+                if cargo_log.exists()
+                else []
+            )
+            return result, events, cargo_calls
+
+    def test_check_and_quick_run_all_non_compiling_steps_before_first_compile(self):
+        result, events, _ = self.run_order_fixture("check", changed=["crates/alpha/src/lib.rs"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            events,
+            [
+                "docs", "fmt", "fuzz_lock", "installer",
+                "fuzz_build", "clippy", "selection", "nextest_touched", "nextest_rest", "doctests",
+            ],
+        )
+
+        result, events, _ = self.run_order_fixture("quick", changed=["crates/alpha/src/lib.rs"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            events,
+            [
+                "docs", "fmt", "fuzz_lock", "selection", "installer",
+                "fuzz_build", "clippy", "nextest", "doctests",
+            ],
+        )
+
+    def test_an_installer_failure_stops_check_and_quick_before_any_compile(self):
+        for mode in ("check", "quick"):
+            with self.subTest(mode=mode):
+                result, events, cargo_calls = self.run_order_fixture(
+                    mode,
+                    changed=["crates/alpha/src/lib.rs"],
+                    extra_env={"INSTALLER_FAIL": "1"},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("installer", events)
+                compiling = [c for c in cargo_calls if c and c[0] in self.COMPILING_CARGO]
+                self.assertEqual(compiling, [], f"{mode}: compiling cargo ran after installer failure: {compiling}")
+
+    def test_check_runs_touched_filter_before_the_rest_over_workspace_build(self):
+        result, events, cargo_calls = self.run_order_fixture("check", changed=["crates/alpha/src/lib.rs"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        nextest_calls = [c for c in cargo_calls if c and c[0] == "nextest"]
+        self.assertEqual(len(nextest_calls), 2, nextest_calls)
+        self.assertEqual(
+            nextest_calls[0],
+            ["nextest", "run", "--locked", "--workspace", "--profile", "ci", "--no-tests=pass", "-E", "package(=alpha)"],
+        )
+        self.assertEqual(
+            nextest_calls[1],
+            ["nextest", "run", "--locked", "--workspace", "--profile", "ci", "--no-tests=pass", "-E", "not (package(=alpha))"],
+        )
+        self.assertLess(events.index("nextest_touched"), events.index("nextest_rest"))
+        self.assertLess(events.index("nextest_rest"), events.index("doctests"))
+
+    def test_a_touched_nextest_failure_stops_check_before_rest_and_doctests(self):
+        result, events, cargo_calls = self.run_order_fixture(
+            "check",
+            changed=["crates/alpha/src/lib.rs"],
+            extra_env={"CARGO_FAIL_LABEL": "nextest_touched:100"},
+        )
+        self.assertEqual(result.returncode, 100, result.stderr)
+        nextest_calls = [c for c in cargo_calls if c and c[0] == "nextest"]
+        self.assertEqual(len(nextest_calls), 1, nextest_calls)
+        self.assertIn("package(=alpha)", nextest_calls[0])
+        self.assertNotIn("nextest_rest", events)
+        self.assertNotIn("doctests", events)
+        self.assertFalse([c for c in cargo_calls if c and c[0] == "test"], cargo_calls)
+
+    def test_check_fallbacks_run_one_workspace_nextest_pass(self):
+        def remove_origin_main(root, git):
+            git("update-ref", "-d", "refs/remotes/origin/main")
+
+        def break_touched_crates(root, _git):
+            (root / "scripts/touched_crates.py").write_text("import sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n")
+
+        cases = [
+            ("no_merge_base", ["crates/alpha/src/lib.rs"], remove_origin_main),
+            ("nothing_touched", ["docs/note.md"], None),
+            ("everything_touched", ["crates/alpha/src/lib.rs", "crates/beta/src/lib.rs", "crates/gamma/src/lib.rs"], None),
+            ("workspace_wide", ["Cargo.lock"], None),
+            ("touched_crates_failing", ["crates/alpha/src/lib.rs"], break_touched_crates),
+        ]
+        for name, changed, prepare in cases:
+            with self.subTest(case=name):
+                result, _, cargo_calls = self.run_order_fixture("check", changed=changed, prepare=prepare)
+                self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+                nextest_calls = [c for c in cargo_calls if c and c[0] == "nextest"]
+                self.assertEqual(
+                    nextest_calls,
+                    [["nextest", "run", "--locked", "--workspace", "--profile", "ci"]],
+                    f"{name}: expected single workspace nextest pass, got {nextest_calls}",
+                )
+                if name == "touched_crates_failing":
+                    self.assertIn("could not partition touched packages", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

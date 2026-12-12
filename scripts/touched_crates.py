@@ -32,6 +32,13 @@ own `cargo metadata` (`--fuzz-metadata <file>`, the output the run already
 saved when it resolved that workspace's lockfile). When that cannot be
 read the answer is `true`: the targets are compiled rather than skipped.
 
+`--filterset-output <file>` writes a `cargo nextest` `-E` filterset
+(`package(=a) | package(=b)`) matching the touched packages when they are a
+non-empty proper subset of the workspace's packages, and nothing otherwise
+(no package touched, every package touched, or a workspace-wide change).
+`scripts/verify.sh check` uses that filterset to run the touched packages'
+tests before `not (<filterset>)` over one `--workspace` build.
+
     python3 scripts/touched_crates.py --base origin/main
     python3 scripts/touched_crates.py --base HEAD~1 --metadata metadata.json
 """
@@ -187,6 +194,15 @@ def doc_selectors(names, libs):
     return selectors(names & libs)
 
 
+def filterset(names, all_names):
+    """A nextest `-E` filterset for the touched packages when they are a
+    non-empty proper subset of the workspace; empty otherwise, so `check`
+    runs one `--workspace` pass."""
+    if names is None or not names or names >= set(all_names):
+        return ""
+    return " | ".join(f"package(={name})" for name in sorted(names))
+
+
 def fuzz_closure(metadata):
     """The path packages the fuzz crate reaches, directly or through
     another, by name, from its own workspace's `cargo metadata`; None when
@@ -244,6 +260,10 @@ def main():
     parser.add_argument("--doc-output", help="also write the doctest step's selectors to this file")
     parser.add_argument("--fuzz-metadata", help="the fuzz workspace's saved `cargo metadata` JSON")
     parser.add_argument("--fuzz-output", help="write whether the change reaches the fuzz targets to this file")
+    parser.add_argument(
+        "--filterset-output",
+        help="write a nextest -E filterset for a non-empty proper subset of touched packages to this file",
+    )
     args = parser.parse_args()
     try:
         metadata = load_metadata(args.metadata)
@@ -264,6 +284,10 @@ def main():
         reached = fuzz_reached(paths, names, args.fuzz_metadata) if args.fuzz_metadata else True
         with open(args.fuzz_output, "w", encoding="utf-8") as handle:
             handle.write("true\n" if reached else "false\n")
+    if args.filterset_output:
+        expr = filterset(names, packages.keys())
+        with open(args.filterset_output, "w", encoding="utf-8") as handle:
+            handle.write(f"{expr}\n" if expr else "")
     return 0
 
 

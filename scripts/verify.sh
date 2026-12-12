@@ -56,6 +56,7 @@ record_eligible=""
 record_mode=""
 record_step=0
 nextest_config=()
+check_touched_filter=""
 campaign_socket="${AGENTDOCKER_SOCKET:-}"
 campaign_home="${AGENTDOCKER_HOME:-}"
 campaign_transient=""
@@ -460,32 +461,80 @@ fuzz_lock_current() {
 fuzz_build() {
   step cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 }
+# Run the touched packages' nextest filterset before the rest of the
+# workspace, inside one `step` so a lost build slot ends whichever half is
+# in flight and the recorded run keeps one `nextest` step. Both halves pass
+# `--workspace` so Cargo resolver 3 unifies features identically to CI's
+# single pass, and `--no-tests=pass` prevents a package subset with zero
+# nextest tests from failing with nextest's default exit 4.
+check_nextest_split() {
+  local touched_cfg=()
+  if [ -n "$record_eligible" ] && [ -f "$campaign_dir/nextest-touched.toml" ]; then
+    touched_cfg=(--config-file "$campaign_dir/nextest-touched.toml")
+  fi
+  cargo nextest run --locked --workspace --profile ci --no-tests=pass \
+    -E "$check_touched_filter" ${touched_cfg[@]+"${touched_cfg[@]}"} || return $?
+  if [ -e "$campaign_dir/lost" ]; then
+    return 75
+  fi
+  cargo nextest run --locked --workspace --profile ci --no-tests=pass \
+    -E "not ($check_touched_filter)" ${nextest_config[@]+"${nextest_config[@]}"}
+}
+check_nextest() {
+  local base="$1" touched_err=""
+  check_touched_filter=""
+  if [ -n "$base" ] && [ ! -e "$campaign_dir/lost" ] && [ -f scripts/touched_crates.py ]; then
+    if ! touched_err="$(python3 scripts/touched_crates.py --base "$base" \
+        --output "$campaign_dir/check-packages" \
+        --filterset-output "$campaign_dir/check-filterset" 2>&1)"; then
+      echo "verify.sh check: could not partition touched packages (${touched_err%%$'\n'*}); running workspace nextest as one pass" >&2
+    else
+      check_touched_filter="$(cat "$campaign_dir/check-filterset" 2>/dev/null || true)"
+    fi
+  fi
+  if [ -n "$check_touched_filter" ]; then
+    if [ -n "$record_eligible" ]; then
+      : > "$campaign_dir/nextest-split"
+      if [ "${#nextest_config[@]}" -gt 0 ]; then
+        python3 scripts/gate_record.py nextest-config --dir "$campaign_dir" --name nextest-touched </dev/null || true
+      fi
+    fi
+    step check_nextest_split
+  else
+    step cargo nextest run --locked --workspace --profile ci ${nextest_config[@]+"${nextest_config[@]}"}
+  fi
+}
 
 case "${1:-check}" in
   check)
     # The documentation is part of what is verified: the index is complete,
     # links resolve, the verification index is current, and a code change
     # against main came with a documentation change or a commit saying why.
+    # Cheapest steps run first: every step that needs no Cargo build runs
+    # before the first compile, so a failure stops before anything builds.
+    base=""
     if base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
       step python3 scripts/docs_check.py --base "$base"
     else
+      base=""
       step python3 scripts/docs_check.py
     fi
     step cargo fmt --all --check
     fuzz_lock_current
+    installer_suite
     fuzz_build
     step cargo clippy --locked --workspace --all-targets -- -D warnings
-    step cargo nextest run --locked --workspace --profile ci ${nextest_config[@]+"${nextest_config[@]}"}
+    check_nextest "$base"
     step cargo test --locked --workspace --doc
-    installer_suite
     ;;
   quick)
     # The short gate for a change on a branch that has already passed
-    # `check` once: formatting, the documentation checks, strict Clippy on
-    # the packages the change touches, and the test suites of those
-    # packages and of every package that depends on them (the whole
-    # workspace when a file every package depends on changed, nothing when
-    # no package did). CI remains the full check for the pushed head.
+    # `check` once: documentation checks, formatting, fuzz lockfile,
+    # selection and the Python suite before any Cargo compile, then strict
+    # Clippy, nextest and doctests on the packages the change touches and
+    # every package that depends on them (the whole workspace when a file
+    # every package depends on changed, nothing when no package did). CI
+    # remains the full check for the pushed head.
     if base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
       step python3 scripts/docs_check.py --base "$base"
     elif git rev-parse --verify --quiet origin/main >/dev/null; then
@@ -508,6 +557,7 @@ case "${1:-check}" in
     step python3 scripts/touched_crates.py --base "$base" --output "$campaign_dir/packages" \
       --doc-output "$campaign_dir/doc-packages" \
       --fuzz-metadata "$campaign_dir/fuzz-metadata.json" --fuzz-output "$campaign_dir/fuzz"
+    installer_suite
     # The fuzz targets, when the change reaches them; a missing answer
     # compiles them rather than skip them.
     if [ "$(cat "$campaign_dir/fuzz" 2>/dev/null)" != false ]; then
@@ -531,7 +581,6 @@ case "${1:-check}" in
         step cargo test --locked "${doc_selectors[@]}" --doc
       fi
     fi
-    installer_suite
     ;;
   package)
     # What a release needs beyond `check`: every crate packages, and the
