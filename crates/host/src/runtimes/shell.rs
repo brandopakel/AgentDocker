@@ -1,14 +1,10 @@
-//! The person's shell: whether a `claude` typed in a terminal carries the
-//! channel flag that lets AgentDocker wake it. Claude Code honours a
-//! channel only when the session was started with
-//! `--dangerously-load-development-channels server:agentdocker`, and
-//! during the research preview no setting replaces the flag; so the one
-//! place that can add it to every terminal launch is the shell's own
-//! startup file, as a marked block `agentdocker setup --shell` writes
-//! and can take back.
+//! The person's shell: guided terminal start and idle wake when typing
+//! `claude`, `codex`, or `agy` in an interactive terminal. `agentdocker setup
+//! --shell` writes one marked block in the shell's startup file and can take
+//! it back or upgrade earlier blocks in place.
 use std::path::{Path, PathBuf};
 
-use agentdocker_core::runtime::Wiring;
+use agentdocker_core::runtime::{RUNTIMES, Wiring};
 
 use super::Roots;
 
@@ -17,6 +13,18 @@ pub const END: &str = "# <<< agentdocker <<<";
 /// The flag Claude Code takes during the research preview, naming our
 /// MCP server entry.
 pub const CLAUDE_CHANNEL_FLAG: &str = "--dangerously-load-development-channels server:agentdocker";
+
+/// Detailed state of the shell startup block, distinguishing an earlier
+/// recognised AgentDocker install (`Legacy`, upgradable in place) from an
+/// unknown/modified block (`Unverified`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellState {
+    Unsupported,
+    Missing,
+    Legacy,
+    Current,
+    Unverified,
+}
 
 /// The person's login shell: `$SHELL` when a shell set it, else the
 /// passwd entry, which is what a daemon or an app started by launchd or
@@ -89,9 +97,9 @@ pub fn shell(roots: &Roots) -> Option<Shell> {
     Some(Shell { name, rc })
 }
 
-/// The block for a shell: a function named `claude` that runs the real
-/// `claude` with the flag, passing every argument through.
-pub fn block(shell: &str) -> String {
+/// Earlier `agentdocker setup --shell` blocks recognised as valid prior
+/// installs (upgradable in place without reading `Unverified`).
+pub fn legacy_blocks(shell: &str) -> Vec<String> {
     let body = match shell {
         "fish" => format!(
             "function claude\n    AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1 command claude {CLAUDE_CHANNEL_FLAG} $argv\nend"
@@ -100,8 +108,44 @@ pub fn block(shell: &str) -> String {
             "claude() {{ AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1 command claude {CLAUDE_CHANNEL_FLAG} \"$@\"; }}"
         ),
     };
-    format!(
+    vec![format!(
         "{BEGIN} wake idle Claude Code sessions: every `claude` carries the channel flag (agentdocker setup --shell)\n{body}\n{END}\n"
+    )]
+}
+
+/// The guided-start shell block for `shell`: wraps every runtime with a
+/// [`agentdocker_core::runtime::LaunchBinding`] (`claude`, `codex`, `agy`),
+/// delegating to `agentdocker start --from-shell <runtime> -- "$@"` only when
+/// `agentdocker` is on `PATH` and falling straight back to `command <cli>`
+/// otherwise (never `|| command <cli>`, which would re-run after non-zero exit).
+pub fn block(shell: &str) -> String {
+    let wrapped: Vec<(&str, &str)> = RUNTIMES
+        .iter()
+        .filter(|spec| spec.launch_binding.is_some())
+        .filter_map(|spec| spec.clis.first().map(|cli| (*cli, spec.name)))
+        .collect();
+    let body = match shell {
+        "fish" => wrapped
+            .iter()
+            .map(|(cli, runtime)| {
+                format!(
+                    "function {cli}\n    if type -q agentdocker\n        agentdocker start --from-shell {runtime} -- $argv\n    else\n        command {cli} $argv\n    end\nend"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => wrapped
+            .iter()
+            .map(|(cli, runtime)| {
+                format!(
+                    "{cli}() {{ if command -v agentdocker >/dev/null 2>&1; then agentdocker start --from-shell {runtime} -- \"$@\"; else command {cli} \"$@\"; fi; }}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    format!(
+        "{BEGIN} guided terminal start for claude, codex and agy (agentdocker setup --shell)\n{body}\n{END}\n"
     )
 }
 
@@ -116,19 +160,50 @@ pub fn current_block(text: &str) -> Option<&str> {
     Some(&text[start..end])
 }
 
-/// Whether the person's terminal launches carry the flag.
-pub fn wiring(roots: &Roots) -> Wiring {
+/// Detailed shell-block status for the person's login shell.
+pub fn state(roots: &Roots) -> ShellState {
     let Some(shell) = shell(roots) else {
-        return Wiring::Unsupported;
+        return ShellState::Unsupported;
     };
     match std::fs::read_to_string(&shell.rc) {
         Ok(text) => match current_block(&text) {
-            Some(found) if found == block(shell.name) => Wiring::Wired,
-            Some(_) => Wiring::Unverified,
-            None => Wiring::Missing,
+            Some(found) if found == block(shell.name) => ShellState::Current,
+            Some(found) if legacy_blocks(shell.name).iter().any(|old| old == found) => {
+                ShellState::Legacy
+            }
+            Some(_) => ShellState::Unverified,
+            None => ShellState::Missing,
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Wiring::Missing,
-        Err(_) => Wiring::Unverified,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ShellState::Missing,
+        Err(_) => ShellState::Unverified,
+    }
+}
+
+/// Whether the person's terminal launches have a recognised AgentDocker shell block.
+pub fn wiring(roots: &Roots) -> Wiring {
+    match state(roots) {
+        ShellState::Unsupported => Wiring::Unsupported,
+        ShellState::Missing => Wiring::Missing,
+        ShellState::Legacy | ShellState::Current => Wiring::Wired,
+        ShellState::Unverified => Wiring::Unverified,
+    }
+}
+
+/// Per-runtime shell-wrapper wiring: an earlier `claude`-only legacy block
+/// reads `Wired` for `claude-code` and `Missing` for `codex`/`antigravity`.
+pub fn wiring_for(runtime: &str, roots: &Roots) -> Wiring {
+    match state(roots) {
+        ShellState::Unsupported => Wiring::Unsupported,
+        ShellState::Missing => Wiring::Missing,
+        ShellState::Current => Wiring::Wired,
+        ShellState::Legacy => {
+            if runtime == "claude-code" {
+                Wiring::Wired
+            } else {
+                Wiring::Missing
+            }
+        }
+        ShellState::Unverified => Wiring::Unverified,
     }
 }
 
@@ -202,16 +277,49 @@ mod tests {
         let after = with_block(Some("export PATH=$HOME/bin:$PATH"), "zsh");
         assert!(after.starts_with("export PATH=$HOME/bin:$PATH\n\n# >>> agentdocker >>>"));
         assert!(after.contains(
-            "claude() { AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1 command claude --dangerously-load-development-channels server:agentdocker \"$@\"; }"
+            "claude() { if command -v agentdocker >/dev/null 2>&1; then agentdocker start --from-shell claude-code -- \"$@\"; else command claude \"$@\"; fi; }"
         ));
+        assert!(after.contains(
+            "codex() { if command -v agentdocker >/dev/null 2>&1; then agentdocker start --from-shell codex -- \"$@\"; else command codex \"$@\"; fi; }"
+        ));
+        assert!(after.contains(
+            "agy() { if command -v agentdocker >/dev/null 2>&1; then agentdocker start --from-shell antigravity -- \"$@\"; else command agy \"$@\"; fi; }"
+        ));
+        assert!(
+            !after.contains("|| command"),
+            "never re-run on non-zero exit"
+        );
         assert!(after.ends_with("# <<< agentdocker <<<\n"));
         std::fs::write(&rc, &after).unwrap();
+        assert_eq!(state(&roots), ShellState::Current);
         assert_eq!(wiring(&roots), Wiring::Wired);
-        // An older block is replaced, and the text around it stays.
+        assert_eq!(wiring_for("claude-code", &roots), Wiring::Wired);
+        assert_eq!(wiring_for("codex", &roots), Wiring::Wired);
+        assert_eq!(wiring_for("antigravity", &roots), Wiring::Wired);
+
+        // Previous claude-only install is recognised as Legacy (not Unverified)
+        // and upgrades in place while keeping surrounding rc text untouched.
+        let legacy = format!(
+            "alias ll='ls -l'\n{}export EDITOR=vi\n",
+            legacy_blocks("zsh")[0]
+        );
+        std::fs::write(&rc, &legacy).unwrap();
+        assert_eq!(state(&roots), ShellState::Legacy);
+        assert_eq!(wiring(&roots), Wiring::Wired);
+        assert_eq!(wiring_for("claude-code", &roots), Wiring::Wired);
+        assert_eq!(wiring_for("codex", &roots), Wiring::Missing);
+        assert_eq!(wiring_for("antigravity", &roots), Wiring::Missing);
+        let upgraded = with_block(Some(&legacy), "zsh");
+        assert!(upgraded.starts_with("alias ll='ls -l'\n# >>> agentdocker >>>"));
+        assert!(upgraded.ends_with("# <<< agentdocker <<<\nexport EDITOR=vi\n"));
+        assert_eq!(current_block(&upgraded), Some(block("zsh").as_str()));
+
+        // An unrecognised/edited block still reads Unverified and can be replaced.
         let old = format!(
             "alias ll='ls -l'\n{BEGIN} old\nclaude() {{ command claude; }}\n{END}\nexport EDITOR=vi\n"
         );
         std::fs::write(&rc, &old).unwrap();
+        assert_eq!(state(&roots), ShellState::Unverified);
         assert_eq!(wiring(&roots), Wiring::Unverified);
         let replaced = with_block(Some(&old), "zsh");
         assert!(replaced.starts_with("alias ll='ls -l'\n# >>> agentdocker >>>"));
@@ -253,7 +361,10 @@ mod tests {
         assert!(shell(&roots(None, home)).is_none());
         assert_eq!(wiring(&roots(Some("/bin/tcsh"), home)), Wiring::Unsupported);
         assert!(block("fish").contains("function claude\n"));
-        assert!(block("fish").contains("$argv\nend\n"));
+        assert!(block("fish").contains("function codex\n"));
+        assert!(block("fish").contains("function agy\n"));
+        assert!(block("fish").contains("if type -q agentdocker\n"));
+        assert!(block("fish").contains("$argv\n"));
     }
     #[test]
     fn the_block_comes_out_as_it_went_in() {

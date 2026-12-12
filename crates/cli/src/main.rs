@@ -7568,21 +7568,24 @@ fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
     }
     // The shell is this process's to judge: the daemon may predate the
     // field, and it was started with no shell of its own.
-    if runtimes
-        .iter()
-        .any(|r| r.name == "claude-code" && r.installed())
-    {
+    if runtimes.iter().any(|r| {
+        agentdocker_core::runtime::spec(&r.name).is_some_and(|s| s.launch_binding.is_some())
+            && r.installed()
+    }) {
         let roots = agentdocker_host::runtimes::Roots::from_env();
-        match agentdocker_host::runtimes::shell::wiring(&roots) {
-            agentdocker_core::runtime::Wiring::Missing
-            | agentdocker_core::runtime::Wiring::Unverified => println!(
-                "\nA `claude` started in a terminal sees messages at its next prompt. `agentdocker setup --shell` makes every terminal launch carry the channel flag that lets AgentDocker wake it (previewed first; `setup --undo` takes it back)."
+        match agentdocker_host::runtimes::shell::state(&roots) {
+            agentdocker_host::runtimes::shell::ShellState::Missing
+            | agentdocker_host::runtimes::shell::ShellState::Unverified => println!(
+                "\n`agentdocker setup --shell` wires `claude`, `codex`, and `agy` in your shell for guided terminal start and idle wake (previewed first; `setup --undo` takes it back)."
             ),
-            agentdocker_core::runtime::Wiring::Unsupported => println!(
-                "\nA `claude` started in a terminal sees messages at its next prompt; your shell is not one setup knows, so start it as `claude {}` to be woken.",
+            agentdocker_host::runtimes::shell::ShellState::Legacy => println!(
+                "\nYour shell file holds an earlier `claude`-only AgentDocker block. `agentdocker setup --shell` upgrades it in place for `claude`, `codex`, and `agy` (`setup --undo` restores prior bytes)."
+            ),
+            agentdocker_host::runtimes::shell::ShellState::Unsupported => println!(
+                "\nYour shell is not one `setup --shell` knows (zsh, bash, fish); use `agentdocker` or `agentdocker start` in a project folder, or start Claude Code as `claude {}`.",
                 agentdocker_host::runtimes::shell::CLAUDE_CHANNEL_FLAG
             ),
-            agentdocker_core::runtime::Wiring::Wired => {}
+            agentdocker_host::runtimes::shell::ShellState::Current => {}
         }
     }
     let in_browser: Vec<&str> = runtimes
@@ -8477,6 +8480,28 @@ mod tests {
         };
         assert!(agent.is_none());
         assert!(bound.is_none());
+
+        let from_shell = parse_cli([
+            "agentdocker",
+            "start",
+            "--from-shell",
+            "claude-code",
+            "--",
+            "--model",
+            "chosen-model",
+        ])
+        .unwrap();
+        let Some(Command::Start(shell_args)) = from_shell.command else {
+            panic!("expected start --from-shell");
+        };
+        assert_eq!(shell_args.from_shell.as_deref(), Some("claude-code"));
+        assert_eq!(shell_args.arguments, ["--model", "chosen-model"]);
+
+        let unmute = parse_cli(["agentdocker", "start", "--unmute"]).unwrap();
+        let Some(Command::Start(unmute_args)) = unmute.command else {
+            panic!("expected start --unmute");
+        };
+        assert!(unmute_args.unmute);
     }
 
     #[test]

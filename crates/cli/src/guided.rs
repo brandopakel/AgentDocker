@@ -10,17 +10,19 @@
 //! stderr are all terminals, `TERM != "dumb"`, `CI` and `AGENTDOCKER_NO_GUIDE`
 //! are unset, and the caller is outside every agent session.
 
-use std::collections::BTreeMap;
-use std::io::{self, IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 
 use agentdocker_core::runtime::{LaunchBinding, RUNTIMES, RuntimeInfo, RuntimeSpec, SupportTier};
 use agentdocker_core::{
     AgentId, AgentRecord, HUMAN, LaunchRole, ProjectSource, Request, Response, RoleDef,
 };
+use agentdocker_host::dirs;
 use agentdocker_host::project;
 use agentdocker_host::runtimes::{self, Roots};
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 
 use crate::client::Client;
 
@@ -33,14 +35,307 @@ pub(crate) const ESC_PREFIX_WAIT_MS: i32 = 50;
 pub struct StartArgs {
     /// Start this runtime directly instead of asking which tool (`claude-code`,
     /// `codex`, `antigravity`, or their CLI names `claude`, `codex`, `agy`).
-    #[arg(long, value_name = "TOOL")]
+    #[arg(long, value_name = "TOOL", conflicts_with_all = ["from_shell", "unmute"])]
     pub tool: Option<String>,
+    /// Invoked from the `setup --shell` wrapper for this tool: fails open to
+    /// plain tool execution on non-interactive terminals, non-session arguments,
+    /// muted projects, Esc, or daemon errors.
+    #[arg(long, value_name = "TOOL", hide = true, conflicts_with_all = ["tool", "unmute"])]
+    pub from_shell: Option<String>,
+    /// Re-enable guided shell prompts for the current project (reverses
+    /// "Start plain (don't ask again in this project)").
+    #[arg(long, conflicts_with_all = ["tool", "from_shell"])]
+    pub unmute: bool,
     /// Do not open interactive prompts; require explicit flags or print usage.
     #[arg(long)]
     pub no_guide: bool,
     /// Extra arguments passed straight through to the launched tool after `--`.
     #[arg(last = true, allow_hyphen_values = true)]
     pub arguments: Vec<String>,
+}
+
+const GUIDED_START_FORMAT: u32 = 1;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct GuidedStartPrefs {
+    format: u32,
+    #[serde(default)]
+    muted_projects: BTreeSet<String>,
+}
+
+fn prefs_path(home: &Path) -> PathBuf {
+    home.join(agentdocker_core::paths::GUIDED_START_FILE)
+}
+
+fn canonical_project_key(root: &Path) -> String {
+    project::try_canonical(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn read_prefs(home: &Path) -> Result<Option<GuidedStartPrefs>> {
+    let path = prefs_path(home);
+    let mut file = match dirs::read_private_file(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let prefs: GuidedStartPrefs = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    if prefs.format != GUIDED_START_FORMAT {
+        bail!(
+            "{} uses unsupported format {} (this build reads format {GUIDED_START_FORMAT})",
+            path.display(),
+            prefs.format
+        );
+    }
+    Ok(Some(prefs))
+}
+
+fn write_prefs(home: &Path, prefs: &GuidedStartPrefs) -> Result<()> {
+    dirs::ensure_private_dir(home)?;
+    let path = prefs_path(home);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing to write through symlink {}", path.display());
+    }
+    let tmp = home.join(format!(
+        ".{}.tmp-{}",
+        agentdocker_core::paths::GUIDED_START_FILE,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = dirs::create_private_file(&tmp)
+        .with_context(|| format!("cannot create {}", tmp.display()))?;
+    let bytes = serde_json::to_vec_pretty(prefs)?;
+    file.write_all(&bytes)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &path).with_context(|| format!("cannot update {}", path.display()))?;
+    Ok(())
+}
+
+/// True when `canonical_root` is recorded as muted in `<home>/guided-start.json`.
+/// Fails open (`false`, with a stderr warning on corrupt/future files) so a broken
+/// prefs file never blocks a shell launch.
+pub(crate) fn is_project_muted(home: &Path, root: &Path) -> bool {
+    match read_prefs(home) {
+        Ok(Some(prefs)) => prefs.muted_projects.contains(&canonical_project_key(root)),
+        Ok(None) => false,
+        Err(err) => {
+            eprintln!("AgentDocker: ignoring unreadable mute preferences: {err:#}");
+            false
+        }
+    }
+}
+
+/// Record `root` as muted in `<home>/guided-start.json` (`0600`, format 1).
+pub(crate) fn mute_project(home: &Path, root: &Path) -> Result<()> {
+    let mut prefs = read_prefs(home)?.unwrap_or(GuidedStartPrefs {
+        format: GUIDED_START_FORMAT,
+        muted_projects: BTreeSet::new(),
+    });
+    prefs.muted_projects.insert(canonical_project_key(root));
+    write_prefs(home, &prefs)
+}
+
+/// Remove `root` from `<home>/guided-start.json`. Returns `true` if it was muted.
+pub(crate) fn unmute_project(home: &Path, root: &Path) -> Result<bool> {
+    let Some(mut prefs) = read_prefs(home)? else {
+        return Ok(false);
+    };
+    let removed = prefs.muted_projects.remove(&canonical_project_key(root));
+    if removed {
+        write_prefs(home, &prefs)?;
+    }
+    Ok(removed)
+}
+
+fn is_value_flag(arg: &str, flags: &[&str]) -> Option<bool> {
+    for flag in flags {
+        if arg == *flag {
+            return Some(true); // consumes next arg
+        }
+        if let Some(rest) = arg.strip_prefix(flag)
+            && rest.starts_with('=')
+        {
+            return Some(false); // self-contained `flag=value`
+        }
+    }
+    None
+}
+
+/// Strict allow-list deciding whether a shell-wrapped invocation (`--from-shell`)
+/// opens the guided prompt. Any non-session subcommand, unknown flag, or
+/// single-word positional argument (Fold-in #1) returns `false` and passes
+/// straight through to the plain tool.
+pub(crate) fn should_prompt_from_shell(runtime: &str, args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    let mut i = 0;
+    let mut prompt_seen = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            let tail = &args[i + 1..];
+            return match tail {
+                [] => true,
+                [single] if !prompt_seen => single.chars().any(char::is_whitespace),
+                _ => false,
+            };
+        }
+        match runtime {
+            "claude-code" => {
+                if matches!(arg.as_str(), "-c" | "--continue" | "--yolo") {
+                    i += 1;
+                    continue;
+                }
+                if arg == "-r" || arg == "--resume" {
+                    i += 1;
+                    if i < args.len() && !args[i].starts_with('-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.starts_with("--resume=") {
+                    i += 1;
+                    continue;
+                }
+                if let Some(needs_next) = is_value_flag(
+                    arg,
+                    &["--model", "--effort", "--add-dir", "--permission-mode"],
+                ) {
+                    if needs_next {
+                        if i + 1 >= args.len() {
+                            return false;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return false;
+                }
+                // Fold-in #1: a lone positional counts as a prompt only when it
+                // contains whitespace; single-word subcommands pass through plain.
+                if !prompt_seen && arg.chars().any(char::is_whitespace) {
+                    prompt_seen = true;
+                    i += 1;
+                    continue;
+                }
+                return false;
+            }
+            "codex" => {
+                if i == 0 && arg == "resume" {
+                    // Fold-in #2: prompt only when an exact UUID is supplied for
+                    // `Startup.resume`; bare `codex resume` passes through plain.
+                    let Some(next) = args.get(1) else {
+                        return false;
+                    };
+                    if uuid::Uuid::parse_str(next).is_err() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if arg == "--yolo" {
+                    i += 1;
+                    continue;
+                }
+                if let Some(needs_next) = is_value_flag(
+                    arg,
+                    &[
+                        "-m",
+                        "--model",
+                        "--effort",
+                        "--add-dir",
+                        "-s",
+                        "--sandbox",
+                        "-a",
+                        "--ask-for-approval",
+                    ],
+                ) {
+                    if needs_next {
+                        if i + 1 >= args.len() {
+                            return false;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return false;
+                }
+                if !prompt_seen && arg.chars().any(char::is_whitespace) {
+                    prompt_seen = true;
+                    i += 1;
+                    continue;
+                }
+                return false;
+            }
+            "antigravity" => {
+                if matches!(arg.as_str(), "-c" | "--continue" | "--yolo") {
+                    i += 1;
+                    continue;
+                }
+                if arg == "-r" || arg == "--resume" {
+                    i += 1;
+                    if i < args.len() && !args[i].starts_with('-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.starts_with("--resume=") {
+                    i += 1;
+                    continue;
+                }
+                if let Some(needs_next) = is_value_flag(
+                    arg,
+                    &[
+                        "-m",
+                        "--model",
+                        "--effort",
+                        "--add-dir",
+                        "--conversation",
+                        "-i",
+                        "--prompt-interactive",
+                    ],
+                ) {
+                    if needs_next {
+                        if i + 1 >= args.len() {
+                            return false;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return false;
+                }
+                if !prompt_seen && arg.chars().any(char::is_whitespace) {
+                    prompt_seen = true;
+                    i += 1;
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Pure test-friendly check for whether interactive guided prompts may open.
@@ -119,6 +414,29 @@ pub async fn run_bare(client: Client) -> Result<()> {
 
 /// Entry point for `agentdocker start`.
 pub async fn run_start(client: Client, args: StartArgs) -> Result<()> {
+    if args.unmute {
+        let cwd = std::env::current_dir().context("cannot read the current directory")?;
+        let found = project::discover(&cwd);
+        let home = dirs::home();
+        if unmute_project(&home, &found.root)? {
+            println!("Re-enabled guided shell start in {}", found.root.display());
+        } else {
+            println!(
+                "Guided shell start was not muted in {}",
+                found.root.display()
+            );
+        }
+        return Ok(());
+    }
+    if let Some(shell_tool) = args.from_shell.clone() {
+        #[cfg(not(unix))]
+        {
+            let _ = (client, shell_tool, args);
+            bail!("guided shell start runs only on macOS and Linux");
+        }
+        #[cfg(unix)]
+        return unix::run_from_shell(client, shell_tool, args).await;
+    }
     if !is_person_interactive(args.no_guide) {
         bail!(
             "`agentdocker start` is interactive and requires a person's terminal (stdin/stdout/stderr TTY, not CI, not inside an agent session, and without --no-guide / AGENTDOCKER_NO_GUIDE)"
@@ -267,12 +585,8 @@ pub(crate) fn claude_launch_args(user_args: &[String]) -> Vec<String> {
             || arg.starts_with("--dangerously-load-development-channels=")
     });
     if !has_channel {
-        let insert_at = out
-            .iter()
-            .position(|word| word == "--")
-            .unwrap_or(out.len());
         out.splice(
-            insert_at..insert_at,
+            0..0,
             [
                 "--dangerously-load-development-channels".to_owned(),
                 "server:agentdocker".to_owned(),
@@ -618,6 +932,7 @@ mod unix {
         default_idx: usize,
         allow_back: bool,
         hotkeys: &[char],
+        esc_label: &str,
     ) -> io::Result<MenuOutcome> {
         let mut selected = default_idx.min(items.len().saturating_sub(1));
         loop {
@@ -631,9 +946,9 @@ mod unix {
                 }
             }
             let hint = if allow_back {
-                "↑/↓ move · Enter select · ← back · Esc cancel"
+                format!("↑/↓ move · Enter select · ← back · {esc_label}")
             } else {
-                "↑/↓ move · Enter select · Esc cancel"
+                format!("↑/↓ move · Enter select · {esc_label}")
             };
             lines.push(format!("\x1b[2m{hint}\x1b[0m"));
             term.draw_lines(&lines);
@@ -716,7 +1031,125 @@ mod unix {
         Ok((agents, roles))
     }
 
+    struct PendingLaunch {
+        tool: ToolCandidate,
+        project_root: String,
+        role: Option<LaunchRole>,
+        standby_secs: Option<u64>,
+        user_args: Vec<String>,
+    }
+
+    enum StartDecision {
+        Done,
+        StartPlain,
+        Launch(Box<PendingLaunch>),
+    }
+
+    struct PlainFallback<'a> {
+        runtime: &'a str,
+        cli_name: &'a str,
+        program: &'a Path,
+        args: &'a [String],
+    }
+
+    /// Plain tool launch for `--from-shell` pass-throughs, Esc, muted projects,
+    /// and pre-launch fail-open. Preserves `AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1`
+    /// and `--dangerously-load-development-channels server:agentdocker` for
+    /// Claude Code so upgrading `setup --shell` never loses idle terminal wake
+    /// when the guided picker is skipped.
+    fn exec_plain(runtime: Option<&str>, program: &Path, user_args: &[String]) -> Result<()> {
+        let mut cmd = std::process::Command::new(program);
+        if runtime == Some("claude-code") {
+            cmd.env("AGENTDOCKER_CLAUDE_CHANNEL_INPUT", "1")
+                .args(claude_launch_args(user_args));
+        } else {
+            cmd.args(user_args);
+        }
+        let error = cmd.exec();
+        bail!("cannot start {}: {error}", program.display())
+    }
+
+    /// Shell-wrapper entry point (`agentdocker start --from-shell <tool> -- ...`):
+    /// passes straight through to the real binary on non-interactive calls,
+    /// non-allowlisted args, directories outside projects, muted projects, Esc,
+    /// or any error before launching the tool. Once a managed launcher starts
+    /// the tool, its exit is returned directly without re-launching plain.
+    pub(super) async fn run_from_shell(
+        client: Client,
+        shell_tool: String,
+        mut args: StartArgs,
+    ) -> Result<()> {
+        let roots = Roots::from_env();
+        let (spec, cli_name, program) = match resolve_tool_spec(&shell_tool) {
+            Ok(spec) => {
+                let cli_name = spec.clis.first().copied().unwrap_or(spec.name).to_owned();
+                let program =
+                    runtimes::find_cli(spec, &roots).unwrap_or_else(|| PathBuf::from(&cli_name));
+                (Some(spec), cli_name, program)
+            }
+            Err(_) => (None, shell_tool.clone(), PathBuf::from(&shell_tool)),
+        };
+        let Some(spec) = spec else {
+            return exec_plain(None, &program, &args.arguments);
+        };
+        let runtime = Some(spec.name);
+        if !is_person_interactive(args.no_guide)
+            || !should_prompt_from_shell(spec.name, &args.arguments)
+        {
+            return exec_plain(runtime, &program, &args.arguments);
+        }
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(_) => return exec_plain(runtime, &program, &args.arguments),
+        };
+        let found = project::discover(&cwd);
+        if matches!(found.source, ProjectSource::Directory) {
+            return exec_plain(runtime, &program, &args.arguments);
+        }
+        let home = dirs::home();
+        if is_project_muted(&home, &found.root) {
+            return exec_plain(runtime, &program, &args.arguments);
+        }
+        let plain_args = args.arguments.clone();
+        args.tool = Some(spec.name.to_owned());
+        args.from_shell = None;
+        match run_start_flow(&client, args, true).await {
+            Ok(StartDecision::Done) => Ok(()),
+            Ok(StartDecision::StartPlain) => exec_plain(runtime, &program, &plain_args),
+            Ok(StartDecision::Launch(pending)) => {
+                launch_selected_tool(
+                    client,
+                    *pending,
+                    Some(PlainFallback {
+                        runtime: spec.name,
+                        cli_name: &cli_name,
+                        program: &program,
+                        args: &plain_args,
+                    }),
+                )
+                .await
+            }
+            Err(err) => {
+                eprintln!(
+                    "AgentDocker: guided start unavailable ({err:#}); starting {cli_name} plain."
+                );
+                exec_plain(runtime, &program, &plain_args)
+            }
+        }
+    }
+
     pub(super) async fn run_start_interactive(client: Client, args: StartArgs) -> Result<()> {
+        if let StartDecision::Launch(pending) = run_start_flow(&client, args, false).await? {
+            launch_selected_tool(client, *pending, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_start_flow(
+        client: &Client,
+        args: StartArgs,
+        from_shell: bool,
+    ) -> Result<StartDecision> {
         let cwd = std::env::current_dir().context("cannot read the current directory")?;
         let found = project::discover(&cwd);
         let project_root = found.root.display().to_string();
@@ -726,8 +1159,20 @@ mod unix {
             .and_then(|s| s.to_str())
             .unwrap_or(&project_root)
             .to_owned();
+        let esc_label = if from_shell {
+            "Esc start plain"
+        } else {
+            "Esc cancel"
+        };
+        let cancel_decision = || {
+            if from_shell {
+                StartDecision::StartPlain
+            } else {
+                StartDecision::Done
+            }
+        };
 
-        let (mut live_agents, catalog) = fetch_project_context(&client, &project_root).await?;
+        let (mut live_agents, catalog) = fetch_project_context(client, &project_root).await?;
         let mut tools = discover_tools()?;
         let fixed_tool = match &args.tool {
             Some(name) => {
@@ -807,16 +1252,30 @@ mod unix {
                         })
                         .collect();
                     items.push("No role".to_owned());
+                    let mute_idx = if from_shell {
+                        items.push("Start plain (don't ask again in this project)".to_owned());
+                        Some(items.len() - 1)
+                    } else {
+                        None
+                    };
                     let default_idx = default_role_index(&catalog, &live_agents);
-                    match run_menu(&mut term, &header, &items, default_idx, false, &hotkeys)? {
+                    match run_menu(
+                        &mut term,
+                        &header,
+                        &items,
+                        default_idx,
+                        false,
+                        &hotkeys,
+                        esc_label,
+                    )? {
                         MenuOutcome::Cancel => {
                             term.finish();
-                            return Ok(());
+                            return Ok(cancel_decision());
                         }
                         MenuOutcome::Hotkey('r') => {
                             let assigned = assign_role_for_live_session(
                                 &mut term,
-                                &client,
+                                client,
                                 &live_agents,
                                 &catalog,
                                 true,
@@ -824,12 +1283,24 @@ mod unix {
                             .await?;
                             if assigned {
                                 let (refreshed, _) =
-                                    fetch_project_context(&client, &project_root).await?;
+                                    fetch_project_context(client, &project_root).await?;
                                 live_agents = refreshed;
                             }
                             step = Step::Role;
                         }
                         MenuOutcome::Selected(idx) => {
+                            if Some(idx) == mute_idx {
+                                term.finish();
+                                match mute_project(&dirs::home(), &found.root) {
+                                    Ok(()) => eprintln!(
+                                        "AgentDocker: muted guided shell start in this project (re-enable with `agentdocker start --unmute`)."
+                                    ),
+                                    Err(err) => eprintln!(
+                                        "AgentDocker: could not save mute preference ({err:#}); starting plain."
+                                    ),
+                                }
+                                return Ok(StartDecision::StartPlain);
+                            }
                             if idx == catalog.len() {
                                 chosen_role = Some(None);
                                 step = match &fixed_tool {
@@ -887,10 +1358,18 @@ mod unix {
                         "Back".to_owned(),
                     ];
                     let default_idx = if holders.len() == 1 { 0 } else { 1 };
-                    match run_menu(&mut term, &header, &items, default_idx, true, &[])? {
+                    match run_menu(
+                        &mut term,
+                        &header,
+                        &items,
+                        default_idx,
+                        true,
+                        &[],
+                        esc_label,
+                    )? {
                         MenuOutcome::Cancel => {
                             term.finish();
-                            return Ok(());
+                            return Ok(cancel_decision());
                         }
                         MenuOutcome::Back | MenuOutcome::Selected(2) => {
                             step = Step::Role;
@@ -958,10 +1437,18 @@ mod unix {
                         })
                         .collect();
                     let default_idx = default_tool_index(&tools, role_slug, &live_agents);
-                    match run_menu(&mut term, &header, &items, default_idx, true, &[])? {
+                    match run_menu(
+                        &mut term,
+                        &header,
+                        &items,
+                        default_idx,
+                        true,
+                        &[],
+                        esc_label,
+                    )? {
                         MenuOutcome::Cancel => {
                             term.finish();
-                            return Ok(());
+                            return Ok(cancel_decision());
                         }
                         MenuOutcome::Back => {
                             step = Step::Role;
@@ -996,10 +1483,10 @@ mod unix {
                         }
                     }
                     let items = vec!["Apply setup and continue".to_owned(), "Back".to_owned()];
-                    match run_menu(&mut term, &header, &items, 0, true, &[])? {
+                    match run_menu(&mut term, &header, &items, 0, true, &[], esc_label)? {
                         MenuOutcome::Cancel => {
                             term.finish();
-                            return Ok(());
+                            return Ok(cancel_decision());
                         }
                         MenuOutcome::Back | MenuOutcome::Selected(1) => {
                             step = if fixed_tool.is_some() {
@@ -1047,10 +1534,10 @@ mod unix {
                             "Live terminal channel (standby fallback off)".to_owned(),
                             "Back".to_owned(),
                         ];
-                        match run_menu(&mut term, &header, &items, 0, true, &[])? {
+                        match run_menu(&mut term, &header, &items, 0, true, &[], esc_label)? {
                             MenuOutcome::Cancel => {
                                 term.finish();
-                                return Ok(());
+                                return Ok(cancel_decision());
                             }
                             MenuOutcome::Back | MenuOutcome::Selected(2) => {
                                 step = if fixed_tool.is_some() {
@@ -1081,15 +1568,13 @@ mod unix {
                     term.finish();
                     let launch_role = chosen_role.flatten();
                     let _ = chosen_tool;
-                    return launch_selected_tool(
-                        client,
+                    return Ok(StartDecision::Launch(Box::new(PendingLaunch {
                         tool,
                         project_root,
-                        launch_role,
-                        chosen_standby,
-                        args.arguments,
-                    )
-                    .await;
+                        role: launch_role,
+                        standby_secs: chosen_standby,
+                        user_args: args.arguments,
+                    })));
                 }
             }
         }
@@ -1097,12 +1582,16 @@ mod unix {
 
     async fn launch_selected_tool(
         client: Client,
-        tool: ToolCandidate,
-        project_root: String,
-        role: Option<LaunchRole>,
-        standby_secs: Option<u64>,
-        user_args: Vec<String>,
+        pending: PendingLaunch,
+        fail_open: Option<PlainFallback<'_>>,
     ) -> Result<()> {
+        let PendingLaunch {
+            tool,
+            project_root,
+            role,
+            standby_secs,
+            user_args,
+        } = pending;
         let role_note = role
             .as_ref()
             .map(|r| format!(" as {}", r.role))
@@ -1110,33 +1599,85 @@ mod unix {
         match (tool.spec.name, tool.spec.launch_binding) {
             ("antigravity", Some(LaunchBinding::ExecPid)) => {
                 let bound = standby_secs.unwrap_or(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
+                let prepared = match crate::agy::prepare_guided(
+                    bound,
+                    user_args,
+                    Some(project_root),
+                    role,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        if let Some(fallback) = fail_open {
+                            eprintln!(
+                                "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
+                                fallback.cli_name
+                            );
+                            return exec_plain(
+                                Some(fallback.runtime),
+                                fallback.program,
+                                fallback.args,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
                 eprintln!(
                     "AgentDocker: starting Antigravity CLI{role_note} with live terminal channel."
                 );
-                crate::agy::run_guided(client, bound, user_args, Some(project_root), role).await
+                crate::agy::run_prepared_guided(client, prepared).await
             }
             ("claude-code", Some(LaunchBinding::ExecPid)) => {
-                let program = tool
-                    .info
-                    .cli
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .context("Claude Code CLI path unavailable")?;
+                let program = match tool.info.cli.as_deref().map(PathBuf::from) {
+                    Some(program) => program,
+                    None => {
+                        let err = anyhow::anyhow!("Claude Code CLI path unavailable");
+                        if let Some(fallback) = fail_open {
+                            eprintln!(
+                                "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
+                                fallback.cli_name
+                            );
+                            return exec_plain(
+                                Some(fallback.runtime),
+                                fallback.program,
+                                fallback.args,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
                 let launch_args = claude_launch_args(&user_args);
                 if let Some(launch_role) = role {
-                    let pid = std::process::id();
-                    let born = agentdocker_host::procinfo::start_time(pid)
-                        .context("this process's start time cannot be read")?;
-                    client
-                        .call(&Request::PrepareLaunch {
-                            from: HUMAN.into(),
-                            project: Some(project_root),
-                            pid,
-                            born,
-                            role: Some(launch_role),
-                            standby_secs: None,
-                        })
-                        .await?;
+                    let prepare_result: Result<()> = async {
+                        let pid = std::process::id();
+                        let born = agentdocker_host::procinfo::start_time(pid)
+                            .context("this process's start time cannot be read")?;
+                        client
+                            .call(&Request::PrepareLaunch {
+                                from: HUMAN.into(),
+                                project: Some(project_root),
+                                pid,
+                                born,
+                                role: Some(launch_role),
+                                standby_secs: None,
+                            })
+                            .await?;
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(err) = prepare_result {
+                        if let Some(fallback) = fail_open {
+                            eprintln!(
+                                "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
+                                fallback.cli_name
+                            );
+                            return exec_plain(
+                                Some(fallback.runtime),
+                                fallback.program,
+                                fallback.args,
+                            );
+                        }
+                        return Err(err);
+                    }
                 }
                 eprintln!(
                     "AgentDocker: starting Claude Code{role_note} with live channel input enabled."
@@ -1149,8 +1690,24 @@ mod unix {
             }
             ("codex", Some(LaunchBinding::OwnedLauncher)) => match plan_codex_launch(&user_args) {
                 CodexLaunchPlan::Managed { resume, arguments } => {
-                    let program = agentdocker_host::codex_binary::native_codex_on_path()
-                        .map_err(|err| anyhow::anyhow!("cannot locate native Codex: {err:?}"))?;
+                    let program = match agentdocker_host::codex_binary::native_codex_on_path() {
+                        Ok(program) => program,
+                        Err(err) => {
+                            let err = anyhow::anyhow!("cannot locate native Codex: {err:?}");
+                            if let Some(fallback) = fail_open {
+                                eprintln!(
+                                    "AgentDocker: guided start unavailable ({err:#}); starting {} plain.",
+                                    fallback.cli_name
+                                );
+                                return exec_plain(
+                                    Some(fallback.runtime),
+                                    fallback.program,
+                                    fallback.args,
+                                );
+                            }
+                            return Err(err);
+                        }
+                    };
                     eprintln!(
                         "AgentDocker: starting Codex{role_note} with native live message receiver."
                     );
@@ -1217,7 +1774,7 @@ mod unix {
                     format!("{}  [{} · {current}]", a.spec.name, a.spec.runtime)
                 })
                 .collect();
-            match run_menu(term, &header, &items, 0, true, &[])? {
+            match run_menu(term, &header, &items, 0, true, &[], "Esc cancel")? {
                 MenuOutcome::Selected(idx) => candidates[idx].clone(),
                 _ => return Ok(false),
             }
@@ -1263,10 +1820,11 @@ mod unix {
             .collect();
         items.push("No role (clear)".to_owned());
         let default_idx = default_role_index(catalog, live_agents);
-        let selected_idx = match run_menu(term, &header, &items, default_idx, true, &[])? {
-            MenuOutcome::Selected(idx) => idx,
-            _ => return Ok(false),
-        };
+        let selected_idx =
+            match run_menu(term, &header, &items, default_idx, true, &[], "Esc cancel")? {
+                MenuOutcome::Selected(idx) => idx,
+                _ => return Ok(false),
+            };
         let (add, remove, replace) = if selected_idx == catalog.len() {
             (Vec::new(), current_roles, Vec::new())
         } else {
@@ -1293,7 +1851,15 @@ mod unix {
                     "Cancel".to_owned(),
                 ];
                 let sub_default = if other_holders.len() == 1 { 0 } else { 1 };
-                match run_menu(term, &sub_header, &sub_items, sub_default, true, &[])? {
+                match run_menu(
+                    term,
+                    &sub_header,
+                    &sub_items,
+                    sub_default,
+                    true,
+                    &[],
+                    "Esc cancel",
+                )? {
                     MenuOutcome::Selected(0) => {
                         other_holders.iter().map(|a| a.id.clone()).collect()
                     }
@@ -1407,7 +1973,7 @@ mod unix {
                         format!("{}  (standby: {bound})", a.spec.name)
                     })
                     .collect();
-                match run_menu(&mut term, &header, &items, 0, false, &[])? {
+                match run_menu(&mut term, &header, &items, 0, false, &[], "Esc cancel")? {
                     MenuOutcome::Selected(idx) => standby_agents[idx].id.to_string(),
                     _ => {
                         term.finish();
@@ -1433,7 +1999,7 @@ mod unix {
         ];
         let header = vec!["\x1b[1mStandby bound\x1b[0m".to_owned()];
         let items: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
-        let selected = match run_menu(&mut term, &header, &items, 0, false, &[])? {
+        let selected = match run_menu(&mut term, &header, &items, 0, false, &[], "Esc cancel")? {
             MenuOutcome::Selected(idx) => choices[idx].1,
             _ => {
                 term.finish();
@@ -1699,6 +2265,14 @@ mod tests {
             ]
         );
         assert_eq!(
+            claude_launch_args(&["doctor".into()]),
+            vec![
+                "--dangerously-load-development-channels",
+                "server:agentdocker",
+                "doctor",
+            ]
+        );
+        assert_eq!(
             claude_launch_args(&[
                 "--dangerously-load-development-channels=server:agentdocker".into(),
                 "--model".into(),
@@ -1737,5 +2311,139 @@ mod tests {
                 arguments: vec!["--model".into(), "gpt-6".into()],
             }
         );
+    }
+
+    #[test]
+    fn from_shell_allow_list_and_whitespace_prompt_rule_follow_contract() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let id = uuid::Uuid::new_v4().to_string();
+
+        // Empty args prompt for all three tools.
+        for rt in ["claude-code", "codex", "antigravity"] {
+            assert!(should_prompt_from_shell(rt, &[]), "{rt}");
+        }
+
+        // Claude Code: allow-listed interactive flags + multi-word prompt prompt;
+        // one-word subcommands/prompts (Fold-in #1) and non-session flags pass through.
+        assert!(should_prompt_from_shell(
+            "claude-code",
+            &s(&["--model", "opus", "--effort=high", "-c"])
+        ));
+        assert!(should_prompt_from_shell("claude-code", &s(&["-r"])));
+        assert!(should_prompt_from_shell(
+            "claude-code",
+            &s(&["--resume", "sess-123", "review this PR"])
+        ));
+        assert!(should_prompt_from_shell(
+            "claude-code",
+            &s(&["fix the failing test"])
+        ));
+        for pass_through in [
+            s(&["doctor"]),
+            s(&["mcp"]),
+            s(&["update"]),
+            s(&["future-subcommand"]),
+            s(&["hello"]), // one-word prompt fails safe plain (Fold-in #1)
+            s(&["-p", "explain this"]),
+            s(&["--print", "explain this"]),
+            s(&["-h"]),
+            s(&["--help"]),
+            s(&["-V"]),
+            s(&["--version"]),
+            s(&["--unknown-flag"]),
+            s(&["--model"]), // missing value
+        ] {
+            assert!(
+                !should_prompt_from_shell("claude-code", &pass_through),
+                "claude-code should pass through: {pass_through:?}"
+            );
+        }
+
+        // Codex: resume with exact UUID prompts (Fold-in #2); bare resume, exec,
+        // login, one-word args and unknown flags pass through plain.
+        assert!(should_prompt_from_shell(
+            "codex",
+            &s(&["resume", &id, "--model", "gpt-6"])
+        ));
+        assert!(should_prompt_from_shell(
+            "codex",
+            &s(&["--yolo", "fix tests"])
+        ));
+        for pass_through in [
+            s(&["resume"]),
+            s(&["resume", "--last"]),
+            s(&["exec", "run tests"]),
+            s(&["login"]),
+            s(&["mcp"]),
+            s(&["--help"]),
+            s(&["-V"]),
+            s(&["hello"]),
+        ] {
+            assert!(
+                !should_prompt_from_shell("codex", &pass_through),
+                "codex should pass through: {pass_through:?}"
+            );
+        }
+
+        // Antigravity: interactive flags + multi-word prompt prompt; acp/mcp/one-word pass through.
+        assert!(should_prompt_from_shell(
+            "antigravity",
+            &s(&["--model", "gemini", "-i", "ready"])
+        ));
+        assert!(should_prompt_from_shell(
+            "antigravity",
+            &s(&["--conversation", "conv-1"])
+        ));
+        assert!(should_prompt_from_shell(
+            "antigravity",
+            &s(&["investigate the crash"])
+        ));
+        for pass_through in [
+            s(&["acp"]),
+            s(&["mcp"]),
+            s(&["doctor"]),
+            s(&["-p", "non-interactive"]),
+            s(&["--help"]),
+            s(&["hello"]),
+        ] {
+            assert!(
+                !should_prompt_from_shell("antigravity", &pass_through),
+                "antigravity should pass through: {pass_through:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn guided_start_mute_file_is_private_round_trips_and_fails_open_on_corrupt_or_future() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("project");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        assert!(!is_project_muted(&home, &proj));
+        mute_project(&home, &proj).unwrap();
+        assert!(is_project_muted(&home, &proj));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(prefs_path(&home))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "guided-start.json must be private 0600");
+        }
+        assert!(unmute_project(&home, &proj).unwrap());
+        assert!(!is_project_muted(&home, &proj));
+        assert!(!unmute_project(&home, &proj).unwrap());
+
+        // Future format fails open on read, refuses clobbering on write.
+        std::fs::write(prefs_path(&home), r#"{"format": 99, "muted_projects": []}"#).unwrap();
+        assert!(!is_project_muted(&home, &proj));
+        assert!(mute_project(&home, &proj).is_err());
+
+        // Corrupt JSON fails open on read.
+        std::fs::write(prefs_path(&home), "{not json").unwrap();
+        assert!(!is_project_muted(&home, &proj));
     }
 }
