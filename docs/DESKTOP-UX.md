@@ -1111,10 +1111,13 @@ failure retains the last snapshot and clearly pauses daemon actions.
 
 ## Settings and installation
 
-Settings is a column of names beside their controls: Appearance (Theme, Text
-size, Notifications, Roomy rows and, on macOS, Menu bar item), Terminal (Terminal text, Terminal colours)
-and Installation (Update checks, Installation). In **Fonts**, **Show licence**
-opens the licence for Overpass and Overpass Mono in place. Preferences are stored privately in the AgentDocker state directory.
+Settings is a column of names beside their controls. The groups are
+Appearance (Theme, Text size, Notifications, Roomy rows and, on macOS,
+Menu bar item), Terminal (Terminal text, Terminal colours), Installation
+(Update checks, Versions) and Fonts (Overpass and Overpass Mono),
+with no line of explanation under any of them. In **Fonts**, **Show licence**
+opens the licence in place. Preferences are stored privately in the
+AgentDocker state directory.
 A malformed preference file is preserved and reported rather than silently reset.
 **Update checks** (its switch read aloud *Daily update checks*) is off by default. Enable it to check once per day while
 the app is open; a known update appears at the foot of the sidebar. Download and installation
