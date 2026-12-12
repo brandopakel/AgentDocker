@@ -143,6 +143,22 @@ pub fn parent_and_birth(pid: u32) -> Option<(u32, DateTime<Utc>)> {
     }
 }
 
+/// The parent's pid and the process's short command name, read directly from
+/// the kernel without spawning a subprocess (`PROC_PIDTBSDINFO` on macOS,
+/// `/proc/<pid>/stat` on Linux, and the process row on Windows). `None` when
+/// `pid` has exited or cannot be read.
+pub fn parent_and_name(pid: u32) -> Option<(u32, String)> {
+    #[cfg(windows)]
+    {
+        let process = inspect(pid)?;
+        Some((process.ppid, process.argv.first()?.clone()))
+    }
+    #[cfg(not(windows))]
+    {
+        imp::parent_and_name(pid)
+    }
+}
+
 /// Whether a process with this pid exists at all.
 ///
 /// Only that. It says nothing about *which* process — a recycled pid
@@ -983,6 +999,22 @@ mod imp {
         Some((info.pbi_ppid, birth(&info)?))
     }
 
+    pub fn parent_and_name(pid: u32) -> Option<(u32, String)> {
+        let info = bsdinfo(pid)?;
+        let name = c_name(&info.pbi_name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| c_name(&info.pbi_comm))
+            .filter(|name| !name.is_empty())?;
+        Some((info.pbi_ppid, name))
+    }
+
+    fn c_name(raw: &[libc::c_char]) -> Option<String> {
+        // SAFETY: `raw` is a valid slice of `c_char` (same size and alignment as `u8`).
+        let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
     fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
         let pid = i32::try_from(pid).ok()?;
         // SAFETY: proc_bsdinfo is plain old data, so all-zero is a valid value.
@@ -1092,6 +1124,17 @@ mod imp {
         Some((ppid, boot_time()? + since_boot))
     }
 
+    pub fn parent_and_name(pid: u32) -> Option<(u32, String)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (head, tail) = stat.rsplit_once(')')?;
+        let (_, comm) = head.split_once('(')?;
+        if comm.is_empty() {
+            return None;
+        }
+        let ppid: u32 = tail.split_whitespace().nth(1)?.parse().ok()?;
+        Some((ppid, comm.to_owned()))
+    }
+
     fn boot_time() -> Option<DateTime<Utc>> {
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         let secs: i64 = stat
@@ -1123,6 +1166,10 @@ mod imp {
     }
 
     pub fn parent_and_birth(_pid: u32) -> Option<(u32, DateTime<Utc>)> {
+        None
+    }
+
+    pub fn parent_and_name(_pid: u32) -> Option<(u32, String)> {
         None
     }
 }
@@ -1884,5 +1931,15 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].pid, 123);
         assert_eq!(rows[1].argv, ["node", "/a/b.js", "--flag"]);
+    }
+
+    #[test]
+    fn parent_and_name_reads_current_process_without_spawning() {
+        let pid = std::process::id();
+        let (ppid, name) = parent_and_name(pid).expect("current process has parent and name");
+        let (birth_ppid, _) = parent_and_birth(pid).expect("current process has parent and birth");
+        assert_eq!(ppid, birth_ppid);
+        assert!(!name.is_empty());
+        assert!(parent_and_name(0).is_none());
     }
 }
