@@ -17429,3 +17429,531 @@ async fn register_reaps_exited_namesake_and_session_before_liveness_sweep() {
     let _ = fourth_proc.kill();
     let _ = fourth_proc.wait();
 }
+
+/// End-to-end daemon G1 check: after `commit_fold` retires an earlier life into
+/// a canonical record, immutable history documents keep their original bytes
+/// while every reader resolves aliases (`canonical_id`) — code-verdict CHANGES
+/// replaced by canonical PASS, self-review refusal across folded authorship,
+/// predecessor observation window, `forget_memory`, `task_comment` edit/delete,
+/// `file_delete`, `gate_run` idempotency, and in-memory `release_requests` and
+/// `held_messages` migration.
+#[tokio::test]
+async fn folded_session_resolves_aliases_across_verdicts_memory_comments_files_gate_runs_and_routing()
+ {
+    use agentdocker_core::gate::{Authorship, Basis, Findings, Gate, Witness};
+    use agentdocker_core::verification::{
+        Boundary, GateMode, GateRunReport, Step, StepName, TreeStatus,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+
+    let daemon = open(&tmp);
+    let role_label = agentdocker_core::agent::ROLE_LABEL;
+    let register = async |name: &str, role: Option<&str>, session: Option<&str>| {
+        let mut spec = AgentSpec {
+            name: name.into(),
+            runtime: "claude-code".into(),
+            workdir: Some(repo.clone()),
+            ..AgentSpec::default()
+        };
+        if let Some(role) = role {
+            spec.labels.insert(role_label.into(), role.into());
+        }
+        if let Some(session) = session {
+            spec.labels.insert("session_id".into(), session.into());
+        }
+        match daemon
+            .handle(Request::Register {
+                spec,
+                pid: Some(std::process::id()),
+                session: None,
+            })
+            .await
+        {
+            Response::Agent { agent } => agent,
+            other => panic!("register {name}: {other:?}"),
+        }
+    };
+
+    let life1 = register("reviewer-life-1", Some("reviewer"), Some("rev-sess")).await;
+    let other = register("other-reviewer", Some("reviewer"), Some("other-sess")).await;
+    let project = life1.project.as_ref().unwrap().id();
+    let commit_a = "a".repeat(40);
+    let commit_b = "b".repeat(40);
+
+    // 1. Under life1: record CHANGES verdict, memory, card + comment, project file, gate_run,
+    //    commit authorship on a different branch, plus active release_request & held_message.
+    let Response::CodeVerdict { verdict: changes } = daemon
+        .handle(Request::CodeVerdict {
+            agent: life1.id.to_string(),
+            project: None,
+            branch: "feature/review".into(),
+            head: commit_a.clone(),
+            from: None,
+            verdict: "changes".into(),
+            findings: Findings {
+                important: 1,
+                nit: 0,
+                pre_existing: 0,
+            },
+            findings_stated: Some(true),
+            since: None,
+            note: Some("needs fix".into()),
+        })
+        .await
+    else {
+        panic!("expected changes verdict");
+    };
+
+    let Response::Memory { memory, .. } = daemon
+        .handle(Request::MemoryAdd {
+            from: life1.id.to_string(),
+            project: None,
+            text: "history documents stay immutable across folds".into(),
+            links: Vec::new(),
+            supersedes: None,
+            standing: false,
+            forget_after: None,
+            roles: Vec::new(),
+            valid_from: None,
+        })
+        .await
+    else {
+        panic!("expected memory");
+    };
+
+    let Response::Task { task } = daemon
+        .handle(Request::TaskCreate {
+            from: life1.id.to_string(),
+            project: None,
+            title: "Fold card".into(),
+            acceptance: String::new(),
+            column: None,
+            links: Vec::new(),
+            board: None,
+            lane: None,
+            description: String::new(),
+            priority: None,
+            size: None,
+            due: None,
+            external_blocker: String::new(),
+            parent: None,
+            blocked_by: Vec::new(),
+            tags: Vec::new(),
+            plan: None,
+        })
+        .await
+    else {
+        panic!("expected task");
+    };
+
+    let Response::Comment { comment } = daemon
+        .handle(Request::TaskComment {
+            from: life1.id.to_string(),
+            task: task.id.to_string(),
+            body: "comment from earlier life".into(),
+            reply_to: None,
+        })
+        .await
+    else {
+        panic!("expected comment");
+    };
+
+    let Response::File { file } = daemon
+        .handle(Request::FilePut {
+            from: life1.id.to_string(),
+            project: None,
+            name: "design.md".into(),
+            media_type: Some("text/markdown".into()),
+            text: Some("# Design\n".into()),
+            base64: None,
+            task: Some(task.id.to_string()),
+        })
+        .await
+    else {
+        panic!("expected file");
+    };
+
+    let now = Utc::now();
+    let gate_report = GateRunReport {
+        gate_version: 1,
+        run_key: "run-life1-check".into(),
+        checkout: repo.canonicalize().unwrap(),
+        branch: Some("feature/review".into()),
+        mode: GateMode::Check,
+        scope: None,
+        start: Boundary {
+            head: Some(commit_a.clone()),
+            status: TreeStatus::Clean,
+        },
+        end: Boundary {
+            head: Some(commit_a.clone()),
+            status: TreeStatus::Clean,
+        },
+        started_at: now - chrono::Duration::seconds(20),
+        finished_at: now,
+        exit: 0,
+        completed: true,
+        steps: vec![Step {
+            order: 1,
+            name: StepName::Nextest,
+            program: None,
+            started_at: now - chrono::Duration::seconds(15),
+            finished_at: Some(now - chrono::Duration::seconds(5)),
+            status: Some(0),
+            counts: None,
+        }],
+    };
+    let Response::GateRun { run: first_run } = daemon
+        .handle(Request::RecordGateRun {
+            agent: Some(life1.id.to_string()),
+            runner: None,
+            run: gate_report.clone(),
+        })
+        .await
+    else {
+        panic!("expected gate run");
+    };
+
+    let rr_id: MessageId = "rr-fold-1".to_owned().into();
+    let hm_id: MessageId = "hm-fold-1".to_owned().into();
+    {
+        let mut state = lock(&daemon.state);
+        state
+            .store
+            .record_authorship(
+                &Authorship {
+                    project: project.clone(),
+                    agent: life1.id.clone(),
+                    branch: "refs/heads/feature/self-branch".into(),
+                    commit: commit_a.clone(),
+                    witness: Witness::Commit,
+                    basis: Basis::DaemonCommit,
+                    author: None,
+                    at: now,
+                },
+                state.next_seq,
+            )
+            .unwrap();
+        state.next_seq += 1;
+        let rr = agentdocker_core::ReleaseRequest {
+            message: rr_id.clone(),
+            requester: life1.id.clone(),
+            holder: other.id.clone(),
+            resource: ResourceKey::new("path:/fixture/shared.rs"),
+            leases: vec![agentdocker_core::LeaseId::from("lease-other")],
+            reason: Some("need path".into()),
+            at: now,
+            expires_at: now + chrono::Duration::hours(1),
+            answer: None,
+        };
+        state
+            .store
+            .put_document("release_request", rr_id.as_str(), &rr)
+            .unwrap();
+        state.release_requests.insert(rr_id.clone(), rr);
+        let hm = agentdocker_core::HeldMessage {
+            question: hm_id.clone(),
+            envelope: Envelope::new(
+                life1.id.to_string(),
+                Destination::Agent(other.id.clone()),
+                "chat",
+                json!({"text": "held hello"}),
+                None,
+                now,
+            ),
+            rule: "project: inbound.connector".into(),
+            held_at: now,
+        };
+        state
+            .store
+            .put_document("held_message", hm_id.as_str(), &hm)
+            .unwrap();
+        state.held_messages.insert(hm_id.clone(), hm);
+    }
+
+    // Snapshot raw JSON bytes of stored history documents before the fold.
+    let raw_doc = |kind: &str, id: &str| -> String {
+        let state = lock(&daemon.state);
+        state
+            .store
+            .document::<serde_json::Value>(kind, id)
+            .unwrap()
+            .unwrap()
+            .to_string()
+    };
+    let verdict_before = raw_doc("code_verdict", &changes.id);
+    let memory_before = raw_doc("memory", &memory.id);
+    let comment_before = raw_doc("task_comment", comment.id.as_str());
+    let file_before = raw_doc("project_file", &file.id);
+    let gate_run_before = raw_doc("gate_run", &first_run.id);
+
+    // 2. End life1, register canonical life2, and fold life1 into canonical via commit_fold.
+    lock(&daemon.state).mark_exited(&life1.id, AgentStatus::Exited { code: Some(0) });
+    let canonical = register("reviewer", Some("reviewer"), Some("rev-sess-2")).await;
+    {
+        let mut state = lock(&daemon.state);
+        let fold_kind = EventKind::SessionResumed {
+            agent: canonical.id.clone(),
+            retired: vec![life1.id.clone()],
+            session: "rev-sess".into(),
+            pid: std::process::id(),
+        };
+        state
+            .commit_fold(
+                canonical.clone(),
+                std::slice::from_ref(&life1.id),
+                fold_kind,
+                Utc::now(),
+            )
+            .expect("commit_fold must succeed with history and active routing docs");
+    }
+
+    // 3. Stored history documents stayed unchanged; in-memory routing maps moved to canonical.
+    assert_eq!(raw_doc("code_verdict", &changes.id), verdict_before);
+    assert_eq!(raw_doc("memory", &memory.id), memory_before);
+    assert_eq!(raw_doc("task_comment", comment.id.as_str()), comment_before);
+    assert_eq!(raw_doc("project_file", &file.id), file_before);
+    assert_eq!(raw_doc("gate_run", &first_run.id), gate_run_before);
+    {
+        let state = lock(&daemon.state);
+        assert_eq!(
+            state.release_requests.get(&rr_id).unwrap().requester,
+            canonical.id
+        );
+        assert_eq!(
+            state.held_messages.get(&hm_id).unwrap().envelope.from,
+            canonical.id.as_str()
+        );
+    }
+
+    // 4. Review gate: another reviewer passing B does NOT lift life1's CHANGES while
+    //    canonical is live; canonical's own PASS replaces life1's CHANGES and approves!
+    let _ = daemon
+        .handle(Request::CodeVerdict {
+            agent: other.id.to_string(),
+            project: None,
+            branch: "feature/review".into(),
+            head: commit_b.clone(),
+            from: None,
+            verdict: "pass".into(),
+            findings: Findings::default(),
+            findings_stated: Some(true),
+            since: None,
+            note: None,
+        })
+        .await;
+    let Response::ReviewGate { gate, .. } = daemon
+        .handle(Request::ReviewGate {
+            agent: Some(canonical.id.to_string()),
+            project: None,
+            branch: "feature/review".into(),
+            head: commit_b.clone(),
+            role: None,
+        })
+        .await
+    else {
+        panic!("expected gate");
+    };
+    assert!(
+        matches!(&gate, Gate::Changes { verdict } if verdict.id == changes.id),
+        "CHANGES under retired id must still block until same reviewer passes: {gate:?}"
+    );
+
+    let Response::CodeVerdict { verdict: pass } = daemon
+        .handle(Request::CodeVerdict {
+            agent: canonical.id.to_string(),
+            project: None,
+            branch: "feature/review".into(),
+            head: commit_b.clone(),
+            from: Some(commit_a.clone()),
+            verdict: "pass".into(),
+            findings: Findings::default(),
+            findings_stated: Some(true),
+            since: None,
+            note: Some("fixed".into()),
+        })
+        .await
+    else {
+        panic!("expected canonical pass verdict");
+    };
+    // Predecessor usage window resolves life1's earlier verdict through identity_alias.
+    let prev = pass
+        .evidence
+        .as_ref()
+        .and_then(|e| e.observed.as_ref())
+        .and_then(|o| o.window.as_ref())
+        .and_then(|w| w.previous.as_ref())
+        .expect("predecessor verdict under retired id must be found");
+    assert_eq!(prev.id, changes.id);
+
+    let Response::ReviewGate { gate, .. } = daemon
+        .handle(Request::ReviewGate {
+            agent: Some(canonical.id.to_string()),
+            project: None,
+            branch: "feature/review".into(),
+            head: commit_b.clone(),
+            role: None,
+        })
+        .await
+    else {
+        panic!("expected approved gate");
+    };
+    assert!(
+        matches!(&gate, Gate::Approved { verdict } if verdict.id == pass.id),
+        "canonical PASS must supersede retired CHANGES from same reviewer: {gate:?}"
+    );
+
+    // 5. Self-review check blocks canonical from reviewing a branch life1 committed to.
+    let self_review = daemon
+        .handle(Request::CodeVerdict {
+            agent: canonical.id.to_string(),
+            project: None,
+            branch: "feature/self-branch".into(),
+            head: commit_a.clone(),
+            from: None,
+            verdict: "pass".into(),
+            findings: Findings::default(),
+            findings_stated: Some(true),
+            since: None,
+            note: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            &self_review,
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                message,
+                ..
+            } if message.contains("committed to")
+        ),
+        "self-review across folded authorship must be refused: {self_review:?}"
+    );
+
+    // 6. forget_memory allows canonical (and still refuses other).
+    assert!(matches!(
+        daemon
+            .handle(Request::MemoryForget {
+                from: other.id.to_string(),
+                memory: memory.id.clone(),
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        daemon
+            .handle(Request::MemoryForget {
+                from: canonical.id.to_string(),
+                memory: memory.id.clone(),
+            })
+            .await,
+        Response::Ok
+    ));
+
+    // 7. task_comment edit & delete allow canonical (and still refuse other).
+    assert!(matches!(
+        daemon
+            .handle(Request::TaskCommentEdit {
+                from: other.id.to_string(),
+                comment: comment.id.to_string(),
+                body: "hijack".into(),
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    let Response::Comment { comment: edited } = daemon
+        .handle(Request::TaskCommentEdit {
+            from: canonical.id.to_string(),
+            comment: comment.id.to_string(),
+            body: "updated by canonical".into(),
+        })
+        .await
+    else {
+        panic!("canonical must be allowed to edit comment from retired life");
+    };
+    assert_eq!(edited.body, "updated by canonical");
+    assert!(matches!(
+        daemon
+            .handle(Request::TaskCommentDelete {
+                from: other.id.to_string(),
+                comment: comment.id.to_string(),
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        daemon
+            .handle(Request::TaskCommentDelete {
+                from: canonical.id.to_string(),
+                comment: comment.id.to_string(),
+            })
+            .await,
+        Response::Ok
+    ));
+
+    // 8. file_delete allows canonical (and still refuses other).
+    assert!(matches!(
+        daemon
+            .handle(Request::FileDelete {
+                from: other.id.to_string(),
+                file: file.id.clone(),
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        daemon
+            .handle(Request::FileDelete {
+                from: canonical.id.to_string(),
+                file: file.id.clone(),
+            })
+            .await,
+        Response::Ok
+    ));
+
+    // 9. gate_run idempotent replay under canonical matches the run recorded under life1.
+    let Response::GateRun { run: replayed } = daemon
+        .handle(Request::RecordGateRun {
+            agent: Some(canonical.id.to_string()),
+            runner: None,
+            run: gate_report,
+        })
+        .await
+    else {
+        panic!("idempotent gate_run replay under canonical must succeed");
+    };
+    assert_eq!(replayed.id, first_run.id);
+}

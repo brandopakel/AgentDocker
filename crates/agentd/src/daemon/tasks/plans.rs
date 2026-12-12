@@ -629,7 +629,7 @@ impl Daemon {
             Ok(file) => file,
             Err(response) => return *response,
         };
-        if !actor.human && file.created_by != actor.id {
+        if !actor.human && !state.same_identity(&file.created_by, &actor.id) {
             return Response::error(
                 ErrorCode::Forbidden,
                 "a file is deleted by whoever kept it, or by the person",

@@ -8363,12 +8363,31 @@ impl State {
                 }
                 // What the store rewrote, memory rewrites the same way: a question
                 // an earlier life asked is the canonical record's to cancel now,
-                // and channel membership names the record that is.
+                // channel membership names the record that is, and active release
+                // requests and held messages carry the canonical identity.
                 for question in state.questions.values_mut() {
                     if retired.iter().any(|id| id.as_str() == question.from) {
                         question.from = kept.to_string();
                     }
                     if let agentdocker_core::Destination::Agent(to) = &mut question.to
+                        && retired.contains(to)
+                    {
+                        *to = kept.clone();
+                    }
+                }
+                for request in state.release_requests.values_mut() {
+                    if retired.contains(&request.requester) {
+                        request.requester = kept.clone();
+                    }
+                    if retired.contains(&request.holder) {
+                        request.holder = kept.clone();
+                    }
+                }
+                for held in state.held_messages.values_mut() {
+                    if retired.iter().any(|id| id.as_str() == held.envelope.from) {
+                        held.envelope.from = kept.to_string();
+                    }
+                    if let agentdocker_core::Destination::Agent(to) = &mut held.envelope.to
                         && retired.contains(to)
                     {
                         *to = kept.clone();
@@ -8432,6 +8451,17 @@ impl State {
             return Err("the store did not take the fold".into());
         }
         Ok(canonical)
+    }
+
+    /// Whether two stored or acting identity strings refer to the same
+    /// canonical identity after resolving `identity_alias` records.
+    pub(super) fn same_identity(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let a_id = AgentId::from(a);
+        let b_id = AgentId::from(b);
+        self.registry.canonical_id(&a_id) == self.registry.canonical_id(&b_id)
     }
 }
 

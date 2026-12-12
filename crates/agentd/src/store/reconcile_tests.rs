@@ -1651,3 +1651,482 @@ fn a_role_inherited_at_the_fold_begins_at_the_fold() {
         "usage after the resumption is under the inherited role"
     );
 }
+
+/// Active routing documents (`release_request` and `held_message`) migrate
+/// typed identity fields to the canonical ID and refuse folds/repairs that
+/// would turn a distinct-party request or message into a self-request or
+/// self-message; unknown document kinds still fail closed.
+#[test]
+fn release_request_and_held_message_migrate_typed_and_refuse_self_conflicts() {
+    let release_doc = |msg: &str, requester: &AgentId, holder: &AgentId| ReleaseRequest {
+        message: msg.to_owned().into(),
+        requester: requester.clone(),
+        holder: holder.clone(),
+        resource: ResourceKey::new("path:/fixture/file.rs"),
+        leases: vec![agentdocker_core::LeaseId::from("lease-1")],
+        reason: Some("need edit".into()),
+        at: now(),
+        expires_at: now() + Duration::hours(1),
+        answer: None,
+    };
+    let held_doc = |q: &str, from: &str, to: &AgentId| HeldMessage {
+        question: q.to_owned().into(),
+        envelope: Envelope::new(
+            from.to_owned(),
+            Destination::Agent(to.clone()),
+            "chat",
+            json!({"text": "hello"}),
+            None,
+            now(),
+        ),
+        rule: "project: inbound.connector".into(),
+        held_at: now(),
+    };
+
+    // 1. Happy path in `plan_fold` / `write_resume`: retired as requester,
+    //    holder, held sender, and held recipient against a third party `peer`.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let store = Store::open(&db).unwrap();
+    let canonical = record("canonical");
+    let earlier = record("earlier");
+    let fresh = record("fresh");
+    let peer = record("peer");
+    for r in [&canonical, &earlier, &fresh, &peer] {
+        store.upsert_agent(r).unwrap();
+    }
+    store
+        .put_document(
+            "release_request",
+            "rr-req",
+            &release_doc("rr-req", &earlier.id, &peer.id),
+        )
+        .unwrap();
+    store
+        .put_document(
+            "release_request",
+            "rr-hold",
+            &release_doc("rr-hold", &peer.id, &fresh.id),
+        )
+        .unwrap();
+    store
+        .put_document(
+            "held_message",
+            "hm-from",
+            &held_doc("hm-from", earlier.id.as_str(), &peer.id),
+        )
+        .unwrap();
+    store
+        .put_document(
+            "held_message",
+            "hm-to",
+            &held_doc("hm-to", peer.id.as_str(), &fresh.id),
+        )
+        .unwrap();
+    let retired = vec![fresh.id.clone(), earlier.id.clone()];
+    let plan = store.plan_fold(&canonical, &retired).unwrap();
+    let mut event = Event::new(
+        EventKind::SessionResumed {
+            agent: canonical.id.clone(),
+            retired: retired.clone(),
+            session: "same-session".into(),
+            pid: 456,
+        },
+        now(),
+    );
+    event.seq = 1;
+    store.write_resume(&plan, &event).unwrap();
+
+    let reopened = Store::open(&db).unwrap();
+    let rr_req = reopened
+        .document::<ReleaseRequest>("release_request", "rr-req")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rr_req.requester, canonical.id);
+    assert_eq!(rr_req.holder, peer.id);
+    let rr_hold = reopened
+        .document::<ReleaseRequest>("release_request", "rr-hold")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rr_hold.requester, peer.id);
+    assert_eq!(rr_hold.holder, canonical.id);
+    let hm_from = reopened
+        .document::<HeldMessage>("held_message", "hm-from")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hm_from.envelope.from, canonical.id.as_str());
+    assert_eq!(hm_from.envelope.to, Destination::Agent(peer.id.clone()));
+    let hm_to = reopened
+        .document::<HeldMessage>("held_message", "hm-to")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hm_to.envelope.from, peer.id.as_str());
+    assert_eq!(hm_to.envelope.to, Destination::Agent(canonical.id.clone()));
+
+    // 2. Self-conflict refusals for both `release_request` and `held_message`,
+    //    between canonical & retired AND between two retired lives folding together.
+    for (label, setup, expected_err) in [
+        (
+            "release_request canonical-retired",
+            Box::new(|s: &Store, c: &AgentId, e: &AgentId, _f: &AgentId| {
+                s.put_document("release_request", "rr", &release_doc("rr", c, e))
+                    .unwrap();
+            }) as Box<dyn Fn(&Store, &AgentId, &AgentId, &AgentId)>,
+            "self-request",
+        ),
+        (
+            "release_request retired-retired",
+            Box::new(|s: &Store, _c: &AgentId, e: &AgentId, f: &AgentId| {
+                s.put_document("release_request", "rr", &release_doc("rr", e, f))
+                    .unwrap();
+            }),
+            "self-request",
+        ),
+        (
+            "held_message canonical-retired",
+            Box::new(|s: &Store, c: &AgentId, e: &AgentId, _f: &AgentId| {
+                s.put_document("held_message", "hm", &held_doc("hm", c.as_str(), e))
+                    .unwrap();
+            }),
+            "self-message",
+        ),
+        (
+            "held_message retired-retired",
+            Box::new(|s: &Store, _c: &AgentId, e: &AgentId, f: &AgentId| {
+                s.put_document("held_message", "hm", &held_doc("hm", e.as_str(), f))
+                    .unwrap();
+            }),
+            "self-message",
+        ),
+        (
+            "unknown future_kind fails closed",
+            Box::new(|s: &Store, _c: &AgentId, e: &AgentId, _f: &AgentId| {
+                s.put_document("future_kind", "x", &json!({"owner": e}))
+                    .unwrap();
+            }),
+            "requires explicit migration support",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        let canonical = record("canonical");
+        let earlier = record("earlier");
+        let fresh = record("fresh");
+        for r in [&canonical, &earlier, &fresh] {
+            store.upsert_agent(r).unwrap();
+        }
+        setup(&store, &canonical.id, &earlier.id, &fresh.id);
+        let err = store
+            .plan_fold(&canonical, &[fresh.id.clone(), earlier.id.clone()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected_err), "{label}: {err}");
+    }
+}
+
+/// Multi-life store fixture (G5): a session with two or more ended lives
+/// where earlier lives created comments, history entries, memory, a verdict,
+/// a gate run, a plan section and other immutable project documents, and the
+/// last ended life holds a card, name and role. Folding succeeds, every
+/// immutable document's stored JSON bytes stay byte-for-byte unchanged,
+/// aliases resolve to the canonical record, and the canonical record keeps
+/// its name, role and card.
+#[test]
+fn multi_life_fold_preserves_immutable_history_bytes_and_keeps_identity_role_and_cards() {
+    use agentdocker_core::gate::{CodeVerdict, Findings, Word};
+    use agentdocker_core::memory::Memory;
+    use agentdocker_core::plan::{Plan, ProjectFile};
+    use agentdocker_core::task::{Column, Comment, Task, TaskAction, TaskEntry};
+    use agentdocker_core::verification::{
+        Boundary, GateMode, GateRun, GateRunReport, Step, StepName, TreeStatus,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let store = Store::open(&db).unwrap();
+    let project = ProjectRef::directory("/fixture/checkout").id();
+    let role_label = agentdocker_core::agent::ROLE_LABEL;
+
+    let mut life1 = record("life-1");
+    life1.finished_at = Some(now() - Duration::hours(3));
+    let mut life2 = record("life-2");
+    life2.finished_at = Some(now() - Duration::hours(2));
+    let mut last = record("implementer");
+    last.spec.name = "implementer".into();
+    last.spec
+        .labels
+        .insert(role_label.into(), "implementer".into());
+    last.finished_at = Some(now() - Duration::hours(1));
+    let mut fresh = record("claude-fresh");
+    fresh.status = AgentStatus::Running;
+    fresh.finished_at = None;
+    for r in [&life1, &life2, &last, &fresh] {
+        store.upsert_agent(r).unwrap();
+    }
+
+    // Last ended life holds a card on the board.
+    let mut card = Task::new(
+        project.clone(),
+        "Keep identity on resume",
+        "Identity, role and cards stay on resume",
+        Some(Column::InProgress),
+        last.id.as_str(),
+        Vec::new(),
+        now() - Duration::hours(1),
+    )
+    .unwrap();
+    card.assignee = Some(last.id.clone());
+    store.put_document("task", card.id.as_str(), &card).unwrap();
+
+    // Earlier lives created immutable history, content, catalog & operational docs.
+    let comment = Comment::new(&card, life1.id.as_str(), "earlier life note", None, now()).unwrap();
+    let entry = TaskEntry::new(
+        &card,
+        life1.id.as_str(),
+        TaskAction::Commented {
+            comment: comment.id.clone(),
+        },
+        now(),
+    );
+    let mem = Memory::new(
+        project.clone(),
+        life1.id.as_str(),
+        "store history stays immutable",
+        vec![],
+        None,
+        now(),
+    )
+    .unwrap();
+    let retirement = Memory::retiring(&mem, life2.id.as_str(), "superseded note", now()).unwrap();
+    let plan = Plan::new(
+        project.clone(),
+        "Resume Plan",
+        "## Overview\nOriginal",
+        life1.id.as_str(),
+        now(),
+    )
+    .unwrap()
+    .edited(
+        Some("## Overview\nUpdated\n\n## History\nKeep immutable".into()),
+        life2.id.as_str(),
+        now() + Duration::seconds(5),
+    );
+    let verdict = CodeVerdict {
+        id: agentdocker_core::gate::verdict_id(now()),
+        seq: 1,
+        project: project.clone(),
+        branch: "feature/resume".into(),
+        head: "a".repeat(40),
+        from: None,
+        by: life1.id.clone(),
+        by_name: life1.spec.name.clone(),
+        human: false,
+        roles: vec!["reviewer".into()],
+        runtime: "claude-code".into(),
+        verdict: Word::Changes,
+        findings: Findings {
+            important: 1,
+            nit: 0,
+            pre_existing: 0,
+        },
+        findings_presence: agentdocker_core::evidence::FindingsPresence::Stated,
+        evidence: None,
+        note: "fix fold".into(),
+        at: now(),
+        superseded: Vec::new(),
+    };
+    let gate_run = GateRun {
+        id: agentdocker_core::gate::verdict_id(now() + Duration::seconds(1)),
+        project: project.clone(),
+        report: GateRunReport {
+            gate_version: 1,
+            run_key: "run-life2".into(),
+            checkout: "/fixture/checkout".into(),
+            branch: Some("feature/resume".into()),
+            mode: GateMode::Check,
+            scope: None,
+            start: Boundary {
+                head: Some("a".repeat(40)),
+                status: TreeStatus::Clean,
+            },
+            end: Boundary {
+                head: Some("a".repeat(40)),
+                status: TreeStatus::Clean,
+            },
+            started_at: now() - Duration::seconds(30),
+            finished_at: now(),
+            exit: 0,
+            completed: true,
+            steps: vec![Step {
+                order: 1,
+                name: StepName::Nextest,
+                program: None,
+                started_at: now() - Duration::seconds(20),
+                finished_at: Some(now() - Duration::seconds(10)),
+                status: Some(0),
+                counts: None,
+            }],
+        },
+        by: Some(life2.id.clone()),
+        by_name: Some(life2.spec.name.clone()),
+        runner: Some(life1.id.clone()),
+        received_at: now(),
+    };
+    let project_file = ProjectFile {
+        id: "file-001".into(),
+        project: project.clone(),
+        name: "notes.md".into(),
+        media_type: "text/markdown".into(),
+        size: 12,
+        sha256: "b".repeat(64),
+        tasks: vec![card.id.clone()],
+        created_by: life2.id.as_str().to_owned(),
+        created_at: now(),
+        updated_at: now(),
+    };
+
+    // Seed all 19 immutable kinds referencing the retired IDs.
+    store
+        .put_document("task_comment", comment.id.as_str(), &comment)
+        .unwrap();
+    store.put_document("task_entry", &entry.id, &entry).unwrap();
+    store.put_document("memory", &mem.id, &mem).unwrap();
+    store
+        .put_document("memory_retirement", &retirement.id, &retirement)
+        .unwrap();
+    store
+        .put_document("memory_mirror", "mirror-1", &json!({"author": life1.id}))
+        .unwrap();
+    store.put_document("plan", &plan.id, &plan).unwrap();
+    store
+        .put_document("project_file", &project_file.id, &project_file)
+        .unwrap();
+    store
+        .put_document("file_body", &project_file.id, &json!({"base64": life1.id}))
+        .unwrap();
+    store
+        .put_document(
+            "file_link",
+            "link-1",
+            &json!({"file": project_file.id, "task": card.id, "note": life2.id}),
+        )
+        .unwrap();
+    store
+        .put_document("code_verdict", &verdict.id, &verdict)
+        .unwrap();
+    store
+        .put_document("gate_run", &gate_run.id, &gate_run)
+        .unwrap();
+    store
+        .put_document("board", "board-1", &json!({"created_by": life1.id}))
+        .unwrap();
+    store
+        .put_document("tag", "tag-1", &json!({"created_by": life1.id}))
+        .unwrap();
+    store
+        .put_document("crew", "crew-1", &json!({"updated_by": life2.id}))
+        .unwrap();
+    store
+        .put_document("role", "role-1", &json!({"created_by": life1.id}))
+        .unwrap();
+    store
+        .put_document("board_rule", "rule-1", &json!({"created_by": life2.id}))
+        .unwrap();
+    store
+        .put_document("pause", "pause-1", &json!({"by": life1.id}))
+        .unwrap();
+    store
+        .put_document("image_build", "img-1", &json!({"by": life2.id}))
+        .unwrap();
+    store
+        .put_document("usage", "usage-1", &json!({"agent": life1.id}))
+        .unwrap();
+
+    let immutable_keys: Vec<(&str, String)> = vec![
+        ("task_comment", comment.id.to_string()),
+        ("task_entry", entry.id.clone()),
+        ("memory", mem.id.clone()),
+        ("memory_retirement", retirement.id.clone()),
+        ("memory_mirror", "mirror-1".into()),
+        ("plan", plan.id.clone()),
+        ("project_file", project_file.id.clone()),
+        ("file_body", project_file.id.clone()),
+        ("file_link", "link-1".into()),
+        ("code_verdict", verdict.id.clone()),
+        ("gate_run", gate_run.id.clone()),
+        ("board", "board-1".into()),
+        ("tag", "tag-1".into()),
+        ("crew", "crew-1".into()),
+        ("role", "role-1".into()),
+        ("board_rule", "rule-1".into()),
+        ("pause", "pause-1".into()),
+        ("image_build", "img-1".into()),
+        ("usage", "usage-1".into()),
+    ];
+    let raw_json = |s: &Store, kind: &str, id: &str| -> String {
+        s.conn
+            .query_row(
+                "SELECT json FROM documents WHERE kind=?1 AND id=?2",
+                params![kind, id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let before_bytes: BTreeMap<(&str, String), String> = immutable_keys
+        .iter()
+        .map(|(k, id)| ((*k, id.clone()), raw_json(&store, k, id)))
+        .collect();
+
+    let mut canonical = last.clone();
+    canonical.status = AgentStatus::Running;
+    canonical.finished_at = None;
+    let retired = vec![fresh.id.clone(), life2.id.clone(), life1.id.clone()];
+    let plan_fold = store.plan_fold(&canonical, &retired).unwrap();
+    let mut event = Event::new(
+        EventKind::SessionResumed {
+            agent: last.id.clone(),
+            retired: retired.clone(),
+            session: "same-session".into(),
+            pid: 999,
+        },
+        now() + Duration::seconds(10),
+    );
+    event.seq = 1;
+    store.write_resume(&plan_fold, &event).unwrap();
+
+    // Reopen and verify:
+    // 1. Every immutable document is byte-for-byte unchanged.
+    let reopened = Store::open(&db).unwrap();
+    for ((kind, id), before) in &before_bytes {
+        let after = raw_json(&reopened, kind, id);
+        assert_eq!(
+            &after, before,
+            "immutable document ({kind}, {id}) bytes changed during fold"
+        );
+    }
+
+    // 2. Aliases resolve every retired life to the canonical record.
+    let aliases = reopened.identity_aliases().unwrap();
+    assert_eq!(aliases.len(), 3);
+    let mut registry = agentdocker_core::Registry::new();
+    for agent in reopened.load_agents().unwrap() {
+        registry.insert(agent).unwrap();
+    }
+    registry.restore_aliases(&aliases).unwrap();
+    for old in [&life1.id, &life2.id, &fresh.id] {
+        assert_eq!(registry.canonical_id(old), &last.id);
+    }
+
+    // 3. Canonical record keeps its name, role, and held card.
+    let kept = registry.get(&last.id).unwrap();
+    assert_eq!(kept.spec.name, "implementer");
+    assert_eq!(
+        kept.spec.labels.get(role_label).map(String::as_str),
+        Some("implementer")
+    );
+    let kept_card = reopened
+        .document::<Task>("task", card.id.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept_card.assignee.as_ref(), Some(&last.id));
+}

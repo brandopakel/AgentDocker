@@ -3367,7 +3367,7 @@ impl Store {
 
 /// Include original attribution under every exact former identity. The alias
 /// table is authoritative; history remains byte-for-byte as originally stored.
-fn identity_filter(column: &str, parameter: usize) -> String {
+pub(super) fn identity_filter(column: &str, parameter: usize) -> String {
     let canonical = format!(
         "COALESCE((SELECT json_extract(json, '$.canonical') FROM documents WHERE kind='identity_alias' AND id=?{parameter}), ?{parameter})"
     );

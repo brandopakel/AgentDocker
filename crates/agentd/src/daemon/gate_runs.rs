@@ -149,7 +149,17 @@ impl State {
         // The same run again: answered with the first, only if nothing it
         // says has changed. Bounded by retention, as every read here is.
         if let Some(first) = runs.iter().find(|run| run.report.run_key == report.run_key) {
-            if first.report == report && first.by == by && first.runner == runner {
+            let same_opt = |a: &Option<AgentId>, b: &Option<AgentId>| match (a, b) {
+                (Some(a), Some(b)) => {
+                    self.registry.canonical_id(a) == self.registry.canonical_id(b)
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if first.report == report
+                && same_opt(&first.by, &by)
+                && same_opt(&first.runner, &runner)
+            {
                 return Response::GateRun { run: first.clone() };
             }
             return Response::error(

@@ -188,8 +188,9 @@ impl State {
                 .map(|&i| tasks[i].created_at)
                 .min()
                 .expect("a holder has a card");
+            let ids = self.registry.identity_ids(agent);
             let receipts = self.read_store("card authorship", |s| {
-                s.card_receipts(project, agent, start, LIMIT + 1)
+                s.card_receipts(project, &ids, start, LIMIT + 1)
             })?;
             if receipts.len() > LIMIT
                 || (receipts.is_empty()
@@ -241,11 +242,12 @@ impl State {
             let branches: Vec<_> = bindings.iter().map(|(_, b)| b.branch.as_str()).collect();
             let records =
                 self.read_store("card verdicts", |s| s.card_verdicts(project, &branches))?;
+            let aliases = self.registry.aliases().clone();
             for (i, binding) in bindings {
                 times[i]
                     .work
                     .get_or_insert_with(Work::default)
-                    .review(binding, &records);
+                    .review_with_aliases(binding, &records, &aliases);
             }
         }
         Ok(())
@@ -283,7 +285,10 @@ impl State {
             if *root == own
                 || self
                     .read_store("worktree owner", |store| store.witnessed_worktree(root))?
-                    .is_some_and(|wt| wt.project == *project && wt.agent == *agent)
+                    .is_some_and(|wt| {
+                        wt.project == *project
+                            && self.same_identity(wt.agent.as_str(), agent.as_str())
+                    })
             {
                 return Ok(true);
             }
@@ -568,6 +573,250 @@ mod tests {
                 "work={enriched} median {:.3} ms p95 {:.3} ms",
                 (times[49] + times[50]) / 2.,
                 times[94]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn page_evidence_resolves_folded_aliases_for_receipts_worktree_and_verdicts() {
+        use crate::store::authorship::WitnessedWorktree;
+        use agentdocker_core::gate::{CodeVerdict, Findings, GATE_ROLE, Word};
+
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = dir.path().join("wt-feature");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let worktree = worktree.canonicalize().unwrap();
+        let head = "c".repeat(40);
+        let branch = "topic/folded";
+
+        let daemon =
+            Arc::new(Daemon::open(dir.path().to_owned(), dir.path().join("sock")).unwrap());
+        let impl_old = super::super::tests::register(&daemon, "impl-old", &repo).await;
+        let impl_new = super::super::tests::register(&daemon, "impl-new", &repo).await;
+        let rev_old = super::super::tests::register(&daemon, "rev-old", &repo).await;
+        let rev_new = super::super::tests::register(&daemon, "rev-new", &repo).await;
+        let project = impl_old.project.as_ref().unwrap().id();
+
+        let now = Utc::now();
+        let created = now - Duration::seconds(30);
+        let mut task = Task::new(
+            project.clone(),
+            "Folded work evidence",
+            "",
+            Some(Column::InProgress),
+            HUMAN,
+            vec![],
+            created,
+        )
+        .unwrap();
+        task.assignee = Some(impl_old.id.clone());
+
+        let changes = CodeVerdict {
+            id: agentdocker_core::gate::verdict_id(now - Duration::seconds(5)),
+            seq: 1,
+            project: project.clone(),
+            branch: branch.into(),
+            head: head.clone(),
+            from: None,
+            by: rev_old.id.clone(),
+            by_name: "rev-old".into(),
+            human: false,
+            roles: vec![GATE_ROLE.into()],
+            runtime: "claude-code".into(),
+            verdict: Word::Changes,
+            findings: Findings {
+                important: 1,
+                nit: 0,
+                pre_existing: 0,
+            },
+            findings_presence: agentdocker_core::evidence::FindingsPresence::Stated,
+            evidence: None,
+            note: "revise".into(),
+            at: now - Duration::seconds(5),
+            superseded: vec![],
+        };
+
+        {
+            let mut state = lock(&daemon.state);
+            let docs = vec![
+                doc(DOCUMENT, task.id.to_string(), &task),
+                entry_doc(&TaskEntry::new(
+                    &task,
+                    HUMAN,
+                    TaskAction::Created {
+                        lane: "in_progress".into(),
+                    },
+                    created,
+                )),
+                entry_doc(&TaskEntry::new(
+                    &task,
+                    impl_old.id.as_str(),
+                    TaskAction::Pulled {
+                        lane: "in_progress".into(),
+                        from: None,
+                    },
+                    created + Duration::seconds(1),
+                )),
+                doc(verdicts::VERDICT, changes.id.clone(), &changes),
+            ];
+            state.store.documents_change(&docs, &[], &[]).unwrap();
+            // Seed authorship_history and usage_holdings under impl_old, plus a
+            // witnessed worktree owned by impl_old.
+            state.store.seed_card_work(
+                project.as_str(),
+                impl_old.id.as_str(),
+                task.id.as_str(),
+                branch,
+                &head,
+                now,
+            );
+            let mut wt_event = Event::new(
+                EventKind::WorktreeWitnessed {
+                    agent: impl_old.id.clone(),
+                    path: worktree.clone(),
+                },
+                created,
+            );
+            wt_event.seq = state.next_seq;
+            state.next_seq += 1;
+            state
+                .store
+                .witness_worktree(
+                    &WitnessedWorktree {
+                        path: worktree.clone(),
+                        project: project.clone(),
+                        agent: impl_old.id.clone(),
+                        token_hash: "tok".into(),
+                        created_at: created,
+                    },
+                    &wt_event,
+                )
+                .unwrap();
+
+            // End and fold impl_old -> impl_new, and rev_old -> rev_new.
+            state.mark_exited(&impl_old.id, AgentStatus::Exited { code: Some(0) });
+            state
+                .commit_fold(
+                    impl_new.clone(),
+                    std::slice::from_ref(&impl_old.id),
+                    EventKind::SessionResumed {
+                        agent: impl_new.id.clone(),
+                        retired: vec![impl_old.id.clone()],
+                        session: "impl-sess".into(),
+                        pid: std::process::id(),
+                    },
+                    now - Duration::seconds(4),
+                )
+                .unwrap();
+            state.mark_exited(&rev_old.id, AgentStatus::Exited { code: Some(0) });
+            state
+                .commit_fold(
+                    rev_new.clone(),
+                    std::slice::from_ref(&rev_old.id),
+                    EventKind::SessionResumed {
+                        agent: rev_new.id.clone(),
+                        retired: vec![rev_old.id.clone()],
+                        session: "rev-sess".into(),
+                        pid: std::process::id(),
+                    },
+                    now - Duration::seconds(3),
+                )
+                .unwrap();
+
+            // impl_new now holds the card lease and edits inside impl_old's worktree.
+            state
+                .project_checkouts
+                .insert(project.clone(), vec![repo.clone(), worktree.clone()]);
+            state.checkout_reads.insert(
+                worktree.clone(),
+                (
+                    project.clone(),
+                    CheckoutRead::Read {
+                        at: now,
+                        standing: Standing {
+                            branch: Some(branch.into()),
+                            head: Some(head.clone()),
+                            base: Some("origin/main".into()),
+                            ..Default::default()
+                        },
+                    },
+                ),
+            );
+            for resource in [
+                task_resource(&task),
+                ResourceKey::new(format!("path:{}", worktree.join("src/lib.rs").display())),
+            ] {
+                let _ = state
+                    .leases
+                    .claim(
+                        resource,
+                        impl_new.id.clone(),
+                        LeaseMode::Exclusive,
+                        Duration::hours(1),
+                        None,
+                        now,
+                    )
+                    .unwrap();
+            }
+
+            let card = state
+                .store
+                .document::<Task>(DOCUMENT, task.id.as_str())
+                .unwrap()
+                .unwrap();
+            assert_eq!(card.assignee.as_ref(), Some(&impl_new.id));
+
+            // 1. Before rev_new passes: folded authorship binds the branch, folded
+            //    witnessed worktree marks writing=true, and rev_old's CHANGES stands.
+            let (_, times, _) = state
+                .timed_page(vec![card.clone()], now, usize::MAX)
+                .unwrap();
+            assert_eq!(
+                times[0].work,
+                Some(Work {
+                    requests: Some(1),
+                    changes: true,
+                    writing: true,
+                })
+            );
+
+            // 2. rev_new passes under the canonical ID: alias resolution clears
+            //    changes while preserving requests=Some(1) and writing=true.
+            let pass = CodeVerdict {
+                id: agentdocker_core::gate::verdict_id(now - Duration::seconds(1)),
+                seq: 2,
+                project: project.clone(),
+                branch: branch.into(),
+                head: head.clone(),
+                from: None,
+                by: rev_new.id.clone(),
+                by_name: "rev-new".into(),
+                human: false,
+                roles: vec![GATE_ROLE.into()],
+                runtime: "claude-code".into(),
+                verdict: Word::Pass,
+                findings: Findings::default(),
+                findings_presence: agentdocker_core::evidence::FindingsPresence::Stated,
+                evidence: None,
+                note: "fixed".into(),
+                at: now - Duration::seconds(1),
+                superseded: vec![],
+            };
+            state
+                .store
+                .documents_change(&[doc(verdicts::VERDICT, pass.id.clone(), &pass)], &[], &[])
+                .unwrap();
+            let (_, times, _) = state.timed_page(vec![card], now, usize::MAX).unwrap();
+            assert_eq!(
+                times[0].work,
+                Some(Work {
+                    requests: Some(1),
+                    changes: false,
+                    writing: true,
+                })
             );
         }
     }
