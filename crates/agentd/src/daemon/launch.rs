@@ -470,65 +470,87 @@ impl Daemon {
         // The provider child is part of its supervised input controller. Older
         // hooks may still register its PID; return the existing owner without
         // changing its spec, PID, session binding or queue consumer.
-        if spec.runtime == "codex" {
-            if let Some(pid) = pid {
-                let owners: Vec<_> = lock(&self.state)
-                    .registry
-                    .live()
-                    .filter(|a| agentdocker_host::provider_input::is_codex_input(a))
-                    .cloned()
-                    .collect();
+        let mut scanned_table: Option<Vec<procinfo::Process>> = None;
+        if spec.runtime == "codex"
+            && let Some(pid) = pid
+        {
+            let owners: Vec<_> = lock(&self.state)
+                .registry
+                .live()
+                .filter(|a| agentdocker_host::provider_input::is_codex_input(a))
+                .cloned()
+                .collect();
+            let workdir = spec.workdir.clone();
+            let codex_check = tokio::task::spawn_blocking(move || {
+                if owners.is_empty() {
+                    let detached = procinfo::arguments(pid)
+                        .is_some_and(|argv| procinfo::detached_codex_app_server(&argv));
+                    return (None, detached, None);
+                }
                 let table = procinfo::processes().unwrap_or_default();
-                if let Some(owner) = owners.iter().find(|owner| {
-                    spec.workdir == owner.spec.workdir
-                        && agentdocker_host::provider_input::owns_codex_process(owner, pid, &table)
-                }) {
+                let owner = owners
+                    .into_iter()
+                    .find(|owner| {
+                        workdir == owner.spec.workdir
+                            && agentdocker_host::provider_input::owns_codex_process(
+                                owner, pid, &table,
+                            )
+                    })
+                    .map(|owner| (owner.id, owner.pid, owner.process_started_at));
+                let detached = table
+                    .iter()
+                    .find(|process| process.pid == pid)
+                    .is_some_and(|process| procinfo::detached_codex_app_server(&process.argv));
+                (owner, detached, Some(table))
+            })
+            .await;
+            if let Ok((owner, detached, table)) = codex_check {
+                if let Some((owner_id, owner_pid, owner_born)) = owner {
                     let state = lock(&self.state);
-                    if let Some(current) = state.registry.get(&owner.id) {
-                        if current.status.is_live()
-                            && current.pid == owner.pid
-                            && current.process_started_at == owner.process_started_at
-                        {
-                            return Response::Agent {
-                                agent: current.clone(),
-                            };
-                        }
+                    if let Some(current) = state.registry.get(&owner_id)
+                        && current.status.is_live()
+                        && current.pid == owner_pid
+                        && current.process_started_at == owner_born
+                    {
+                        return Response::Agent {
+                            agent: current.clone(),
+                        };
                     }
                 }
                 // Refused as `adopt` refuses a helper, by what the process
                 // is: an MCP server from before Codex 0.160 was understood
                 // registered its parent, the detached app-server, as a
                 // session of its own beside the real one.
-                if table
-                    .iter()
-                    .find(|process| process.pid == pid)
-                    .is_some_and(|process| procinfo::detached_codex_app_server(&process.argv))
-                {
+                if detached {
                     return Response::error(
                         ErrorCode::Invalid,
                         format!("pid {pid}: {DETACHED_CODEX_HOST}"),
                     );
                 }
+                scanned_table = table;
             }
         }
-        let project = self.project_for(spec.workdir.clone(), true).await;
-        let vcs = Self::vcs_for(spec.workdir.clone()).await;
+        let (project, vcs, (process_started_at, session, terminal)) = tokio::join!(
+            self.project_for(spec.workdir.clone(), true),
+            Self::vcs_for(spec.workdir.clone()),
+            Self::inspect_process(pid, reported, scanned_table),
+        );
         let mut record = AgentRecord::new(spec, false, Utc::now());
         record.project = project;
         record.vcs = vcs;
         self.refresh_policy_for(record.project.as_ref());
         record.pid = pid;
-        record.process_started_at = pid.and_then(procinfo::start_time);
+        record.process_started_at = process_started_at;
         record.status = AgentStatus::Running;
         record.started_at = Some(Utc::now());
         // An agent that registered itself was started by somebody, and
         // that somebody may have been a multiplexer. Knowing which lets
         // a person reach it with the tool that already owns its
         // terminal.
-        record.session = pid.and_then(|pid| Self::session_of(pid, reported.clone()));
+        record.session = session;
         // And the application around that terminal, which is what a
         // person brings to the front to reach it.
-        record.terminal = pid.and_then(agentdocker_host::terminal::of_process);
+        record.terminal = terminal;
         #[cfg(test)]
         {
             let hold = lock(&self.register_hold).take();
@@ -720,18 +742,35 @@ impl Daemon {
         response
     }
 
-    /// Where a process lives, when that is somebody else's terminal.
-    /// Best-effort: reading another process's environment is refused on
-    /// macOS, so a `None` here means "we could not tell", never "it is
-    /// homeless".
-    pub(super) fn session_of(
-        pid: u32,
+    /// Inspect a registering process's birth time, multiplexer session, and
+    /// enclosing terminal host in one blocking task off the Tokio worker,
+    /// sharing a single process-table snapshot (and reusing `table` when the
+    /// Codex ownership check already took one). Best-effort: reading another
+    /// process's environment is refused on macOS, so `None` means "we could
+    /// not tell", never "it is homeless".
+    async fn inspect_process(
+        pid: Option<u32>,
         reported: Option<agentdocker_core::multiplexer::Session>,
-    ) -> Option<agentdocker_core::multiplexer::Session> {
-        let by_pid: BTreeMap<u32, procinfo::Process> = procinfo::processes()
-            .map(|table| table.into_iter().map(|p| (p.pid, p)).collect())
-            .unwrap_or_default();
-        multiplexer::of(pid, &by_pid, reported)
+        table: Option<Vec<procinfo::Process>>,
+    ) -> (
+        Option<DateTime<Utc>>,
+        Option<agentdocker_core::multiplexer::Session>,
+        Option<agentdocker_core::terminal::Host>,
+    ) {
+        let Some(pid) = pid else {
+            return (None, None, None);
+        };
+        tokio::task::spawn_blocking(move || {
+            let started_at = procinfo::start_time(pid);
+            let processes = table.unwrap_or_else(|| procinfo::processes().unwrap_or_default());
+            let by_pid: BTreeMap<u32, procinfo::Process> =
+                processes.into_iter().map(|p| (p.pid, p)).collect();
+            let session = multiplexer::of(pid, &by_pid, reported);
+            let terminal = agentdocker_host::terminal::of(pid, &by_pid);
+            (started_at, session, terminal)
+        })
+        .await
+        .unwrap_or((None, None, None))
     }
 
     /// Remove an isolated launch's checkout when it is unchanged, and say

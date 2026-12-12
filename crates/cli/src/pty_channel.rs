@@ -57,6 +57,9 @@ mod unix {
     use crate::hooks::antigravity;
 
     const DAEMON_RPC_TIMEOUT: Duration = Duration::from_millis(600);
+    /// Best-effort ceiling for warming `agentd` before spawning `agy`, so the
+    /// daemon is already listening when `PrepareLaunch` and `SessionStart` run.
+    const DAEMON_WARM_TIMEOUT: Duration = Duration::from_secs(3);
     /// How often the poller reads the record and the queue: two requests a
     /// read, and the queue's read is written down by the daemon (the reader
     /// was seen), under the lock every hook needs inside its one second. No
@@ -446,6 +449,12 @@ mod unix {
         launch_role: Option<agentdocker_core::LaunchRole>,
         preopened_pty: Option<Pty>,
     ) -> Result<i32> {
+        // Best-effort warm-up so `agentd` is already listening before `agy`
+        // spawns and fires its first `SessionStart` (and before `PrepareLaunch`
+        // runs under `DAEMON_RPC_TIMEOUT`). Failure or `AGENTDOCKER_NO_AUTOSTART`
+        // never blocks launch.
+        let _ = tokio::time::timeout(DAEMON_WARM_TIMEOUT, client.call(&Request::Ping)).await;
+
         let stdin = io::stdin();
         let stdout = io::stdout();
         if !stdin.is_terminal() || !stdout.is_terminal() {

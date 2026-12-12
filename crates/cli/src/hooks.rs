@@ -621,6 +621,7 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 deadline,
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
+                cached_agent: RefCell::new(None),
             };
             let (result, timed_out) =
                 run_bounded_claude_code(&delivery, &input, &opts, deadline, budget).await;
@@ -637,9 +638,12 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             // What the answer tells of memory goes back to the plugin with
             // the messages, to be handed back once a turn carried it.
             let told = opencode_tellings(output.as_mut().and_then(take_telling));
-            // The session's agent, for the plugin's idle watch.
-            let agent = if !timed_out
-                && matches!(input.hook_event_name.as_str(), "SessionStart" | "Stop")
+            let resolved_agent = if let Some(cached) = delivery.cached_agent() {
+                Some(cached)
+            } else if !timed_out
+                && (matches!(input.hook_event_name.as_str(), "SessionStart" | "Stop")
+                    || output.is_some()
+                    || !delivered.is_empty())
             {
                 tokio::time::timeout_at(
                     budgets.stdout_deadline(deadline),
@@ -649,7 +653,14 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 .ok()
                 .and_then(Result::ok)
                 .flatten()
-                .map(|agent| agent.id.to_string())
+            } else {
+                None
+            };
+            // The session's agent, for the plugin's idle watch.
+            let agent = if !timed_out
+                && matches!(input.hook_event_name.as_str(), "SessionStart" | "Stop")
+            {
+                resolved_agent.as_ref().map(|agent| agent.id.to_string())
             } else {
                 None
             };
@@ -659,19 +670,19 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                     json!({ "agent": agent, "delivered": delivered, "told": told });
                 let bytes = format!("{output}\n");
                 let flush_deadline = budgets.stdout_deadline(deadline);
-                if write_output_before(1, bytes.as_bytes(), flush_deadline).is_ok() && !timed_out {
-                    let _ = tokio::time::timeout_at(flush_deadline, async {
-                        if let Some(agent) = session_agent(&client, &input).await? {
-                            crate::emission::record(
-                                &client,
-                                agent.id.as_str(),
-                                agentdocker_core::usage::emission::Channel::Hook,
-                                bytes.len(),
-                            )
-                            .await;
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    })
+                if write_output_before(1, bytes.as_bytes(), flush_deadline).is_ok()
+                    && !timed_out
+                    && let Some(agent) = &resolved_agent
+                {
+                    let _ = tokio::time::timeout_at(
+                        flush_deadline,
+                        crate::emission::record(
+                            &client,
+                            agent.id.as_str(),
+                            agentdocker_core::usage::emission::Channel::Hook,
+                            bytes.len(),
+                        ),
+                    )
                     .await;
                 }
             }
@@ -751,7 +762,20 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 let Some(born) = agentdocker_host::procinfo::start_time(pid) else {
                     return Ok(None);
                 };
-                let agents = all_agents(&client).await?;
+                // Fast path: steady-state hooks hit O(1) Inspect by the
+                // conversation's default name without listing live agents.
+                let name = session_name_for(&input);
+                match Backend::call(&client, Request::Inspect { agent: name }).await {
+                    Ok(Response::Agent { agent }) => {
+                        let slice = std::slice::from_ref(&agent);
+                        if let Some(began) = antigravity::session_of(slice, pid, born) {
+                            return Ok(Some((began, Some(agent))));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => return Err(err),
+                }
+                let agents = live_agents(&client, None).await?;
                 Ok::<_, anyhow::Error>(
                     antigravity::session_of(&agents, pid, born)
                         .map(|began| (began, antigravity::record_of(&agents, pid, born).cloned())),
@@ -856,6 +880,7 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 deadline,
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
+                cached_agent: RefCell::new(record.clone()),
             };
             let (ran, timed_out) = if found_timed_out {
                 let err = anyhow::anyhow!(
@@ -957,8 +982,13 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 }
             }
             if !timed_out {
+                let cached = delivery.cached_agent();
                 let _ = tokio::time::timeout_at(flush_deadline, async {
-                    if let Some(agent) = session_agent(&client, &input).await? {
+                    let agent = match cached {
+                        Some(agent) => Some(agent),
+                        None => session_agent(&client, &input).await?,
+                    };
+                    if let Some(agent) = agent {
                         // The model this turn runs on, at the turn's first
                         // call to it. A refusal (an older daemon's included)
                         // leaves it unsaid and changes nothing else.
@@ -1047,6 +1077,7 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 deadline,
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
+                cached_agent: RefCell::new(None),
             };
             let (ran, timed_out) =
                 run_bounded_claude_code(&delivery, &input, &opts, deadline, budget).await;
@@ -1089,8 +1120,13 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                     .iter()
                     .any(|(event, _)| *event == input.hook_event_name)
             {
+                let cached = delivery.cached_agent();
                 let _ = tokio::time::timeout_at(flush_deadline, async {
-                    if let Some(agent) = session_agent(&client, &input).await? {
+                    let agent = match cached {
+                        Some(agent) => Some(agent),
+                        None => session_agent(&client, &input).await?,
+                    };
+                    if let Some(agent) = agent {
                         report_hook_completion(
                             &client,
                             &agent,
@@ -1448,25 +1484,59 @@ struct HookDelivery<'a, B> {
     probe: RefCell<Option<crate::mcp::ChannelProbe>>,
     /// Why this hook could not tell who may deliver, when it could not.
     undecided: RefCell<Option<String>>,
+    /// Session record already fetched or registered in this hook invocation,
+    /// reused by no-channel inbox reads and post-hook completion reports to
+    /// avoid redundant `Inspect` round-trips.
+    cached_agent: RefCell<Option<AgentRecord>>,
+}
+
+impl<B> HookDelivery<'_, B> {
+    fn cached_agent(&self) -> Option<AgentRecord> {
+        self.cached_agent.borrow().clone()
+    }
+
+    fn cached_match(&self, key: &str) -> Option<AgentRecord> {
+        let guard = self.cached_agent.borrow();
+        guard
+            .as_ref()
+            .filter(|agent| agent.id.as_str() == key || agent.spec.name == key)
+            .cloned()
+    }
 }
 
 impl<B: Backend> Backend for HookDelivery<'_, B> {
     async fn call(&self, request: Request) -> Result<Response> {
+        if let Request::Inspect { agent } = &request
+            && matches!(self.ownership, OwnershipSource::NoChannel)
+            && let Some(cached) = self.cached_match(agent)
+        {
+            return Ok(Response::Agent { agent: cached });
+        }
         if let Request::Inbox { agent, .. } = request {
             use agentdocker_core::input::channel::{ChannelState, HookShare, channel_state};
             // The channel may hold the registration's pre-resumption ID:
             // the probe reads the canonical record's process generation
             // as well, so hooks cannot race a still-live adapter after
-            // folding.
-            let record = match self
-                .backend
-                .call(Request::Inspect {
-                    agent: agent.clone(),
-                })
-                .await?
+            // folding. No-channel runtimes reuse the record already fetched in
+            // this hook invocation.
+            let record = if matches!(self.ownership, OwnershipSource::NoChannel)
+                && let Some(cached) = self.cached_match(&agent)
             {
-                Response::Agent { agent } => agent,
-                other => bail!("cannot verify channel ownership: {other:?}"),
+                cached
+            } else {
+                match self
+                    .backend
+                    .call(Request::Inspect {
+                        agent: agent.clone(),
+                    })
+                    .await?
+                {
+                    Response::Agent { agent } => {
+                        *self.cached_agent.borrow_mut() = Some(agent.clone());
+                        agent
+                    }
+                    other => bail!("cannot verify channel ownership: {other:?}"),
+                }
             };
             let ownership = match &self.ownership {
                 OwnershipSource::Probe(home) => {
@@ -1540,7 +1610,14 @@ impl<B: Backend> Backend for HookDelivery<'_, B> {
             }
             Ok(response)
         } else {
-            self.backend.call(request).await
+            let deregistered = matches!(request, Request::Deregister { .. });
+            let response = self.backend.call(request).await?;
+            if deregistered {
+                *self.cached_agent.borrow_mut() = None;
+            } else if let Response::Agent { agent } = &response {
+                *self.cached_agent.borrow_mut() = Some(agent.clone());
+            }
+            Ok(response)
         }
     }
 
@@ -1780,7 +1857,7 @@ pub async fn claude_code<B: Backend>(
             let agents = if inbox.is_empty() {
                 Vec::new()
             } else {
-                all_agents(backend).await?
+                live_agents(backend, None).await?
             };
             // A prompt is told when nobody can say who delivers its
             // session's messages, since they stay queued meanwhile; its room
@@ -1987,7 +2064,7 @@ pub async fn claude_code<B: Backend>(
             if inbox.is_empty() {
                 return Ok(None);
             }
-            let agents = all_agents(backend).await?;
+            let agents = live_agents(backend, None).await?;
             Ok(Some(json!({
                 "decision": "block",
                 "reason": format!(
@@ -2362,11 +2439,12 @@ async fn stand_by_with<B: Backend>(
                 }
                 Ok(Ok(Response::Messages { messages })) => {
                     clock.clear();
-                    let agents = tokio::time::timeout(timings.post_timeout, all_agents(backend))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default();
+                    let agents =
+                        tokio::time::timeout(timings.post_timeout, live_agents(backend, None))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
                     let told = Backend::call(
                         backend,
                         Request::StandbyTold {
@@ -3012,12 +3090,14 @@ async fn bind_start_session<B: Backend>(
     }
 }
 
-/// The pid of the Claude Code process, for the daemon's liveness check.
+/// The pid of the provider host process, for the daemon's liveness check.
 /// Hooks run under a shell, so walk up past any shells to the first real
-/// ancestor. `None` if that can't be worked out; the agent then relies on
-/// `SessionEnd` to leave.
+/// ancestor using native kernel lookups (zero `ps` forks) and cache the
+/// result for the lifetime of this short-lived hook process. `None` if that
+/// cannot be worked out; the agent then relies on `SessionEnd` to leave.
 fn host_pid() -> Option<u32> {
-    host_pid_from(parent_id(), parent_of)
+    static HOST_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *HOST_PID.get_or_init(|| host_pid_from(parent_id(), parent_of))
 }
 
 fn host_pid_from(
@@ -3052,23 +3132,8 @@ fn host_pid_from(
     None
 }
 
-#[cfg(unix)]
 fn parent_of(pid: u32) -> Option<(u32, String)> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut parts = text.split_whitespace();
-    let ppid = parts.next()?.parse().ok()?;
-    let comm = parts.collect::<Vec<_>>().join(" ");
-    Some((ppid, comm))
-}
-
-#[cfg(windows)]
-fn parent_of(pid: u32) -> Option<(u32, String)> {
-    let process = agentdocker_host::procinfo::inspect(pid)?;
-    Some((process.ppid, process.argv.first()?.clone()))
+    agentdocker_host::procinfo::parent_and_name(pid)
 }
 
 /// Tell the daemon which branch and commit the session's directory is on.
@@ -3092,11 +3157,11 @@ async fn report_vcs_at<B: Backend>(backend: &B, me: &AgentRecord, directory: &Pa
         .await;
 }
 
-async fn all_agents<B: Backend>(backend: &B) -> Result<Vec<AgentRecord>> {
+async fn live_agents<B: Backend>(backend: &B, project: Option<&str>) -> Result<Vec<AgentRecord>> {
     match backend
         .call(Request::List {
-            all: true,
-            project: None,
+            all: false,
+            project: project.map(str::to_owned),
             labels: Default::default(),
         })
         .await?
@@ -3647,9 +3712,13 @@ async fn session_orientation<B: Backend>(
     event_name: &str,
     include_prompt_recall: bool,
 ) -> Result<Value> {
-    let agents = all_agents(backend).await?;
-    let inbox = drain_inbox(backend, me, input).await?;
-    report_vcs(backend, me, input).await;
+    let (agents, inbox, ()) = tokio::join!(
+        live_agents(backend, None),
+        drain_inbox(backend, me, input),
+        report_vcs(backend, me, input),
+    );
+    let agents = agents?;
+    let inbox = inbox?;
     let mut text = orientation(me, &agents);
     // Told with the orientation, so every allowance below leaves room for it:
     // nobody can say who delivers this session's messages, and they stay queued.
@@ -3675,39 +3744,45 @@ async fn session_orientation<B: Backend>(
         .min(CONTEXT_BYTES.saturating_sub(text.len() + memory_allowance + MESSAGES_FRAME + 2));
     let room = CONTEXT_BYTES
         .saturating_sub(text.len() + brief_room + 2 + memory_allowance + all_waiting.len() + 2);
-    let digest = journal_within(backend, me, opts.digest_entries, opts.digest_chars, room).await;
-    let (memory, mut said) = memory_profile(backend, me, MEMORY_PROFILE_CHARS).await;
-    let (recalled, also) = if include_prompt_recall {
-        match input.prompt.as_deref() {
-            Some(prompt) if me.project.is_some() && person_prompt(prompt) => {
-                let already: std::collections::HashSet<String> = said.iter().cloned().collect();
-                let room = MEMORY_CONTEXT_BYTES.saturating_sub(memory.len() + 2);
-                recall(
+    let (digest, (memory, mut said, recalled, also), brief) = tokio::join!(
+        journal_within(backend, me, opts.digest_entries, opts.digest_chars, room),
+        async {
+            let (memory, said) = memory_profile(backend, me, MEMORY_PROFILE_CHARS).await;
+            let (recalled, also) = if include_prompt_recall {
+                match input.prompt.as_deref() {
+                    Some(prompt) if me.project.is_some() && person_prompt(prompt) => {
+                        let already: std::collections::HashSet<String> =
+                            said.iter().cloned().collect();
+                        let room = MEMORY_CONTEXT_BYTES.saturating_sub(memory.len() + 2);
+                        recall(
+                            backend,
+                            me,
+                            &prompt
+                                .chars()
+                                .take(PROMPT_MEMORY_QUERY_CHARS)
+                                .collect::<String>(),
+                            &already,
+                            "Project memory that may bear on this prompt",
+                            room,
+                        )
+                        .await
+                    }
+                    _ => (String::new(), Vec::new()),
+                }
+            } else {
+                compact_memory(
                     backend,
                     me,
-                    &prompt
-                        .chars()
-                        .take(PROMPT_MEMORY_QUERY_CHARS)
-                        .collect::<String>(),
-                    &already,
-                    "Project memory that may bear on this prompt",
-                    room,
+                    input.source.as_deref(),
+                    input.transcript_path.as_deref(),
+                    (&memory, &said),
                 )
                 .await
-            }
-            _ => (String::new(), Vec::new()),
-        }
-    } else {
-        compact_memory(
-            backend,
-            me,
-            input.source.as_deref(),
-            input.transcript_path.as_deref(),
-            (&memory, &said),
-        )
-        .await
-    };
-    let brief = work_brief(backend, me, brief_room).await;
+            };
+            (memory, said, recalled, also)
+        },
+        work_brief(backend, me, brief_room),
+    );
     let journal = if digest.is_empty() {
         String::new()
     } else {
@@ -7727,6 +7802,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let mut event = input("UserPromptSubmit");
         event.cwd = Some(checkout.path().to_path_buf());
@@ -7803,6 +7879,7 @@ mod tests {
                 deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
+                cached_agent: RefCell::new(None),
             };
             let Response::Messages { messages } = delivery
                 .call(Request::Inbox {
@@ -7934,6 +8011,7 @@ mod tests {
                 deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
+                cached_agent: RefCell::new(None),
             };
             let Response::Messages { messages } = delivery
                 .call(Request::Inbox {
@@ -7996,6 +8074,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         assert!(matches!(
             delivery.call(Request::Inbox { agent: "me".into(), drain: true }).await.unwrap(),
@@ -8044,6 +8123,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let Response::Messages { messages } = delivery
             .call(Request::Inbox {
@@ -8142,6 +8222,7 @@ mod tests {
             deadline: budget,
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let out = bounded_claude_code_at(&delivery, &input("UserPromptSubmit"), &opts(), budget)
             .await
@@ -8425,6 +8506,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let out = claude_code(&delivery, &input("SessionStart"), &opts())
             .await
@@ -8486,6 +8568,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let out = claude_code(&delivery, &input("SessionStart"), &opts())
             .await
@@ -8524,6 +8607,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         delivery
             .call(Request::Inbox {
@@ -8577,6 +8661,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let out = claude_code(&delivery, &input("SessionStart"), &opts())
             .await
@@ -8602,6 +8687,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(Some("界\u{1F680}".repeat(400))),
+            cached_agent: RefCell::new(None),
         };
         let out = claude_code(&undecided, &input("SessionStart"), &opts())
             .await
@@ -8639,6 +8725,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let out = claude_code(&delivery, &input("SessionStart"), &opts())
             .await
@@ -8663,6 +8750,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let opts = ClaudeCodeArgs {
             prompt_digest_chars: 12_000,
@@ -8704,6 +8792,7 @@ mod tests {
                 deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
                 probe: RefCell::new(None),
                 undecided: RefCell::new(None),
+                cached_agent: RefCell::new(None),
             };
             let out = claude_code(&delivery, &input("SessionStart"), &opts())
                 .await
@@ -8750,6 +8839,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(None),
+            cached_agent: RefCell::new(None),
         };
         let out = claude_code(&delivery, &input("UserPromptSubmit"), &opts)
             .await
@@ -8769,6 +8859,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             probe: RefCell::new(None),
             undecided: RefCell::new(Some("界\u{1F680}".repeat(400))),
+            cached_agent: RefCell::new(None),
         };
         let out = claude_code(&undecided, &input("UserPromptSubmit"), &opts)
             .await
@@ -9982,5 +10073,155 @@ mod tests {
             ),
             "another agent must still see the conflict: {conflict:?}"
         );
+    }
+
+    /// Even after the coordination deadline has elapsed, `HookBudgets::stdout_deadline`
+    /// keeps a bounded flush reserve so `write_output_before` writes the hook's
+    /// answer cleanly instead of returning `TimedOut`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_coordination_deadline_still_flushes_stdout_via_reserve() {
+        use std::io::Read as _;
+        use std::os::unix::io::FromRawFd as _;
+
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` points to a 2-element i32 array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `fds[0]` and `fds[1]` are freshly created valid pipe descriptors.
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+
+        let elapsed = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(50))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let payload = br#"{"decision":"deny","reason":"retry"}"#;
+
+        // Without the reserve, an elapsed coordination deadline refuses to write.
+        let direct = write_output_before(
+            std::os::unix::io::AsRawFd::as_raw_fd(&writer),
+            payload,
+            elapsed,
+        );
+        assert_eq!(
+            direct.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "raw elapsed deadline must time out before writing"
+        );
+
+        // With the stdout reserve, the exact payload flushes cleanly.
+        let budgets = HookBudgets::for_runtime(antigravity::RUNTIME);
+        write_output_before(
+            std::os::unix::io::AsRawFd::as_raw_fd(&writer),
+            payload,
+            budgets.stdout_deadline(elapsed),
+        )
+        .expect("stdout reserve must flush payload after elapsed coordination deadline");
+        drop(writer);
+
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
+    }
+
+    /// `HookDelivery` reuses the resolved `AgentRecord` for no-channel runtimes
+    /// across `Inspect` and `Inbox` reads, clears it on `Deregister`, and
+    /// `live_agents` requests only live records (`all: false`).
+    #[tokio::test]
+    async fn hook_delivery_reuses_cached_agent_for_no_channel_and_live_agents_excludes_ended() {
+        struct Recording {
+            agent: AgentRecord,
+            seen: RefCell<Vec<Request>>,
+        }
+        impl Backend for Recording {
+            async fn call(&self, request: Request) -> Result<Response> {
+                let reply = match &request {
+                    Request::Register { .. } | Request::Inspect { .. } => Response::Agent {
+                        agent: self.agent.clone(),
+                    },
+                    Request::DeliveryQueue { .. } => Response::Messages {
+                        messages: Vec::new(),
+                    },
+                    Request::List { .. } => Response::Agents {
+                        aliases: Default::default(),
+                        agents: vec![self.agent.clone()],
+                    },
+                    Request::Deregister { .. } => Response::Ok,
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                self.seen.borrow_mut().push(request);
+                Ok(reply)
+            }
+        }
+
+        let me = agent("agy-fast1234", true);
+        let backend = Recording {
+            agent: me.clone(),
+            seen: RefCell::new(Vec::new()),
+        };
+        let delivery = HookDelivery {
+            backend: &backend,
+            pending: RefCell::new(Vec::new()),
+            ownership: OwnershipSource::NoChannel,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            probe: RefCell::new(None),
+            undecided: RefCell::new(None),
+            cached_agent: RefCell::new(Some(me.clone())),
+        };
+
+        // Cached agent satisfies both Inspect (by name) and Inbox without hitting the daemon's Inspect.
+        let Response::Agent { agent: inspected } = delivery
+            .call(Request::Inspect {
+                agent: "agy-fast1234".into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected agent");
+        };
+        assert_eq!(inspected.id, me.id);
+        let Response::Messages { messages } = delivery
+            .call(Request::Inbox {
+                agent: me.id.to_string(),
+                drain: true,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected messages");
+        };
+        assert!(messages.is_empty());
+        {
+            let seen = backend.seen.borrow();
+            assert!(
+                !seen.iter().any(|r| matches!(r, Request::Inspect { .. })),
+                "no-channel HookDelivery must skip redundant Inspect RPCs: {seen:?}"
+            );
+            assert!(
+                seen.iter()
+                    .any(|r| matches!(r, Request::DeliveryQueue { .. })),
+                "Inbox still reads DeliveryQueue: {seen:?}"
+            );
+        }
+
+        // live_agents asks only for live records (`all: false`).
+        let agents = live_agents(&delivery, None).await.unwrap();
+        assert_eq!(agents.len(), 1);
+        assert!(matches!(
+            backend.seen.borrow().last(),
+            Some(Request::List {
+                all: false,
+                project: None,
+                ..
+            })
+        ));
+
+        // Deregister clears the cached record so post-hook completion does not reuse it.
+        delivery
+            .call(Request::Deregister {
+                agent: me.id.to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(delivery.cached_agent().is_none());
     }
 }

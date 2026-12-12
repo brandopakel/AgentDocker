@@ -1024,29 +1024,31 @@ async fn session_start_parts<B: Backend>(
     if agent.project.is_none() {
         return (String::new(), Vec::new());
     }
-    let (mut memory, mut said) =
-        super::memory_profile(backend, agent, super::MEMORY_PROFILE_CHARS).await;
-    // After a compaction, what the session was working on as well.
-    let (recalled, also) = super::compact_memory(
-        backend,
-        agent,
-        input.source.as_deref(),
-        input.transcript_path.as_deref(),
-        (&memory, &said),
-    )
-    .await;
-    if !recalled.is_empty() {
-        if !memory.is_empty() {
-            memory.push_str("\n\n");
-        }
-        memory.push_str(&recalled);
-        said.extend(also);
-    }
-    // Where the work stands, first, within its own allowance: with the
-    // memory block's 4 KiB it stays under the 6 KiB Codex's hook context is
-    // kept to.
-    let brief =
-        super::work_brief(backend, agent, agentdocker_core::brief::CODEX_SESSION_BYTES).await;
+    // Read the memory profile (+ optional compaction recall) and work brief
+    // concurrently while preserving deterministic left-to-right mock ordering.
+    let ((mut memory, said), brief) = tokio::join!(
+        async {
+            let (mut memory, mut said) =
+                super::memory_profile(backend, agent, super::MEMORY_PROFILE_CHARS).await;
+            let (recalled, also) = super::compact_memory(
+                backend,
+                agent,
+                input.source.as_deref(),
+                input.transcript_path.as_deref(),
+                (&memory, &said),
+            )
+            .await;
+            if !recalled.is_empty() {
+                if !memory.is_empty() {
+                    memory.push_str("\n\n");
+                }
+                memory.push_str(&recalled);
+                said.extend(also);
+            }
+            (memory, said)
+        },
+        super::work_brief(backend, agent, agentdocker_core::brief::CODEX_SESSION_BYTES),
+    );
     if !brief.is_empty() {
         memory = if memory.is_empty() {
             brief
