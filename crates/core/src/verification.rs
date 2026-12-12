@@ -148,9 +148,10 @@ pub struct QuickScope {
 /// What the runner reports, kept exactly as given.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateRunReport {
-    /// Which `verify.sh` wrote it, by the steps its modes require: 1
-    /// before the fuzz targets were compiled, 2 since. A report keeps the
-    /// required list of its own version.
+    /// Which `verify.sh` wrote it, by the steps its modes require and their
+    /// order: 1 before the fuzz targets were compiled, 2 with them compiled,
+    /// 3 with the Python suite (`installer`) before the first Cargo compile.
+    /// A report keeps the required list of its own version.
     #[serde(default = "first_gate_version")]
     pub gate_version: u32,
     /// The run's own key, made at its start: the same run reported twice
@@ -252,7 +253,7 @@ fn first_gate_version() -> u32 {
 }
 
 /// The newest gate version this build knows.
-pub const GATE_VERSION: u32 = 2;
+pub const GATE_VERSION: u32 = 3;
 
 /// The status `verify.sh` exits with when it lost the build slot.
 pub const LOST: i32 = 75;
@@ -273,7 +274,13 @@ pub fn required(mode: GateMode, scope: Option<&QuickScope>, version: u32) -> Opt
         return None;
     }
     let fuzz = version >= 2;
+    let cheap_first = version >= 3;
     Some(match mode {
+        GateMode::Check if cheap_first => {
+            vec![
+                Docs, Fmt, FuzzLock, Installer, FuzzBuild, Clippy, Nextest, Doctests,
+            ]
+        }
         GateMode::Check if fuzz => {
             vec![
                 Docs, Fmt, FuzzLock, FuzzBuild, Clippy, Nextest, Doctests, Installer,
@@ -284,6 +291,9 @@ pub fn required(mode: GateMode, scope: Option<&QuickScope>, version: u32) -> Opt
         GateMode::Quick => {
             let scope = scope?;
             let mut steps = vec![Docs, Fmt, FuzzLock, Selection];
+            if cheap_first {
+                steps.push(Installer);
+            }
             if fuzz && scope.fuzz? {
                 steps.push(FuzzBuild);
             }
@@ -293,7 +303,9 @@ pub fn required(mode: GateMode, scope: Option<&QuickScope>, version: u32) -> Opt
                     steps.push(Doctests);
                 }
             }
-            steps.push(Installer);
+            if !cheap_first {
+                steps.push(Installer);
+            }
             steps
         }
     })
@@ -759,12 +771,173 @@ mod tests {
         assert_eq!(at(2, quick(Some(true), QUICK, &[])), Outcome::Incomplete);
         // A version this build does not know reads incomplete.
         assert_eq!(
-            at(3, report(GateMode::Check, CHECK_2, None)),
+            at(GATE_VERSION + 1, report(GateMode::Check, CHECK_2, None)),
             Outcome::Incomplete
         );
         let mut newer = report(GateMode::Check, CHECK_2, None);
-        newer.gate_version = 3;
+        newer.gate_version = GATE_VERSION + 1;
         assert!(validate(&newer, at_time(200)).is_err());
+    }
+
+    /// From gate version 3 the Python suite (`installer`) runs before the
+    /// first Cargo compile in both `check` and `quick`; version-1 and
+    /// version-2 reports keep their own order, and a version-3 report in
+    /// version-2 order reads incomplete.
+    #[test]
+    fn version_three_requires_installer_before_compiling_steps() {
+        const CHECK_2: &[StepName] = &[
+            Docs, Fmt, FuzzLock, FuzzBuild, Clippy, Nextest, Doctests, Installer,
+        ];
+        const CHECK_3: &[StepName] = &[
+            Docs, Fmt, FuzzLock, Installer, FuzzBuild, Clippy, Nextest, Doctests,
+        ];
+        let at_v3 = |mut run: GateRunReport| {
+            run.gate_version = 3;
+            run
+        };
+        let check_v3 = at_v3(report(GateMode::Check, CHECK_3, None));
+        assert_eq!(validate(&check_v3, at_time(200)), Ok(()));
+        assert_eq!(outcome(&check_v3), Outcome::Passed);
+        // Version-2 order is incomplete under version 3, and vice versa.
+        assert_eq!(
+            outcome(&at_v3(report(GateMode::Check, CHECK_2, None))),
+            Outcome::Incomplete
+        );
+        let mut check_v2_new_order = report(GateMode::Check, CHECK_3, None);
+        check_v2_new_order.gate_version = 2;
+        assert_eq!(outcome(&check_v2_new_order), Outcome::Incomplete);
+
+        let quick_v3 =
+            |fuzz: Option<bool>, names: &[StepName], packages: &[&str], docs: &[&str]| {
+                let mut scope = scope(packages, docs);
+                scope.as_mut().unwrap().fuzz = fuzz;
+                at_v3(report(GateMode::Quick, names, scope))
+            };
+        // Quick with fuzz and packages + doctests: installer before fuzz_build.
+        assert_eq!(
+            outcome(&quick_v3(
+                Some(true),
+                &[
+                    Docs, Fmt, FuzzLock, Selection, Installer, FuzzBuild, Clippy, Nextest,
+                    Doctests,
+                ],
+                &["agentd"],
+                &["agentd"],
+            )),
+            Outcome::Passed
+        );
+        assert_eq!(
+            outcome(&quick_v3(
+                Some(true),
+                &[
+                    Docs, Fmt, FuzzLock, Selection, FuzzBuild, Clippy, Nextest, Doctests,
+                    Installer,
+                ],
+                &["agentd"],
+                &["agentd"],
+            )),
+            Outcome::Incomplete
+        );
+        // Quick reaching fuzz alone (no workspace packages).
+        assert_eq!(
+            outcome(&quick_v3(
+                Some(true),
+                &[Docs, Fmt, FuzzLock, Selection, Installer, FuzzBuild],
+                &[],
+                &[],
+            )),
+            Outcome::Passed
+        );
+        assert_eq!(
+            outcome(&quick_v3(
+                Some(true),
+                &[Docs, Fmt, FuzzLock, Selection, FuzzBuild, Installer],
+                &[],
+                &[],
+            )),
+            Outcome::Incomplete
+        );
+        // Quick with packages and no fuzz / no doctests.
+        assert_eq!(
+            outcome(&quick_v3(
+                Some(false),
+                &[Docs, Fmt, FuzzLock, Selection, Installer, Clippy, Nextest],
+                &["agentdocker"],
+                &[],
+            )),
+            Outcome::Passed
+        );
+        assert_eq!(
+            outcome(&quick_v3(
+                Some(false),
+                &[Docs, Fmt, FuzzLock, Selection, Clippy, Nextest, Installer],
+                &["agentdocker"],
+                &[],
+            )),
+            Outcome::Incomplete
+        );
+        // Quick with no word on fuzz still never passes.
+        assert_eq!(
+            outcome(&quick_v3(
+                None,
+                &[Docs, Fmt, FuzzLock, Selection, Installer],
+                &[],
+                &[],
+            )),
+            Outcome::Incomplete
+        );
+        // Early failure at installer stops before any compile step.
+        let mut failed_check = at_v3(report(
+            GateMode::Check,
+            &[Docs, Fmt, FuzzLock, Installer],
+            None,
+        ));
+        failed_check.steps[3].status = Some(1);
+        failed_check.exit = 1;
+        failed_check.completed = false;
+        assert_eq!(outcome(&failed_check), Outcome::Failed);
+        let views = steps(&failed_check);
+        assert_eq!(
+            views.iter().map(|v| (v.name, v.state)).collect::<Vec<_>>(),
+            vec![
+                (Docs, StepState::Passed),
+                (Fmt, StepState::Passed),
+                (FuzzLock, StepState::Passed),
+                (Installer, StepState::Failed),
+                (FuzzBuild, StepState::NotReached),
+                (Clippy, StepState::NotReached),
+                (Nextest, StepState::NotReached),
+                (Doctests, StepState::NotReached),
+            ]
+        );
+        let mut failed_quick = quick_v3(
+            Some(false),
+            &[Docs, Fmt, FuzzLock, Selection, Installer],
+            &["agentdocker"],
+            &[],
+        );
+        failed_quick.steps[4].status = Some(1);
+        failed_quick.exit = 1;
+        failed_quick.completed = false;
+        assert_eq!(outcome(&failed_quick), Outcome::Failed);
+        let quick_views = steps(&failed_quick);
+        assert_eq!(
+            quick_views
+                .iter()
+                .map(|v| (v.name, v.state))
+                .collect::<Vec<_>>(),
+            vec![
+                (Docs, StepState::Passed),
+                (Fmt, StepState::Passed),
+                (FuzzLock, StepState::Passed),
+                (Selection, StepState::Passed),
+                (Installer, StepState::Failed),
+                (Clippy, StepState::NotReached),
+                (Nextest, StepState::NotReached),
+                (FuzzBuild, StepState::OutOfScope),
+                (Doctests, StepState::OutOfScope),
+            ]
+        );
     }
 
     fn at_time(seconds: i64) -> DateTime<Utc> {
@@ -814,10 +987,10 @@ mod tests {
         assert_eq!(state(&empty, FuzzBuild), Some(StepState::Unknown));
         // An unknown version: only what ran.
         let mut newer = report(GateMode::Check, &[Docs, Fmt], None);
-        newer.gate_version = 3;
+        newer.gate_version = GATE_VERSION + 1;
         assert_eq!(steps(&newer).len(), 2);
         let mut newer_quick = empty.clone();
-        newer_quick.gate_version = 3;
+        newer_quick.gate_version = GATE_VERSION + 1;
         assert_eq!(steps(&newer_quick).len(), 5);
     }
 
