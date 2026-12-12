@@ -332,9 +332,9 @@ def zip_app(app, archive):
     run("/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, archive)
 
 
-def copy_licenses(destination):
+def copy_licenses(destination, *additional_notices):
     destination.mkdir(parents=True)
-    for notice in ("LICENSE-IBMPlexSans.txt", "LICENSE-Overpass.txt"):
+    for notice in ("LICENSE-IBMPlexSans.txt", *additional_notices):
         shutil.copyfile(ROOT / "crates/ui/src/fonts" / notice, destination / notice)
 
 
@@ -356,7 +356,7 @@ def macos(args, stage, info):
     copy_binaries(args, contents / "MacOS")
     resources = contents / "Resources"
     resources.mkdir()
-    copy_licenses(resources / "licenses")
+    copy_licenses(resources / "licenses", "LICENSE-Overpass.txt")
     with tempfile.TemporaryDirectory(prefix="ad-icons-") as scratch:
         # One mark, from one place. This used to render its own icon in
         # Swift while a shell bundler (in git history) rendered a different one
@@ -439,7 +439,7 @@ def linux(args, stage, info):
     app = stage / "agentdocker-desktop"
     copy_binaries(args, app / "bin")
     share = app / "share"
-    copy_licenses(share / "licenses/agentdocker")
+    copy_licenses(share / "licenses/agentdocker", "LICENSE-Overpass.txt")
     for directory in ["applications", "metainfo", "icons/hicolor/scalable/apps"]:
         (share / directory).mkdir(parents=True)
     shutil.copyfile(ROOT / "packaging/linux/agentdocker.desktop", share / "applications/agentdocker.desktop")
