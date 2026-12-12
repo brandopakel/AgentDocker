@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
+mod activity_meter;
 mod alerts;
 mod board;
 mod chip;
@@ -18,6 +19,7 @@ mod link;
 mod logos;
 mod menu;
 mod messages;
+mod motion;
 mod naming;
 mod navigation;
 mod palette;

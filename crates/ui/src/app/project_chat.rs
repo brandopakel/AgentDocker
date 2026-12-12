@@ -1,14 +1,16 @@
 //! The project's everyday workspace: shared chat and the agents working here.
 use super::icons::{Icon, icon};
 use super::messages::look::link;
-use super::style::{Colors, weight};
-use super::view::{agent_mark, dot, hint, rule, standing_chip};
+use super::style::Colors;
+use super::view::{dot, hint, rule, small, standing_chip};
 use super::*;
 use crate::controls::{Kind, custom, custom_sized};
 use iced::{
     Center, Element, Fill,
     widget::{Space, column, container, row, scrollable, text},
 };
+
+pub(super) const ROSTER_WIDTH: f32 = 380.0;
 
 impl App {
     pub(super) fn open_project_chat(&mut self) {
@@ -75,7 +77,7 @@ impl App {
                         .direction(super::messages::look::slim_scrollbar(4.0))
                         .id("chat-agents"),
                 )
-                .width(250)
+                .width(ROSTER_WIDTH)
                 .height(Fill),
             )
             .height(Fill)
@@ -138,8 +140,7 @@ impl App {
 
     /// The side panel beside shared chat: a header with the count and the
     /// way to every agent, what the agents are waiting on, and one row per
-    /// agent — its mark and presence, its name over what it is doing, and
-    /// its terminal one quiet click away.
+    /// agent with its meter, tool, standing and terminal action.
     fn project_chat_agents(&self, c: Colors) -> Element<'_, Message> {
         let agents = self.chat_agents();
         let asking = self.chat_questions(&agents);
@@ -189,7 +190,7 @@ impl App {
                         text(format!("Answer {}", asking.len()))
                             .size(12)
                             .line_height(iced::Pixels(16.0))
-                            .font(weight(iced::font::Weight::Medium)),
+                            .font(style::UI),
                     ]
                     .spacing(6)
                     .align_y(Center),
@@ -219,22 +220,22 @@ impl App {
             let status = self.chat_agent_status(agent);
             // The name is cut before the chip is: the state always shows.
             let who = row![
-                agent_mark(Some(agent.spec.runtime.as_str()), &name, &id, 20.0, c),
-                container(hint(
-                    text(name.clone())
-                        .size(13.5)
-                        .font(weight(if attention {
-                            iced::font::Weight::Semibold
-                        } else {
-                            iced::font::Weight::Normal
-                        }))
-                        .color(if attention { c.text } else { c.muted })
-                        .wrapping(iced::widget::text::Wrapping::None),
-                    status.clone(),
-                    c,
-                ))
-                .width(Fill)
-                .clip(true),
+                self.metered_name(
+                    agent,
+                    standing,
+                    hint(
+                        text(name.clone())
+                            .size(13.5)
+                            .font(if attention { style::HEADING } else { style::UI })
+                            .color(if attention { c.text } else { c.muted })
+                            .wrapping(iced::widget::text::Wrapping::None),
+                        status.clone(),
+                        c,
+                    ),
+                    Fill,
+                    c
+                ),
+                small(agent_tool_label(agent), c),
                 standing_chip(format!("chat-standing-{id}"), standing, c),
             ]
             .spacing(8)
@@ -242,7 +243,9 @@ impl App {
             let open = custom(
                 format!("chat-agent-{id}"),
                 format!(
-                    "{}{}",
+                    "{name} · {} · {} · {}{}",
+                    standing.label(),
+                    agent_tool_label(agent),
                     if reachable {
                         Self::terminal_action(agent)
                     } else {
@@ -258,7 +261,7 @@ impl App {
                 go,
                 false,
                 Kind::Quiet,
-                [6, 8],
+                [0, 4],
             );
             // Its pull request, one quiet click to the browser.
             let mut line = row![open].spacing(2).align_y(Center);
@@ -283,7 +286,7 @@ impl App {
     }
 
     /// The same, in a narrow window: one line of agents above the chat —
-    /// each a mark and a name to open it, and its terminal beside it.
+    /// the same ring, meter, tool and standing as in the side panel.
     fn project_chat_strip(&self, c: Colors) -> Element<'_, Message> {
         let agents = self.chat_agents();
         let asking = self.chat_questions(&agents);
@@ -302,7 +305,7 @@ impl App {
                     text(format!("Answer {}", asking.len()))
                         .size(12)
                         .line_height(iced::Pixels(16.0))
-                        .font(weight(iced::font::Weight::Medium)),
+                        .font(style::UI),
                 ]
                 .spacing(6)
                 .align_y(Center),
@@ -337,27 +340,36 @@ impl App {
             );
             let standing = self.standing(agent);
             let who = row![
-                agent_mark(Some(agent.spec.runtime.as_str()), &name, &id, 18.0, c),
-                text(name)
-                    .size(12.5)
-                    .line_height(iced::Pixels(16.0))
-                    .font(weight(if standing.calls_for_attention() {
-                        iced::font::Weight::Semibold
-                    } else {
-                        iced::font::Weight::Normal
-                    })),
+                self.metered_name(
+                    agent,
+                    standing,
+                    text(name).size(12.5).line_height(iced::Pixels(16.0)).font(
+                        if standing.calls_for_attention() {
+                            style::HEADING
+                        } else {
+                            style::UI
+                        }
+                    ),
+                    iced::Length::Shrink,
+                    c
+                ),
+                small(agent_tool_label(agent), c),
                 standing_chip(format!("chat-strip-standing-{id}"), standing, c),
             ]
             .spacing(6)
             .align_y(Center);
             strip = strip.push(custom(
                 format!("chat-agent-{id}"),
-                label,
+                format!(
+                    "{label} · {} · {}",
+                    standing.label(),
+                    agent_tool_label(agent)
+                ),
                 who,
                 go,
                 false,
                 Kind::Inline,
-                [4, 8],
+                [0, 4],
             ));
             if let Some(chip) = self.pull_request_chip(agent, c) {
                 strip = strip.push(chip);

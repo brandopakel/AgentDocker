@@ -14,7 +14,7 @@
 use super::Message;
 use super::icons::{Icon, icon};
 pub(super) use super::style::Tone;
-use super::style::{Colors, weight};
+use super::style::{self, Colors};
 use crate::accessibility::Semantic;
 use crate::controls::Control;
 use agentdocker_core::standing::Standing;
@@ -79,7 +79,7 @@ impl Chip {
             text(self.words.clone())
                 .size(11)
                 .line_height(iced::Pixels(14.0))
-                .font(weight(iced::font::Weight::Medium))
+                .font(style::UI)
                 .color(ink)
                 .wrapping(iced::widget::text::Wrapping::None),
         );

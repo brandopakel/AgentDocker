@@ -43,6 +43,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
   "objc2-core-foundation",
+  "NSAccessibility",
+  "NSWorkspace",
   "NSApplication",
   "NSButton",
   "NSCell",
@@ -71,6 +73,8 @@ objc2-user-notifications = { version = "0.3", features = [
 ] }
 
 [dev-dependencies]
+iced_tiny_skia = "0.14"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 iced_runtime.workspace = true
 libc.workspace = true
 

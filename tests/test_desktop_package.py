@@ -52,9 +52,10 @@ class DesktopPackaging(unittest.TestCase):
             names = bundle.getnames()
             self.assertIn("agentdocker-desktop/share/applications/agentdocker.desktop", names)
             self.assertIn("agentdocker-desktop/share/metainfo/dev.agentdocker.desktop.metainfo.xml", names)
-            self.assertEqual(
-                bundle.extractfile("agentdocker-desktop/share/licenses/agentdocker/LICENSE-IBMPlexSans.txt").read(),
-                (ROOT / "crates/ui/src/fonts/LICENSE-IBMPlexSans.txt").read_bytes())
+            for notice in ("LICENSE-IBMPlexSans.txt", "LICENSE-Overpass.txt"):
+                self.assertEqual(
+                    bundle.extractfile("agentdocker-desktop/share/licenses/agentdocker/" + notice).read(),
+                    (ROOT / "crates/ui/src/fonts" / notice).read_bytes())
             for name in PACKAGE.BINARIES:
                 self.assertEqual(bundle.extractfile("agentdocker-desktop/bin/" + name).read(), (self.binaries / name).read_bytes())
             # Installers, earlier ones included, refuse link entries: agentd

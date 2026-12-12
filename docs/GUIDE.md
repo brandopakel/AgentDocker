@@ -2279,12 +2279,13 @@ Current behaviour that the sections above do not already state, by area.
   *Receiving messages*, *4m left*), healthy states too — with the fix, when
   there is one, as a button beside it; a tooltip only adds detail. It has no
   sentences under headings, empty-state captions, key footers or section
-  intros. It is set in IBM Plex Sans, with an ink primary action.
+  intros. It uses Overpass and Overpass Mono, with an ink primary action.
 
 
-- **A quieter, neutral desktop.** The sidebar is neutral, one step off the
-  page, in both appearances; colour is kept for state and the one primary
-  action. Every agent row is one line with a chip for where the agent stands
+- **Finding your agents.** The black window header holds the mark, Back,
+  Forward and the project tabs. In the session list and Chat, a ring shows
+  the first role's initial and a meter moves while the agent works. The
+  meter holds still when the system requests reduced motion. Every agent row is one line with a chip for where the agent stands
   — the same function decides it in the chat, the session list and the
   rail. The project
   header keeps **Launch agent…** as its one labelled button; Pause, the

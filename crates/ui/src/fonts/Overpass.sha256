@@ -1,0 +1,9 @@
+# Overpass and Overpass Mono 4.000 (no upstream tag for these faces)
+# https://github.com/RedHatOfficial/Overpass/tree/c580d28bfab7f39013568e684a65eeb23eff588d
+# fonts/ttf, fonts/ttf_mono and OFL.txt (LICENSE-Overpass.txt)
+# Upstream OFL.txt 86e5ff25c701ec446d20b1a85b02ee6d36de8503a7288a4c948f5459809af1f0 (one trailing space trimmed below)
+a5ee96d5e287afc15cf4343be02e93cf678c285e52367658781cb5ab198ffd13  LICENSE-Overpass.txt
+3b62903f98da7246d968ac16d289f4664f6944093572f7571a8d5a533ed4d741  Overpass-ExtraBold.ttf
+d72444ce96344d20cb4b0798dde08c45a8fd22b152e7dec03fc8da5d58ef1e9f  Overpass-SemiBold.ttf
+0cd1d2134cef01a878e984e35edb2af5c3b0d674a4245cf8e167e075c85c43a7  OverpassMono-Bold.ttf
+200feaf3681aac98805f58c973bea162a785462a8dd014eee8c68d1da3e46c84  OverpassMono-Medium.ttf

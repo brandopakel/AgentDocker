@@ -70,15 +70,19 @@ where to check the permission if the action times out.
 | Projects | All projects home; selecting a project opens its shared Chat with a compact list of current agents. Agents is the second tab and Board the third; History, Files in use, Usage and AgentDocker commands are under More. Open project terminal is visible in the project header. |
 | Inbox | Questions, retained answer drafts and messages addressed to the user; Messages (conversations, threads, read cursors) against a daemon that keeps them |
 | Tools (rail id `connections`) | Installed tools and connection status. **Set up** appears for an installed tool missing MCP or hooks when no active session report exists. Expanded Details offers **Review setup**, health and history; setup plans use **Connect**, and applied plans offer **Undo**, as does a plan whose undo was interrupted |
-| Settings | Appearance, terminal, update checks, installation and retained versions |
+| Settings | Appearance, terminal, update checks, installation, retained versions and font licences |
 
-Light and dark appearances share the same hierarchy and the same visual
-system, which is drawn from the mark. The look never changes what a
-control does, its id or its accessible label:
+The line takes its visual language from a transit map. Use clear type,
+strong rules and one line per item. A colour identifies a route, a word
+names a state, and motion shows a change or continuing work.
 
-- **Brand.** The rail leads with the cube mark (`crates/ui/src/mark.png`, the
-  transparent mark downscaled to 96 px, drawn at 22 points), Back and Forward
-  beside it, and no wordmark: the window title names the app. An empty place is the mark in a quiet tile
+- **Header.** A black strip 64 points high spans the window. The existing
+  cube alone (`crates/ui/src/mark.png`, 36 points) sits beside Back and
+  Forward. A project's Chat, Agents, Board and More tabs are 44 points high.
+  The selected tab reverses the header colours. More names the active
+  section and the Board count stays with its tab. The tabs scroll horizontally
+  in a narrow window. The rail and workspace sit below the header.
+  An empty place is the mark in a quiet tile
   at reduced opacity, or the one thing to do there, with no title or sentence
   (`view::empty`).
 - **Every project has its own mark.** A rounded tile with the project's
@@ -89,8 +93,15 @@ control does, its id or its accessible label:
   across machines when they use the same repository fingerprint. Root-path UUID
   seeds can differ between machines or checkouts. Nothing needs to be chosen or
   stored. The tile leads each rail row at 20 points, the project heading
-  at 32 and each session row at 28.
-- **Every agent carries its tool's mark.** A session, a tool, a launch
+  at 32.
+- **Agent identity.** In the session list and both project chat rosters,
+  one component (`app/activity_meter.rs`) draws a 30-point ring with a
+  four-point stroke, the name, and five bars four points wide with two-point
+  gaps. The first role in display order supplies the letter. Without a role
+  the ring is empty. The tool name stays visible beside the meter. The
+  accessible action names the session and its standing. The standing chip
+  remains readable without colour or motion.
+- **Tool marks.** A session's details, a tool, a launch
   choice, a conversation with an agent, a transcript run, a board card's holder and a usage row by agent, model or provider show
   the vendor's logo on a quiet tile (`view::agent_mark`, `logo_tile`):
   Claude for Claude Code, Desktop and the browser extension; OpenAI for
@@ -171,24 +182,29 @@ control does, its id or its accessible label:
   a branch is asked again after two minutes, or fifteen seconds once the
   window regains focus. A failed lookup keeps the last answer; nothing is
   persisted.
-- **Colour roles** live in `app/style.rs`: ground, rail, card, raised,
-  overlay, text, muted, faint, line, line-strong, accent, accent-hover,
-  accent-soft/ink, primary, primary-hover, on-primary, cyan, green, amber, red
-  and danger (the solid fill of an armed destructive action). The surfaces are
-  one neutral family (dark ground rgb(21, 21, 20), light rgb(246, 246, 244) with white cards)
-  and colour is spent on state, the one primary action filled with ink. The sidebar
-  sits a step off the page, never a contrasting block. `Colors::rail()` is the sidebar step of either appearance
-  (lighter than the page in dark, darker in light) with washes of the ink for
-  the selected and hovered rows. A unit test keeps text, muted and faint ink
-  above WCAG thresholds on every page surface and on the rail and its rows;
-  the label on the primary action, white on the armed danger fill and status
-  tones on a card are checked too.
+- **Colour roles** live in `app/style.rs`. The rail shares the ground.
+  Ink fills a primary action, blue marks focus, and red is reserved for
+  alarms and destructive actions. A card's line retains its colour while
+  open. Done is grey. The line order is blue, green, purple, teal, magenta,
+  orange. Pill and train text is white on light-theme lines except orange.
+  Orange and every dark-theme line carry dark ink.
+
+  | Role | Light | Dark |
+  | --- | --- | --- |
+  | Ground, ink | `0xF4F4F1`, `0x111111` | `0x16171A`, `0xF2F1EC` |
+  | Rule, muted, hover | `0xC9C9C4`, `0x55554F`, `0xEAEAE5` | `0x3A3B40`, `0xA3A29B`, `0x202226` |
+  | Header, label | `0x111111`, `0xFFFFFF` | `0x000000`, `0xF2F1EC` |
+  | Lines | `0x0057B8`, `0x00783A`, `0x6F2C91`, `0x00727A`, `0xB5127A`, `0xE87200` | `0x4D9BFF`, `0x35C27A`, `0xB58CF0`, `0x2FC4CC`, `0xF06CB8`, `0xFF9A3D` |
+  | Done, alarm | `0x55554F`, `0xD4002A` | `0x8C8B85`, `0xFF4B3E` |
+  | Listening | `0x8A8A85` | `0x8A8A85` |
+
+  Tests check label contrast on every line, surface and state chip in both
+  appearances. The terminal keeps its independent ANSI palette.
 - **One radius scale** (`RADIUS_XS` 4 checkboxes and an empty list's placeholder bars, `RADIUS_SM` 6
   controls, rows and tooltips, `RADIUS_MD` 8 menus, tracks and tiles,
-  `RADIUS_LG` 10 cards) and one control height: a 13-point Medium label on an
+  `RADIUS_LG` 10 cards) and one control height: a 13-point semibold label on an
   18-point line inside 7 points of padding is 32 points, for buttons, inputs
-  and the split button alike. Depth is tint and hairline: rail under ground
-  under card under raised, with `overlay` (menus, popovers, tooltips, the
+  and the split button alike. Depth is tint and hairline: ground, card and raised controls, with `overlay` (menus, popovers, tooltips, the
   launch dialog, the palette) the only surface above a card. Small menus and
   tooltips carry its small shadow; the dialog and the palette do not
   (`Colors::dialog_style`): they are large, and the scrim lifts them.
@@ -200,7 +216,7 @@ control does, its id or its accessible label:
   the selected segment are a few hundred pixels and remain.
 - **A state is a labelled chip: an icon and its word, with any fix beside
   it** (`app/chip.rs`). One component, `chip::Chip`: an optional 10-point
-  icon and the state's word in 11-point medium, on a wash of its tone, at a
+  icon and the state's word in 11-point semibold, on a wash of its tone, at a
   fixed 18-point height (`chip::HEIGHT`) that fits a row without making it
   taller; the row's name is clipped before the chip is. Five tones
   (`style::Tone`: neutral, positive, attention, alert, info) map onto the
@@ -287,20 +303,33 @@ control does, its id or its accessible label:
   menu; in an agent's roles, the palette being edited and the delete pressed
   once). An open card closes its own menu and no other. On the board, Escape
   still closes one thing per press, the open menu first.
-- **Type.** IBM Plex Sans is bundled (`crates/ui/src/fonts/`, Regular, Medium
-  and SemiBold, SIL Open Font License; the license text ships beside the files
-  and belongs in the app bundle's licenses). It is the default face, so weights
-  and glyph coverage do not depend on the host: the macOS system sans had no
-  Bold face for the default family and borrowed heavier glyphs from a
-  monospace fallback. Headings are SemiBold; Bold is never requested. Section
-  labels are sentence case, never tracked capitals; paths and identifiers use
-  the system monospace.
-- **Colour.** One neutral family, a tone step from surface to surface. The
-  primary action is filled with ink (near-black in light, near-white in dark),
-  not a hue; blue is the signal for new, active and focus; green, amber and red
-  are standing. The rail carries the mark alone, without a wordmark.
-- **Jump to… (⌘K, Ctrl+K elsewhere).** A search-looking field under the
-  brand (`command-palette`) and the shortcut from anywhere, including a
+- **Type.** Bundle Overpass 600 for text and 800 for headings and keys,
+  Overpass Mono 500 and 700 for fixed-width text. The static faces and
+  their checksums live in `crates/ui/src/fonts/`. The SIL Open Font License
+  is readable in Settings under Fonts and ships in the package's licences.
+- **Motion.** Only `Standing::Working` animates an agent. The ink ring
+  pulses over 1.6 seconds and the bars bounce independently. A listening
+  agent has a grey ring and flat grey bars. A still working agent keeps
+  its ink ring and five unequal bars. The pulse and bars stop on focus loss,
+  under the launch dialog or command palette, and with Reduce Motion.
+  Hidden rows and still meters request no frames. Visible working meters
+  share a clock and request redraws directly from the widget, without
+  application messages. Cap continuous motion at five frames per second
+  to leave time for input even on a full repaint. Only visible working
+  indicators run continuously. A state flip or a train moving between
+  stations plays once per change and rests. A clock never wakes an idle
+  window. The ignored `fifty_rows` test replays still, clock, flip,
+  travel and working frames through the release renderer at both pixel
+  densities, with both a retained buffer and a fresh one.
+  The preference is read off the UI thread on startup and every ten
+  seconds thereafter. Only a change reaches the window. macOS uses
+  `NSWorkspace.accessibilityDisplayShouldReduceMotion`. Linux uses
+  `[KDE] AnimationDurationFactor` in `kdeglobals` on KDE (zero disables
+  motion) or `org.gnome.desktop.interface enable-animations` through
+  `gsettings` elsewhere. The window stays still until the first reading.
+  An absent preference permits motion.
+- **Jump to… (⌘K, Ctrl+K elsewhere).** A search field at the top of the
+  rail (`command-palette`) and the shortcut from anywhere, including a
   focused text field, open one palette (`app/palette.rs`): a search field
   (`palette-search`) over grouped rows, the groups parted by hairlines rather
   than headings — Agents (unsearched, only those whose
@@ -403,9 +432,8 @@ control does, its id or its accessible label:
   an icon button says its name (`tip`). A state never relies on the pointer:
   its chip prints its word. The hover target is padded to about sixteen
   points; the mark itself stays small.
-- **Tabs carry glyphs** (stacked bars, pulse, speech bubble, three dots) drawn
-  the same way as the rail icons. Icon geometry is cached between frames and
-  redrawn only when its colour changes, so idle frames repaint nothing for it.
+- **Tabs carry names.** The current section has a light background and
+  dark text. The Board count uses a solid amber fill in both appearances.
 - **An idle window costs nothing to speak of.** Every message Iced delivers
   ends in a whole frame: on macOS the software surface starts from a fresh
   buffer each time, so the window is painted entire and copied to the
@@ -483,8 +511,8 @@ control does, its id or its accessible label:
   shows its card in the direct conversation with whoever asked it. A
   conversation's header is its name, the topic on its tooltip, and a direct
   conversation's *Live* or *Ended* chip; a project's Chat has none. The
-  project chat's side panel lists agents as the mark, the name (*status · 3m*
-  on its tooltip) and the standing chip, the pull request chip and a chevron
+  project chat's side panel lists the role ring, name (*status · 3m*
+  on its tooltip), meter, tool name and standing chip, the pull request chip and a chevron
   to the agent's details,
   under **All agents** and, when agents ask, **Answer N**.
 - **Tools, Settings, Installation** (`app/tools_view.rs`). Tools is one card of
@@ -504,7 +532,7 @@ control does, its id or its accessible label:
   with a path header, +N and its MCP, Hooks or Shell lines tinted with a left
   bar, and a footer of the state's chip whose one filled action is
   **Connect**. Settings is a grouped form, as macOS
-  forms are (`form_section`): each group's name, 13 pt semibold, sits above a
+  forms are (`form_section`): each group's name, 13 pt extra bold, sits above a
   card of rows; a row is its 13 pt name on the left and the control on the
   right, padded 8 by 14, with rules inset 14 (the same rows serve
   Installation), and no row or group has a line of why: the theme as a
@@ -512,7 +540,8 @@ control does, its id or its accessible label:
   notifications, roomier rows, the menu bar item (macOS only; a switch read
   aloud as what pressing it does, *Remove the menu bar item* or *Show the
   menu bar item*), update checks and preview builds, terminal
-  colours as preview swatches with an accent ring. The terminal
+  colours as preview swatches with an accent ring. Fonts opens the bundled
+  licence in place. The terminal
   pane has a header (agent over its folder in mono, a *Live*, *Scrolled back*
   or *Ended* chip and a small Detach) above the grid on its palette's ground,
   and no key footer;
@@ -630,8 +659,7 @@ control does, its id or its accessible label:
   buttons named in tooltips (**Pause…**, the project terminal, **Open in…**)
   and the one labelled and filled action, the **Launch agent…** split button whose chevron lists the installed tools
   (`launch-menu`, `launch-with-<tool>`, each tool's command path on its
-  tooltip). Then the section tabs (glyph and
-  label, a 2-point bar in the text colour under the selected one on the tabs' hairline).
+  tooltip). The section tabs sit in the window header above this toolbar.
   Typing a pause reason is its own tinted row under the header; while paused
   the header shows a chip that starts the reason (*Paused · reason*, the whole
   reason its detail when cut) beside **Resume**. **Launch

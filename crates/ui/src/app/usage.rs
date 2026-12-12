@@ -7,7 +7,7 @@
 //! the table.
 use super::chip::{Chip, Tone, chip};
 use super::icons::{Icon, icon};
-use super::style::{Colors, weight};
+use super::style::Colors;
 use super::view::{empty, eyebrow, icon_tile, logo_tile, rule, segmented, small, tip};
 use super::*;
 use crate::accessibility::Semantic;
@@ -423,10 +423,7 @@ impl App {
             page = page.push(if collection_off(report) {
                 empty(None, c)
             } else {
-                text("No usage")
-                    .size(15)
-                    .font(weight(iced::font::Weight::Medium))
-                    .into()
+                text("No usage").size(15).font(style::UI).into()
             });
         } else {
             page = page.push(kpis(report, compact, c)).push(self.usage_table(
@@ -465,7 +462,7 @@ impl App {
                         self.usage_identity(row_, report.by, c),
                         text(self.usage_key(row_))
                             .size(14)
-                            .font(weight(iced::font::Weight::Medium))
+                            .font(style::UI)
                             .width(Fill)
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                         small(format!("{} samples", thousands(row_.samples)), c),
@@ -615,10 +612,7 @@ impl App {
                     .map(|ch| ch.to_uppercase().collect())
                     .unwrap_or_else(|| "·".to_owned());
                 icon_tile(
-                    text(letter)
-                        .size(11)
-                        .font(weight(iced::font::Weight::Semibold))
-                        .color(c.muted),
+                    text(letter).size(11).font(style::HEADING).color(c.muted),
                     SIZE,
                     c,
                 )
@@ -652,7 +646,7 @@ impl App {
                 container(
                     text(self.usage_key(row_))
                         .size(13)
-                        .font(weight(iced::font::Weight::Medium))
+                        .font(style::UI)
                         .wrapping(iced::widget::text::Wrapping::None)
                 )
                 .width(Fill)
@@ -721,9 +715,7 @@ fn choice<'a>(
     custom(
         id,
         spoken.to_owned(),
-        text(word.to_owned())
-            .size(13)
-            .font(weight(iced::font::Weight::Medium)),
+        text(word.to_owned()).size(13).font(style::UI),
         Some(message),
         selected,
         Kind::Segment,
@@ -741,17 +733,14 @@ fn kpis<'a>(report: &Report, compact: bool, c: Colors) -> Element<'a, Message> {
             format!("usage-total-{}", slug(label)),
             value.clone(),
             total_detail(&value, caveats.as_deref()),
-            text(value)
-                .size(22)
-                .font(weight(iced::font::Weight::Semibold))
-                .color(c.text),
+            text(value).size(22).font(style::HEADING).color(c.text),
             c,
         );
         container(
             column![
                 text(label.to_owned())
                     .size(12)
-                    .font(weight(iced::font::Weight::Medium))
+                    .font(style::UI)
                     .color(c.muted),
                 figure,
             ]

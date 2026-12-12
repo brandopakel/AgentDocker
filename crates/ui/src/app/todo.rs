@@ -177,7 +177,7 @@ impl App {
                 text("Done")
                     .size(12)
                     .line_height(iced::Pixels(16.0))
-                    .font(super::style::weight(iced::font::Weight::Medium)),
+                    .font(super::style::UI),
             ]
             .spacing(5)
             .align_y(Center),
@@ -194,7 +194,7 @@ impl App {
                 container(
                     text(task.key.clone())
                         .size(11)
-                        .font(iced::Font::MONOSPACE)
+                        .font(super::style::HEADING)
                         .color(c.faint)
                 )
                 .width(64),

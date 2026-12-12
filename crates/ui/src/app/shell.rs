@@ -640,6 +640,9 @@ pub(super) struct State {
     pub board_moved: BTreeSet<(String, agentdocker_core::task::Column)>,
     /// The window has lost focus; what it shows is not being looked at.
     pub unfocused: bool,
+    /// Remain still until the first system reading.
+    pub motion_allowed: bool,
+    pub font_license: bool,
     /// Each shown branch's pull request and checks, as `gh` last said.
     /// Window-local, never persisted.
     pub pull_requests: crate::pull_request::Cache,
@@ -1185,7 +1188,7 @@ pub enum Message {
     CloseWithoutDraftSave,
     Notification(crate::notification_route::Activation),
     Navigate(Screen),
-    /// Back and Forward through the places the person went: the rail's
+    /// Back and Forward through the places the person went: the header's
     /// arrows, ⌘[ and ⌘] (Control elsewhere), the mouse's own buttons.
     GoBack,
     GoForward,
@@ -1517,6 +1520,8 @@ pub enum Message {
     DesktopApply,
     AutomaticUpdates(bool),
     Dark(bool),
+    MotionAllowed(bool),
+    ToggleFontLicense,
     TextSize(f32),
     TerminalSize(f32),
     Palette(String),
@@ -1774,6 +1779,7 @@ impl App {
         }
         Subscription::batch([
             Subscription::run(updates),
+            Subscription::run(super::motion::changes),
             // Every tick is a whole frame: the software renderer paints the
             // window again for any message, on a Retina display a tenth of
             // a second of one core. What changes state arrives through the
@@ -4417,6 +4423,8 @@ impl App {
                 self.shell.catalog.updates.enabled = enabled;
                 self.shell.changed();
             }
+            Message::MotionAllowed(allowed) => self.shell.motion_allowed = allowed,
+            Message::ToggleFontLicense => self.shell.font_license = !self.shell.font_license,
             Message::Dark(dark) => {
                 self.shell.catalog.dark = dark;
                 self.shell.changed();
@@ -13965,7 +13973,7 @@ mod tests {
         let (mut app, alpha, _, _kept) = travel();
         let c = super::super::style::Colors::new(false);
         let arrows = |app: &App| {
-            let seen = seen(app.travel_controls(c.rail(), c));
+            let seen = seen(app.travel_controls(c));
             let state = |id: &str| {
                 let (_, label, _, enabled) = seen.control(id).expect(id).clone();
                 (label, enabled)

@@ -20,7 +20,7 @@
 //! pull to Done, the median time in Review, and each holder's own.
 use super::chip::{Chip, Tone};
 use super::icons::{Icon, icon};
-use super::style::{Colors, RADIUS_MD, alpha, identity, mix, weight};
+use super::style::{Colors, RADIUS_MD, alpha, identity, mix};
 use super::view::{count_chip, dot, first_line, said, standing_chip, tip};
 use super::*;
 use crate::controls::{
@@ -50,7 +50,7 @@ fn lane_tone(kind: Column, c: Colors) -> iced::Color {
         Column::Ready => c.accent,
         Column::InProgress => c.cyan,
         Column::Review => c.amber,
-        Column::Done => c.green,
+        Column::Done => c.done,
         Column::Blocked => c.red,
         Column::Cancelled => c.faint,
     }
@@ -613,9 +613,7 @@ impl App {
         let stat = |label: &'static str, value: String| {
             row![
                 text(label).size(11).color(c.muted),
-                text(value)
-                    .size(12)
-                    .font(weight(iced::font::Weight::Medium)),
+                text(value).size(12).font(style::UI),
             ]
             .spacing(4)
             .align_y(Center)
@@ -642,9 +640,7 @@ impl App {
                 row![
                     self.agent_mark_for(holder.holder.as_str(), &name, 14.0, c),
                     text(name).size(11).color(c.muted),
-                    text(value)
-                        .size(12)
-                        .font(weight(iced::font::Weight::Medium)),
+                    text(value).size(12).font(style::UI),
                 ]
                 .spacing(4)
                 .align_y(Center),
@@ -1060,9 +1056,7 @@ impl App {
                 ),
                 c
             ),
-            text(lane.name.clone())
-                .size(13)
-                .font(weight(iced::font::Weight::Medium)),
+            text(lane.name.clone()).size(13).font(style::UI),
             said(
                 format!("lane-count-{slug}"),
                 match lane.wip {
@@ -1307,11 +1301,11 @@ impl App {
         let mut head = column![
             text(task.key.clone())
                 .size(11)
-                .font(iced::Font::MONOSPACE)
+                .font(style::HEADING)
                 .color(c.faint),
             text(first_line(&task.title, 120))
                 .size(13)
-                .font(weight(iced::font::Weight::Medium))
+                .font(style::UI)
                 .wrapping(iced::widget::text::Wrapping::Word),
         ]
         .spacing(if dense { 2 } else { 5 })
@@ -1463,12 +1457,12 @@ impl App {
         let mut head = row![
             text(task.handle())
                 .size(12)
-                .font(iced::Font::MONOSPACE)
+                .font(style::HEADING)
                 .color(c.faint),
             icon(lane_glyph(lane.category), lane_tone(lane.category, c), 13.0),
             text(lane.name.clone())
                 .size(12)
-                .font(weight(iced::font::Weight::Medium))
+                .font(style::UI)
                 .color(c.muted),
             Space::new().width(Fill),
         ]
@@ -1707,7 +1701,7 @@ impl App {
                                     tip(icon(glyph, c.faint, 12.0), words, c),
                                     text(other.handle())
                                         .size(11)
-                                        .font(iced::Font::MONOSPACE)
+                                        .font(style::HEADING)
                                         .color(c.faint),
                                     text(first_line(&other.title, 80)).size(12),
                                     lane_chip(
@@ -1987,7 +1981,7 @@ impl App {
                     container(
                         text(task.key.clone())
                             .size(11)
-                            .font(iced::Font::MONOSPACE)
+                            .font(style::HEADING)
                             .color(c.faint)
                     )
                     .width(64),

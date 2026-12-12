@@ -7,7 +7,7 @@
 //! channels`, `agentdocker history`), never listed here.
 use super::icons::{Icon, icon};
 use super::panes::{Grid, Slot};
-use super::style::{Colors, alpha, weight};
+use super::style::{Colors, alpha};
 use super::view::{empty, first_line, pill, rule, split_style};
 use super::*;
 use crate::controls::{
@@ -270,7 +270,7 @@ impl App {
         if self.screen == Screen::Chat {
             // Chat has a different pair of side panes from Messages. Reserve
             // the same usable composer width before showing them together.
-            let side_width = 250.0
+            let side_width = super::project_chat::ROSTER_WIDTH
                 + 18.0
                 + if self.shell.thread.is_some() {
                     318.0
@@ -299,7 +299,7 @@ impl App {
                 text(words.to_owned())
                     .size(13)
                     .line_height(iced::Pixels(crate::controls::LABEL_LINE))
-                    .font(weight(iced::font::Weight::Medium)),
+                    .font(style::UI),
             ]
             .spacing(6)
             .align_y(Center),
@@ -454,11 +454,11 @@ impl App {
         let shown = fit(&shown, (room / 7.6) as usize);
         let mut name = text(shown)
             .size(13.5)
-            .font(weight(if unread > 0 {
-                iced::font::Weight::Semibold
+            .font(if unread > 0 {
+                style::HEADING
             } else {
-                iced::font::Weight::Medium
-            }))
+                style::UI
+            })
             .wrapping(iced::widget::text::Wrapping::None);
         if unread > 0 && !selected {
             name = name.color(c.text);
@@ -796,7 +796,7 @@ impl App {
                     text(name.clone())
                         .size(12.5)
                         .line_height(iced::widget::text::LineHeight::Relative(1.45))
-                        .font(weight(iced::font::Weight::Medium))
+                        .font(style::UI)
                         .color(c.faint),
                     super::view::tip(
                         text(shown)
@@ -819,7 +819,7 @@ impl App {
                     super::view::tip(
                         text(name.clone())
                             .size(13.5)
-                            .font(weight(iced::font::Weight::Semibold))
+                            .font(style::HEADING)
                             .color(c.text),
                         time.clone(),
                         c
@@ -877,7 +877,7 @@ impl App {
                 row![
                     text(reply_label.clone())
                         .size(12)
-                        .font(weight(iced::font::Weight::Medium))
+                        .font(style::UI)
                         .color(c.accent),
                     icon(Icon::ChevronRight, c.accent, 10.0),
                 ]
@@ -995,7 +995,7 @@ impl App {
             text(reply_label)
                 .size(12)
                 .line_height(iced::Pixels(16.0))
-                .font(weight(iced::font::Weight::Medium)),
+                .font(style::UI),
             Some(thread_message),
             open,
             Kind::Ghost,
@@ -1167,7 +1167,7 @@ impl App {
                             container(
                                 text(shown.clone())
                                     .size(13)
-                                    .font(weight(iced::font::Weight::Medium))
+                                    .font(style::UI)
                                     .wrapping(iced::widget::text::Wrapping::None),
                             )
                             .clip(true),
@@ -1396,10 +1396,7 @@ impl App {
                                 24.0,
                                 c
                             ),
-                            text(shown)
-                                .size(13)
-                                .font(weight(iced::font::Weight::Medium))
-                                .width(Fill),
+                            text(shown).size(13).font(style::UI).width(Fill),
                             presence_chip(format!("new-direct-presence-{id}"), true, c),
                         ]
                         .spacing(10)
@@ -1483,7 +1480,7 @@ impl App {
             container(super::view::tip(
                 text(label.clone())
                     .size(16)
-                    .font(weight(iced::font::Weight::Semibold))
+                    .font(style::HEADING)
                     .wrapping(iced::widget::text::Wrapping::None),
                 topic,
                 c,
