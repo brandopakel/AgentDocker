@@ -449,11 +449,13 @@ names a state, and motion shows a change or continuing work.
   milliseconds of each other, are one frame rather than seven.
 - **Board, History, Files in use, Usage.** The board map
   (`app/board/map.rs`) shares one horizontal scroll across the station
-  headings, tracks and rows. Each lane through Done has a station in
-  board order, even when several share a category. Its centre is half
-  a station width after the previous boundary. Blocked and Cancelled
-  use fixed-width drop targets beyond the track. Keep each lane's count,
-  limit, filing control and terminal archive action.
+  headings, tracks and rows. Every lane in the Backlog, Ready, In
+  progress, Review or Done category has a station in board order, even
+  when several share a category. Its centre is half a station width
+  after the previous boundary. Blocked and Cancelled use fixed-width
+  drop targets beyond the track wherever those lanes sit in the board's
+  order. Keep each lane's count, limit, filing control and terminal
+  archive action.
   A card's stable colour is FNV-1a over its id bytes modulo the six
   routes. Its key and train use the same fill and contrasting ink.
   The 44-point track area carries a six-point empty line, an eight-point

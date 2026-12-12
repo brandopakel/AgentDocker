@@ -581,15 +581,22 @@ appears by key with the number of others. The accessible name and detail
 give the outside reason. A Blocked lane shows BLOCKED and a red signal.
 Its train stays at the last station its history shows, or the first when
 unknown. The blocked rows follow that station's other rows, in rank order.
-**Since** gives the time in the actual lane, omitted for an unseen return.
-Roomy rows keep due, tags, holder and readiness chips. A mark identifies
-high priority.
+**Since** gives the time in the actual lane (*2D 4H*), omitted for an
+unseen return. The accessible name keeps the time in lower case.
+
+A roomy row shows *Due today*, *Overdue*, or *Due* and the day. It shows
+the first four tags by name and colour, then *+n* for the rest. The
+holder's mark goes with their standing and pull request chips. A lapsed
+hold reads *Not being worked on*. A free card in the pull source with
+no wait reads *Ready to pull*. A mark identifies high priority. A card
+another session just changed flashes once.
 
 Done is grey. A cancelled card has an outline key, struck title, dashes
 to a crossed terminus and CANCELLED in grey. Each Done and Cancelled
 lane has its own fold at the foot with the filtered count. Folds start
-closed in each window. Opening a card reveals its fold, including on a
-return from Table or history. Folding leaves the statistics alone.
+closed in each window. A search opens the folds to show matches. Opening
+a card reveals its fold, including on a return from Table or history.
+Folding leaves the statistics alone.
 
 Drag a card to a lane header or closed fold to put it last, or onto
 another card to put it before that card in its actual lane. A press released

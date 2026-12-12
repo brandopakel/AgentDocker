@@ -1180,7 +1180,12 @@ impl App {
             foot = foot.push(tag_chip(tag, self.tag_color(tag, c), c));
         }
         if task.tags.len() > 4 {
-            foot = foot.push(count_chip(task.tags.len() - 4, false, c));
+            foot = foot.push(super::view::pill(
+                format!("+{}", task.tags.len() - 4),
+                alpha(c.text, 0.07),
+                c.muted,
+                c,
+            ));
         }
         if !task.tags.is_empty() {
             words.push(task.tags.join(", "));
@@ -1251,7 +1256,7 @@ impl App {
         let head = row![
             key,
             Element::new(track),
-            text(since.unwrap_or_default())
+            text(since.unwrap_or_default().to_ascii_uppercase())
                 .size(13)
                 .font(style::MONO)
                 .color(c.muted)
@@ -2507,12 +2512,14 @@ mod tests {
             chrono::Utc::now(),
         )
         .unwrap();
-        card.tags = vec!["frontend".into(), "urgent".into()];
+        card.tags = ["frontend", "urgent", "ui", "ready", "login"]
+            .map(String::from)
+            .to_vec();
         let today = chrono::Local::now().date_naive();
         card.due = Some(today);
         let c = Colors::new(false);
         let view = seen(app.card(&card, &board, map::Grid::new(&board, 980.), None, c));
-        for words in ["frontend", "urgent", "Due today", "Ready to pull"] {
+        for words in ["frontend", "urgent", "+1", "Due today", "Ready to pull"] {
             assert!(
                 view.texts.iter().any(|t| t == words),
                 "{words} is printed: {:?}",
@@ -2739,7 +2746,7 @@ mod tests {
 
         // The face, from the card alone, then from its folded times.
         let face = seen(app.card(&card, &board, map::Grid::new(&board, 980.), None, c));
-        assert!(face.reads("3h in lane"), "{:?}", face.texts);
+        assert!(face.texts.iter().any(|s| s == "3H"), "{:?}", face.texts);
         assert!(
             face.control(&format!("task-{}", card.id))
                 .is_some_and(|b| b.1.contains("3h in lane")),
