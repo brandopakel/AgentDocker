@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentdocker_core::runtime::{McpWiring, RUNTIMES, RuntimeInfo, RuntimeSpec, Wiring};
-use agentdocker_core::setup::{Files, Phase, Refusal, Step};
+use agentdocker_core::setup::{Files, Phase, Refusal, RefusalKind, Step};
 use agentdocker_core::{Request, Response};
 use agentdocker_host::{
     dirs, project,
@@ -101,6 +101,23 @@ struct Delegated {
     removal: bool,
 }
 
+/// Structured refusal returned by [`prepare_install_for`] so plain
+/// `agentdocker setup` can record a `refused` receipt with its kind-derived
+/// next command without scraping error text.
+#[derive(Clone, Copy, Debug)]
+struct InstallRefusal {
+    kind: RefusalKind,
+    message: &'static str,
+}
+
+impl std::fmt::Display for InstallRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for InstallRefusal {}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Plan {
     format: u32,
@@ -108,7 +125,14 @@ struct Plan {
     /// Where the plan stands, stored as its word. A receipt whose word
     /// names no phase does not load.
     phase: Phase,
-    executable: PathBuf,
+    /// The stable executable planned for registrations; absent on a
+    /// `refused` receipt that stopped before resolving one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable: Option<PathBuf>,
+    /// Normalized runtime names passed on the command line; empty means all
+    /// installed tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<String>,
     changes: Vec<Change>,
     /// Absent from receipts written before delegated steps existed.
     #[serde(default)]
@@ -120,6 +144,15 @@ struct Plan {
     /// what to do about it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kept: Vec<String>,
+    /// Structured classification for a `refused` receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal_kind: Option<RefusalKind>,
+    /// Redacted top-level reason this run stopped before completing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// The command that continues from where this run stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_command: Option<String>,
 }
 
 impl Plan {
@@ -158,8 +191,290 @@ impl Plan {
             }))
             .collect::<Vec<_>>();
         let notes: Vec<&String> = self.kept.iter().chain(&self.notes).collect();
-        json!({"id": self.id, "phase": self.phase, "executable": self.executable,
-            "changes": changes, "kept": self.kept, "notes": notes})
+        let mut map = serde_json::Map::new();
+        map.insert("id".into(), json!(self.id));
+        map.insert("phase".into(), json!(self.phase));
+        if let Some(executable) = &self.executable {
+            map.insert("executable".into(), json!(executable));
+        }
+        if !self.targets.is_empty() {
+            map.insert("targets".into(), json!(self.targets));
+        }
+        map.insert("changes".into(), json!(changes));
+        map.insert("kept".into(), json!(self.kept));
+        map.insert("notes".into(), json!(notes));
+        if let Some(refusal_kind) = self.refusal_kind {
+            map.insert("refusal_kind".into(), json!(refusal_kind));
+        }
+        if let Some(reason) = &self.reason {
+            map.insert("reason".into(), json!(reason));
+        }
+        if let Some(next_command) = &self.next_command {
+            map.insert("next_command".into(), json!(next_command));
+        }
+        Value::Object(map)
+    }
+}
+
+fn normalized_targets(names: &[String]) -> Vec<String> {
+    let mut out = names.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Validate target runtime names and `--agent` before creating `<home>/setup`
+/// or acquiring `setup.lock`, so invalid arguments never leave a receipt.
+fn validate_targets(names: &[String], agent: Option<&Path>) -> Result<()> {
+    if agent.is_some() {
+        super::ensure_agent_names_docker_agent(names)?;
+    }
+    for name in names {
+        ensure!(
+            agentdocker_core::runtime::spec(name).is_some(),
+            "unknown runtime `{name}`"
+        );
+    }
+    Ok(())
+}
+
+/// Whether `plan` only touches auxiliary non-tool configuration (`agentfile`,
+/// `git` pre-commit hook, or `shell`-only startup block).
+fn is_auxiliary(plan: &Plan) -> bool {
+    agentdocker_core::setup::is_auxiliary(
+        plan.changes
+            .iter()
+            .map(|c| (c.runtime.as_str(), c.channel.as_str())),
+        !plan.delegated.is_empty(),
+        plan.notes.iter().map(String::as_str),
+    )
+}
+
+/// Redact an error for a public receipt summary: keep only the top-level
+/// message (never `{error:#}` parser chains or config excerpts), replace bare
+/// parser errors with fixed diagnostics, and flatten to one bounded line.
+fn sanitize_reason(error: &anyhow::Error) -> String {
+    if error.is::<toml::de::Error>() {
+        return "configuration is not valid TOML".to_owned();
+    }
+    if error.is::<serde_json::Error>() {
+        return "configuration is not valid JSON".to_owned();
+    }
+    let single_line = error
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    const MAX_CHARS: usize = 240;
+    if single_line.chars().count() <= MAX_CHARS {
+        single_line
+    } else {
+        let mut out: String = single_line.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn classify_refusal(error: &anyhow::Error, targets: &[String]) -> (RefusalKind, String, String) {
+    if let Some(inactive) = error.downcast_ref::<crate::desktop::InactiveExecutable>() {
+        let kind = RefusalKind::InactiveExecutable;
+        return (kind, inactive.to_string(), kind.next_command(targets));
+    }
+    if let Some(refusal) = error.downcast_ref::<InstallRefusal>() {
+        return (
+            refusal.kind,
+            refusal.message.to_owned(),
+            refusal.kind.next_command(targets),
+        );
+    }
+    let kind = RefusalKind::Other;
+    (kind, sanitize_reason(error), kind.next_command(targets))
+}
+
+/// Remove a receipt file inside `directory` without following symlinks.
+fn unlink_receipt(directory: &Path, id: &str) {
+    let Ok(path) = receipt(directory, id) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return;
+    };
+    if !meta.file_type().is_symlink() && meta.is_file() {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Replace any earlier `refused` receipt with the same normalized `targets`,
+/// keeping `<home>/setup/` bounded when a failing setup command is retried.
+/// Caller must hold `setup.lock`.
+fn prune_superseded_refusals(directory: &Path, keep_id: &str, targets: &[String]) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if stem == keep_id {
+            continue;
+        }
+        let Ok(other) = load(directory, stem) else {
+            continue;
+        };
+        if other.phase == Phase::Refused && normalized_targets(&other.targets) == targets {
+            unlink_receipt(directory, &other.id);
+        }
+    }
+}
+
+/// Remove earlier `refused` receipts superseded by a non-auxiliary `applied`
+/// plan (all `refused` receipts when `plan.targets` is empty, else those whose
+/// non-empty `targets` are covered by `plan.targets`). Caller must hold
+/// `setup.lock`.
+fn prune_refusals_after_apply(directory: &Path, plan: &Plan) {
+    if is_auxiliary(plan) || plan.phase != Phase::Applied {
+        return;
+    }
+    let applied_targets = normalized_targets(&plan.targets);
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if stem == plan.id {
+            continue;
+        }
+        let Ok(other) = load(directory, stem) else {
+            continue;
+        };
+        if other.phase != Phase::Refused {
+            continue;
+        }
+        let covered = if applied_targets.is_empty() {
+            true
+        } else {
+            !other.targets.is_empty()
+                && other
+                    .targets
+                    .iter()
+                    .all(|target| applied_targets.iter().any(|applied| applied == target))
+        };
+        if covered {
+            unlink_receipt(directory, &other.id);
+        }
+    }
+}
+
+/// Save a `refused` receipt and replace any earlier `refused` receipt with the
+/// same normalized targets. Caller must hold `setup.lock`.
+fn record_refusal(
+    directory: &Path,
+    executable: Option<PathBuf>,
+    targets: &[String],
+    error: &anyhow::Error,
+) -> Option<Plan> {
+    let (kind, reason, next_command) = classify_refusal(error, targets);
+    let plan = Plan {
+        format: 2,
+        id: uuid::Uuid::new_v4().to_string(),
+        phase: Phase::Refused,
+        executable,
+        targets: targets.to_vec(),
+        changes: Vec::new(),
+        delegated: Vec::new(),
+        notes: vec![format!("Next: `{next_command}`")],
+        kept: Vec::new(),
+        refusal_kind: Some(kind),
+        reason: Some(reason),
+        next_command: Some(next_command),
+    };
+    if save(directory, &plan).is_err() {
+        return None;
+    }
+    prune_superseded_refusals(directory, &plan.id, &plan.targets);
+    Some(plan)
+}
+
+fn refusal_error(error: anyhow::Error, saved: Option<&Plan>) -> anyhow::Error {
+    match saved {
+        Some(plan) => anyhow::anyhow!(
+            "{error:#}; refusal recorded as setup receipt {} (`agentdocker setup --show {}`)",
+            plan.id,
+            plan.id
+        ),
+        None => error,
+    }
+}
+
+/// Prepare an ordinary `agentdocker setup` plan, saving a `refused` receipt
+/// whenever resolving the active executable or preparing the plan fails.
+/// Caller must validate target names first and hold `setup.lock`.
+fn prepare_install_or_refuse(
+    directory: &Path,
+    roots: &Roots,
+    names: &[String],
+    agent: Option<&Path>,
+    resolve_executable: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Plan> {
+    let targets = normalized_targets(names);
+    let executable = match resolve_executable() {
+        Ok(executable) => executable,
+        Err(error) => {
+            let saved = record_refusal(directory, None, &targets, &error);
+            return Err(refusal_error(error, saved.as_ref()));
+        }
+    };
+    match prepare_install_for(roots, names, &executable, agent) {
+        Ok(mut plan) => {
+            plan.targets = targets;
+            Ok(plan)
+        }
+        Err(error) => {
+            let saved = record_refusal(directory, Some(executable), &targets, &error);
+            Err(refusal_error(error, saved.as_ref()))
+        }
+    }
+}
+
+/// Record why a `prepared`, `applying`, or `undoing` plan stopped during
+/// `apply()` so `setup --list`, `setup --health`, and `runtimes` explain what
+/// happened without modifying already-settled (`refused`/`applied`/`undone`)
+/// receipts.
+fn stamp_apply_failure(directory: &Path, plan: &mut Plan, undo: bool, error: &anyhow::Error) {
+    if super::mutation::is_contended(error) {
+        return;
+    }
+    match plan.phase {
+        Phase::Applying => {
+            plan.reason = Some(sanitize_reason(error));
+            plan.next_command = Some(format!("agentdocker setup --apply {}", plan.id));
+            let _ = save(directory, plan);
+        }
+        Phase::Undoing => {
+            plan.reason = Some(sanitize_reason(error));
+            plan.next_command = Some(format!("agentdocker setup --undo {}", plan.id));
+            let _ = save(directory, plan);
+        }
+        Phase::Prepared => {
+            plan.reason = Some(sanitize_reason(error));
+            plan.next_command = Some(if undo {
+                format!("agentdocker setup --undo {}", plan.id)
+            } else {
+                RefusalKind::Other.next_command(&plan.targets)
+            });
+            let _ = save(directory, plan);
+        }
+        Phase::Applied | Phase::Undone | Phase::Refused => {}
     }
 }
 
@@ -1004,11 +1319,19 @@ fn prepare_remove_for(
         format: 2,
         id: uuid::Uuid::new_v4().to_string(),
         phase: Phase::Prepared,
-        executable: std::env::current_exe()?,
+        executable: Some(std::env::current_exe()?),
+        targets: if git_hook.is_some() {
+            Vec::new()
+        } else {
+            normalized_targets(names)
+        },
         changes: Vec::new(),
         delegated: Vec::new(),
         notes: Vec::new(),
         kept: Vec::new(),
+        refusal_kind: None,
+        reason: None,
+        next_command: None,
     };
     let inventory = selected_inventory(roots, names)?;
     for name in names {
@@ -1316,11 +1639,15 @@ fn prepare_for(
             format: 1,
             id: uuid::Uuid::new_v4().to_string(),
             phase: Phase::Prepared,
-            executable: executable.to_owned(),
+            executable: Some(executable.to_owned()),
+            targets: Vec::new(),
             changes: Vec::new(),
             delegated: Vec::new(),
             notes: Vec::new(),
             kept: Vec::new(),
+            refusal_kind: None,
+            reason: None,
+            next_command: None,
         };
         if shell {
             prepare_shell(&mut plan, roots)?;
@@ -1351,11 +1678,15 @@ fn prepare_for(
         format: 1,
         id: uuid::Uuid::new_v4().to_string(),
         phase: Phase::Prepared,
-        executable: executable.to_owned(),
+        executable: Some(executable.to_owned()),
+        targets: normalized_targets(names),
         changes: Vec::new(),
         delegated: Vec::new(),
         notes: Vec::new(),
         kept: Vec::new(),
+        refusal_kind: None,
+        reason: None,
+        next_command: None,
     };
     for runtime in targets {
         let spec = RUNTIMES
@@ -1673,14 +2004,20 @@ fn prepare_install_for(
         if !selected || runtime.name != "claude-code" {
             continue;
         }
-        ensure!(
-            runtime.mcp != Wiring::Unverified,
-            "Claude Code MCP configuration needs review; nothing changed. Run `agentdocker setup claude-code --health` and review its configuration before setup"
-        );
-        ensure!(
-            runtime.mcp != Wiring::Missing || runtime.cli.is_some(),
-            "Claude Code CLI is needed to register MCP; nothing changed. Install Claude Code first, or use `agentdocker setup claude-code --preview` to review the available hooks-only changes"
-        );
+        if runtime.mcp == Wiring::Unverified {
+            return Err(InstallRefusal {
+                kind: RefusalKind::ClaudeMcpNeedsReview,
+                message: "Claude Code MCP configuration needs review; nothing changed. Run `agentdocker setup claude-code --health` and review its configuration before setup",
+            }
+            .into());
+        }
+        if runtime.mcp == Wiring::Missing && runtime.cli.is_none() {
+            return Err(InstallRefusal {
+                kind: RefusalKind::ClaudeCliNeeded,
+                message: "Claude Code CLI is needed to register MCP; nothing changed. Install Claude Code first, or use `agentdocker setup claude-code --preview` to review the available hooks-only changes",
+            }
+            .into());
+        }
     }
     prepare_for(roots, names, executable, false, agent, None)
 }
@@ -1809,9 +2146,9 @@ impl History {
                     return None;
                 }
                 let plan = load(directory, path.file_stem()?.to_str()?).ok()?;
-                // A plan only previewed wrote nothing: what it saw of a
-                // file is no part of the file's history.
-                if plan.phase == Phase::Prepared {
+                // A plan only previewed or refused wrote nothing: what it saw
+                // of a file is no part of the file's history.
+                if matches!(plan.phase, Phase::Prepared | Phase::Refused) {
                     return None;
                 }
                 let written = entry.metadata().and_then(|data| data.modified()).ok();
@@ -2057,14 +2394,19 @@ fn load(directory: &Path, id: &str) -> Result<Plan> {
         "setup receipt exceeds 64 MiB"
     );
     let plan: Plan = serde_json::from_reader(file.take(64 * 1024 * 1024))?;
-    // Format 2 adds removals: changes that may delete a file, and steps
-    // that take a registration out. A format 1 receipt holds neither, and
-    // only a removal deletes.
+    // Format 2 adds removals and refusal receipts: changes that may delete a
+    // file, steps that take a registration out, and `refused` receipts with no
+    // changes or delegated steps. A format 1 receipt holds none of these.
     let removals = plan.changes.iter().any(|change| change.removal)
         || plan.delegated.iter().any(|step| step.removal);
+    let refused_valid = plan.phase != Phase::Refused
+        || (plan.format == 2 && plan.changes.is_empty() && plan.delegated.is_empty());
+    let executable_valid = plan.phase == Phase::Refused || plan.executable.is_some();
     ensure!(
         plan.id == id
             && (plan.format == 2 || (plan.format == 1 && !removals))
+            && refused_valid
+            && executable_valid
             && plan
                 .changes
                 .iter()
@@ -2135,13 +2477,28 @@ fn settle_mode(change: &Change, undo: bool) -> Result<()> {
 }
 
 /// Why a plan in its phase is not applied, and what to do instead.
-fn refused(refusal: Refusal, id: &str) -> String {
+fn refused(refusal: Refusal, plan: &Plan) -> String {
+    let id = &plan.id;
     match refusal {
         Refusal::Undone => "this plan was undone; create a fresh preview to apply again".to_owned(),
         Refusal::UndoUnfinished => format!(
             "this plan's undo was interrupted and is not finished; finish it with \
              `agentdocker setup --undo {id}`, then create a fresh preview to apply again"
         ),
+        Refusal::Refused => {
+            let why = plan
+                .reason
+                .as_deref()
+                .unwrap_or("setup stopped before a plan could be saved");
+            match plan.next_command.as_deref() {
+                Some(next) => format!(
+                    "this setup run was refused and wrote nothing ({why}); run `{next}` instead"
+                ),
+                None => format!(
+                    "this setup run was refused and wrote nothing ({why}); create a fresh preview to apply"
+                ),
+            }
+        }
     }
 }
 
@@ -2156,10 +2513,14 @@ fn apply(directory: &Path, plan: &mut Plan, undo: bool) -> Result<()> {
     )?;
     let step = match plan.phase.next(undo) {
         Ok(step) => step,
-        Err(refusal) => bail!(refused(refusal, &plan.id)),
+        Err(refusal) => bail!(refused(refusal, plan)),
     };
     if !undo {
-        let executable = std::fs::metadata(&plan.executable)
+        let executable_path = plan
+            .executable
+            .as_deref()
+            .context("the previewed agentdocker executable is no longer available")?;
+        let executable = std::fs::metadata(executable_path)
             .context("the previewed agentdocker executable is no longer available")?;
         #[cfg(unix)]
         ensure!(
@@ -2198,6 +2559,8 @@ fn apply(directory: &Path, plan: &mut Plan, undo: bool) -> Result<()> {
         Step::Stay => return Ok(()),
         Step::Record(to) => {
             plan.phase = to;
+            plan.reason = None;
+            plan.next_command = None;
             return save(directory, plan);
         }
         Step::Work { through, to } => (through, to),
@@ -2291,7 +2654,13 @@ fn apply(directory: &Path, plan: &mut Plan, undo: bool) -> Result<()> {
         register(&plan.delegated[index])?;
     }
     plan.phase = to;
-    save(directory, plan)
+    plan.reason = None;
+    plan.next_command = None;
+    save(directory, plan)?;
+    if plan.phase == Phase::Applied {
+        prune_refusals_after_apply(directory, plan);
+    }
+    Ok(())
 }
 
 /// List healthy receipts even when an interrupted write, manual edit or
@@ -2482,11 +2851,15 @@ fn hooks_plan(
         format: 2,
         id: uuid::Uuid::new_v4().to_string(),
         phase: Phase::Prepared,
-        executable: executable.to_owned(),
+        executable: Some(executable.to_owned()),
+        targets: vec![runtime.to_owned()],
         changes: Vec::new(),
         delegated: Vec::new(),
         notes: Vec::new(),
         kept: Vec::new(),
+        refusal_kind: None,
+        reason: None,
+        next_command: None,
     };
     if remove {
         removal_at(
@@ -2530,6 +2903,7 @@ fn hooks_plan(
     }
     save(directory, &plan)?;
     if let Err(error) = apply(directory, &mut plan, false) {
+        stamp_apply_failure(directory, &mut plan, false, &error);
         bail!(
             "{error:#}; plan {} is retained for review/resume or undo",
             plan.id
@@ -2561,7 +2935,8 @@ pub fn record_agentfile_upgrade(
         format: 2,
         id: uuid::Uuid::new_v4().to_string(),
         phase: Phase::Prepared,
-        executable,
+        executable: Some(executable),
+        targets: Vec::new(),
         changes: vec![Change {
             runtime: "agentfile".into(),
             channel: "agentfile".into(),
@@ -2578,9 +2953,13 @@ pub fn record_agentfile_upgrade(
         delegated: Vec::new(),
         notes: vec![note],
         kept: Vec::new(),
+        refusal_kind: None,
+        reason: None,
+        next_command: None,
     };
     save(&directory, &plan)?;
     if let Err(error) = apply(&directory, &mut plan, false) {
+        stamp_apply_failure(&directory, &mut plan, false, &error);
         bail!(
             "{error:#}; plan {} is retained for review/resume or undo",
             plan.id
@@ -2608,11 +2987,15 @@ fn plan_repo_setup_removal(
         format: 2,
         id: uuid::Uuid::new_v4().to_string(),
         phase: Phase::Prepared,
-        executable: executable.to_owned(),
+        executable: Some(executable.to_owned()),
+        targets: Vec::new(),
         changes: Vec::new(),
         delegated: Vec::new(),
         notes: Vec::new(),
         kept: Vec::new(),
+        refusal_kind: None,
+        reason: None,
+        next_command: None,
     };
     let mut seen = std::collections::BTreeSet::new();
     let mut looked: Vec<(String, PathBuf)> = Vec::new();
@@ -2783,6 +3166,7 @@ pub fn remove_repo_setup(
     }
     save(&directory, &plan)?;
     if !preview && let Err(error) = apply(&directory, &mut plan, false) {
+        stamp_apply_failure(&directory, &mut plan, false, &error);
         bail!(
             "{error:#}; setup plan {} is retained for review/resume or undo",
             plan.id
@@ -2805,6 +3189,7 @@ pub fn apply_saved_setup_plan(plan_id: &str) -> Result<RepoSetupRemoval> {
         .context("another setup operation is in progress")?;
     let mut plan = load(&directory, plan_id)?;
     if let Err(error) = apply(&directory, &mut plan, false) {
+        stamp_apply_failure(&directory, &mut plan, false, &error);
         bail!(
             "{error:#}; setup plan {} is retained for review/resume or undo",
             plan.id
@@ -2841,6 +3226,8 @@ pub(crate) fn preview_runtime_setup(runtime: &str) -> Result<Vec<(String, String
 /// Apply standard guided setup for a single runtime, saving its Format-2
 /// receipt under `<home>/setup/` under `setup.lock`, and return the plan id.
 pub(crate) fn apply_runtime_setup(runtime: &str) -> Result<String> {
+    let names = vec![runtime.to_owned()];
+    validate_targets(&names, None)?;
     let mut roots = Roots::from_env();
     roots.versions = false;
     let home = dirs::home();
@@ -2849,10 +3236,18 @@ pub(crate) fn apply_runtime_setup(runtime: &str) -> Result<String> {
     dirs::private_file(&lock_path, true, false)?;
     let _lock = agentdocker_host::lock::try_exclusive(&lock_path)?
         .context("another setup operation is in progress")?;
-    let names = vec![runtime.to_owned()];
-    let mut plan = prepare_install_for(&roots, &names, &crate::desktop::setup_executable()?, None)?;
+    let mut plan = prepare_install_or_refuse(
+        &directory,
+        &roots,
+        &names,
+        None,
+        crate::desktop::setup_executable,
+    )?;
     save(&directory, &plan)?;
     if let Err(error) = apply(&directory, &mut plan, false) {
+        if plan.phase.next(false).is_ok() {
+            stamp_apply_failure(&directory, &mut plan, false, &error);
+        }
         bail!(
             "{error:#}; plan {} is retained for review/resume or undo",
             plan.id
@@ -2878,6 +3273,74 @@ pub enum Action<'a> {
     Health,
     List,
     Show(&'a str),
+}
+
+/// Build the `setup --health` report from injectable roots and receipt folder.
+/// Reads `<home>/setup/` directly without requiring the daemon to be running.
+fn health_report(
+    roots: &Roots,
+    names: &[String],
+    setup_dir: &Path,
+    folders: &[PathBuf],
+    reachable: bool,
+    diagnostic: String,
+) -> Result<Value> {
+    let inventory = selected_inventory(roots, names)?;
+    for name in names {
+        ensure!(
+            inventory.iter().any(|runtime| runtime.name == *name),
+            "unknown runtime `{name}`"
+        );
+    }
+    let summaries = runtimes::setup_receipts::read_summaries(setup_dir);
+    let runtimes = inventory
+        .iter()
+        .filter(|runtime| names.is_empty() || names.contains(&runtime.name))
+        .map(|runtime| {
+            let unfinished = agentdocker_core::setup::latest_unfinished(&summaries, runtime);
+            let checks = agentdocker_core::runtime::RUNTIMES
+                .iter()
+                .find(|spec| spec.name == runtime.name)
+                .map(|spec| {
+                    let mut checks = runtimes::health::inspect(spec, roots, "agentdocker");
+                    checks.extend(runtimes::health::duplicated(
+                        spec,
+                        roots,
+                        folders,
+                        "agentdocker",
+                    ));
+                    if let Some(ref unfinished) = unfinished {
+                        checks.push(runtimes::health::Check {
+                            channel: "setup",
+                            configuration: None,
+                            status: runtimes::health::Status::Incomplete,
+                            executable: None,
+                            detail: unfinished.summary_line(),
+                        });
+                    }
+                    checks
+                });
+            let mut entry = serde_json::Map::new();
+            entry.insert("name".into(), json!(runtime.name));
+            entry.insert("installed".into(), json!(runtime.installed()));
+            entry.insert("mcp_configuration".into(), json!(runtime.mcp));
+            entry.insert("hooks_configuration".into(), json!(runtime.hooks));
+            entry.insert("hooks_outdated".into(), json!(runtime.hooks_outdated()));
+            entry.insert("hooks_missing".into(), json!(runtime.hooks_missing));
+            entry.insert("provider_round_trip".into(), json!("not_tested"));
+            entry.insert("checks".into(), json!(checks));
+            if let Some(unfinished) = unfinished {
+                entry.insert("unfinished_setup".into(), json!(unfinished));
+            }
+            Value::Object(entry)
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "daemon_reachable": reachable,
+        "daemon": diagnostic,
+        "runtimes": runtimes,
+        "notes": ["Configuration detection and daemon connectivity are separate checks. A fresh provider session must prove tool/message consumption."]
+    }))
 }
 
 /// Dispatch a guided operation and print only its redacted public description.
@@ -2931,7 +3394,7 @@ pub async fn run(
     }
     let value = if list || show_id.is_some() {
         let home = dirs::home();
-        let directory_path = home.join("setup");
+        let directory_path = home.join(agentdocker_core::paths::SETUP_DIR);
         if list && !directory_path.exists() {
             json!({"plans": []})
         } else {
@@ -2952,35 +3415,18 @@ pub async fn run(
                 Ok(Err(error)) => (false, error.to_string()),
                 Err(_) => (false, "daemon connection timed out".to_owned()),
             };
-        let inventory = selected_inventory(&roots, names)?;
-        for name in names {
-            ensure!(
-                inventory.iter().any(|runtime| runtime.name == *name),
-                "unknown runtime `{name}`"
-            );
-        }
         let folders = session_folders();
-        let checks = |spec: &RuntimeSpec| {
-            let mut checks = runtimes::health::inspect(spec, &roots, "agentdocker");
-            checks.extend(runtimes::health::duplicated(
-                spec,
-                &roots,
-                &folders,
-                "agentdocker",
-            ));
-            checks
-        };
-        json!({"daemon_reachable": reachable, "daemon": diagnostic,
-            "runtimes": inventory.iter().filter(|runtime| names.is_empty() || names.contains(&runtime.name)).map(|runtime| json!({
-                "name":runtime.name, "installed":runtime.installed(), "mcp_configuration":runtime.mcp,
-                "hooks_configuration":runtime.hooks, "hooks_outdated":runtime.hooks_outdated(),
-                "hooks_missing":runtime.hooks_missing, "provider_round_trip":"not_tested"
-                , "checks":agentdocker_core::runtime::RUNTIMES.iter()
-                    .find(|spec| spec.name == runtime.name)
-                    .map(checks)
-            })).collect::<Vec<_>>(),
-            "notes":["Configuration detection and daemon connectivity are separate checks. A fresh provider session must prove tool/message consumption."]})
+        let setup_dir = dirs::home().join(agentdocker_core::paths::SETUP_DIR);
+        health_report(&roots, names, &setup_dir, &folders, reachable, diagnostic)?
     } else {
+        // Validate unknown runtimes and --agent before creating `<home>/setup`
+        // or taking `setup.lock`, so invalid arguments leave no receipt.
+        if matches!(
+            action,
+            Action::Install | Action::Preview | Action::Remove | Action::RemovePreview
+        ) {
+            validate_targets(names, agent)?;
+        }
         let directory = directory(&dirs::home())?;
         let lock_path = directory.join("setup.lock");
         dirs::private_file(&lock_path, true, false)?;
@@ -2997,7 +3443,13 @@ pub async fn run(
                 &History::read(&directory),
             )?
         } else if install {
-            prepare_install_for(&roots, names, &crate::desktop::setup_executable()?, agent)?
+            prepare_install_or_refuse(
+                &directory,
+                &roots,
+                names,
+                agent,
+                crate::desktop::setup_executable,
+            )?
         } else {
             prepare_for(
                 &roots,
@@ -3025,7 +3477,14 @@ pub async fn run(
             save(&directory, &plan)?;
         }
         if install || apply_id.is_some() || undo_id.is_some() {
-            if let Err(error) = apply(&directory, &mut plan, undo_id.is_some()) {
+            let undo = undo_id.is_some();
+            if let Err(error) = apply(&directory, &mut plan, undo) {
+                if plan.phase.next(undo).is_ok() {
+                    stamp_apply_failure(&directory, &mut plan, undo, &error);
+                }
+                if plan.phase == Phase::Refused {
+                    return Err(error);
+                }
                 bail!(
                     "{error:#}; plan {} is retained for review/resume or undo",
                     plan.id
@@ -3905,11 +4364,13 @@ path.write_text(json.dumps(value))
             let _other_writer =
                 super::super::mutation::Guard::acquire([plan.delegated[0].path.clone()]).unwrap();
             let error = apply(&directory, &mut plan, undo).unwrap_err();
+            assert!(super::super::mutation::is_contended(&error), "{error:#}");
             assert!(
                 error
                     .to_string()
                     .contains("another AgentDocker setup operation")
             );
+            stamp_apply_failure(&directory, &mut plan, undo, &error);
             assert_eq!(serde_json::to_value(&plan).unwrap(), plan_before);
             assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_before);
             assert_eq!(
@@ -4849,7 +5310,7 @@ path.write_text(json.dumps(value))
         std::fs::write(&bad_directory, "obstruction").unwrap();
         assert!(apply(&bad_directory, &mut prepared, false).is_err());
         assert!(!tmp.path().join(".claude").exists());
-        prepared.executable = tmp.path().join("removed-agentdocker");
+        prepared.executable = Some(tmp.path().join("removed-agentdocker"));
         let directory = directory(&tmp.path().join("state")).unwrap();
         assert!(apply(&directory, &mut prepared, false).is_err());
         assert!(!tmp.path().join(".claude").exists());
@@ -5367,5 +5828,405 @@ path.write_text(json.dumps(value))
         pause();
         remove();
         assert_eq!(std::fs::read_to_string(&config).unwrap(), theirs);
+    }
+
+    #[test]
+    fn refusal_receipts_record_all_kinds_sanitize_secrets_and_are_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dir = directory(&home.join("state")).unwrap();
+        let executable = home.join("bin/agentdocker");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. InactiveExecutable (plain setup -> next_command is `agentdocker setup`)
+        let roots_empty = roots(&home);
+        let err = prepare_install_or_refuse(&dir, &roots_empty, &[], None, || {
+            Err(crate::desktop::InactiveExecutable(
+                "this copy is no longer active; reopen agentdocker before configuring integrations",
+            )
+            .into())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("no longer active"), "{err}");
+        let listed = list_plans(&dir).unwrap();
+        let plans = listed["plans"].as_array().unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["phase"], "refused");
+        assert_eq!(plans[0]["refusal_kind"], "inactive_executable");
+        assert_eq!(plans[0]["next_command"], "agentdocker setup");
+        assert!(plans[0].get("executable").is_none());
+        let inactive_id = plans[0]["id"].as_str().unwrap().to_owned();
+
+        // Applying a refused receipt is refused naming reason + next_command without mutating it.
+        let mut loaded = load(&dir, &inactive_id).unwrap();
+        let apply_err = apply(&dir, &mut loaded, false).unwrap_err();
+        assert!(
+            apply_err.to_string().contains("no longer active"),
+            "{apply_err}"
+        );
+        assert!(
+            apply_err.to_string().contains("agentdocker setup"),
+            "{apply_err}"
+        );
+        stamp_apply_failure(&dir, &mut loaded, false, &apply_err);
+        let reloaded = load(&dir, &inactive_id).unwrap();
+        assert_eq!(reloaded.phase, Phase::Refused);
+        assert_eq!(
+            reloaded.reason.as_deref(),
+            Some(
+                "this copy is no longer active; reopen agentdocker before configuring integrations"
+            )
+        );
+
+        // Undoing a refused receipt stays Refused and changes nothing.
+        apply(&dir, &mut loaded, true).unwrap();
+        assert_eq!(load(&dir, &inactive_id).unwrap().phase, Phase::Refused);
+
+        // History::read skips Phase::Refused just like Phase::Prepared.
+        assert!(
+            History::read(&dir).plans.is_empty(),
+            "refused receipts must never enter History"
+        );
+
+        // 2. ClaudeMcpNeedsReview (replaces the earlier plain refusal with same empty targets)
+        let mut claude_roots = roots(&home);
+        let claude_cli = home.join("bin/claude");
+        std::fs::write(&claude_cli, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&claude_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        claude_roots.path = vec![home.join("bin")];
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"agentdocker":{"command":"/bin/other","args":[]}}}"#,
+        )
+        .unwrap();
+        let err =
+            prepare_install_or_refuse(&dir, &claude_roots, &[], None, || Ok(executable.clone()))
+                .unwrap_err();
+        assert!(err.to_string().contains("needs review"), "{err}");
+        let plans = list_plans(&dir).unwrap()["plans"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(plans.len(), 1, "same-target refusal replaces the older one");
+        assert_eq!(plans[0]["phase"], "refused");
+        assert_eq!(plans[0]["refusal_kind"], "claude_mcp_needs_review");
+        assert_eq!(
+            plans[0]["next_command"],
+            "agentdocker setup claude-code --health"
+        );
+
+        // 3. ClaudeCliNeeded (targeted `claude-code`, so kept alongside the plain refusal)
+        std::fs::remove_file(home.join(".claude.json")).unwrap();
+        let no_cli_roots = roots(&home);
+        let err = prepare_install_or_refuse(
+            &dir,
+            &no_cli_roots,
+            &["claude-code".to_owned()],
+            None,
+            || Ok(executable.clone()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Claude Code CLI is needed"),
+            "{err}"
+        );
+        let plans = list_plans(&dir).unwrap()["plans"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            plans.len(),
+            2,
+            "distinct target sets each keep one latest refusal"
+        );
+        let claude_plan = plans
+            .iter()
+            .find(|p| p["refusal_kind"] == "claude_cli_needed")
+            .expect("claude_cli_needed receipt");
+        assert_eq!(
+            claude_plan["next_command"],
+            "agentdocker setup claude-code --preview"
+        );
+        assert_eq!(claude_plan["targets"], json!(["claude-code"]));
+
+        // 4. Other (malformed TOML containing a secret must never leak the secret into reason)
+        let codex_cfg = home.join(".codex/config.toml");
+        std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&codex_cfg, "api_key = \"TOP-SECRET-VALUE-999\"\n[broken\n").unwrap();
+        let err =
+            prepare_install_or_refuse(&dir, &no_cli_roots, &["codex".to_owned()], None, || {
+                Ok(executable.clone())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("not valid TOML"), "{err}");
+        let listed_json = list_plans(&dir).unwrap().to_string();
+        assert!(
+            !listed_json.contains("TOP-SECRET-VALUE-999"),
+            "refusal receipt must never leak config bytes or secrets"
+        );
+        let plans = list_plans(&dir).unwrap()["plans"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let codex_plan = plans
+            .iter()
+            .find(|p| p["refusal_kind"] == "other")
+            .expect("other refusal receipt");
+        assert_eq!(
+            codex_plan["next_command"],
+            "agentdocker setup codex --preview"
+        );
+        assert!(
+            codex_plan["reason"]
+                .as_str()
+                .unwrap()
+                .contains("is not valid TOML")
+        );
+    }
+
+    #[test]
+    fn refusal_pileup_replaces_same_targets_and_prunes_after_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dir = directory(&home.join("state")).unwrap();
+        let executable = home.join("bin/agentdocker");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cursor_cfg = home.join(".cursor/mcp.json");
+        std::fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cursor_cfg, "{invalid").unwrap();
+
+        let r = roots(&home);
+        // Same targets in different order normalize to one receipt.
+        let _ = prepare_install_or_refuse(
+            &dir,
+            &r,
+            &["cursor".to_owned(), "codex".to_owned()],
+            None,
+            || Ok(executable.clone()),
+        );
+        let _ = prepare_install_or_refuse(
+            &dir,
+            &r,
+            &["codex".to_owned(), "cursor".to_owned()],
+            None,
+            || Ok(executable.clone()),
+        );
+        // Also record a single-target cursor refusal and a single-target claude-code refusal.
+        let _ = prepare_install_or_refuse(&dir, &r, &["cursor".to_owned()], None, || {
+            Ok(executable.clone())
+        });
+        let _ = prepare_install_or_refuse(&dir, &r, &["claude-code".to_owned()], None, || {
+            Ok(executable.clone())
+        });
+        assert_eq!(
+            list_plans(&dir).unwrap()["plans"].as_array().unwrap().len(),
+            3
+        );
+
+        // Auxiliary `--shell` apply must NOT remove tool refusals.
+        let mut shell_roots = roots(&home);
+        shell_roots.shell = Some("/bin/zsh".into());
+        let mut shell_plan = prepare_for(&shell_roots, &[], &executable, true, None, None).unwrap();
+        save(&dir, &shell_plan).unwrap();
+        apply(&dir, &mut shell_plan, false).unwrap();
+        assert_eq!(
+            list_plans(&dir).unwrap()["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["phase"] == "refused")
+                .count(),
+            3,
+            "auxiliary shell plan must not prune tool refusals"
+        );
+
+        // Fixing cursor and applying targeted `cursor` prunes only `["cursor"]`, not `["claude-code"]` or `["codex", "cursor"]`.
+        std::fs::write(&cursor_cfg, "{}\n").unwrap();
+        let mut cursor_plan = prepare(&r, &["cursor".to_owned()], &executable, false).unwrap();
+        save(&dir, &cursor_plan).unwrap();
+        apply(&dir, &mut cursor_plan, false).unwrap();
+        let remaining_refused: Vec<_> = list_plans(&dir).unwrap()["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["phase"] == "refused")
+            .cloned()
+            .collect();
+        assert_eq!(remaining_refused.len(), 2);
+        assert!(
+            !remaining_refused
+                .iter()
+                .any(|p| p["targets"] == json!(["cursor"]))
+        );
+
+        // Applying a plain empty-target setup prunes all remaining `refused` receipts.
+        let mut plain_plan = prepare(&r, &[], &executable, false).unwrap();
+        save(&dir, &plain_plan).unwrap();
+        apply(&dir, &mut plain_plan, false).unwrap();
+        assert_eq!(
+            list_plans(&dir).unwrap()["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["phase"] == "refused")
+                .count(),
+            0,
+            "plain applied setup prunes all earlier refusals"
+        );
+    }
+
+    #[test]
+    fn no_receipt_is_left_for_unknown_runtime_uncreatable_dir_or_held_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Unknown runtime name fails validation before creating `<home>/setup`.
+        assert!(validate_targets(&["does-not-exist".to_owned()], None).is_err());
+        let state_home = tmp.path().join("never-created");
+        assert!(!state_home.exists());
+
+        // 2. Uncreatable setup folder fails without writing anything.
+        let blocked_home = tmp.path().join("blocked-file");
+        std::fs::write(&blocked_home, "not a dir").unwrap();
+        assert!(directory(&blocked_home).is_err());
+
+        // 3. Held setup.lock refuses before writing any receipt.
+        let dir = directory(&tmp.path().join("locked-home")).unwrap();
+        let lock_path = dir.join("setup.lock");
+        dirs::private_file(&lock_path, true, false).unwrap();
+        let _held = agentdocker_host::lock::try_exclusive(&lock_path)
+            .unwrap()
+            .expect("first lock holder");
+        assert!(
+            agentdocker_host::lock::try_exclusive(&lock_path)
+                .unwrap()
+                .is_none(),
+            "second setup must see lock held and leave no receipt"
+        );
+        assert!(
+            list_plans(&dir).unwrap()["plans"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn health_report_reads_setup_dir_offline_and_distinguishes_write_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let setup_dir = directory(&home.join("state")).unwrap();
+        let executable = home.join("bin/agentdocker");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut r = roots(&home);
+        let codex_cli = home.join("bin/codex");
+        std::fs::write(&codex_cli, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&codex_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.path = vec![home.join("bin")];
+
+        // 1. Refused receipt -> health_report (daemon offline!) reports `never written`
+        let codex_cfg = home.join(".codex/config.toml");
+        std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&codex_cfg, "[broken").unwrap();
+        let _ = prepare_install_or_refuse(&setup_dir, &r, &["codex".to_owned()], None, || {
+            Ok(executable.clone())
+        });
+        let report = health_report(
+            &r,
+            &["codex".to_owned()],
+            &setup_dir,
+            &[],
+            false,
+            "daemon offline".into(),
+        )
+        .unwrap();
+        assert_eq!(report["daemon_reachable"], false);
+        let codex = &report["runtimes"][0];
+        assert_eq!(codex["unfinished_setup"]["write_state"], "never_written");
+        let setup_check = codex["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel"] == "setup")
+            .expect("setup check present");
+        assert_eq!(setup_check["status"], "incomplete");
+        let detail = setup_check["detail"].as_str().unwrap();
+        assert!(detail.contains("never written"), "{detail}");
+        assert!(
+            detail.contains("agentdocker setup codex --preview"),
+            "{detail}"
+        );
+
+        // 2. Applying failure (partly written) -> health_report says `partly written` with BOTH --apply and --undo
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(&codex_cfg, "").unwrap();
+        let mut plan = prepare(&r, &["codex".to_owned()], &executable, false).unwrap();
+        plan.phase = Phase::Applying;
+        stamp_apply_failure(
+            &setup_dir,
+            &mut plan,
+            false,
+            &anyhow::anyhow!("interrupted writing hooks"),
+        );
+        let report = health_report(
+            &r,
+            &["codex".to_owned()],
+            &setup_dir,
+            &[],
+            false,
+            "daemon offline".into(),
+        )
+        .unwrap();
+        let codex = &report["runtimes"][0];
+        assert_eq!(codex["unfinished_setup"]["write_state"], "partly_written");
+        let setup_check = codex["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel"] == "setup")
+            .expect("setup check present");
+        let detail = setup_check["detail"].as_str().unwrap();
+        assert!(detail.contains("partly written"), "{detail}");
+        assert!(
+            detail.contains(&format!("agentdocker setup --apply {}", plan.id)),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(&format!("agentdocker setup --undo {}", plan.id)),
+            "{detail}"
+        );
+
+        // 3. Resuming the applying plan clears `unfinished_setup` and `setup` check
+        apply(&setup_dir, &mut plan, false).unwrap();
+        let report = health_report(
+            &r,
+            &["codex".to_owned()],
+            &setup_dir,
+            &[],
+            false,
+            "daemon offline".into(),
+        )
+        .unwrap();
+        let codex = &report["runtimes"][0];
+        assert!(codex.get("unfinished_setup").is_none());
+        assert!(
+            !codex["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["channel"] == "setup")
+        );
     }
 }

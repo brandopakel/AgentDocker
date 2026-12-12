@@ -812,6 +812,10 @@ impl App {
                     let (glyph, tone) = match phase {
                         _ if stopped.is_some() => (Some(Icon::Alert), Tone::Attention),
                         Some(Phase::Applied) => (Some(Icon::Check), Tone::Positive),
+                        Some(Phase::Refused) => (Some(Icon::Alert), Tone::Attention),
+                        Some(Phase::Prepared) if plan["reason"].as_str().is_some() => {
+                            (Some(Icon::Alert), Tone::Attention)
+                        }
                         Some(Phase::Prepared | Phase::Applying) => (None, Tone::Info),
                         Some(Phase::Undoing | Phase::Undone) | None => (None, Tone::Neutral),
                     };
@@ -856,7 +860,7 @@ impl App {
             _ if self.setup_busy => None,
             Phase::Applying => Some("Apply interrupted"),
             Phase::Undoing => Some("Undo interrupted"),
-            Phase::Prepared | Phase::Applied | Phase::Undone => None,
+            Phase::Prepared | Phase::Applied | Phase::Undone | Phase::Refused => None,
         }
     }
 
@@ -1123,6 +1127,13 @@ impl App {
                 }
             }
         }
+        if let Some(unfinished) = &runtime.unfinished_setup {
+            notes.push(super::view::alert_mark(
+                format!("unfinished-setup-{}", runtime.name),
+                unfinished.summary_line(),
+                c,
+            ));
+        }
         for why in &runtime.incomplete {
             notes.push(super::view::alert_mark(
                 format!("inventory-incomplete-{}", runtime.name),
@@ -1298,6 +1309,12 @@ impl App {
         let tool = changes
             .first()
             .map(|change| field(change, "runtime"))
+            .or_else(|| {
+                let targets = plan["targets"].as_array()?;
+                (targets.len() == 1)
+                    .then(|| targets[0].as_str().map(str::to_owned))
+                    .flatten()
+            })
             .and_then(|name| self.runtimes.iter().find(|r| r.name == name))
             .map(|r| r.label.clone());
         let shell_plan = changes
@@ -1313,7 +1330,10 @@ impl App {
         let applied = phase == Some(Phase::Applied);
         let undone = phase == Some(Phase::Undone);
         let stopped = self.setup_interrupted(phase);
+        let reason = plan["reason"].as_str().filter(|s| !s.is_empty());
+        let next_command = plan["next_command"].as_str().filter(|s| !s.is_empty());
         let any = !changes.is_empty();
+        let has_body = any || reason.is_some() || next_command.is_some();
         // The files, in the plan's order, each with the entries it gains.
         let mut files: Vec<(String, Vec<String>)> = Vec::new();
         for change in &changes {
@@ -1345,6 +1365,13 @@ impl App {
         )
         .padding([12, 15]);
         let mut body = column![].spacing(14).width(Fill);
+        if let Some(reason) = reason {
+            body = body.push(super::view::alert_mark("setup-refusal-reason", reason, c));
+        }
+        if let Some(next_command) = next_command {
+            body = body
+                .push(column![small("Next step", c), mono(next_command, 12, c.text)].spacing(4));
+        }
         if any {
             for (path, lines) in files {
                 body = body.push(diff_block(path, lines, undone, c));
@@ -1375,6 +1402,12 @@ impl App {
                 Some("Start a fresh session to load it"),
             ),
             (Some(Phase::Undone), _) => ("Undone", None, Tone::Neutral, None),
+            (Some(Phase::Refused), _) => (
+                "Refused",
+                Some(Icon::Alert),
+                Tone::Attention,
+                Some("Nothing was written"),
+            ),
             // At rest part-way: what stopped and the button that finishes
             // it, with no progress mark for work nothing is doing.
             (Some(Phase::Applying), Some(stopped)) => (
@@ -1391,6 +1424,12 @@ impl App {
             ),
             (Some(Phase::Applying), None) => ("Applying…", Some(Icon::Ring), Tone::Info, None),
             (Some(Phase::Undoing), None) => ("Undoing…", Some(Icon::Ring), Tone::Info, None),
+            (Some(Phase::Prepared), _) if reason.is_some() => (
+                "Stopped before writing",
+                Some(Icon::Alert),
+                Tone::Attention,
+                Some("Nothing was written"),
+            ),
             (Some(Phase::Prepared) | None, _) if !any => {
                 ("Nothing to change", None, Tone::Neutral, None)
             }
@@ -1439,7 +1478,7 @@ impl App {
             )
         });
         let mut card = column![header, rule(c)].width(Fill);
-        if any {
+        if has_body {
             card = card.push(container(body).padding([14, 16]));
         }
         frame(card.push(rule(c)).push(footer), c)
@@ -2843,6 +2882,7 @@ mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         let chip = app.tool_state(&runtime).chip;
         assert_eq!(
@@ -2888,6 +2928,7 @@ mod tests {
             running: 1,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         let now = Utc::now();
         let birth = now - chrono::Duration::minutes(5);
@@ -3008,6 +3049,7 @@ mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         let outdated_chip = |app: &crate::app::App, runtime: &RuntimeInfo| {
             let chip = app.tool_state(runtime).chip;
@@ -3165,6 +3207,7 @@ mod tests {
             running: 1,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         let now = Utc::now();
         let birth = now - chrono::Duration::minutes(5);
@@ -3357,5 +3400,77 @@ mod tests {
         assert!(view.reads("Supported"));
         assert!(view.reads("Partial · lacks model report, managed launch"));
         assert!(view.reads("None"));
+    }
+
+    #[test]
+    fn a_refused_setup_and_unfinished_runtime_are_shown_without_apply_or_undo() {
+        use crate::app::view::testing::seen;
+        use agentdocker_core::setup::{UnfinishedSetup, WriteState};
+        let (tx, _commands) = crate::app::queue::channel();
+        let (_sender, rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::bare(tx, rx);
+        app.link.open();
+        let c = Colors::new(false);
+
+        let refused = serde_json::json!({
+            "id": "plan-refused",
+            "phase": "refused",
+            "targets": ["claude-code"],
+            "changes": [],
+            "kept": [],
+            "notes": ["Next: `agentdocker setup claude-code --health`"],
+            "refusal_kind": "claude_mcp_needs_review",
+            "reason": "Claude Code MCP configuration needs review",
+            "next_command": "agentdocker setup claude-code --health",
+        });
+
+        let (support_tier, missing_capabilities) =
+            agentdocker_core::runtime::support_of("claude-code");
+        app.runtimes = vec![RuntimeInfo {
+            name: "claude-code".into(),
+            vendor: "Anthropic".into(),
+            label: "Claude Code".into(),
+            cli: Some("/fixture/claude".into()),
+            mcp: Wiring::Unverified,
+            hooks: Wiring::Missing,
+            support_tier,
+            missing_capabilities,
+            unfinished_setup: Some(UnfinishedSetup {
+                id: "plan-refused".into(),
+                phase: Phase::Refused,
+                write_state: WriteState::NeverWritten,
+                reason: Some("Claude Code MCP configuration needs review".into()),
+                next_command: Some("agentdocker setup claude-code --health".into()),
+            }),
+            ..Default::default()
+        }];
+
+        let view = seen(app.setup_view(&refused, c));
+        let state = view.control("setup-state").expect("refused state chip");
+        assert_eq!(
+            (state.1.as_str(), state.2.as_deref()),
+            ("Refused", Some("Nothing was written"))
+        );
+        assert!(
+            view.control("apply-setup").is_none(),
+            "no Connect on refused"
+        );
+        assert!(view.control("undo-setup").is_none(), "no Undo on refused");
+        assert!(view.reads("Claude Code MCP configuration needs review"));
+        assert!(view.reads("agentdocker setup claude-code --health"));
+
+        app.setup_history = vec![refused];
+        app.shell.connection_details = Some("claude-code".into());
+        let connections = seen(app.connections(c));
+        let history_chip = connections
+            .control("saved-setup-phase-plan-refused")
+            .expect("refused history chip");
+        assert_eq!(history_chip.1, "Refused");
+        assert!(
+            connections
+                .control("unfinished-setup-claude-code")
+                .is_some(),
+            "tool Details surfaces the unfinished setup alert"
+        );
     }
 }

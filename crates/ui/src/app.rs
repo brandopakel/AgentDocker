@@ -5965,6 +5965,7 @@ pub(crate) mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         assert!(runtime.installed() && runtime.in_browser());
         let serving = agentdocker_host::connector::Serving {
@@ -6066,6 +6067,7 @@ pub(crate) mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         assert_eq!(
             missing_setup(&runtime),

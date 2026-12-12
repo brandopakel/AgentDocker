@@ -850,6 +850,16 @@ pub fn support_of(name: &str) -> (SupportTier, Vec<Capability>) {
     }
 }
 
+/// Deserialize `RuntimeInfoWire.unfinished_setup` leniently so a future
+/// `Phase` word or extended wire shape degrades this optional field to `None`
+/// instead of failing the entire `runtimes` response parse.
+fn deserialize_lenient_unfinished<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::setup::UnfinishedSetup>, D::Error> {
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
 #[derive(Deserialize)]
 struct RuntimeInfoWire {
     name: String,
@@ -879,6 +889,8 @@ struct RuntimeInfoWire {
     support_tier: Option<SupportTier>,
     #[serde(default)]
     missing_capabilities: Option<Vec<Capability>>,
+    #[serde(default, deserialize_with = "deserialize_lenient_unfinished")]
+    unfinished_setup: Option<crate::setup::UnfinishedSetup>,
 }
 
 impl From<RuntimeInfoWire> for RuntimeInfo {
@@ -901,6 +913,7 @@ impl From<RuntimeInfoWire> for RuntimeInfo {
             running: wire.running,
             support_tier: wire.support_tier.unwrap_or(fallback_tier),
             missing_capabilities: wire.missing_capabilities.unwrap_or(fallback_missing),
+            unfinished_setup: wire.unfinished_setup,
         }
     }
 }
@@ -957,6 +970,10 @@ pub struct RuntimeInfo {
     /// platform; empty iff [`Self::support_tier`] is
     /// [`SupportTier::Supported`].
     pub missing_capabilities: Vec<Capability>,
+    /// The latest unfinished setup attempt that still applies to this runtime,
+    /// when one exists in `<home>/setup/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished_setup: Option<crate::setup::UnfinishedSetup>,
 }
 
 impl RuntimeInfo {
@@ -1330,6 +1347,7 @@ mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         };
         assert_eq!(runtime.support_column(), "supported");
         assert_eq!(runtime.support_label(), "Supported");
@@ -1389,5 +1407,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn runtime_info_unfinished_setup_round_trips_and_defaults_to_none() {
+        let legacy = serde_json::json!({
+            "name": "codex",
+            "vendor": "OpenAI",
+            "label": "Codex",
+            "mcp": "missing",
+            "hooks": "missing",
+        });
+        let decoded: RuntimeInfo = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.unfinished_setup, None);
+        let serialized = serde_json::to_value(&decoded).unwrap();
+        assert!(
+            serialized.get("unfinished_setup").is_none(),
+            "absent unfinished_setup is omitted on the wire"
+        );
+
+        let mut with_unfinished = decoded;
+        with_unfinished.unfinished_setup = Some(crate::setup::UnfinishedSetup {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            phase: crate::setup::Phase::Refused,
+            write_state: crate::setup::WriteState::NeverWritten,
+            reason: Some("Claude Code CLI is needed".into()),
+            next_command: Some("agentdocker setup claude-code --preview".into()),
+        });
+        let round_trip: RuntimeInfo =
+            serde_json::from_value(serde_json::to_value(&with_unfinished).unwrap()).unwrap();
+        assert_eq!(
+            round_trip.unfinished_setup,
+            with_unfinished.unfinished_setup
+        );
+
+        // A future write_state word decodes to WriteState::Unknown without failing RuntimeInfo.
+        let future_write_state: RuntimeInfo = serde_json::from_value(serde_json::json!({
+            "name": "codex",
+            "vendor": "OpenAI",
+            "label": "Codex",
+            "mcp": "missing",
+            "hooks": "missing",
+            "unfinished_setup": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "phase": "applying",
+                "write_state": "migrating",
+                "reason": "future daemon state"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            future_write_state
+                .unfinished_setup
+                .as_ref()
+                .map(|u| u.write_state),
+            Some(crate::setup::WriteState::Unknown)
+        );
+
+        // A future phase word in unfinished_setup degrades leniently to None rather than failing `runtimes`.
+        let future_phase: RuntimeInfo = serde_json::from_value(serde_json::json!({
+            "name": "codex",
+            "vendor": "OpenAI",
+            "label": "Codex",
+            "mcp": "missing",
+            "hooks": "missing",
+            "unfinished_setup": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "phase": "future_phase",
+                "write_state": "never_written"
+            }
+        }))
+        .unwrap();
+        assert_eq!(future_phase.name, "codex");
+        assert_eq!(future_phase.unfinished_setup, None);
     }
 }

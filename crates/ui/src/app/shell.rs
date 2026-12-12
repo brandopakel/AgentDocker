@@ -7583,6 +7583,7 @@ mod tests {
                 running: 0,
                 support_tier,
                 missing_capabilities,
+                unfinished_setup: None,
             }
         };
         app.runtimes = vec![runtime("codex"), runtime("claude-code")];
@@ -7707,6 +7708,7 @@ mod tests {
                 running: 0,
                 support_tier,
                 missing_capabilities,
+                unfinished_setup: None,
             }]
         };
         app.shell.launch_runtime = Some("claude-code".into());
@@ -12350,6 +12352,7 @@ mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         }];
         let mut agent = AgentRecord::new(
             agentdocker_core::AgentSpec {
@@ -12658,6 +12661,7 @@ mod tests {
                 running: 0,
                 support_tier,
                 missing_capabilities,
+                unfinished_setup: None,
             }];
             app.shell.launch_runtime = Some(runtime.into());
             app.shell.launch_name.clear();

@@ -3040,6 +3040,7 @@ mod tests {
             running: 0,
             support_tier,
             missing_capabilities,
+            unfinished_setup: None,
         }];
         assert!(app.all_projects());
         let view = seen(app.needs_you(Colors::new(false)).expect("a first step"));
