@@ -631,3 +631,269 @@ fn a_keyboard_choice_that_opens_the_dialog_leaves_the_focus_there() {
     assert_eq!(window.focused(&app), [], "the task field has the focus");
     assert_eq!(app.shell.menu_opener, None);
 }
+
+fn mapped_board() -> App {
+    use agentdocker_core::{Board as Workflow, Column, Task};
+    let mut app = app();
+    let root = fixture_root("garden");
+    project_page(&mut app, &root);
+    app.screen = Screen::Board;
+    app.panes.window_width(app.shell.width);
+    let project = ProjectRef::directory(&root).id();
+    let workflow = Workflow::from_template(
+        project.clone(),
+        "main",
+        "Garden",
+        "agents",
+        "GR",
+        Utc::now(),
+    )
+    .unwrap();
+    app.boards.insert(root.clone(), vec![workflow]);
+    let templates = [
+        ("approved", Column::Ready, "Choose a site"),
+        ("analyst", Column::InProgress, "Measure the shade"),
+        ("blocked", Column::Blocked, "Plant the bulbs"),
+        ("testing", Column::Review, "Test the irrigation"),
+        ("done", Column::Done, "Order seeds"),
+        ("cancelled", Column::Cancelled, "Replace the trellis"),
+    ];
+    let mut cards: Vec<_> = templates
+        .iter()
+        .enumerate()
+        .map(|(i, (lane, column, title))| {
+            let mut card = Task::new(
+                project.clone(),
+                title,
+                "",
+                Some(*column),
+                "user",
+                vec![],
+                Utc::now(),
+            )
+            .unwrap();
+            card.key = format!("GR-{}", i + 1);
+            card.lane = Some((*lane).into());
+            card
+        })
+        .collect();
+    cards[0].external_blocker = "Surveyor".into();
+    cards[1].tags.push("garden".into());
+    cards[2].blocked_by = vec![cards[3].id.clone()];
+    let mut times: Vec<_> = cards
+        .iter()
+        .map(|t| agentdocker_core::timing::card_times(t, &[], true, Utc::now()))
+        .collect();
+    times[2].prior_lane = Some("analyst".into());
+    app.tasks = super::remote::Remote::ready(Board {
+        project: root,
+        cards,
+        times,
+        ..Default::default()
+    });
+    app
+}
+
+#[test]
+fn map_keeps_the_actual_lanes_and_reveals_opened_cards() {
+    use super::view::testing::seen;
+    let mut app = mapped_board();
+    let ids: Vec<_> = app
+        .tasks
+        .value()
+        .unwrap()
+        .cards
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
+    let row = |i: usize| format!("task-{}", ids[i]);
+    for dark in [false, true] {
+        let shown = seen(app.board_view(style::Colors::new(dark)));
+        for slug in [
+            "backlog",
+            "approved",
+            "analyst",
+            "in_progress",
+            "testing",
+            "uat",
+            "done",
+            "blocked",
+            "cancelled",
+        ] {
+            assert!(
+                shown.control(&format!("lane-add-card-{slug}")).is_some(),
+                "{slug}"
+            );
+        }
+        assert!(shown.control(&row(0)).unwrap().1.contains("Surveyor"));
+        assert!(shown.control(&row(0)).unwrap().1.contains("WAITING"));
+        assert!(shown.control(&row(2)).unwrap().1.contains("GR-4"));
+        assert!(shown.control(&row(4)).is_none() && shown.control(&row(5)).is_none());
+        assert!(
+            shown
+                .control("lane-fold-done")
+                .unwrap()
+                .1
+                .contains("Done 1")
+        );
+        let order: Vec<_> = shown
+            .controls
+            .iter()
+            .filter(|c| ids.iter().any(|id| c.0 == format!("task-{id}")))
+            .map(|c| c.0.clone())
+            .collect();
+        assert_eq!(order, vec![row(0), row(1), row(2), row(3)]);
+    }
+    let view = |app: &App| seen(app.board_view(style::Colors::new(false)));
+    let _ = app.update(Message::BoardQuery("seeds".into()));
+    assert!(view(&app).control(&row(4)).is_some());
+    assert!(
+        view(&app)
+            .control("lane-fold-cancelled")
+            .unwrap()
+            .1
+            .contains("Cancelled 0")
+    );
+    let _ = app.update(Message::BoardQuery(String::new()));
+    let _ = app.update(Message::BoardLayout);
+    assert!(
+        view(&app)
+            .control(&format!("task-row-{}", ids[4]))
+            .is_some()
+    );
+    let _ = app.update(Message::TaskOpen(ids[4].clone()));
+    let _ = app.update(Message::BoardLayout);
+    assert!(view(&app).control(&row(4)).is_some());
+    assert!(
+        view(&app)
+            .control(&format!("task-archive-{}", ids[4]))
+            .is_some()
+    );
+    let _ = app.update(Message::BoardFold("done".into(), false));
+    assert!(app.task_open.is_none() && view(&app).control(&row(4)).is_none());
+    let _ = app.update(Message::TaskOpen(ids[5].clone()));
+    assert!(view(&app).control(&row(5)).is_some());
+    let _ = app.update(Message::BoardDense);
+    assert!(!view(&app).texts.iter().any(|text| text == "garden"));
+}
+
+#[test]
+fn map_filters_before_folding_and_opens_a_card_by_keyboard() {
+    use super::{shell::BoardFilterKind, view::testing::seen};
+    use iced::keyboard::key::Named;
+    let mut app = mapped_board();
+    let view = |app: &App| seen(app.board_view(style::Colors::new(false)));
+    let cards = &app.tasks.value().unwrap().cards;
+    let row = format!("task-{}", cards[0].id);
+    let id = cards[1].id.clone();
+    let tagged = format!("task-{id}");
+    let done = |app: &App| view(app).texts.iter().any(|s| s == "Done");
+    assert!(done(&app), "stats count the folded card");
+    let filter = || Message::BoardFilter(BoardFilterKind::Blocked);
+    let _ = app.update(filter());
+    assert!(view(&app).control(&row).is_some() && view(&app).control(&tagged).is_none());
+    assert!(!done(&app));
+    let _ = app.update(filter());
+    let _ = app.update(Message::TagFilter("garden".into()));
+    assert!(view(&app).control(&row).is_none() && view(&app).control(&tagged).is_some());
+    assert!(
+        view(&app)
+            .control("lane-fold-done")
+            .unwrap()
+            .1
+            .contains("Done 0")
+    );
+    let mut w = window(&app);
+    keyboard_focus(&mut w, &mut app, &tagged);
+    w.key(&mut app, named(Named::Enter));
+    assert_eq!(app.task_open, Some(id));
+}
+
+#[test]
+fn map_returns_to_the_open_row_below_the_fold() {
+    let mut app = mapped_board();
+    app.shell.height = 490.;
+    let id = app.tasks.value().unwrap().cards[4].id.clone();
+    let mut w = window(&app);
+    w.deliver(
+        &mut app,
+        vec![Message::BoardLayout, Message::TaskOpen(id.clone())],
+    );
+    w.deliver(&mut app, vec![Message::BoardLayout]);
+    let visible = |w: &mut Window, app: &App| {
+        let row = w.bounds(app, &format!("task-{id}")).unwrap();
+        let (viewport, offset) = w.scrollable(app, "workspace-scroll").unwrap();
+        assert!(offset.y > 0.);
+        assert!(row.y - offset.y >= viewport.y - 1.);
+        assert!(
+            row.y + row.height - offset.y <= viewport.y + viewport.height + 1.,
+            "{row:?} {offset:?} {viewport:?}"
+        );
+    };
+    visible(&mut w, &app);
+    w.deliver(&mut app, vec![Message::BoardFold("done".into(), false)]);
+    w.deliver(&mut app, vec![Message::GoBack]);
+    visible(&mut w, &app);
+}
+
+#[test]
+fn map_press_opens_and_closed_fold_accepts_a_drop() {
+    use iced::mouse::{Button, Cursor, Event as Mouse};
+    let mut app = mapped_board();
+    let id = app.tasks.value().unwrap().cards[0].id.clone();
+    let row = format!("task-{id}");
+    let mut w = window(&app);
+    let point = |w: &mut Window, app: &App| {
+        let r = w.bounds(app, &row).unwrap();
+        iced::Point::new(r.x + 40., r.center_y())
+    };
+    let start = point(&mut w, &app);
+    w.tap(&mut app, start);
+    assert_eq!(app.task_open, Some(id.clone()));
+    w.deliver(&mut app, vec![Message::TaskOpen(id.clone())]);
+    let start = point(&mut w, &app);
+    w.events(
+        &mut app,
+        &[
+            iced::Event::Mouse(Mouse::CursorMoved { position: start }),
+            iced::Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+        ],
+        Cursor::Available(start),
+    );
+    assert_eq!(app.shell.dragging, Some(id.clone()));
+    let (commands, requests) = queue::channel();
+    app.tx = commands;
+    let fold = w.bounds(&app, "lane-fold-done").unwrap();
+    let end = iced::Point::new(fold.x + 30., fold.center_y());
+    w.events(
+        &mut app,
+        &[iced::Event::Mouse(Mouse::CursorMoved { position: end })],
+        Cursor::Available(end),
+    );
+    assert_eq!(app.shell.drag_target, Some(("done".into(), None)));
+    w.events(
+        &mut app,
+        &[iced::Event::Mouse(Mouse::ButtonReleased(Button::Left))],
+        Cursor::Available(end),
+    );
+    assert!(app.shell.dragging.is_none() && app.task_open.is_none());
+    assert!(requests.try_iter().any(|cmd| matches!(
+        cmd, Cmd::TaskMove { task, to, before: None, .. } if task == id && to == "done"
+    )));
+
+    // Dropping before a held train moves to its real lane, not the
+    // station it was held at.
+    let blocked = app.tasks.value().unwrap().cards[2].id.clone();
+    w.deliver(
+        &mut app,
+        vec![
+            Message::DragStart(id.clone()),
+            Message::DragOver("blocked".into(), Some(blocked.clone())),
+            Message::DragDrop,
+        ],
+    );
+    assert!(requests.try_iter().any(|cmd| matches!(
+        cmd, Cmd::TaskMove { task, to, before: Some(before), .. }
+        if task == id && to == "blocked" && before == blocked
+    )));
+}

@@ -29,7 +29,7 @@ pub enum BoardFilterKind {
     Mine,
 }
 
-/// How the board is laid out: lanes side by side, or every card a row.
+/// The station map of one board or a table across the project.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoardLayout {
     #[default]
@@ -434,6 +434,9 @@ pub(super) struct State {
     pub quick_add: Option<String>,
     pub board_layout: BoardLayout,
     pub board_dense: bool,
+    /// Terminal folds are private to this window. Search reveals its
+    /// matches until the person explicitly closes a fold.
+    pub board_folds: BTreeMap<(agentdocker_core::ProjectId, String, String), bool>,
     /// Tags a card must all carry to show.
     pub board_tags: BTreeSet<String>,
     /// A link being added to the open card.
@@ -1372,6 +1375,8 @@ pub enum Message {
     /// Dragging a card: picked up, over a lane (and a card), dropped.
     DragStart(agentdocker_core::TaskId),
     DragOver(String, Option<agentdocker_core::TaskId>),
+    DragLeave(String, Option<agentdocker_core::TaskId>),
+    BoardFold(String, bool),
     DragDrop,
     DragCancel,
     /// The board's lanes: open their settings, edit, save.
@@ -1935,7 +1940,15 @@ impl App {
                 for action in crate::accessibility::take_actions() {
                     tasks.push(self.update(action));
                 }
+                let refreshing_map = self.screen == Screen::Board
+                    && self.shell.board_layout == BoardLayout::Lanes
+                    && !self.board_asks.is_empty()
+                    && self.task_open.is_some();
+                let lane = refreshing_map.then(|| self.open_map_lane());
                 self.drain();
+                if lane.is_some_and(|before| before != self.open_map_lane()) {
+                    tasks.push(self.reveal_map_card());
+                }
                 if let Some(id) = self.take_answer_reveal() {
                     tasks.push(crate::controls::reveal(format!(
                         "notification-question-{id}"
@@ -2078,6 +2091,7 @@ impl App {
                 }
                 if screen == Screen::Board {
                     self.request_tasks();
+                    tasks.push(self.reveal_map_card());
                 }
                 if matches!(screen, Screen::Board | Screen::Plans)
                     && let Some(project) = self.selected_project_root()
@@ -2419,6 +2433,7 @@ impl App {
                     self.close_card();
                 } else {
                     self.open_card(task);
+                    tasks.push(self.reveal_map_card());
                 }
             }
             Message::TaskAssign(task, assignee) => self.send(Cmd::TaskEdit {
@@ -2453,7 +2468,11 @@ impl App {
                     });
                 }
             }
-            Message::BoardQuery(words) => self.shell.board_query = words,
+            Message::BoardQuery(words) => {
+                self.shell.board_query = words;
+                self.shell.board_folds.retain(|_, open| *open);
+            }
+            Message::BoardFold(lane, open) => self.set_board_fold(lane, open),
             Message::BoardFilter(kind) => {
                 let filters = &mut self.shell.board_filters;
                 match kind {
@@ -2470,6 +2489,7 @@ impl App {
                     BoardLayout::Lanes => BoardLayout::Table,
                     BoardLayout::Table => BoardLayout::Lanes,
                 };
+                tasks.push(self.reveal_map_card());
             }
             Message::BoardDense => self.shell.board_dense = !self.shell.board_dense,
             Message::TagFilter(tag) => {
@@ -2561,6 +2581,7 @@ impl App {
                                 self.request_card(task);
                             } else {
                                 self.open_card(task);
+                                tasks.push(self.reveal_map_card());
                             }
                         }
                         LinkDestination::Copy(text) => {
@@ -3087,6 +3108,16 @@ impl App {
             Message::DragOver(lane, before) => {
                 if self.shell.dragging.is_some() {
                     self.shell.drag_target = Some((lane, before));
+                }
+            }
+            Message::DragLeave(lane, before) => {
+                if self
+                    .shell
+                    .drag_target
+                    .as_ref()
+                    .is_some_and(|(l, id)| *l == lane && *id == before)
+                {
+                    self.shell.drag_target = None;
                 }
             }
             Message::DragDrop => {

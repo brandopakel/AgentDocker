@@ -514,7 +514,7 @@ where a provider record states it, as on the row.
 Diff previews stay within 512 KiB, ending on a complete line when possible and
 always on a complete character. Large Unicode patches remain readable without
 interrupting review; merge guards are unchanged.
-**Board** is the project's work, lane by lane. A board is data: lanes
+**Board** shows the project's work as a map. A board is made of lanes
 the person names, each with a category (Backlog, Ready, In progress, Review,
 Blocked, Done, Cancelled), whose turn it is (anyone, the person, an agent, a
 role) and an optional limit; a project's main board starts from the classic
@@ -545,10 +545,10 @@ then each holder of a done card with their mark and name, how many they
 have done and their own median from pull to done, most done first.
 **Table** lays every card of the project out as a row (key, its lane as a
 chip, title, then *High priority*, its due day and its tags as chips, and its
-holder; a row opens its card under it), and **Compact** drops a card's chips
-for its key and title. Pressed with no
+holder, with a card opening below its row). **Compact** hides the map's
+extra chips while keeping its key, title, track, state and time. Pressed with no
 field in use, `n` opens the first lane's title line, `/` the search, `v`
-switches lanes and table, `d` roomy and compact, and Esc closes, innermost
+switches map and table, `d` roomy and compact, and Esc closes, innermost
 first, a menu, the title line, the open card, the board's settings, then
 clears the search. **Lanes** edits the board on view: rename,
 reorder, add or remove a lane, its category, owner and limit, and which lane
@@ -559,26 +559,47 @@ card become tags too — and the board's rules: each a bolt (its summary on
 the pointer), its name, **On**/**Off** and a delete, and a new one from when
 (**Comes in** to a lane, or **Sits** there some days), what (**Comment**,
 **Move** to a lane, **Archive**, **Start agent** of an installed runtime)
-and a name. A lane's head is its shape, name and count (named *3 of 4* with a
+and a name. A lane's head has its name and count (named *3 of 4* with a
 limit, red past it), **Archive all** in a Done or Cancelled lane that holds
 cards, and **Add a card**, which opens a title line in that lane: Enter files
 it there, and the line stays open for the next. Its words are the project's
 card draft: they wait while another project is on view, survive closing and
 reopening the window (shown in the board's first lane), and only the reply to
 their own filing clears them; a refused filing keeps them and says why under
-the line. A card's face is its key, title and
-chips, wrapping in a narrow lane — its due day (*Due today* amber, *Overdue*
-red, else *Due* and the day), how long its lane has had it in plain words
-beside it (*2h 10m in lane*, *3d 4h in lane*; words, not a colour, from the
-daemon's fold of the card's history, or from the card itself before the
-daemon says; none when its history did not see it come back to the board),
-*Waiting* when it waits on something (what, from off
-the board, in its detail), its first four tags by name with each tag's colour
-beside it (*+n* for the rest) — and who holds it, their mark and standing
-chip as every agent row draws them; a high-priority card has a red edge, a
-free card in the pull source a *Ready to pull* chip, and a card another
-session just changed flashes once.
-Drag a card to a lane, or onto a card to land beside it; a press released
+the line.
+
+Each open card has one line. Its key and train keep their colour through
+moves and reopening. The train carries the holder's initial. The stations
+are Backlog, Ready, In progress, Review and Done lanes in the board's own
+order. The agents board has seven stations, including both Testing and UAT.
+Blocked and Cancelled lanes have separate headers after the line.
+
+**State** reads BACKLOG, QUEUED, WORKING (UNHELD without a live hold),
+REVIEW or DONE. An open prerequisite or an outside wait in an ordinary
+open lane gives WAITING and an amber signal. The first open prerequisite
+appears by key with the number of others. The accessible name and detail
+give the outside reason. A Blocked lane shows BLOCKED and a red signal.
+Its train stays at the last station its history shows, or the first when
+unknown. The blocked rows follow that station's other rows, in rank order.
+**Since** gives the time in the actual lane (*2D 4H*), omitted for an
+unseen return. The accessible name keeps the time in lower case.
+
+A roomy row shows *Due today*, *Overdue*, or *Due* and the day. It shows
+the first four tags by name and colour, then *+n* for the rest. The
+holder's mark goes with their standing and pull request chips. A lapsed
+hold reads *Not being worked on*. A free card in the pull source with
+no wait reads *Ready to pull*. A mark identifies high priority. A card
+another session just changed flashes once.
+
+Done is grey. A cancelled card has an outline key, struck title, dashes
+to a crossed terminus and CANCELLED in grey. Each Done and Cancelled
+lane has its own fold at the foot with the filtered count. Folds start
+closed in each window. A search opens the folds to show matches. Opening
+a card reveals its fold, including on a return from Table or history.
+Folding leaves the statistics alone.
+
+Drag a card to a lane header or closed fold to put it last, or onto
+another card to put it before that card in its actual lane. A press released
 where it started opens it in place: title, description, *Done when…*,
 priority and size segments, due, what it waits on off the board, tags,
 **Save**, its moves as named icons (**To** the lane before or after),
@@ -682,7 +703,7 @@ board ends — every ask is numbered and only its own reply moves the board,
 so a late or unsolicited page is ignored; a refresh asks for as many cards
 as are on view and supersedes every ask still on its way, and Show more
 reads *Loading…* and takes no click while any ask is out; choosing another
-project forgets the old asks. Narrow, the lanes stack.
+project forgets the old asks. In a narrow window the map and headings scroll horizontally together.
 
 **Pause…** beside it asks for a reason and tells every agent in the project
 to hold: they read the reason as a `pause` message, the daemon refuses their

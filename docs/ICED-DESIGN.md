@@ -447,17 +447,32 @@ names a state, and motion shows a change or continuing work.
   wake becomes one frame forty milliseconds later (`WAKE_SETTLE`), so the
   seven answers to a sweep's snapshot requests, which land within a few
   milliseconds of each other, are one frame rather than seven.
-- **Board, History, Files in use, Usage.** A board's lanes are tinted wells
-  with no border (a lane that is the drop target firms its edge; one past
-  its limit tints red), headed by the lane's shape, name and a count; cards
-  are hairline cards (no shadow) whose edge firms under the pointer, turns
-  accent when open and red for high priority. A card is dragged with a
-  `mouse_area` press, and released over a lane or beside a card it moves
-  there; released where it was pressed, it opens in place. Every card stays
-  one AccessKit control named by its key, title, lane and holder, so the
-  keyboard and the smoke open it as before. Filing is a title line at each
-  lane's foot. An open card's moves are icon buttons named in their
-  tooltips; its **Save** is the card's one filled action. History is one row
+- **Board, History, Files in use, Usage.** The board map
+  (`app/board/map.rs`) shares one horizontal scroll across the station
+  headings, tracks and rows. Every lane in the Backlog, Ready, In
+  progress, Review or Done category has a station in board order, even
+  when several share a category. Its centre is half a station width
+  after the previous boundary. Blocked and Cancelled use fixed-width
+  drop targets beyond the track wherever those lanes sit in the board's
+  order. Keep each lane's count, limit, filing control and terminal
+  archive action.
+  A card's stable colour is FNV-1a over its id bytes modulo the six
+  routes. Its key and train use the same fill and contrasting ink.
+  The 44-point track area carries a six-point empty line, an eight-point
+  travelled line, 16-point rings and a 38 by 24 train. The holder's
+  initial goes inside. A free train is empty. Give the signal and the
+  first open prerequisite's key room clear of neighbouring stations.
+  STATE has nine split tiles and SINCE uses the time in the actual lane.
+  A held train keeps its station. WAITING has an amber light and ordinary
+  ink. BLOCKED uses the alarm light and lettering. Done is grey. A
+  cancelled route has a hollow key, struck title, dashed track and crossed
+  terminus. Words and shapes carry every distinction without colour.
+  Each row keeps one AccessKit action with its key, title, holder, lane
+  and state. Release where pressed to open the editor immediately below.
+  A lane heading or closed fold takes a drop at the end of that lane.
+  Dropping on a row inserts before the card in its actual lane.
+  The editor's moves are icon buttons named in their tooltips.
+  **Save** is its one filled action. History is one row
   grammar in one card: an icon tile per journal kind, the line, a muted line
   of kind, branch and short sha, the time at the right. Usage has no
   heading (the More tab names it): it leads with range and grouping as
@@ -636,12 +651,9 @@ names a state, and motion shows a change or continuing work.
   (`project-tab-Plans`): `plan-new`, `plan-<id>`, `plan-title`,
   `plan-status-set-<status>`, `plan-save`, `plan-card-<id>`, `file-add`,
   `file-<id>`, `file-delete-<id>`. The plan's Markdown is an Iced
-  `text_editor`, not a composer: Enter is a new line there. When the page beside the rail fits every lane at 150 points with
-  12 between (about 800 for the classic five) the lanes share it and the
-  open card's detail — its fields, moves, comments and history — sits
-  beneath them; narrower than that (a narrow window, or a
-  wide rail in a small one), the lanes stack and the detail sits under
-  its card. A composer's
+  `text_editor`, not a composer: Enter is a new line there. The map's `lane-fold-<lane>` opens and closes
+  that terminal lane. The headings and tracks stay aligned when the
+  window narrows. The open detail fits the workspace. A composer's
   accessibility node carries its send as the input's action, which is what
   Enter does, so the smoke drives Enter as a click on the input's id. The screen takes an explicit height from the window (the
   window less the chrome, at least 320) because it sits inside the workspace's
