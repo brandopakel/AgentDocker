@@ -572,10 +572,19 @@ impl Daemon {
                 }
                 _ => None,
             };
-            match proven {
+            let mut response = match proven {
                 Some(response) => response,
                 None => state.insert_record_authorized(record, authorized.as_ref()),
+            };
+            if let Response::Agent { agent } = &mut response {
+                if let Some(updated) = state.apply_launch_grant(agent) {
+                    *agent = updated;
+                }
+                if let Some(error) = state.write_failure() {
+                    return error;
+                }
             }
+            response
         };
         // The reply is what a session waits for before its first edit, so
         // the checkout is watched by the time it goes out.

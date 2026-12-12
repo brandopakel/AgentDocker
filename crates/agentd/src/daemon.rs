@@ -3135,12 +3135,7 @@ impl Daemon {
             }
             Request::RestartContainer { agent } => self.restart_container(&agent).await,
             Request::Register { spec, pid, session } => {
-                let mut registered = self.register(spec, pid, session, authorized.take()).await;
-                if let Response::Agent { agent } = &mut registered
-                    && let Some(updated) = lock(&self.state).apply_launch_grant(agent)
-                {
-                    *agent = updated;
-                }
+                let registered = self.register(spec, pid, session, authorized.take()).await;
                 self.trace_starter(&registered);
                 self.note_team(&registered).await;
                 registered
