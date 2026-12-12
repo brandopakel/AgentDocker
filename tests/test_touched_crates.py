@@ -149,6 +149,17 @@ class TouchedCrates(unittest.TestCase):
             del package["targets"]
         self.assertEqual(TOUCHED.libraries(bare), set(), "no targets listed, no library assumed")
 
+    def test_filterset_covers_only_a_non_empty_proper_subset(self):
+        all_names = set(self.packages.keys())
+        self.assertEqual(TOUCHED.filterset({"top"}, all_names), "package(=top)")
+        self.assertEqual(
+            TOUCHED.filterset({"top", "app"}, all_names),
+            "package(=app) | package(=top)",
+        )
+        self.assertEqual(TOUCHED.filterset(None, all_names), "", "workspace-wide uses one pass")
+        self.assertEqual(TOUCHED.filterset(set(), all_names), "", "nothing touched uses one pass")
+        self.assertEqual(TOUCHED.filterset(all_names, all_names), "", "everything touched uses one pass")
+
 
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
@@ -242,6 +253,38 @@ class TouchedCratesInGit(unittest.TestCase):
         result = self.run_script("--output", str(out), "--doc-output", str(doc))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(doc.read_text(encoding="utf-8"), "--workspace\n")
+
+    def test_the_filterset_output_names_only_a_proper_subset(self):
+        out, expr = self.repo / "selection", self.repo / "filterset"
+        # Nothing changed yet: empty filterset (one workspace pass).
+        result = self.run_script("--output", str(out), "--filterset-output", str(expr))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(expr.read_text(encoding="utf-8"), "")
+        # Leaf change: proper subset filterset.
+        (self.repo / "crates/top/src/lib.rs").write_text("// changed\n", encoding="utf-8")
+        result = self.run_script("--output", str(out), "--filterset-output", str(expr))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(expr.read_text(encoding="utf-8"), "package(=top)\n")
+        # Dependency change: touched package plus its dependents, still proper subset (`tools` untouched).
+        (self.repo / "crates/base/src/lib.rs").write_text("// changed\n", encoding="utf-8")
+        result = self.run_script("--output", str(out), "--filterset-output", str(expr))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            expr.read_text(encoding="utf-8"),
+            "package(=app) | package(=base) | package(=middle) | package(=top)\n",
+        )
+        # Touching the last untouched package too: every package touched -> empty filterset.
+        (self.repo / "tools").mkdir(exist_ok=True)
+        (self.repo / "tools/lib.rs").write_text("// changed\n", encoding="utf-8")
+        result = self.run_script("--output", str(out), "--filterset-output", str(expr))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(expr.read_text(encoding="utf-8"), "")
+        # Workspace-wide file: empty filterset.
+        (self.repo / "tools/lib.rs").unlink()
+        (self.repo / "Cargo.lock").write_text("# changed\n", encoding="utf-8")
+        result = self.run_script("--output", str(out), "--filterset-output", str(expr))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(expr.read_text(encoding="utf-8"), "")
 
 
 

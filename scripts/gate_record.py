@@ -77,14 +77,14 @@ def start(folder: Path) -> None:
     (folder / "run-start.json").write_text(json.dumps(state))
 
 
-def nextest_config(folder: Path, source: Path) -> None:
+def nextest_config(folder: Path, source: Path, name: str = "nextest") -> None:
     """The checked-in policy, unchanged, with this run's own store: its
     JUnit report is then written where nothing else writes."""
     text = source.read_text()
     policy = tomllib.loads(text)
     if "store" in policy:
         raise SystemExit("the nextest config already names a store")
-    store = folder / "nextest"
+    store = folder / name
     merged = (
         text.rstrip("\n")
         + "\n\n# Written for one verify.sh run: its reports go to its own folder.\n[store]\ndir = "
@@ -94,7 +94,7 @@ def nextest_config(folder: Path, source: Path) -> None:
     read = tomllib.loads(merged)
     if read.pop("store", None) != {"dir": str(store)} or read != policy:
         raise SystemExit("the relocated nextest config does not read back as the original")
-    (folder / "nextest.toml").write_text(merged)
+    (folder / f"{name}.toml").write_text(merged)
 
 
 def classify(argv: list):
@@ -102,6 +102,8 @@ def classify(argv: list):
     table."""
     if argv[:1] == ["record_stderr"]:
         argv = argv[2:]
+    if argv[:1] == ["check_nextest_split"]:
+        return "nextest", None
     head = argv[:2]
     if head == ["python3", "scripts/docs_check.py"]:
         return "docs", None
@@ -211,14 +213,46 @@ def scope(folder: Path):
     return found
 
 
+def split_junit_counts(folder: Path, status):
+    """Counts from a split check nextest step (touched filterset, then the
+    rest). Passing requires both reports and sums them; a failure reports
+    the touched run's counts when the rest never ran, or their sum when both
+    wrote reports; missing or unreadable reports leave counts absent."""
+    if not (folder / "nextest-touched.toml").exists():
+        return None
+    first = junit_counts(folder / "nextest-touched" / "ci" / "junit.xml")
+    second = junit_counts(folder / "nextest" / "ci" / "junit.xml")
+    if status == 0:
+        if first is None or second is None:
+            return None
+        return {
+            "run": first["run"] + second["run"],
+            "passed": first["passed"] + second["passed"],
+            "failed": first["failed"] + second["failed"],
+        }
+    if first is None:
+        return None
+    if second is None:
+        return first
+    return {
+        "run": first["run"] + second["run"],
+        "passed": first["passed"] + second["passed"],
+        "failed": first["failed"] + second["failed"],
+    }
+
+
 def report(folder: Path, mode: str, exit_status: int) -> dict:
     state = json.loads((folder / "run-start.json").read_text())
     steps = logged_steps(folder)
     owned = (folder / "nextest.toml").exists()
+    split_nextest = (folder / "nextest-split").exists()
     for step in steps:
         counts = None
         if step["name"] == "nextest" and owned:
-            counts = junit_counts(folder / "nextest" / "ci" / "junit.xml")
+            if split_nextest:
+                counts = split_junit_counts(folder, step.get("status"))
+            else:
+                counts = junit_counts(folder / "nextest" / "ci" / "junit.xml")
         elif step["name"] == "installer":
             counts = unittest_counts(folder / "installer.err")
         if counts is not None and step.get("status") == 0 and counts.get("failed", 0) > 0:
@@ -226,9 +260,9 @@ def report(folder: Path, mode: str, exit_status: int) -> dict:
         if counts is not None:
             step["counts"] = counts
     run = {
-        # The steps this verify.sh's modes require: 2 since the fuzz
-        # targets are compiled.
-        "gate_version": 2,
+        # The steps and order this verify.sh's modes require: 3 runs the
+        # Python suite before the first Cargo compile step.
+        "gate_version": 3,
         "run_key": state["run_key"],
         "checkout": state["checkout"],
         "mode": mode,
@@ -295,6 +329,7 @@ def main() -> int:
     policy = commands.add_parser("nextest-config")
     policy.add_argument("--dir", required=True)
     policy.add_argument("--source", default=".config/nextest.toml")
+    policy.add_argument("--name", default="nextest")
     end = commands.add_parser("finish")
     end.add_argument("--dir", required=True)
     end.add_argument("--mode", required=True, choices=["check", "quick", "test"])
@@ -312,7 +347,7 @@ def main() -> int:
             start(Path(args.dir))
             return 0
         if args.command == "nextest-config":
-            nextest_config(Path(args.dir), Path(args.source))
+            nextest_config(Path(args.dir), Path(args.source), args.name)
             return 0
         return finish(args)
     except TimeoutError:
