@@ -195,10 +195,11 @@ impl Operation<Snapshot> for Collect {
                 }
                 _ => true,
             };
-            if enabled {
-                node.add_action(Action::Focus);
-            } else {
+            if !enabled {
                 node.set_disabled();
+            } else if semantic.role != Role::Label {
+                // A named row, like ordinary text, has no keyboard stop.
+                node.add_action(Action::Focus);
             }
             self.snapshot.controls.insert(id, semantic.clone());
             self.snapshot.nodes.push((id, node));

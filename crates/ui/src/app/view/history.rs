@@ -207,12 +207,11 @@ impl App {
                 } else {
                     row = row.push(time);
                 }
-                fields = fields
-                    .push(ring)
-                    .push(name)
-                    .push(word)
-                    .push_maybe(pill)
-                    .push(summary);
+                fields = fields.push(ring).push(name).push(word);
+                if let Some(pill) = pill {
+                    fields = fields.push(pill);
+                }
+                fields = fields.push(summary);
                 row = row
                     .push(Space::new().width(slot))
                     .push(fields.width(Fill).wrap());
