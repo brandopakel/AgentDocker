@@ -633,3 +633,33 @@ async fn a_pull_with_no_card_named_picks_as_before() {
     assert_eq!(code, ErrorCode::Conflict);
     assert!(message.contains(&format!("task:{}", first.id)), "{message}");
 }
+
+#[tokio::test]
+async fn writing_needs_one_live_in_progress_hold_even_across_pages() {
+    let board = Board::new().await;
+    board.agent("editor").await;
+    let first = board.card("First", Column::Ready, "").await;
+    let second = board.card("Second", Column::Ready, "").await;
+    let pulled = board.pull("editor", &first, None).await;
+    assert!(matches!(pulled, Response::TaskDetail { .. }), "{pulled:?}");
+    let writing = |at| {
+        let first = board.stored(&first);
+        let mut state = lock(&board.daemon.state);
+        state.timed_page(vec![first], at, usize::MAX).unwrap().1[0]
+            .work
+            .is_some_and(|w| w.writing)
+    };
+    let claim = |mode: &str| {
+        board.ask(serde_json::json!({"op":"claim","agent":"editor","resource":format!("path:{}",board.work.display()),"mode":mode,"ttl_secs":60}))
+    };
+    assert!(!writing(Utc::now()));
+    let lease = claim("exclusive").await;
+    assert!(matches!(lease, Response::Lease { .. }), "{lease:?}");
+    assert!(writing(Utc::now()));
+    assert!(!writing(Utc::now() + chrono::Duration::seconds(61)));
+    let pulled = board.pull("editor", &second, None).await;
+    assert!(matches!(pulled, Response::TaskDetail { .. }), "{pulled:?}");
+    assert!(!writing(Utc::now()));
+    board.release_all("editor").await;
+    assert!(!writing(Utc::now()));
+}

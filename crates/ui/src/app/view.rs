@@ -1146,6 +1146,7 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        self.shell.motion.begin(self);
         let c = Colors::new(self.shell.catalog.dark);
         let narrow = self.narrow();
         // Wide, the rail and the page are two panes with a divider the
@@ -3086,10 +3087,48 @@ impl App {
                 named = named.push(team);
             }
             // The name is cut before the chips are: the state always shows.
+            let word = match standing {
+                agentdocker_core::standing::Standing::Parked => "WAITING".to_owned(),
+                _ => standing.label().to_ascii_uppercase(),
+            };
+            let player = self.shell.motion.player(
+                format!("session-{id}"),
+                super::motion::Target {
+                    word: word.clone(),
+                    label: spoken,
+                    station: None,
+                },
+                self.moves(),
+                false,
+            );
+            let settled = player.settled();
+            let spoken = settled.label;
+            let mut chip = super::chip::standing(format!("session-standing-{id}"), standing);
+            if word != settled.word {
+                chip.words = match settled.word.as_str() {
+                    "WAITING" => "Waiting on a lease".into(),
+                    old => super::chip::sentence(&old.to_ascii_lowercase()),
+                };
+                chip.detail = None;
+            }
+            let hover = chip.detail.clone().unwrap_or_else(|| chip.words.clone());
+            let flap = tip(
+                said(
+                    chip.id,
+                    chip.words,
+                    Element::new(super::board::Flap {
+                        player,
+                        colors: c,
+                        word,
+                    }),
+                ),
+                hover,
+                c,
+            );
             let mut content = row![
                 container(named).width(Fill).clip(true),
                 small(tool, c),
-                standing_chip(format!("session-standing-{id}"), standing, c),
+                flap,
             ]
             .spacing(8)
             .align_y(Center);

@@ -25,6 +25,7 @@ mod plans;
 mod roles;
 mod rules;
 pub(in crate::daemon) mod verdicts;
+mod work;
 
 pub(in crate::daemon) use memory::MemorySearchArgs;
 pub(in crate::daemon) use plans::FilePutArgs;
@@ -339,11 +340,21 @@ impl State {
     /// left for the next page.
     fn timed_page(
         &mut self,
-        mut tasks: Vec<Task>,
+        tasks: Vec<Task>,
         now: DateTime<Utc>,
         budget: usize,
     ) -> Result<(Vec<Task>, Vec<CardTimes>, bool), Box<Response>> {
-        let times = self.card_times(&tasks, now)?;
+        let mut times = self.card_times(&tasks, now)?;
+        self.page_work(&tasks, &mut times, now)?;
+        self.fit_page(tasks, times, budget)
+    }
+
+    fn fit_page(
+        &mut self,
+        mut tasks: Vec<Task>,
+        times: Vec<CardTimes>,
+        budget: usize,
+    ) -> Result<(Vec<Task>, Vec<CardTimes>, bool), Box<Response>> {
         let mut size = 0usize;
         let mut kept = Vec::with_capacity(times.len());
         // Read only boards needed for exceptional stays and dependencies

@@ -99,3 +99,6 @@ mod tests {
         assert!(kde_motion(""));
     }
 }
+
+mod rows;
+pub(super) use rows::{Player, Rows, Target, step};

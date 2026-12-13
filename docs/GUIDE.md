@@ -2288,7 +2288,7 @@ Current behaviour that the sections above do not already state, by area.
 - **Finding your agents.** The black window header holds the mark, Back,
   Forward and the project tabs. In the session list and Chat, a ring shows
   the first role's initial and a meter moves while the agent works. The
-  meter holds still when the system requests reduced motion. Every agent row is one line with a chip for where the agent stands
+  meter holds still when the system requests reduced motion. Every agent row is one line with a nine-tile word for where the agent stands
   — the same function decides it in the chat, the session list and the
   rail. The project
   header keeps **Launch agent…** as its one labelled button; Pause, the

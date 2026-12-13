@@ -446,7 +446,7 @@ Search applies to the
 selected project, both filters and the Earlier group. Switching projects
 returns to Current. Nothing is deleted when a row moves to Earlier.
 
-Session rows show the ring, name, meter and tool, then the standing chip and one more chip
+Session rows show the ring, name, meter and tool, then a nine-tile standing word and one chip
 (the time left to answer while it waits on you, else the pull request chip). Pointing at the name shows its tool, branch and the tokens
 its provider reported over the last 24 hours when collection is on
 (`1.23M tokens in 24h`, `~` where some samples did not say, nothing where
@@ -545,8 +545,9 @@ then each holder of a done card with their mark and name, how many they
 have done and their own median from pull to done, most done first.
 **Table** lays every card of the project out as a row (key, its lane as a
 chip, title, then *High priority*, its due day and its tags as chips, and its
-holder, with a card opening below its row). **Compact** hides the map's
-extra chips while keeping its key, title, track, state and time. Pressed with no
+holder, with a card opening below its row). A known pull request opens
+beside the row or from the open card. **Compact** tightens the spacing
+around the same key, title, track, state and time. Pressed with no
 field in use, `n` opens the first lane's title line, `/` the search, `v`
 switches map and table, `d` roomy and compact, and Esc closes, innermost
 first, a menu, the title line, the open card, the board's settings, then
@@ -574,22 +575,32 @@ are Backlog, Ready, In progress, Review and Done lanes in the board's own
 order. The agents board has seven stations, including both Testing and UAT.
 Blocked and Cancelled lanes have separate headers after the line.
 
-**State** reads BACKLOG, QUEUED, WORKING (UNHELD without a live hold),
-REVIEW or DONE. An open prerequisite or an outside wait in an ordinary
-open lane gives WAITING and an amber signal. The first open prerequisite
-appears by key with the number of others. The accessible name and detail
-give the outside reason. A Blocked lane shows BLOCKED and a red signal.
-Its train stays at the last station its history shows, or the first when
-unknown. The blocked rows follow that station's other rows, in rank order.
-**Since** gives the time in the actual lane (*2D 4H*), omitted for an
-unseen return. The accessible name keeps the time in lower case.
+**State** uses nine split tiles. Open cards read BACKLOG, QUEUED,
+WORKING, WRITING while the sole active card's holder has an edit lease,
+or ROUND followed by the review number. REVIEW means the round is unknown
+or too large to fit. The number counts visits to Review or one more than
+the requests for changes on the card's work, whichever is greater.
+A working card without a live hold reads UNHELD.
 
-A roomy row shows *Due today*, *Overdue*, or *Due* and the day. It shows
-the first four tags by name and colour, then *+n* for the rest. The
-holder's mark goes with their standing and pull request chips. A lapsed
-hold reads *Not being worked on*. A free card in the pull source with
-no wait reads *Ready to pull*. A mark identifies high priority. A card
-another session just changed flashes once.
+BLOCKED takes precedence, then a standing request for CHANGES, then
+OVERDUE, then WAITING. An open prerequisite or an outside wait keeps
+its amber signal even under an alarm. The first open prerequisite appears
+by key with the number of others. The accessible name and detail give
+the outside reason. A Blocked lane has a red signal. Its train stays at
+the last station its history shows, or the first when unknown. The blocked
+rows follow that station's other rows, in rank order. **Since** gives the
+time in the actual lane (*2D 4H*), omitted for an unseen return.
+
+In either density each row has the same height. Hover anywhere for the
+title and holder. The accessible name keeps the day, tags, priority, time,
+holder, standing, pull request and wait, including *Not being worked on*
+for a lapsed hold or *Ready to pull* for a free card without a wait.
+A mark identifies high priority. The line grows on opening the map.
+A train moves when its station changes. Dashes ahead of a working train
+move while its holder works. The word flips when it changes. A request
+for changes flashes the train red once, then leaves it red. Only the
+focused row speaks the new word, once it settles. Reduce Motion shows
+the result immediately.
 
 Done is grey. A cancelled card has an outline key, struck title, dashes
 to a crossed terminus and CANCELLED in grey. Each Done and Cancelled
@@ -678,14 +689,13 @@ progress under that agent at once; two agents never get one card, and a
 card that waits on an open card is skipped. When the person moves, hands or
 comments on a card an agent holds, that agent is told with the card linked;
 what the person does is never told back to them. The Board tab counts the
-cards waiting for the person. A held card shows its holder's standing chip
-and pull request chip, so whether anyone is on it reads off the card. While
+cards waiting for the person. A held card shows its holder's initial in the train. While
 the board is on screen, a card follows its holder's pull request forward:
 from In progress to Review once the pull request is open, and from In
 progress or Review to Done once it is merged. Each move is made once, so an
 agent that moves the card back is not fought. The pull is a `task:<id>`
 lease: a card whose holder's lease has lapsed — expired, released, or the
-agent gone — carries a *Not being worked on* chip; nobody takes it by a
+agent gone — is read as *Not being worked on*; nobody takes it by a
 plain pull, only by naming that holder (`pull_task` with `take_over_from`)
 or by **Hand to**, which ends the old hold and gives a running agent the
 card's lease in one step. The card's hold is the core's own claim, read

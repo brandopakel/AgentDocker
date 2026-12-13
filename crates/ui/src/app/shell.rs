@@ -645,6 +645,7 @@ pub(super) struct State {
     pub unfocused: bool,
     /// Remain still until the first system reading.
     pub motion_allowed: bool,
+    pub motion: super::motion::Rows,
     pub font_license: bool,
     /// Each shown branch's pull request and checks, as `gh` last said.
     /// Window-local, never persisted.
@@ -1184,6 +1185,7 @@ pub enum EditorMenu {
 #[derive(Clone, Debug)]
 pub enum Message {
     Tick,
+    WordsSettled,
     DeliveryDetails(DeliveryTarget),
     CopyGuidance(String),
     DraftsSaved(u64, Result<(), String>),
@@ -4454,6 +4456,7 @@ impl App {
                 self.shell.catalog.updates.enabled = enabled;
                 self.shell.changed();
             }
+            Message::WordsSettled => self.shell.motion.published(),
             Message::MotionAllowed(allowed) => self.shell.motion_allowed = allowed,
             Message::ToggleFontLicense => self.shell.font_license = !self.shell.font_license,
             Message::Dark(dark) => {

@@ -3311,7 +3311,7 @@ fn bare_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_tasks",
-            "description": "The project's board of work: cards in lanes, each with a key (APP-12), a title and what done means; each lane stands for a category (backlog, ready, in_progress, review, done, blocked, cancelled). Cards in the board's pull source are there to be pulled. Narrow it by lane, by whose it is (assignee: an agent, me, mine or none), to open cards, by words or by tag. `times` gives each card's time in each lane (seconds, stays, which lane has it now), its first pull and when it reached Done. For blocked or cancelled cards it includes the previous lane when known. For named prerequisites it gives the first open card and the number of others, even beyond this page.",
+            "description": "The project's board of work: cards in lanes, each with a key (APP-12), a title and what done means; each lane stands for a category (backlog, ready, in_progress, review, done, blocked, cancelled). Cards in the board's pull source are there to be pulled. Narrow it by lane, by whose it is (assignee: an agent, me, mine or none), to open cards, by words or by tag. `times` gives each card's time in each lane (seconds, stays, which lane has it now), its first pull and when it reached Done. For blocked or cancelled cards it includes the previous lane when known. For named prerequisites it gives the first open card and the number of others, even beyond this page. Optional work facts report recorded requests for changes, whether one stands and whether the holder is editing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4334,6 +4334,7 @@ mod tests {
     #[tokio::test]
     async fn list_tasks_preserves_the_page_facts() {
         let facts = json!({"task":"card", "stays":[], "lanes":[], "prior_lane":"testing",
+            "work":{"requests":2,"changes":true,"writing":false},
             "prerequisites":{"first_open":{"id":"other","handle":"OP-4","additional":1}}});
         let s = server(vec![Response::Tasks {
             tasks: Vec::new(),

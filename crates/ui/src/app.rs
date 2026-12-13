@@ -745,9 +745,6 @@ pub struct App {
     palettes_asked: BTreeSet<String>,
     /// Every project's open cards, for To-do; `None` until read.
     todo: remote::Remote<Vec<agentdocker_core::Task>>,
-    /// The plan open on Plans, with the cards that carry it out.
-    /// Cards that changed a moment ago, and when: they flash once.
-    flashes: BTreeMap<agentdocker_core::TaskId, Instant>,
     /// The projects told to hold, and why.
     pauses: Vec<agentdocker_core::Pause>,
     /// The pause being written, while its form is open: bound to the
@@ -919,7 +916,6 @@ impl App {
             palettes: BTreeMap::new(),
             palettes_asked: BTreeSet::new(),
             todo: remote::Remote::default(),
-            flashes: BTreeMap::new(),
             pauses: Vec::new(),
             pause_states: BTreeMap::new(),
             queued_inputs: BTreeMap::new(),
@@ -1014,7 +1010,6 @@ impl App {
             palettes: BTreeMap::new(),
             palettes_asked: BTreeSet::new(),
             todo: remote::Remote::default(),
-            flashes: BTreeMap::new(),
             pauses: Vec::new(),
             pause_states: BTreeMap::new(),
             queued_inputs: BTreeMap::new(),
@@ -2423,6 +2418,17 @@ impl App {
         if self.link.is_up() && self.last_runtimes.elapsed() >= RUNTIMES_REFRESH {
             self.last_runtimes = Instant::now();
             self.send(Cmd::Runtimes);
+            // Git observations arrive after a commit's event. Reconcile
+            // only a displayed board with work, never preempt another page.
+            if self.screen == Screen::Board
+                && self.board_asks.is_empty()
+                && self
+                    .tasks
+                    .value()
+                    .is_some_and(|b| b.cards.iter().any(|t| t.open() && t.assignee.is_some()))
+            {
+                self.request_tasks();
+            }
         }
     }
 
@@ -2490,9 +2496,6 @@ impl App {
             | EventKind::TaskCommented { task, .. }
             | EventKind::TaskUnblocked { task, .. }
             | EventKind::TaskCommentChanged { task, .. } => {
-                // The card that changed flashes once; an open one is read
-                // again in full.
-                self.flashes.insert(task.clone(), Instant::now());
                 // An archived card is no place to go back to.
                 if let EventKind::TaskArchived { task, .. } = &event.kind {
                     self.shell.history.forget_card(task);
@@ -2610,7 +2613,21 @@ impl App {
             | EventKind::LeaseRenewed { .. }
             | EventKind::LeaseReleased { .. }
             | EventKind::LeaseExpired { .. }
-            | EventKind::LeaseTransferred { .. } => self.send(Cmd::Leases),
+            | EventKind::LeaseTransferred { .. } => {
+                self.send(Cmd::Leases);
+                if self.screen == Screen::Board {
+                    self.request_tasks();
+                }
+            }
+            EventKind::CodeVerdictGiven { .. }
+            | EventKind::CodeVerdictSuperseded { .. }
+            | EventKind::AuthorshipRecorded { .. }
+            | EventKind::WorktreeWitnessed { .. }
+            | EventKind::WorktreeRemoved { .. }
+                if self.screen == Screen::Board =>
+            {
+                self.request_tasks()
+            }
             EventKind::AgentDiscovered { .. } | EventKind::AgentVanished { .. } => {
                 self.send(Cmd::Discovered);
             }
@@ -5456,9 +5473,6 @@ pub(crate) struct CardChange {
     pub external_blocker: Option<String>,
     pub tags: Option<Vec<String>>,
 }
-
-/// How long a changed card flashes.
-pub(crate) const FLASH_FOR: Duration = Duration::from_millis(1400);
 
 const PAUSE_CONTROLS: usize = 64;
 

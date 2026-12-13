@@ -77,6 +77,42 @@ impl Store {
         Ok((events, added))
     }
 
+    // Read only the identity fields needed for board cards. Older rows
+    // use variable fractional precision. Include the boundary second and
+    // let core compare exact instants against the holding intervals.
+    pub(crate) fn card_receipts(
+        &self,
+        project: &ProjectId,
+        agent: &AgentId,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<agentdocker_core::card_state::Receipt>> {
+        let mut statement=self.conn.prepare_cached(
+            "SELECT branch,commit_id,basis,at FROM authorship_history WHERE project=?1 AND agent=?2 AND at>=?3 ORDER BY at DESC LIMIT ?4")?;
+        let lower = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let rows = statement.query_map(
+            params![project.as_str(), agent.as_str(), lower, limit],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (branch, commit, basis, at) = row?;
+            Ok(agentdocker_core::card_state::Receipt {
+                branch,
+                commit,
+                basis: Basis::parse(&basis),
+                at: at.parse()?,
+            })
+        })
+        .collect()
+    }
+
     /// The receipts a project keeps.
     pub(crate) fn receipt_cap(&self) -> usize {
         #[cfg(test)]

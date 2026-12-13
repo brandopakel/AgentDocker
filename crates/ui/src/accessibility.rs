@@ -242,6 +242,28 @@ impl Operation<Snapshot> for Collect {
         Outcome::Some(self.snapshot.clone())
     }
 }
+#[cfg(test)]
+pub(crate) fn test_node(
+    ui: &mut iced_runtime::UserInterface<'_, Message, iced::Theme, iced::Renderer>,
+    renderer: &iced::Renderer,
+    id: &str,
+) -> Node {
+    let mut collect = Collect::default();
+    ui.operate(
+        renderer,
+        &mut iced::advanced::widget::operation::black_box(&mut collect),
+    );
+    let mut nodes = collect
+        .snapshot
+        .tree()
+        .nodes
+        .into_iter()
+        .filter(|(key, _)| *key == node_id(id));
+    let node = nodes.next().expect("missing accessible row").1;
+    assert!(nodes.next().is_none(), "duplicate row");
+    node
+}
+
 pub fn collect() -> Task<Message> {
     iced::advanced::widget::operate(Collect::default()).map(Message::Accessibility)
 }

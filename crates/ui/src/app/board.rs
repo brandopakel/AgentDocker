@@ -10,7 +10,7 @@
 use super::chip::{Chip, Tone};
 use super::icons::{Icon, icon};
 use super::style::{Colors, alpha, identity, mix};
-use super::view::{count_chip, dot, first_line, said, standing_chip, tip};
+use super::view::{count_chip, dot, first_line, said, tip};
 use super::*;
 use crate::controls::{
     Kind, button as action, custom_sized, ghost, input_enabled, input_submitting, primary,
@@ -26,6 +26,9 @@ use iced::{
 };
 
 mod map;
+pub(super) use map::Flap;
+#[cfg(test)]
+pub(super) use map::sample_track;
 
 /// A lane's own tone, for its glyph.
 fn lane_tone(kind: Column, c: Colors) -> iced::Color {
@@ -1128,9 +1131,6 @@ impl App {
             .holder()
             .map(|a| (self.name_of(a.as_str()), a.as_str()));
         let today = chrono::Local::now().date_naive();
-        // Keep the chips with the title, even when the last stations
-        // are beyond the right edge of a narrow viewport.
-        let mut foot = row![].spacing(5).align_y(Center);
         let mut words: Vec<String> = Vec::new();
         if let Some(due) = task.due {
             let state = match board::due_state(due, today) {
@@ -1138,7 +1138,6 @@ impl App {
                 DueState::Today => "due today",
                 DueState::Later => "due",
             };
-            foot = foot.push(due_chip(format!("task-due-{id}"), due, today).view(c));
             words.push(format!("{state} {}", due.format("%b %-d")));
         }
         let loaded = self.tasks.value();
@@ -1155,10 +1154,16 @@ impl App {
             words.push(format!("{age} in lane"));
         }
         words.push(lane.name.clone());
-        if !lane.name.eq_ignore_ascii_case(route.word) {
-            words.push(route.word.to_owned());
+        if !lane.name.eq_ignore_ascii_case(&route.word) {
+            if route.word == "OVERDUE"
+                && let Some(due) = task.due
+            {
+                words[0] = format!("OVERDUE {}", due.format("%b %-d"));
+            } else {
+                words.push(route.word.clone());
+            }
         }
-        if matches!(route.word, "WAITING" | "BLOCKED") {
+        if route.waiting {
             if let Some(blocker) = &route.blocker {
                 let mut waiting = format!("waiting on {}", blocker.handle);
                 if blocker.additional > 0 {
@@ -1176,94 +1181,32 @@ impl App {
         if let Some(size) = task.size {
             words.push(format!("size {}", size.as_str()));
         }
-        for tag in task.tags.iter().take(4) {
-            foot = foot.push(tag_chip(tag, self.tag_color(tag, c), c));
-        }
-        if task.tags.len() > 4 {
-            foot = foot.push(super::view::pill(
-                format!("+{}", task.tags.len() - 4),
-                alpha(c.text, 0.07),
-                c.muted,
-                c,
-            ));
-        }
         if !task.tags.is_empty() {
             words.push(task.tags.join(", "));
         }
-        match &holder {
-            Some((name, agent)) => {
-                let record = self.agents.iter().find(|r| r.id.as_str() == *agent);
-                // Who holds it, and where they stand; a lapsed hold says
-                // so in its own chip.
-                foot = foot.push(tip(
-                    self.agent_mark_for(agent, name, 16.0, c),
-                    name.clone(),
-                    c,
-                ));
-                if lapsed {
-                    foot = foot.push(super::chip::chip(
-                        format!("task-holder-{id}"),
-                        Some(Icon::Alert),
-                        "Not being worked on",
-                        Tone::Attention,
-                        c,
-                    ));
-                } else if let Some(record) = record {
-                    foot = foot.push(standing_chip(
-                        format!("task-holder-{id}"),
-                        self.standing(record),
-                        c,
-                    ));
-                }
-                if let Some(chip) = record.and_then(|r| self.pull_request_chip(r, c)) {
-                    foot = foot.push(chip);
+        let record = holder
+            .as_ref()
+            .and_then(|(_, agent)| self.agents.iter().find(|r| r.id.as_str() == *agent));
+        if let Some(record) = record {
+            if !lapsed && task.open() {
+                let state = self.standing(record).label();
+                if !state.eq_ignore_ascii_case(&route.word) {
+                    words.push(state.to_owned());
                 }
             }
-            None if lane.slug == board.pull_source && route.word == "QUEUED" => {
-                foot = foot.push(super::chip::chip(
-                    format!("task-ready-{id}"),
-                    None,
-                    "Ready to pull",
-                    Tone::Info,
-                    c,
-                ));
+            if let Some(pull) = self.pull_request_of(record) {
+                words.push(pull.spoken());
             }
-            None => {}
+        } else if holder.is_none() && lane.slug == board.pull_source && !route.waiting {
+            words.push("Ready to pull".to_owned());
         }
         let dense = self.shell.board_dense;
         let initial = holder
             .as_ref()
-            .filter(|_| route.word != "UNHELD")
+            .filter(|_| !lapsed && !left)
             .and_then(|(name, _)| name.chars().next())
             .map(|ch| ch.to_uppercase().take(1).collect())
             .unwrap_or_default();
-        let mut summary = column![route.title(task, grid, c)].width(grid.title);
-        if !dense {
-            summary = summary.push(foot.wrap().vertical_spacing(3));
-        }
-        let track = map::Track {
-            grid,
-            route,
-            initial,
-            colors: c,
-            dense,
-        };
-        // Reveal the full row height, not just the key's text bounds.
-        let key = container(row![Space::new().height(track.height()), summary].align_y(Center))
-            .id(format!("map-key-{id}"))
-            .padding([if dense { 1 } else { 3 }, 0])
-            .width(grid.title);
-        let head = row![
-            key,
-            Element::new(track),
-            text(since.unwrap_or_default().to_ascii_uppercase())
-                .size(13)
-                .font(style::MONO)
-                .color(c.muted)
-                .width(map::SINCE)
-                .align_x(iced::Right)
-        ]
-        .align_y(Center);
         // The control's name says what the marks show, so a screen
         // reader — and the smoke — hear the card whole.
         let mut label = format!("{} {}", task.handle(), task.title);
@@ -1281,10 +1224,55 @@ impl App {
         if !words.is_empty() {
             label.push_str(&format!(" · {}", words.join(" · ")));
         }
-        let flashing = self
-            .flashes
-            .get(&id)
-            .is_some_and(|at| at.elapsed() < FLASH_FOR);
+        let hover = holder.as_ref().map_or_else(
+            || task.title.clone(),
+            |(name, _)| format!("{} · {name}", task.title),
+        );
+        let station = if task.column.is_station() {
+            Some(lane.slug.clone())
+        } else {
+            times.and_then(|t| t.prior_lane.clone())
+        };
+        let ahead = matches!(route.word.as_str(), "WRITING" | "WORKING")
+            && record
+                .is_some_and(|r| self.standing(r) == agentdocker_core::standing::Standing::Working);
+        let player = self.shell.motion.player(
+            format!("card-{}-{}-{id}", task.project, board.slug),
+            super::motion::Target {
+                word: route.word.clone(),
+                label,
+                station: station
+                    .filter(|s| board.lane(s).is_some_and(|l| l.category.is_station()))
+                    .map(|s| (s, route.station)),
+            },
+            self.moves(),
+            ahead,
+        );
+        let label = player.settled().label;
+        let summary = route.title(task, grid, c);
+        let track = map::Track {
+            grid,
+            route,
+            initial,
+            colors: c,
+            dense,
+            player,
+        };
+        let key = container(row![Space::new().height(track.height()), summary].align_y(Center))
+            .id(format!("map-key-{id}"))
+            .padding([if dense { 1 } else { 3 }, 0])
+            .width(grid.title);
+        let head = row![
+            key,
+            Element::new(track),
+            text(since.unwrap_or_default().to_ascii_uppercase())
+                .size(13)
+                .font(style::MONO)
+                .color(c.muted)
+                .width(map::SINCE)
+                .align_x(iced::Right)
+        ]
+        .align_y(Center);
         let dragged = self.shell.dragging.as_ref() == Some(&id);
         let marker = self
             .shell
@@ -1292,7 +1280,7 @@ impl App {
             .as_ref()
             .is_some_and(|(l, before)| *l == lane.slug && before.as_ref() == Some(&id));
         let face = container(head).style(move |_| {
-            let fill = if flashing || open {
+            let fill = if open {
                 c.accent_soft
             } else if dragged {
                 alpha(c.raised, 0.5)
@@ -1303,7 +1291,7 @@ impl App {
         });
         // Pressed, the card is picked up; let go where it was, it opens.
         let message = Message::TaskOpen(id.clone());
-        let pointer = mouse_area(face)
+        let pointer = mouse_area(tip(face, hover, c))
             .on_press(Message::DragStart(id.clone()))
             .on_enter(Message::DragOver(lane.slug.clone(), Some(id.clone())))
             .on_exit(Message::DragLeave(lane.slug.clone(), Some(id.clone())))
@@ -1825,6 +1813,50 @@ impl App {
     /// Every card of the project, each a row — key, title, its lane's
     /// mark, its holder, priority, due day and tags — through the same
     /// search and filters; a row opens its card under the table.
+    // A PR action belongs beside the table row, never inside its button.
+    // Reuse only already known data. No PR status drives a map word.
+    fn card_pull_request<'a>(
+        &self,
+        task: &Task,
+        place: &str,
+        c: Colors,
+    ) -> Option<Element<'a, Message>> {
+        let pull = task
+            .assignee
+            .as_ref()
+            .and_then(|id| self.agents.iter().find(|a| a.id == *id))
+            .and_then(|a| self.pull_request_of(a));
+        let links: Vec<_> = task
+            .links
+            .iter()
+            .filter(|l| l.kind == agentdocker_core::LinkKind::Pr)
+            .collect();
+        let id = format!("task-{place}-pr-{}", task.id);
+        if !links.is_empty() {
+            if place == "detail" {
+                return None;
+            }
+            let link = links
+                .iter()
+                .find(|l| crate::pull_request::is_github_url(&l.target))?;
+            return Some(ghost(
+                id,
+                "Pull request",
+                Some(Message::OpenPullRequest(link.target.clone())),
+            ));
+        }
+        let pr = pull?;
+        Some(crate::controls::custom(
+            id,
+            pr.spoken(),
+            super::view::pull_request_look(pr).look(c),
+            Some(Message::OpenPullRequest(pr.url.clone())),
+            false,
+            Kind::Inline,
+            [0, 0],
+        ))
+    }
+
     fn board_table(&self, all: &[Task], c: Colors) -> Element<'_, Message> {
         let boards = self
             .selected_project_root()
@@ -1894,7 +1926,7 @@ impl App {
             if boards.len() > 1 {
                 label.push_str(&format!(" on {}", board.name));
             }
-            rows = rows.push(custom_sized(
+            let button = custom_sized(
                 format!("task-row-{}", task.id),
                 label,
                 row![
@@ -1922,7 +1954,12 @@ impl App {
                 Kind::Ghost,
                 [7, 10],
                 Fill,
-            ));
+            );
+            let mut line = row![button].align_y(Center);
+            if let Some(pr) = self.card_pull_request(task, "table", c) {
+                line = line.push(pr);
+            }
+            rows = rows.push(line);
             if open {
                 rows = rows.push(self.card_detail(task, board, c));
             }
@@ -2030,6 +2067,9 @@ impl App {
             ));
         }
         let mut extras = column![tools].spacing(8).width(Fill);
+        if let Some(pr) = self.card_pull_request(task, "detail", c) {
+            extras = extras.push(pr);
+        }
         // A menu open on the card: its choices are names.
         let mut choices = row![].spacing(6).align_y(Center);
         match menu {
@@ -2483,7 +2523,7 @@ mod tests {
     use super::*;
     use crate::app::view::testing::seen;
 
-    /// A card's face says its states in chips: tags by name in their
+    /// A card speaks its states without a second line: tags by name in their
     /// colours, its due day in words, and *Ready to pull* while nobody
     /// holds it in the pull lane. A To-do row's Done says what it does.
     #[test]
@@ -2519,17 +2559,12 @@ mod tests {
         card.due = Some(today);
         let c = Colors::new(false);
         let view = seen(app.card(&card, &board, map::Grid::new(&board, 980.), None, c));
-        for words in ["frontend", "urgent", "+1", "Due today", "Ready to pull"] {
-            assert!(
-                view.texts.iter().any(|t| t == words),
-                "{words} is printed: {:?}",
-                view.texts
-            );
+        let name = &view.control(&format!("task-{}", card.id)).unwrap().1;
+        for words in ["frontend", "urgent", "login", "due today", "Ready to pull"] {
+            assert!(name.contains(words), "{name}");
+            assert!(!view.texts.iter().any(|t| t == words));
         }
-        assert_eq!(
-            view.control(&format!("task-ready-{}", card.id)).unwrap().1,
-            "Ready to pull"
-        );
+        assert!(view.control(&format!("task-ready-{}", card.id)).is_none());
         assert_eq!(
             due_chip("d", today - chrono::Duration::days(2), today).words,
             "Overdue"

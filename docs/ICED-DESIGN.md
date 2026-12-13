@@ -99,8 +99,9 @@ names a state, and motion shows a change or continuing work.
   four-point stroke, the name, and five bars four points wide with two-point
   gaps. The first role in display order supplies the letter. Without a role
   the ring is empty. The tool name stays visible beside the meter. The
-  accessible action names the session and its standing. The standing chip
-  remains readable without colour or motion.
+  accessible action names the session and its standing. The session list uses the
+  same nine tiles as the board. WAITING keeps the full standing
+  *Waiting on a lease* on hover and in the accessible name.
 - **Tool marks.** A session's details, a tool, a launch
   choice, a conversation with an agent, a transcript run, a board card's holder and a usage row by agent, model or provider show
   the vendor's logo on a quiet tile (`view::agent_mark`, `logo_tile`):
@@ -307,7 +308,7 @@ names a state, and motion shows a change or continuing work.
   Overpass Mono 500 and 700 for fixed-width text. The static faces and
   their checksums live in `crates/ui/src/fonts/`. The SIL Open Font License
   is readable in Settings under Fonts and ships in the package's licences.
-- **Motion.** Only `Standing::Working` animates an agent. The ink ring
+- **Motion.** Only `Standing::Working` keeps an agent's meter moving. The ink ring
   pulses over 1.6 seconds and the bars bounce independently. A listening
   agent has a grey ring and flat grey bars. A still working agent keeps
   its ink ring and five unequal bars. The pulse and bars stop on focus loss,
@@ -318,8 +319,9 @@ names a state, and motion shows a change or continuing work.
   to leave time for input even on a full repaint. Only visible working
   indicators run continuously. A state flip or a train moving between
   stations plays once per change and rests. A clock never wakes an idle
-  window. The ignored `fifty_rows` test replays still, clock, flip,
-  travel and working frames through the release renderer at both pixel
+  window. OVERDUE follows the first ordinary refresh after local midnight.
+  The ignored `fifty_rows` test replays still, clock, flip, travel,
+  arrival, moving dashes and working frames through the release renderer at both pixel
   densities, with both a retained buffer and a fresh one.
   The preference is read off the UI thread on startup and every ten
   seconds thereafter. Only a change reaches the window. macOS uses
@@ -458,11 +460,26 @@ names a state, and motion shows a change or continuing work.
   archive action.
   A card's stable colour is FNV-1a over its id bytes modulo the six
   routes. Its key and train use the same fill and contrasting ink.
-  The 44-point track area carries a six-point empty line, an eight-point
+  The 44-point track area (32 in Compact) carries a six-point empty line, an eight-point
   travelled line, 16-point rings and a 38 by 24 train. The holder's
   initial goes inside. A free train is empty. Give the signal and the
   first open prerequisite's key room clear of neighbouring stations.
-  STATE has nine split tiles and SINCE uses the time in the actual lane.
+  Use one height per density, including the signal and blocker key.
+  Reserve the widest inline gap across the map. The title and full holder
+  name are on the whole row's tooltip. Tags, dates and the pull request
+  action belong in Table and the editor. STATE has nine split tiles and
+  SINCE uses the time in the actual lane.
+  On opening, the travelled line grows from the left. A train eases to
+  its new station in either direction from its current position. A
+  working holder moves dashes ahead of a held, working train. CHANGES
+  flashes the train once and leaves it red. OVERDUE, CHANGES and BLOCKED
+  use alarm lettering. A wait keeps its signal and key under an alarm.
+  Changed words flip in pairs of tiles from left to right. Keep the last
+  settled accessible name through an interrupted flip. Publish the final
+  name once on the row itself, so only the focused row speaks. No live
+  region. Redraws share the meter's deadline. Hidden rows, focus loss,
+  the launch dialog, the palette and reduced motion settle immediately.
+  Input stays on the row throughout.
   A held train keeps its station. WAITING has an amber light and ordinary
   ink. BLOCKED uses the alarm light and lettering. Done is grey. A
   cancelled route has a hollow key, struck title, dashed track and crossed
