@@ -695,6 +695,113 @@ fn mapped_board() -> App {
 }
 
 #[test]
+fn map_accesskit_publishes_one_settled_word_and_keeps_the_wait() {
+    let mut app = mapped_board();
+    app.shell.motion_allowed = true;
+    let id = format!("task-{}", app.tasks.value().unwrap().cards[0].id);
+    let mut w = window(&app);
+    keyboard_focus(&mut w, &mut app, &id);
+    w.redraw(&app);
+    let mut changes = vec![];
+    let mut observe = |w: &mut Window, app: &App| {
+        let node = w.node(app, &id);
+        assert!(node.live().is_none());
+        let name = node.label().unwrap().to_owned();
+        assert!(name.contains("Surveyor"));
+        if changes.last() != Some(&name) {
+            changes.push(name.clone());
+        }
+        name
+    };
+    let first = observe(&mut w, &app);
+    assert!(first.contains("WAITING"));
+    let past = chrono::Local::now().date_naive().pred_opt().unwrap();
+    app.tasks.value_mut().unwrap().cards[0].due = Some(past);
+    assert_eq!(observe(&mut w, &app), first);
+    w.redraw(&app);
+    app.tasks.value_mut().unwrap().times[0].work = Some(agentdocker_core::card_state::Work {
+        changes: true,
+        ..Default::default()
+    });
+    assert_eq!(observe(&mut w, &app), first);
+    let later = iced::time::Instant::now() + Duration::from_secs(3);
+    let (_, messages) = w.frame(&app, later);
+    assert!(matches!(&messages[..], [Message::WordsSettled]));
+    w.deliver(&mut app, messages);
+    let settled = observe(&mut w, &app);
+    assert!(settled.contains("CHANGES"));
+    assert_eq!(observe(&mut w, &app), settled);
+    assert!(w.frame(&app, later).1.is_empty());
+    assert_eq!(changes, [first, settled]);
+
+    app.shell.unfocused = true;
+    app.tasks.value_mut().unwrap().times[0].work = None;
+    assert!(w.node(&app, &id).label().unwrap().contains("OVERDUE"));
+    app.shell.unfocused = false;
+    app.shell.motion_allowed = false;
+    app.tasks.value_mut().unwrap().cards[0].due = None;
+    assert!(w.node(&app, &id).label().unwrap().contains("WAITING"));
+    assert!(w.frame(&app, later).1.is_empty());
+}
+
+#[test]
+fn a_comment_and_another_cards_move_leave_a_settled_row_alone() {
+    let mut app = mapped_board();
+    app.shell.motion_allowed = true;
+    let mut w = window(&app);
+    w.redraw(&app);
+    let later = iced::time::Instant::now() + Duration::from_secs(3);
+    assert!(w.frame(&app, later).1.is_empty());
+    let cards = &app.tasks.value().unwrap().cards;
+    let project = cards[0].project.clone();
+    let first = cards[0].id.clone();
+    let second = cards[1].id.clone();
+    let id = format!("task-{first}");
+    let name = w.node(&app, &id).label().unwrap().to_owned();
+    for event in [
+        EventKind::TaskCommented {
+            task: first,
+            project: project.clone(),
+            by: "user".into(),
+            comment: String::from("test").into(),
+        },
+        EventKind::TaskMoved {
+            task: second,
+            project,
+            by: "user".into(),
+            column: agentdocker_core::Column::Review,
+            lane: Some("testing".into()),
+        },
+    ] {
+        app.on_event(Event::new(event, Utc::now()));
+        let (request, msgs) = w.frame(&app, later);
+        assert_eq!(request, iced::window::RedrawRequest::Wait);
+        assert!(msgs.is_empty());
+        assert_eq!(w.node(&app, &id).label(), Some(name.as_str()));
+    }
+}
+
+#[test]
+fn a_lapsed_review_keeps_its_round_and_names_the_absent_holder() {
+    let mut app = mapped_board();
+    let board = app.tasks.value_mut().unwrap();
+    board.cards[3].assignee = Some(agentdocker_core::AgentId::from("reader"));
+    board.times[3].work = Some(agentdocker_core::card_state::Work {
+        requests: Some(1),
+        ..Default::default()
+    });
+    let id = format!("task-{}", board.cards[3].id);
+    let mut w = window(&app);
+    let node = w.node(&app, &id);
+    let name = node.label().unwrap();
+    assert!(
+        name.contains("ROUND 2") && name.contains("not being worked on"),
+        "{name}"
+    );
+    assert!(!name.contains("UNHELD"));
+}
+
+#[test]
 fn map_keeps_the_actual_lanes_and_reveals_opened_cards() {
     use super::view::testing::seen;
     let mut app = mapped_board();
@@ -847,6 +954,12 @@ fn map_press_opens_and_closed_fold_accepts_a_drop() {
         let r = w.bounds(app, &row).unwrap();
         iced::Point::new(r.x + 40., r.center_y())
     };
+    app.shell.motion_allowed = true;
+    w.redraw(&app);
+    app.tasks.value_mut().unwrap().cards[0]
+        .external_blocker
+        .clear();
+    w.redraw(&app);
     let start = point(&mut w, &app);
     w.tap(&mut app, start);
     assert_eq!(app.task_open, Some(id.clone()));

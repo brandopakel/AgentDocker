@@ -125,7 +125,7 @@ impl Daemon {
                 .find(|p| p.source == ProjectSource::Git)
                 .map(|p| p.dir().to_path_buf()),
         };
-        let deadline = std::time::Instant::now() + self.cold_read();
+        let deadline = std::time::Instant::now() + self.cold_read(COLD_READ);
         let unlisted = self.list_project_checkouts(&project, &refs, deadline).await;
         // Checkouts nothing has read yet are read now, in what is left of
         // the time; those it does not reach are said to be unread.
@@ -182,14 +182,14 @@ impl Daemon {
         }
     }
 
-    /// How long a brief gives git, in all, to list and read checkouts
-    /// nothing has read yet: [`COLD_READ`], or what a test set.
-    fn cold_read(&self) -> std::time::Duration {
+    /// Use the reader's budget for listing and reading checkouts unless a
+    /// test needs to force the deadline or allow for a slow machine.
+    pub(super) fn cold_read(&self, budget: std::time::Duration) -> std::time::Duration {
         #[cfg(test)]
         if let Some(bound) = *lock(&self.cold_read) {
             return bound;
         }
-        COLD_READ
+        budget
     }
 
     /// Bound a brief's cold reads in a test: a long bound where the test

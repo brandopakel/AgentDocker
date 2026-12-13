@@ -333,22 +333,38 @@ impl Daemon {
 
     /// Read where each of `checkouts` of `project` stands
     /// (`vcs::standing`), off the lock and within `budget` in all, unless
-    /// that project's checkouts are being read already: a tick and a brief
-    /// share one scan. A checkout the budget does not reach keeps what was
-    /// known of it, and git is stopped at the budget's end. Each answer is
-    /// published only while its checkout is still the project's, since the
-    /// project's checkouts may change while git is asked.
+    /// another reader is already scanning this project. In that case wait
+    /// up to the same budget for its results. A checkout the budget does
+    /// not reach keeps its previous reading. Git is stopped at the end of
+    /// the budget. Only publish for a checkout that still belongs to the
+    /// project when git answers.
     pub(super) async fn read_standings(
         &self,
         project: &ProjectId,
         checkouts: Vec<PathBuf>,
         budget: std::time::Duration,
     ) {
-        if checkouts.is_empty() || !lock(&self.state).checkout_scans.insert(project.clone()) {
+        if checkouts.is_empty() || budget.is_zero() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + budget;
+        let scanning = {
+            let mut state = lock(&self.state);
+            if let Some(scan) = state.checkout_scans.get(project) {
+                Some(scan.subscribe())
+            } else {
+                state
+                    .checkout_scans
+                    .insert(project.clone(), watch::channel(()).0);
+                None
+            }
+        };
+        if let Some(mut scan) = scanning {
+            // A board opened during the first tick needs its result too.
+            let _ = tokio::time::timeout(budget, scan.changed()).await;
             return;
         }
         let read = tokio::task::spawn_blocking(move || {
-            let deadline = std::time::Instant::now() + budget;
             let mut read = Vec::new();
             for dir in checkouts {
                 let at = Utc::now();

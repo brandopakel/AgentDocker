@@ -8,6 +8,7 @@ pub mod agent;
 pub mod agentfile;
 pub mod board;
 pub mod brief;
+pub mod card_state;
 pub mod change;
 pub mod config;
 pub mod conversation;

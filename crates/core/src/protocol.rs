@@ -2782,6 +2782,8 @@ pub enum Response {
         /// none from a search. A list summary can include the prior
         /// ordinary lane and the first open prerequisite with the
         /// number of further open ones, even outside this page.
+        /// Optional work facts give the number of requests for changes,
+        /// whether one stands and whether the holder has an edit lease.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         times: Vec<crate::CardTimes>,
     },
