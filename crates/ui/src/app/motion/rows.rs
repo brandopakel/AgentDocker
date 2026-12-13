@@ -92,6 +92,33 @@ impl Rows {
         self.notify.set(false);
     }
 
+    /// A receipt moves only on forward evidence. Losing evidence snaps
+    /// back, and closing or reopening a line has no journey at all. A
+    /// constant empty word means no flap, alarm or speech on this row.
+    pub(in crate::app) fn delivery(
+        &self,
+        key: String,
+        station: Option<usize>,
+        animate: bool,
+    ) -> Player {
+        let forward = self
+            .rows
+            .borrow()
+            .get(&key)
+            .is_none_or(|r| r.borrow().target.station.as_ref().map(|(_, i)| *i) <= station);
+        self.player(
+            key,
+            Target {
+                word: String::new(),
+                label: String::new(),
+                standing: None,
+                station: station.map(|i| (i.to_string(), i)),
+            },
+            animate && forward,
+            false,
+        )
+    }
+
     pub(in crate::app) fn player(
         &self,
         key: String,

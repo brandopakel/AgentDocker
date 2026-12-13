@@ -512,7 +512,7 @@ names a state, and motion shows a change or continuing work.
   (`messages::hidden_kind`); their unread is read through as each list
   arrives (`App::read_hidden_conversations`, once per newest message), and
   the CLI reads them (`agentdocker history`, `agentdocker channels`). The
-  history groups messages into runs at render time — one mark and one header
+  history in Messages and threads groups messages into runs at render time — one mark and one header
   (the name, its time on the pointer, a *Question* or *Handoff* chip)
   until the sender or kind changes, five minutes
   pass or a message names the person — with flat rows in the full text
@@ -543,10 +543,25 @@ names a state, and motion shows a change or continuing work.
   shows its card in the direct conversation with whoever asked it. A
   conversation's header is its name, the topic on its tooltip, and a direct
   conversation's *Live* or *Ended* chip; a project's Chat has none. The
-  project chat's side panel lists the role ring, name (*status · 3m*
-  on its tooltip), meter, tool name and standing chip, the pull request chip and a chevron
-  to the agent's details,
-  under **All agents** and, when agents ask, **Answer N**.
+  project Chat log (`messages::log`) has an ink rule and one row per
+  message, separated by hairlines. Keep local time, still role ring
+  (solid Y for the person), name and text in columns. Fold the sender
+  above the text on narrow screens. Match whole card keys before folding
+  long text, using only this project's loaded cards. The board's key pill
+  sits in the text, with one accessible label for the original words.
+  Under the person's own message the chip keeps its words and detail.
+  Beside it a decorative three-stop line shows the least advanced
+  recipient. Only Delivered or Answered reaches the middle, only
+  Answered the end. Paused and Not delivered have alarm words.
+  Close the line without a train only when all deliveries have failed
+  permanently. Reuse the map's seven-step travel for a visible forward
+  change to the same message. First paint, backward changes, closure,
+  reduced motion and a return to view settle immediately.
+  **Agents here** beside the log and the narrow strip above it show the
+  role ring, name, meter, tool, standing chip, the Agents signal, pull
+  request and details chevron. The readiness words are on the signal's
+  tooltip and in the row's accessible name. Keep **All agents** and,
+  when agents ask, **Answer N**.
 - **Tools, Settings, Installation** (`app/tools_view.rs`). Tools is one card of
   rows: a two-letter mark on the tool's tint, the name beside its state chip
   (the part of its words that is the state; the rest and the version its

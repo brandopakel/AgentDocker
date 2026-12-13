@@ -123,8 +123,14 @@ once it is on screen.
 With no saved selection, the app opens on **All projects**, with sessions grouped
 under their project names. A saved project or Other sessions view is restored.
 **Projects** in the sidebar returns to All projects. Choosing a project opens
-its shared **Chat**, with the agents working there beside it. Under each of your
-own five newest messages in a conversation, one chip says where it stands
+its shared **Chat**, with the agents working there beside it. Each message has
+a row with the local time, a still role ring, the sender and the text. Your
+mark is a solid **Y**. The sender moves above the text when space is tight.
+A card key that matches a card already loaded for this project takes that
+card's colour on the map. The pill is part of the text. Other keys stay
+plain. The composer stays below the log.
+
+Under each of your five newest messages in a conversation, one chip says where it stands
 with the agents it went to, refreshed with the screen: the word for its
 loudest state — a problem before a wait, a wait before a delivery, a delivery
 before an answer — in that state's tone (*Paused*, *Not delivered*, *Waiting*,
@@ -135,7 +141,18 @@ say *answered*, *delivered*, *received by the model*, *shown to its session,
 not confirmed*, or why it still waits — *nothing connects its session to
 AgentDocker*, *waiting for its next prompt*, *waits until it checks in* (a
 browser agent, or a session away for hours), *waiting for you to stop typing
-in its terminal*, *delivery paused*, *session ended before taking it*. Nothing says *read*: the daemon cannot know it. **Agents** opens the
+in its terminal*, *delivery paused*, *session ended before taking it*. The
+daemon cannot tell whether anyone read the message.
+
+In **Chat** the three stops beside the chip mean sent, delivered and
+answered. The train moves to the middle once every recipient has taken
+the message or answered it. It reaches the end once everyone has answered.
+*Shown* and *Received* still leave it at sent. *Paused* has an alarm word
+and a muted train. When no recipient can ever take the message, the line
+closes and the train disappears. *Not delivered* stays visible. When only
+some deliveries fail, the train stays at sent and the chip gives the count.
+
+**Agents** opens the
 session list and **Board** the project's cards. **More** opens a menu of History,
 Files in use, Usage, AgentDocker commands and the project's Pin and Forget; the tab takes the name of the screen on view and is underlined only
 while one of those screens is open. **Pause…**, the project terminal and
@@ -191,6 +208,10 @@ evidence never claims more than that. A daemon predating the answer shows no
 such chips. Its terminal action is named for it (**Go to Terminal**, **Go to
 tmux pane**). Nothing is typed into the agent, and no second copy is started.
 An agent without a terminal to reach opens its details instead.
+
+In **Agents here** beside Chat, or in the strip above a narrow log, the
+three lights show the same readiness as on Agents. Point to them for the
+words. The agent's accessible name includes those words.
 
 In the chat roster and session list, the ring beside a name holds the
 initial of the first role shown for that agent. An empty ring means no role.
@@ -952,7 +973,8 @@ project's Chat the page header names it and the pane has none. The pane shows th
 last, with **Show earlier messages** at the top until the first is on view, a
 bare rule where the day turns and an accent rule before the unread part, each
 named for a reader (the day, *New*); a question keeps
-its card (Answer, Allow, Deny) in place. Messages from one sender run together
+its card (Answer, Allow, Deny) in place. In Messages and threads, messages
+from one sender run together
 under one mark and one header — the name and the time it was sent, in the
 computer's own timezone and in the time format its system uses (12- or
 24-hour, as the operating system's settings say), with the day on the name's

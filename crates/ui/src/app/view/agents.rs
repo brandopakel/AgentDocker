@@ -1,7 +1,6 @@
 //! The Agents list. One selectable row, including when its columns reflow.
 use super::*;
-use crate::app::send_readiness::Readiness;
-use agentdocker_core::readiness::{Decision, Fix, State};
+use agentdocker_core::readiness::{Decision, Fix};
 use iced::{Length::FillPortion, widget::column};
 
 impl App {
@@ -240,7 +239,7 @@ impl App {
             state = state.push(chip);
         }
         let fix = self.row_fix(agent, &name, &decision, c);
-        let signal = signal(lamp(readiness, pending), words, fix, c);
+        let signal = signal(crate::app::signal::lamps(readiness, pending), words, fix, c);
         let content = layout.arrange([
             named,
             role.into(),
@@ -333,66 +332,9 @@ impl App {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lamp {
-    Red,
-    Amber,
-    Green,
-    Dark,
-}
-
-/// No fallback. Each new readiness needs both words and an explicit lens.
-fn lamp(readiness: Readiness, pending: bool) -> Lamp {
-    match readiness {
-        Readiness::Decided(State::Ready { .. } | State::StandingBy) => Lamp::Green,
-        Readiness::Sending
-        | Readiness::Unavailable
-        | Readiness::Decided(
-            State::AwaitsCheckIn
-            | State::AwaitsFirstPrompt
-            | State::WaitsForPrompt
-            | State::HeldForTyping
-            | State::HeldForDraft,
-        ) => Lamp::Amber,
-        Readiness::Decided(State::Ended) if !pending => Lamp::Dark,
-        Readiness::Decided(
-            State::Ended
-            | State::StandbyEnded
-            | State::Paused
-            | State::Silent
-            | State::Unreachable
-            | State::ProviderBlocked(_),
-        ) => Lamp::Red,
-    }
-}
-
 type Cell = Element<'static, Message>;
 
-fn signal(lamp: Lamp, words: String, fix: Option<Cell>, c: Colors) -> Cell {
-    let mut lenses = row![].spacing(5);
-    for (index, lens) in [Lamp::Red, Lamp::Amber, Lamp::Green]
-        .into_iter()
-        .enumerate()
-    {
-        let color = style::LAMPS[if lamp == lens { index } else { 3 }];
-        lenses = lenses.push(
-            container(Space::new())
-                .width(12)
-                .height(12)
-                .style(move |_| container::Style {
-                    background: Some(color.into()),
-                    border: iced::Border::default().rounded(6),
-                    ..Default::default()
-                }),
-        );
-    }
-    let housing = container(lenses)
-        .padding([6, 8])
-        .style(|_| container::Style {
-            background: Some(style::INK.into()),
-            border: iced::Border::default().rounded(12),
-            ..Default::default()
-        });
+fn signal(housing: Cell, words: String, fix: Option<Cell>, c: Colors) -> Cell {
     let message = row![cell_text(words, c)]
         .extend(fix)
         .align_y(Center)

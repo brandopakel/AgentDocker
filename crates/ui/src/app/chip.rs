@@ -316,7 +316,7 @@ fn delivery_icon(state: agentdocker_core::delivery::State) -> Option<Icon> {
 pub(super) fn delivery(
     id: impl Into<String>,
     states: &[agentdocker_core::delivery::State],
-) -> Option<Chip> {
+) -> Option<(Chip, agentdocker_core::delivery::State)> {
     let rank = |state: agentdocker_core::delivery::State| match delivery_tone(state) {
         Tone::Attention | Tone::Alert => 0,
         Tone::Neutral => 1,
@@ -331,11 +331,9 @@ pub(super) fn delivery(
         all if alike == all => format!("{word} · {all}"),
         all => format!("{word} · {alike} of {all}"),
     };
-    Some(Chip::new(
-        id,
-        delivery_icon(lead),
-        words,
-        delivery_tone(lead),
+    Some((
+        Chip::new(id, delivery_icon(lead), words, delivery_tone(lead)),
+        lead,
     ))
 }
 
@@ -451,7 +449,7 @@ mod tests {
     /// recipients it is true of.
     #[test]
     fn a_delivery_chip_says_the_loudest_state_and_how_many() {
-        let words = |states: &[D]| delivery("d", states).map(|c| (c.words, c.tone));
+        let words = |states: &[D]| delivery("d", states).map(|(c, _)| (c.words, c.tone));
         assert_eq!(words(&[]), None);
         assert_eq!(
             words(&[D::Delivered]),

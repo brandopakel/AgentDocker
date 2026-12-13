@@ -6,6 +6,8 @@ use super::view::testing::{Focused, Window};
 use super::*;
 use agentdocker_core::{AgentSpec, AgentStatus, ProjectRef};
 
+mod chat;
+
 fn app() -> App {
     let (commands, _requests) = queue::channel();
     let (_messages, results) = std::sync::mpsc::sync_channel(MESSAGE_CAPACITY);

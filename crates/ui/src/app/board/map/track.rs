@@ -201,6 +201,88 @@ fn draw_word(player: &Player, p: &mut Paint<'_>, start: f32, y: f32, c: Colors) 
     }
 }
 
+/// The three stops under a project message. The adjacent chip owns
+/// all the words, including the per-recipient detail.
+pub(in crate::app) struct DeliveryTrack {
+    pub player: Player,
+    pub colors: Colors,
+    pub closed: bool,
+    pub muted: bool,
+}
+
+impl Widget<Message, iced::Theme, iced::Renderer> for DeliveryTrack {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(96.), Length::Fixed(24.))
+    }
+    fn layout(
+        &mut self,
+        _: &mut Tree,
+        _: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let size = self.size();
+        layout::Node::new(limits.resolve(size.width, size.height, Size::ZERO))
+    }
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let area = layout.bounds();
+        if area.intersects(viewport) {
+            let mut p = Paint(renderer);
+            let c = self.colors;
+            let y = area.center_y();
+            if self.closed {
+                p.shape(
+                    bounds(area.x, y - 5., area.width, 10.),
+                    5.,
+                    Color::TRANSPARENT,
+                    style::LISTENING,
+                    2.,
+                );
+                return;
+            }
+            let ink = if self.muted { c.muted } else { c.text };
+            let station = |index: f32| area.x + 9. + (area.width - 18.) * index / 2.;
+            let x = station(self.player.position() - 0.5);
+            p.fill(bounds(area.x, y - 2., area.width, 4.), c.line);
+            p.fill(bounds(area.x, y - 2., x - area.x, 4.), ink);
+            for i in 0..3 {
+                p.shape(
+                    bounds(station(i as f32) - 5., y - 5., 10., 10.),
+                    5.,
+                    c.raised,
+                    ink,
+                    3.,
+                );
+            }
+            p.shape(bounds(x - 9., y - 6., 18., 12.), 4., ink, ink, 0.);
+        }
+    }
+    fn update(
+        &mut self,
+        _: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &iced::Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            self.player
+                .update(*now, layout.bounds().intersects(viewport), shell);
+        }
+    }
+}
+
 /// The same nine tiles in a session row, without a track.
 pub(in crate::app) struct Flap {
     pub player: Player,

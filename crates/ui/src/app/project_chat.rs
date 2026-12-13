@@ -10,7 +10,7 @@ use iced::{
     widget::{Space, column, container, row, scrollable, text},
 };
 
-pub(super) const ROSTER_WIDTH: f32 = 380.0;
+pub(super) const ROSTER_WIDTH: f32 = 448.0;
 
 impl App {
     pub(super) fn open_project_chat(&mut self) {
@@ -138,6 +138,14 @@ impl App {
         }
     }
 
+    /// The signal has no node or action. The session says its own readiness.
+    fn chat_signal(&self, agent: &AgentRecord, c: Colors) -> (String, Element<'static, Message>) {
+        let readiness = self.input_readiness(agent);
+        let words = readiness.chip_for("", agent).words;
+        let signal = super::view::tip(super::signal::lamps(readiness, false), words.clone(), c);
+        (words, signal)
+    }
+
     /// The side panel beside shared chat: a header with the count and the
     /// way to every agent, what the agents are waiting on, and one row per
     /// agent with its meter, tool, standing and terminal action.
@@ -147,7 +155,11 @@ impl App {
         let mut body = column![
             container(
                 row![
-                    Space::new().width(Fill),
+                    text("Agents here")
+                        .font(style::HEADING)
+                        .size(18)
+                        .color(c.text)
+                        .width(Fill),
                     link(
                         "chat-all-agents",
                         "All agents",
@@ -206,6 +218,7 @@ impl App {
         for agent in agents {
             let id = agent.id.to_string();
             let name = self.display_name(agent);
+            let (readiness, lamps) = self.chat_signal(agent, c);
             // The agent is where its terminal is: clicking it goes there,
             // and its details are one step aside.
             let reachable = Self::terminal_reachable(agent);
@@ -217,7 +230,7 @@ impl App {
             let unviewed = self.shell.unviewed_done.contains(&id);
             let standing = self.standing(agent);
             let attention = standing.calls_for_attention();
-            let status = self.chat_agent_status(agent);
+            let status = format!("{} · {readiness}", self.chat_agent_status(agent));
             // The name is cut before the chip is: the state always shows.
             let who = row![
                 self.metered_name(
@@ -237,13 +250,14 @@ impl App {
                 ),
                 small(agent_tool_label(agent), c),
                 standing_chip(format!("chat-standing-{id}"), standing, c),
+                lamps,
             ]
             .spacing(8)
             .align_y(Center);
             let open = custom(
                 format!("chat-agent-{id}"),
                 format!(
-                    "{name} · {} · {} · {}{}",
+                    "{name} · {} · {} · {readiness} · {}{}",
                     standing.label(),
                     agent_tool_label(agent),
                     if reachable {
@@ -280,9 +294,11 @@ impl App {
                     iced::Length::Shrink,
                 ));
             }
-            rows = rows.push(line);
+            rows = rows.push(line).push(rule(c));
         }
-        body.push(rows).into()
+        body.push(super::messages::log::top_rule(c))
+            .push(rows)
+            .into()
     }
 
     /// The same, in a narrow window: one line of agents above the chat —
@@ -318,6 +334,7 @@ impl App {
         for agent in agents {
             let id = agent.id.to_string();
             let name = self.display_name(agent);
+            let (readiness, lamps) = self.chat_signal(agent, c);
             let reachable = Self::terminal_reachable(agent);
             let go = if reachable {
                 (!self.shell.terminal_opening).then(|| Message::OpenAgentTerminal(id.clone()))
@@ -355,13 +372,14 @@ impl App {
                 ),
                 small(agent_tool_label(agent), c),
                 standing_chip(format!("chat-strip-standing-{id}"), standing, c),
+                lamps,
             ]
             .spacing(6)
             .align_y(Center);
             strip = strip.push(custom(
                 format!("chat-agent-{id}"),
                 format!(
-                    "{label} · {} · {}",
+                    "{label} · {} · {} · {readiness}",
                     standing.label(),
                     agent_tool_label(agent)
                 ),

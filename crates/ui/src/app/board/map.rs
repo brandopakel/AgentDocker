@@ -13,10 +13,10 @@ use iced::{
 };
 
 mod track;
-pub(in crate::app) use track::Flap;
 pub(super) use track::Track;
 #[cfg(test)]
 pub(in crate::app) use track::sample_track;
+pub(in crate::app) use track::{DeliveryTrack, Flap};
 
 const RESERVE: f32 = 108.;
 const STATE: f32 = 164.;
