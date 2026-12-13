@@ -2777,7 +2777,9 @@ pub enum Response {
         #[serde(default)]
         more: bool,
         /// Each card's time in its lanes (`timing::card_times`), by card;
-        /// none from a search.
+        /// none from a search. A list summary can include the prior
+        /// ordinary lane and the first open prerequisite with the
+        /// number of further open ones, even outside this page.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         times: Vec<crate::CardTimes>,
     },

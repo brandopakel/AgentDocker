@@ -374,16 +374,19 @@ The app remembers the selected project and keeps quiet projects available.
 - **Pause…** on the project header asks for a reason and tells every agent in
   the project to hold; the daemon refuses their new leases until **Resume**.
   What an agent already holds, it keeps; only you can pause or resume.
-- **Board** is the project's cards, lane by lane: type a title at the foot of
-  a lane to file one there, drag a card to move it, click it to open it in
-  place (its fields, comments and history). Agents pull the next ready card;
-  a lane says its count and turns red past its limit. The toolbar searches,
+- **Board** shows each card on a line. Its train marks the station it
+  reached. An amber signal says *Waiting* and a red one says *Blocked*.
+  Open a Done or Cancelled group at the bottom to see its cards.
+  Add a card at a lane heading, drag a card to move it or click to open
+  its fields, comments and history under the row. Agents pull the next ready
+  card. A lane heading shows its count and turns red past its limit.
+  The toolbar searches,
   shows only high-priority cards, those waiting on something, those waiting
   for you, those nobody holds, those an agent holds, yours and your agents'
   (cards you hold and those held by agents you launched from the app, your
   own terminal or a card, or by Claude Code and Codex sessions you started
   yourself in a terminal app or IDE) or those with some tags,
-  switches between lanes and a table of every card (`v`), between roomy and
+  switches between the map and a table of every card (`v`), between roomy and
   compact cards (`d`), switches boards, and edits a board's lanes, tags and
   rules. `n` adds a card to the first lane, `/` searches, Esc closes what is
   open. An open card keeps its plan, files and links (open, copy, add,
@@ -1710,8 +1713,8 @@ Current behaviour that the sections above do not already state, by area.
   with no card), sees its own (`my_tasks`), files a plan at once
   (`create_tasks`) and comments as it goes; you hear nothing you did not do,
   and an agent hears when you move, hand or comment on its card. The desktop
-  board files with a line at a lane's foot, moves by drag, and opens a card
-  in place.
+  board files from a lane's heading, moves by drag and opens a card
+  under its row.
 
 
 ### Messaging and delivery
