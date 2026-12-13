@@ -982,7 +982,7 @@ impl Store {
             params![
                 project.as_str(),
                 serde_json::to_string(branches)?,
-                agentdocker_core::gate::VERDICTS_PER_PROJECT + 1
+                i64::try_from(agentdocker_core::gate::VERDICTS_PER_PROJECT + 1)?
             ],
             |row| row.get::<_, String>(0),
         )?;

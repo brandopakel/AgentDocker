@@ -528,6 +528,19 @@ mod tests {
         let row = Route::new(&task, &board, None, known, true, colors);
         assert_eq!(row.word, "WAITING");
         assert_eq!(row.blocker.unwrap().id, other.id);
+        task.due = chrono::Local::now().date_naive().pred_opt();
+        let alarm = Route::new(&task, &board, None, known, false, colors);
+        assert_eq!(alarm.word, "OVERDUE");
+        assert!(alarm.waiting && alarm.blocker.is_some());
+        times.work = Some(agentdocker_core::card_state::Work {
+            changes: true,
+            ..Default::default()
+        });
+        let alarm = Route::new(&task, &board, Some(&times), known, false, colors);
+        assert_eq!(alarm.word, "CHANGES");
+        assert!(alarm.waiting && alarm.blocker.is_some());
+        task.due = None;
+        times.work = None;
         // A newer summary supersedes an older loaded page.
         times.prerequisites = Some(Prerequisites::default());
         assert_eq!(
@@ -544,7 +557,10 @@ mod tests {
             (Column::Done, "DONE"),
         ] {
             task.column = column;
-            assert_eq!(state(&task, true, true), word);
+            assert_eq!(
+                Route::new(&task, &board, Some(&times), known, true, colors).word,
+                word
+            );
         }
     }
 }

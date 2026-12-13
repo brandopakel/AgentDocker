@@ -2669,7 +2669,7 @@ mod tests {
             "{words}"
         );
         assert!(
-            texts.iter().any(|t| t == "Not being worked on"),
+            !texts.iter().any(|t| t == "Not being worked on"),
             "{texts:?}"
         );
         // Worked, with the holder's lease: held.

@@ -1413,7 +1413,12 @@ impl Store {
         let mut statement=self.conn.prepare_cached(
             "SELECT since,until,value FROM usage_holdings WHERE agent=?1 AND kind=?2 AND until>?3 ORDER BY until DESC LIMIT ?4")?;
         let rows = statement.query_map(
-            params![agent.as_str(), HELD_CARD, text(since), limit],
+            params![
+                agent.as_str(),
+                HELD_CARD,
+                text(since),
+                i64::try_from(limit)?
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,

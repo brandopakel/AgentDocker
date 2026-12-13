@@ -91,7 +91,12 @@ impl Store {
             "SELECT branch,commit_id,basis,at FROM authorship_history WHERE project=?1 AND agent=?2 AND at>=?3 ORDER BY at DESC LIMIT ?4")?;
         let lower = since.format("%Y-%m-%dT%H:%M:%S").to_string();
         let rows = statement.query_map(
-            params![project.as_str(), agent.as_str(), lower, limit],
+            params![
+                project.as_str(),
+                agent.as_str(),
+                lower,
+                i64::try_from(limit)?
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
