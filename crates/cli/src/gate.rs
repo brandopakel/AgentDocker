@@ -22,6 +22,13 @@ use anyhow::{Context, Result, bail, ensure};
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The commit status context the gate sets.
 pub const STATUS_CONTEXT: &str = "agentdocker/review";
+/// Where a repository lists the GitHub Actions check runs a pull request's
+/// head must pass before merge, read from the pull request's base branch.
+pub const GATE_CONFIG_PATH: &str = ".config/agentdocker/gate.toml";
+/// The most check-run pages read for one commit (`20 * 100 = 2,000` runs).
+const MAX_CHECK_RUN_PAGES: usize = 20;
+/// The most review-thread pages read for one pull request (`20 * 100 = 2,000` threads).
+const MAX_THREAD_PAGES: usize = 20;
 
 #[derive(clap::Args, Debug)]
 pub struct VerdictArgs {
@@ -100,6 +107,9 @@ pub struct GateArgs {
     /// Project id, root or unique prefix (default: the asker's, or this checkout's).
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
+    /// Additional GitHub Actions check run required on a pull request's head (repeatable; adds to `.config/agentdocker/gate.toml` on the base branch, never replaces or waives it).
+    #[arg(long = "require-check", value_name = "NAME")]
+    require_check: Vec<String>,
     /// Also set the answer as the `agentdocker/review` commit status on GitHub.
     #[arg(long)]
     publish: bool,
@@ -437,37 +447,873 @@ async fn read_target(
     }
 }
 
-/// The branch and commit a gate is asked about.
-fn branch_and_head(target: &str, head: Option<&str>) -> Result<(String, String)> {
-    if let Some(number) = pull_request(target) {
-        let found = tool(&[
-            "gh",
-            "pr",
-            "view",
-            &number.to_string(),
-            "--json",
-            "headRefName,headRefOid",
-        ])?;
-        let found: serde_json::Value =
-            serde_json::from_str(&found).context("`gh pr view` gave no pull request")?;
-        let branch = found["headRefName"]
-            .as_str()
-            .context("the pull request names no branch")?
-            .to_owned();
-        let head = match head {
-            Some(head) => commit(head)?,
-            None => found["headRefOid"]
-                .as_str()
-                .context("the pull request names no head commit")?
-                .to_owned(),
-        };
-        return Ok((branch, head));
+/// The branch and commit a branch-target gate is asked about.
+fn branch_target_head(branch: &str, head: Option<&str>) -> Result<String> {
+    match head {
+        Some(head) => commit(head),
+        None => remote_head(branch),
     }
-    let head = match head {
-        Some(head) => commit(head)?,
-        None => remote_head(target)?,
+}
+
+/// Whether a pull request meets all merge conditions (review pass, zero open
+/// review threads, and required CI checks green or unconfigured).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MergeState {
+    Ready,
+    Waiting,
+}
+
+impl MergeState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Waiting => "waiting",
+        }
+    }
+}
+
+/// Aggregate state of the required GitHub Actions check runs on a pull
+/// request's exact head commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CiState {
+    Green,
+    Pending,
+    Failed,
+    Cancelled,
+    Missing,
+    Unknown,
+    Unconfigured,
+}
+
+impl CiState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Missing => "missing",
+            Self::Unknown => "unknown",
+            Self::Unconfigured => "unconfigured",
+        }
+    }
+
+    fn allows_merge(self) -> bool {
+        matches!(self, Self::Green | Self::Unconfigured)
+    }
+}
+
+/// State of one required GitHub Actions check run on the exact head commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckState {
+    Green,
+    Pending,
+    Failed,
+    Cancelled,
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct CheckOutcome {
+    name: String,
+    state: CheckState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conclusion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct CiEvaluation {
+    state: CiState,
+    conflict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    checks: Vec<CheckOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct OpenThread {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u64>,
+    author: String,
+    summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum ThreadsEvaluation {
+    Counted { open: usize, items: Vec<OpenThread> },
+    Unknown { reason: String },
+}
+
+impl ThreadsEvaluation {
+    fn allows_merge(&self) -> bool {
+        matches!(self, Self::Counted { open: 0, .. })
+    }
+
+    fn token(&self) -> String {
+        match self {
+            Self::Counted { open, .. } => open.to_string(),
+            Self::Unknown { .. } => "unknown".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrGateEvaluation {
+    pr: u64,
+    base_ref: String,
+    merge: MergeState,
+    threads: ThreadsEvaluation,
+    ci: CiEvaluation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateConfigFile {
+    required_checks: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BaseConfig {
+    /// Base branch has no `.config/agentdocker/gate.toml`.
+    Absent,
+    /// Valid required check names read from the base branch commit.
+    Checks(Vec<String>),
+    /// File existed on base branch but could not be read or parsed, or GitHub failed.
+    Invalid(String),
+}
+
+fn parse_gate_config(text: &str) -> Result<Vec<String>, String> {
+    let parsed: GateConfigFile =
+        toml::from_str(text).map_err(|error| format!("invalid {GATE_CONFIG_PATH}: {error}"))?;
+    let mut checks = Vec::new();
+    for raw in parsed.required_checks {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "invalid {GATE_CONFIG_PATH}: required_checks contains an empty name"
+            ));
+        }
+        if !checks.iter().any(|existing| existing == trimmed) {
+            checks.push(trimmed.to_owned());
+        }
+    }
+    if checks.is_empty() {
+        return Err(format!(
+            "invalid {GATE_CONFIG_PATH}: required_checks must list at least one check"
+        ));
+    }
+    Ok(checks)
+}
+
+/// Combine the base branch's config with repeatable `--require-check` flags.
+/// Flags only add to the base list; they never replace or waive a base check,
+/// and never turn an invalid/unreadable base config green.
+fn resolve_required_checks(
+    base: BaseConfig,
+    extra: &[String],
+) -> Result<Option<Vec<String>>, String> {
+    match base {
+        BaseConfig::Invalid(reason) => Err(reason),
+        BaseConfig::Absent => {
+            if extra.is_empty() {
+                return Ok(None);
+            }
+            let mut checks = Vec::new();
+            for name in extra {
+                if !checks.iter().any(|existing| existing == name) {
+                    checks.push(name.clone());
+                }
+            }
+            Ok(Some(checks))
+        }
+        BaseConfig::Checks(mut checks) => {
+            for name in extra {
+                if !checks.iter().any(|existing| existing == name) {
+                    checks.push(name.clone());
+                }
+            }
+            Ok(Some(checks))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+struct GitHubCheckApp {
+    slug: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+struct GitHubCheckRun {
+    id: u64,
+    name: String,
+    head_sha: String,
+    status: String,
+    conclusion: Option<String>,
+    app: Option<GitHubCheckApp>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct GitHubCheckRunsPage {
+    check_runs: Vec<GitHubCheckRun>,
+}
+
+fn classify_check_run(run: &GitHubCheckRun) -> CheckState {
+    if !run.status.eq_ignore_ascii_case("completed") {
+        return CheckState::Pending;
+    }
+    match run
+        .conclusion
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("success") => CheckState::Green,
+        Some("cancelled") => CheckState::Cancelled,
+        // `failure`, `timed_out`, `action_required`, `startup_failure`,
+        // `skipped`, `neutral`, `stale`, missing, or unknown: never green.
+        _ => CheckState::Failed,
+    }
+}
+
+fn evaluate_ci(
+    required: &[String],
+    head: &str,
+    runs: &[GitHubCheckRun],
+    conflict: bool,
+) -> CiEvaluation {
+    let mut checks = Vec::with_capacity(required.len());
+    for name in required {
+        let latest = runs
+            .iter()
+            .filter(|run| {
+                run.head_sha == head
+                    && run.name == *name
+                    && run
+                        .app
+                        .as_ref()
+                        .and_then(|app| app.slug.as_deref())
+                        .is_some_and(|slug| slug == "github-actions")
+            })
+            .max_by_key(|run| run.id);
+        let outcome = match latest {
+            None => CheckOutcome {
+                name: name.clone(),
+                state: CheckState::Missing,
+                status: None,
+                conclusion: None,
+                id: None,
+            },
+            Some(run) => CheckOutcome {
+                name: name.clone(),
+                state: classify_check_run(run),
+                status: Some(run.status.clone()),
+                conclusion: run.conclusion.clone(),
+                id: Some(run.id),
+            },
+        };
+        checks.push(outcome);
+    }
+    let state = if checks.iter().any(|c| c.state == CheckState::Failed) {
+        CiState::Failed
+    } else if checks.iter().any(|c| c.state == CheckState::Cancelled) {
+        CiState::Cancelled
+    } else if checks.iter().any(|c| c.state == CheckState::Missing) {
+        CiState::Missing
+    } else if checks.iter().any(|c| c.state == CheckState::Pending) {
+        CiState::Pending
+    } else {
+        CiState::Green
     };
-    Ok((target.to_owned(), head))
+    CiEvaluation {
+        state,
+        conflict,
+        reason: None,
+        checks,
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct GraphQlThreadCommentAuthor {
+    login: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct GraphQlThreadComment {
+    author: Option<GraphQlThreadCommentAuthor>,
+    body: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct GraphQlThreadComments {
+    #[serde(default)]
+    nodes: Vec<Option<GraphQlThreadComment>>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlReviewThread {
+    is_resolved: bool,
+    is_outdated: bool,
+    path: Option<String>,
+    line: Option<u64>,
+    comments: Option<GraphQlThreadComments>,
+}
+
+fn first_prose_line(body: &str) -> String {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("<!--")
+            || trimmed.chars().all(|c| matches!(c, '-' | '*' | '_'))
+        {
+            continue;
+        }
+        return trimmed.to_owned();
+    }
+    String::new()
+}
+
+/// Same rule as `scripts/pr_threads.py`: unresolved and not outdated.
+fn filter_open_threads(threads: &[GraphQlReviewThread]) -> Vec<OpenThread> {
+    threads
+        .iter()
+        .filter(|thread| !thread.is_resolved && !thread.is_outdated)
+        .map(|thread| {
+            let first = thread
+                .comments
+                .as_ref()
+                .and_then(|c| c.nodes.first())
+                .and_then(|c| c.as_ref());
+            let author = first
+                .and_then(|c| c.author.as_ref())
+                .and_then(|a| a.login.as_deref())
+                .unwrap_or("unknown")
+                .to_owned();
+            let summary = first
+                .and_then(|c| c.body.as_deref())
+                .map(first_prose_line)
+                .unwrap_or_default();
+            OpenThread {
+                path: thread.path.clone(),
+                line: thread.line,
+                author,
+                summary,
+            }
+        })
+        .collect()
+}
+
+fn pr_merge_state(gate: &Gate, threads: &ThreadsEvaluation, ci: &CiEvaluation) -> MergeState {
+    if gate.approved() && threads.allows_merge() && ci.state.allows_merge() {
+        MergeState::Ready
+    } else {
+        MergeState::Waiting
+    }
+}
+
+fn check_detail(check: &CheckOutcome) -> String {
+    let status = match check.state {
+        CheckState::Green => "success".to_owned(),
+        CheckState::Missing => "missing".to_owned(),
+        CheckState::Cancelled => "cancelled".to_owned(),
+        CheckState::Pending => check
+            .status
+            .as_deref()
+            .unwrap_or("pending")
+            .to_ascii_lowercase(),
+        CheckState::Failed => check
+            .conclusion
+            .as_deref()
+            .unwrap_or("failed")
+            .to_ascii_lowercase(),
+    };
+    format!("{}: {status}", check.name)
+}
+
+fn pr_human_line(gate: &Gate, branch: &str, head: &str, eval: &PrGateEvaluation) -> String {
+    if eval.merge == MergeState::Ready {
+        let reviewer = gate
+            .verdict()
+            .map(who)
+            .unwrap_or_else(|| "unknown".to_owned());
+        let ci_word = match eval.ci.state {
+            CiState::Green => format!(
+                "CI green ({}/{})",
+                eval.ci.checks.len(),
+                eval.ci.checks.len()
+            ),
+            CiState::Unconfigured => "CI unconfigured".to_owned(),
+            other => format!("CI {}", other.as_str()),
+        };
+        return format!(
+            "mergeable: #{} {branch} at {} (review approved by {reviewer}; threads 0 open; {ci_word})",
+            eval.pr,
+            short(head)
+        );
+    }
+    let mut missing = Vec::new();
+    if !gate.approved() {
+        missing.push(format!("review: {}", said(gate, branch, head)));
+    }
+    match &eval.threads {
+        ThreadsEvaluation::Counted { open: 0, .. } => {}
+        ThreadsEvaluation::Counted { open, .. } => {
+            missing.push(format!("threads: {open} open"));
+        }
+        ThreadsEvaluation::Unknown { reason } => {
+            missing.push(format!("threads: unknown ({reason})"));
+        }
+    }
+    if !eval.ci.state.allows_merge() {
+        let mut ci_msg = match eval.ci.state {
+            CiState::Unknown => format!(
+                "CI unknown ({})",
+                eval.ci
+                    .reason
+                    .as_deref()
+                    .unwrap_or("GitHub checks could not be read")
+            ),
+            other => {
+                let failing: Vec<String> = eval
+                    .ci
+                    .checks
+                    .iter()
+                    .filter(|c| c.state != CheckState::Green)
+                    .map(check_detail)
+                    .collect();
+                if failing.is_empty() {
+                    format!("CI {}", other.as_str())
+                } else {
+                    format!("CI {} ({})", other.as_str(), failing.join(", "))
+                }
+            }
+        };
+        if eval.ci.conflict && eval.ci.state == CiState::Missing {
+            ci_msg.push_str(&format!(
+                "; pull request conflicts with {} (no CI run until resolved)",
+                eval.base_ref
+            ));
+        }
+        missing.push(ci_msg);
+    }
+    format!(
+        "waiting: #{} {branch} at {} — {}",
+        eval.pr,
+        short(head),
+        missing.join("; ")
+    )
+}
+
+/// One parseable line for `agentdocker gate <PR>`: keeps `gate=<review state>`
+/// first with its existing meaning, adds `merge=`, `ci=`, and `threads=` as
+/// single `key=value` tokens, and keeps `by=<reviewer>` last.
+fn pr_machine_line(gate: &Gate, branch: &str, head: &str, eval: &PrGateEvaluation) -> String {
+    let mut line = format!(
+        "gate={} merge={} ci={} threads={} branch={branch} head={head}",
+        gate.as_str(),
+        eval.merge.as_str(),
+        eval.ci.state.as_str(),
+        eval.threads.token()
+    );
+    if let Some(verdict) = gate.verdict() {
+        line.push(' ');
+        line.push_str(&verdict.line());
+    }
+    line
+}
+
+fn graphql_error(value: &serde_json::Value) -> Option<String> {
+    let errors = value.get("errors")?.as_array()?;
+    if errors.is_empty() {
+        return None;
+    }
+    let messages: Vec<&str> = errors
+        .iter()
+        .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+        .collect();
+    if messages.is_empty() {
+        Some("GitHub GraphQL returned an error".to_owned())
+    } else {
+        Some(messages.join("; "))
+    }
+}
+
+fn repo_owner_name(gh: &str, dir: &Path) -> Result<(String, String)> {
+    let raw = tool_of(dir, &[gh, "repo", "view", "--json", "owner,name"])
+        .context("cannot read repository owner and name with `gh`")?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).context("`gh repo view` did not return valid JSON")?;
+    let owner = value["owner"]["login"]
+        .as_str()
+        .context("`gh repo view` named no owner")?
+        .to_owned();
+    let name = value["name"]
+        .as_str()
+        .context("`gh repo view` named no repository name")?
+        .to_owned();
+    Ok((owner, name))
+}
+
+struct PrSnapshot {
+    branch: String,
+    head: String,
+    base_ref: String,
+    base_oid: String,
+    conflict: bool,
+    threads: ThreadsEvaluation,
+}
+
+const PR_SNAPSHOT_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefName
+      headRefOid
+      baseRefName
+      baseRefOid
+      baseRef { target { oid } }
+      mergeable
+      mergeStateStatus
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 1) { nodes { author { login } body } }
+        }
+      }
+    }
+  }
+}
+"#;
+
+fn fetch_pr_snapshot(
+    gh: &str,
+    dir: &Path,
+    owner: &str,
+    name: &str,
+    number: u64,
+) -> Result<PrSnapshot> {
+    let owner_arg = format!("owner={owner}");
+    let name_arg = format!("name={name}");
+    let number_arg = format!("number={number}");
+    let query_arg = format!("query={PR_SNAPSHOT_QUERY}");
+    let mut after: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut base_ref: Option<String> = None;
+    let mut base_oid: Option<String> = None;
+    let mut conflict = false;
+    let mut raw_threads: Vec<GraphQlReviewThread> = Vec::new();
+    let mut pages = 0usize;
+    let mut threads_error: Option<String> = None;
+
+    loop {
+        pages += 1;
+        if pages > MAX_THREAD_PAGES {
+            threads_error = Some(format!(
+                "pull request #{number} has more than {} pages of review threads",
+                MAX_THREAD_PAGES
+            ));
+            break;
+        }
+        let mut argv: Vec<&str> = vec![
+            gh,
+            "api",
+            "graphql",
+            "-f",
+            &query_arg,
+            "-F",
+            &owner_arg,
+            "-F",
+            &name_arg,
+            "-F",
+            &number_arg,
+        ];
+        let after_arg;
+        if let Some(cursor) = &after {
+            after_arg = format!("after={cursor}");
+            argv.push("-F");
+            argv.push(&after_arg);
+        }
+        let raw = match tool_of(dir, &argv) {
+            Ok(raw) => raw,
+            Err(error) => {
+                if branch.is_none() {
+                    return Err(error)
+                        .with_context(|| format!("cannot read pull request #{number}"));
+                }
+                threads_error = Some(format!("{error:#}"));
+                break;
+            }
+        };
+        let value: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                if branch.is_none() {
+                    return Err(error).context("`gh api graphql` did not return valid JSON");
+                }
+                threads_error = Some(format!("invalid GraphQL JSON: {error}"));
+                break;
+            }
+        };
+        if let Some(err) = graphql_error(&value) {
+            if branch.is_none() {
+                bail!("GitHub GraphQL error reading pull request #{number}: {err}");
+            }
+            threads_error = Some(err);
+            break;
+        }
+        let pr = &value["data"]["repository"]["pullRequest"];
+        if pr.is_null() {
+            bail!("pull request #{number} was not found");
+        }
+        if branch.is_none() {
+            branch = Some(
+                pr["headRefName"]
+                    .as_str()
+                    .context("the pull request names no branch")?
+                    .to_owned(),
+            );
+            head = Some(
+                pr["headRefOid"]
+                    .as_str()
+                    .context("the pull request names no head commit")?
+                    .to_owned(),
+            );
+            base_ref = Some(
+                pr["baseRefName"]
+                    .as_str()
+                    .context("the pull request names no base branch")?
+                    .to_owned(),
+            );
+            let oid = pr["baseRef"]["target"]["oid"]
+                .as_str()
+                .or_else(|| pr["baseRefOid"].as_str())
+                .context("the pull request names no base commit")?;
+            base_oid = Some(oid.to_owned());
+            conflict = pr["mergeable"].as_str() == Some("CONFLICTING")
+                || pr["mergeStateStatus"].as_str() == Some("DIRTY");
+        }
+        let page = &pr["reviewThreads"];
+        let nodes = page["nodes"]
+            .as_array()
+            .context("the pull request review threads did not list nodes")?;
+        for node in nodes {
+            if node.is_null() {
+                continue;
+            }
+            match serde_json::from_value::<GraphQlReviewThread>(node.clone()) {
+                Ok(thread) => raw_threads.push(thread),
+                Err(error) => {
+                    threads_error = Some(format!("cannot parse review thread: {error}"));
+                    break;
+                }
+            }
+        }
+        if threads_error.is_some() {
+            break;
+        }
+        if !page["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false) {
+            break;
+        }
+        match page["pageInfo"]["endCursor"].as_str() {
+            Some(cursor) => after = Some(cursor.to_owned()),
+            None => {
+                threads_error =
+                    Some("review threads pageInfo had hasNextPage without endCursor".to_owned());
+                break;
+            }
+        }
+    }
+
+    let threads = match threads_error {
+        Some(reason) => ThreadsEvaluation::Unknown { reason },
+        None => {
+            let items = filter_open_threads(&raw_threads);
+            let open = items.len();
+            ThreadsEvaluation::Counted { open, items }
+        }
+    };
+
+    Ok(PrSnapshot {
+        branch: branch.context("the pull request names no branch")?,
+        head: head.context("the pull request names no head commit")?,
+        base_ref: base_ref.context("the pull request names no base branch")?,
+        base_oid: base_oid.context("the pull request names no base commit")?,
+        conflict,
+        threads,
+    })
+}
+
+const BASE_CONFIG_QUERY: &str = r#"
+query($owner: String!, $name: String!, $expr: String!) {
+  repository(owner: $owner, name: $name) {
+    object(expression: $expr) {
+      __typename
+      ... on Blob {
+        text
+        isBinary
+      }
+    }
+  }
+}
+"#;
+
+fn fetch_base_config(gh: &str, dir: &Path, owner: &str, name: &str, base_oid: &str) -> BaseConfig {
+    if !agentdocker_core::gate::full_commit(base_oid) {
+        return BaseConfig::Invalid(format!("base commit {base_oid:?} is not a full commit id"));
+    }
+    let query_arg = format!("query={BASE_CONFIG_QUERY}");
+    let owner_arg = format!("owner={owner}");
+    let name_arg = format!("name={name}");
+    let expr_arg = format!("expr={base_oid}:{GATE_CONFIG_PATH}");
+    let raw = match tool_of(
+        dir,
+        &[
+            gh, "api", "graphql", "-f", &query_arg, "-F", &owner_arg, "-F", &name_arg, "-F",
+            &expr_arg,
+        ],
+    ) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return BaseConfig::Invalid(format!(
+                "cannot read {GATE_CONFIG_PATH} from base commit: {error:#}"
+            ));
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            return BaseConfig::Invalid(format!(
+                "invalid GraphQL JSON reading {GATE_CONFIG_PATH}: {error}"
+            ));
+        }
+    };
+    if let Some(err) = graphql_error(&value) {
+        return BaseConfig::Invalid(format!(
+            "GitHub GraphQL error reading {GATE_CONFIG_PATH}: {err}"
+        ));
+    }
+    let object = &value["data"]["repository"]["object"];
+    if object.is_null() {
+        return BaseConfig::Absent;
+    }
+    if object["__typename"].as_str() != Some("Blob")
+        || object["isBinary"].as_bool().unwrap_or(false)
+    {
+        return BaseConfig::Invalid(format!(
+            "{GATE_CONFIG_PATH} on base branch is not a text file"
+        ));
+    }
+    let Some(text) = object["text"].as_str() else {
+        return BaseConfig::Invalid(format!("{GATE_CONFIG_PATH} on base branch has no text"));
+    };
+    match parse_gate_config(text) {
+        Ok(checks) => BaseConfig::Checks(checks),
+        Err(reason) => BaseConfig::Invalid(reason),
+    }
+}
+
+fn fetch_check_runs(
+    gh: &str,
+    dir: &Path,
+    owner: &str,
+    name: &str,
+    head: &str,
+) -> Result<Vec<GitHubCheckRun>> {
+    let mut runs = Vec::new();
+    for page in 1..=MAX_CHECK_RUN_PAGES {
+        let endpoint =
+            format!("repos/{owner}/{name}/commits/{head}/check-runs?per_page=100&page={page}");
+        let raw = tool_of(dir, &[gh, "api", &endpoint])
+            .with_context(|| format!("cannot read GitHub check runs for {}", short(head)))?;
+        let parsed: GitHubCheckRunsPage =
+            serde_json::from_str(&raw).context("GitHub check-runs response did not parse")?;
+        let count = parsed.check_runs.len();
+        runs.extend(parsed.check_runs);
+        if count < 100 {
+            return Ok(runs);
+        }
+    }
+    bail!(
+        "commit {} has more than {} pages of check runs",
+        short(head),
+        MAX_CHECK_RUN_PAGES
+    );
+}
+
+fn commit_in(dir: &Path, reference: &str) -> Result<String> {
+    tool_of(
+        dir,
+        &[
+            "git",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{commit}}"),
+        ],
+    )
+    .with_context(|| format!("{reference} is not a commit this checkout knows"))
+}
+
+fn evaluate_pr_github(
+    gh: &str,
+    dir: &Path,
+    number: u64,
+    head_override: Option<&str>,
+    extra_checks: &[String],
+) -> Result<(String, String, String, ThreadsEvaluation, CiEvaluation)> {
+    let (owner, name) = repo_owner_name(gh, dir)?;
+    let snapshot = fetch_pr_snapshot(gh, dir, &owner, &name, number)?;
+    let head = match head_override {
+        Some(h) if agentdocker_core::gate::full_commit(h) => h.to_owned(),
+        Some(h) => commit_in(dir, h)?,
+        None => snapshot.head,
+    };
+    let base_config = fetch_base_config(gh, dir, &owner, &name, &snapshot.base_oid);
+    let ci = match resolve_required_checks(base_config, extra_checks) {
+        Err(reason) => CiEvaluation {
+            state: CiState::Unknown,
+            conflict: snapshot.conflict,
+            reason: Some(reason),
+            checks: Vec::new(),
+        },
+        Ok(None) => CiEvaluation {
+            state: CiState::Unconfigured,
+            conflict: snapshot.conflict,
+            reason: None,
+            checks: Vec::new(),
+        },
+        Ok(Some(required)) => match fetch_check_runs(gh, dir, &owner, &name, &head) {
+            Ok(runs) => evaluate_ci(&required, &head, &runs, snapshot.conflict),
+            Err(error) => CiEvaluation {
+                state: CiState::Unknown,
+                conflict: snapshot.conflict,
+                reason: Some(format!("{error:#}")),
+                checks: Vec::new(),
+            },
+        },
+    };
+    Ok((
+        snapshot.branch,
+        head,
+        snapshot.base_ref,
+        snapshot.threads,
+        ci,
+    ))
 }
 
 /// The branch's head on `origin` as it is now, asked of the remote rather
@@ -583,21 +1429,24 @@ fn status(gate: &Gate) -> (&'static str, String) {
     (state, description.chars().take(140).collect())
 }
 
-fn publish(gate: &Gate, head: &str) -> Result<()> {
+fn publish(dir: &Path, gate: &Gate, head: &str) -> Result<()> {
     let (state, description) = status(gate);
-    tool(&[
-        "gh",
-        "api",
-        "--method",
-        "POST",
-        &format!("repos/{{owner}}/{{repo}}/statuses/{head}"),
-        "-f",
-        &format!("state={state}"),
-        "-f",
-        &format!("context={STATUS_CONTEXT}"),
-        "-f",
-        &format!("description={description}"),
-    ])
+    tool_of(
+        dir,
+        &[
+            "gh",
+            "api",
+            "--method",
+            "POST",
+            &format!("repos/{{owner}}/{{repo}}/statuses/{head}"),
+            "-f",
+            &format!("state={state}"),
+            "-f",
+            &format!("context={STATUS_CONTEXT}"),
+            "-f",
+            &format!("description={description}"),
+        ],
+    )
     .context("cannot set the commit status on GitHub")?;
     Ok(())
 }
@@ -1019,10 +1868,20 @@ fn round(v: &CodeVerdict) -> String {
     said
 }
 
-/// Ask the gate. `Ok(true)` when the branch may land at that commit.
+/// Ask the gate. `Ok(true)` when a branch is approved at that commit, or
+/// when a pull request is mergeable (`merge=ready`: approved at its head,
+/// zero open review threads, and required CI checks green or unconfigured).
 pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
     let agent = sender::resolve(client, args.agent).await?;
-    let (branch, head) = branch_and_head(&args.target, args.head.as_deref())?;
+    let mut extra_checks = Vec::new();
+    for raw in &args.require_check {
+        let trimmed = raw.trim();
+        ensure!(
+            !trimmed.is_empty(),
+            "--require-check must name a non-empty GitHub Actions check"
+        );
+        extra_checks.push(trimmed.to_owned());
+    }
     // The role the daemon reads the gate for, as it takes it.
     let role = args
         .role
@@ -1031,6 +1890,62 @@ pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
         .filter(|r| !r.is_empty())
         .unwrap_or(GATE_ROLE)
         .to_owned();
+    if let Some(number) = pull_request(&args.target) {
+        let (dir, project_id) =
+            pr_project(client, args.project, agent.as_deref().unwrap_or(HUMAN)).await?;
+        let (branch, head, base_ref, threads, ci) =
+            evaluate_pr_github("gh", &dir, number, args.head.as_deref(), &extra_checks)?;
+        let request = Request::ReviewGate {
+            project: Some(project_id),
+            agent,
+            branch: branch.clone(),
+            head: head.clone(),
+            role: args.role,
+        };
+        let Response::ReviewGate { gate, superseded } = client.call(&request).await? else {
+            bail!("the daemon did not answer for the gate");
+        };
+        if args.publish {
+            publish(&dir, &gate, &head)?;
+        }
+        let merge = pr_merge_state(&gate, &threads, &ci);
+        let eval = PrGateEvaluation {
+            pr: number,
+            base_ref,
+            merge,
+            threads,
+            ci,
+        };
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "pr": eval.pr,
+                    "branch": branch,
+                    "head": head,
+                    "gate": gate,
+                    "superseded": superseded,
+                    "merge": eval.merge,
+                    "mergeable": eval.merge == MergeState::Ready,
+                    "threads": eval.threads,
+                    "ci": eval.ci,
+                }))?
+            );
+        } else {
+            println!("{}", pr_human_line(&gate, &branch, &head, &eval));
+            println!("{}", pr_machine_line(&gate, &branch, &head, &eval));
+            for line in set_aside(&superseded, &role) {
+                println!("{line}");
+            }
+        }
+        return Ok(eval.merge == MergeState::Ready);
+    }
+    ensure!(
+        extra_checks.is_empty(),
+        "--require-check applies to a pull request, not a branch"
+    );
+    let branch = args.target;
+    let head = branch_target_head(&branch, args.head.as_deref())?;
     let request = Request::ReviewGate {
         project: project(client, args.project, agent.as_deref().unwrap_or(HUMAN)).await?,
         agent,
@@ -1042,7 +1957,7 @@ pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
         bail!("the daemon did not answer for the gate");
     };
     if args.publish {
-        publish(&gate, &head)?;
+        publish(&std::env::current_dir()?, &gate, &head)?;
     }
     if args.json {
         println!(
@@ -2089,5 +3004,608 @@ mod tests {
             set_aside(&[lifted], "tester"),
             ["superseded: changes by reviewer-1 at aaaaaaaa (verdict 1): set aside by user"]
         );
+    }
+
+    #[test]
+    fn gate_config_parses_valid_and_rejects_invalid_and_flags_only_add() {
+        let valid = r#"
+required_checks = [
+  "documentation is current",
+  "fmt + clippy + test (ubuntu-latest)",
+  "fmt + clippy + test (macos-latest)",
+  "documentation is current",
+]
+"#;
+        assert_eq!(
+            parse_gate_config(valid).unwrap(),
+            vec![
+                "documentation is current",
+                "fmt + clippy + test (ubuntu-latest)",
+                "fmt + clippy + test (macos-latest)",
+            ]
+        );
+        for bad in [
+            "",
+            "required_checks = []",
+            r#"required_checks = ["  "]"#,
+            r#"required_checks = ["ok"]
+extra = true"#,
+            "not valid toml = [",
+        ] {
+            assert!(parse_gate_config(bad).is_err(), "{bad:?}");
+        }
+        // L1: missing base config is unconfigured unless --require-check adds one.
+        assert_eq!(resolve_required_checks(BaseConfig::Absent, &[]), Ok(None));
+        assert_eq!(
+            resolve_required_checks(BaseConfig::Absent, &["extra".into()]),
+            Ok(Some(vec!["extra".into()]))
+        );
+        // L2: --require-check adds to the base list, never replaces or waives it.
+        assert_eq!(
+            resolve_required_checks(
+                BaseConfig::Checks(vec!["linux".into(), "macos".into()]),
+                &["macos".into(), "docs".into()]
+            ),
+            Ok(Some(vec!["linux".into(), "macos".into(), "docs".into()]))
+        );
+        // L2: --require-check never turns an invalid/unreadable base config green.
+        assert!(
+            resolve_required_checks(BaseConfig::Invalid("broken".into()), &["docs".into()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ci_evaluation_covers_every_state_reruns_and_exact_head_sha() {
+        let head = "a".repeat(40);
+        let other = "b".repeat(40);
+        let required = vec![
+            "documentation is current".to_owned(),
+            "fmt + clippy + test (ubuntu-latest)".to_owned(),
+            "fmt + clippy + test (macos-latest)".to_owned(),
+        ];
+        let run = |id: u64, name: &str, sha: &str, status: &str, conclusion: Option<&str>| {
+            GitHubCheckRun {
+                id,
+                name: name.to_owned(),
+                head_sha: sha.to_owned(),
+                status: status.to_owned(),
+                conclusion: conclusion.map(str::to_owned),
+                app: Some(GitHubCheckApp {
+                    slug: Some("github-actions".to_owned()),
+                }),
+            }
+        };
+        // All three green, plus an unrequired failing coverage/Windows job and an older failed attempt.
+        let green_runs = vec![
+            run(
+                1,
+                "documentation is current",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+            run(
+                2,
+                "fmt + clippy + test (ubuntu-latest)",
+                &head,
+                "completed",
+                Some("failure"),
+            ),
+            run(
+                10,
+                "fmt + clippy + test (ubuntu-latest)",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+            run(
+                3,
+                "fmt + clippy + test (macos-latest)",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+            run(4, "coverage", &head, "completed", Some("failure")),
+            run(
+                5,
+                "Windows native foundations",
+                &head,
+                "completed",
+                Some("failure"),
+            ),
+        ];
+        let eval = evaluate_ci(&required, &head, &green_runs, false);
+        assert_eq!(eval.state, CiState::Green);
+        assert_eq!(eval.checks[1].id, Some(10), "latest attempt wins");
+
+        // Wrong-SHA run and non-GitHub-Actions check run are ignored.
+        let wrong_sha_runs = vec![
+            run(
+                1,
+                "documentation is current",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+            run(
+                2,
+                "fmt + clippy + test (ubuntu-latest)",
+                &other,
+                "completed",
+                Some("success"),
+            ),
+            GitHubCheckRun {
+                id: 3,
+                name: "fmt + clippy + test (macos-latest)".into(),
+                head_sha: head.clone(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                app: Some(GitHubCheckApp {
+                    slug: Some("other-app".into()),
+                }),
+            },
+        ];
+        let missing = evaluate_ci(&required, &head, &wrong_sha_runs, true);
+        assert_eq!(missing.state, CiState::Missing);
+        assert!(missing.conflict);
+
+        // Pending (queued / in_progress).
+        let pending_runs = vec![
+            run(
+                1,
+                "documentation is current",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+            run(
+                2,
+                "fmt + clippy + test (ubuntu-latest)",
+                &head,
+                "in_progress",
+                None,
+            ),
+            run(
+                3,
+                "fmt + clippy + test (macos-latest)",
+                &head,
+                "queued",
+                None,
+            ),
+        ];
+        assert_eq!(
+            evaluate_ci(&required, &head, &pending_runs, false).state,
+            CiState::Pending
+        );
+
+        // Cancelled (newer cancelled attempt overrides older success).
+        let cancelled_runs = vec![
+            run(
+                1,
+                "documentation is current",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+            run(
+                2,
+                "fmt + clippy + test (ubuntu-latest)",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+            run(
+                20,
+                "fmt + clippy + test (ubuntu-latest)",
+                &head,
+                "completed",
+                Some("cancelled"),
+            ),
+            run(
+                3,
+                "fmt + clippy + test (macos-latest)",
+                &head,
+                "completed",
+                Some("success"),
+            ),
+        ];
+        assert_eq!(
+            evaluate_ci(&required, &head, &cancelled_runs, false).state,
+            CiState::Cancelled
+        );
+
+        // Failure, timed_out, action_required, skipped, and neutral are all never green.
+        for bad in [
+            "failure",
+            "timed_out",
+            "action_required",
+            "skipped",
+            "neutral",
+        ] {
+            let runs = vec![
+                run(
+                    1,
+                    "documentation is current",
+                    &head,
+                    "completed",
+                    Some("success"),
+                ),
+                run(
+                    2,
+                    "fmt + clippy + test (ubuntu-latest)",
+                    &head,
+                    "completed",
+                    Some(bad),
+                ),
+                run(
+                    3,
+                    "fmt + clippy + test (macos-latest)",
+                    &head,
+                    "completed",
+                    Some("success"),
+                ),
+            ];
+            let res = evaluate_ci(&required, &head, &runs, false);
+            assert_eq!(res.state, CiState::Failed, "{bad}");
+            assert_eq!(
+                check_detail(&res.checks[1]),
+                format!("fmt + clippy + test (ubuntu-latest): {bad}")
+            );
+        }
+    }
+
+    #[test]
+    fn open_review_threads_exclude_resolved_and_outdated() {
+        let make = |resolved: bool, outdated: bool, path: &str, body: &str| GraphQlReviewThread {
+            is_resolved: resolved,
+            is_outdated: outdated,
+            path: Some(path.into()),
+            line: Some(42),
+            comments: Some(GraphQlThreadComments {
+                nodes: vec![Some(GraphQlThreadComment {
+                    author: Some(GraphQlThreadCommentAuthor {
+                        login: Some("reviewer".into()),
+                    }),
+                    body: Some(body.into()),
+                })],
+            }),
+        };
+        let threads = vec![
+            make(false, false, "src/lib.rs", "<!-- marker -->\n---\nFix this"),
+            make(true, false, "src/resolved.rs", "Done"),
+            make(false, true, "src/outdated.rs", "Old line"),
+        ];
+        let open = filter_open_threads(&threads);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(open[0].summary, "Fix this");
+    }
+
+    #[test]
+    fn pr_gate_vocabulary_preserves_gate_and_adds_merge_ci_and_threads() {
+        let head = "a".repeat(40);
+        let approved = Gate::Approved {
+            verdict: verdict(&head),
+        };
+        let clear_threads = ThreadsEvaluation::Counted {
+            open: 0,
+            items: Vec::new(),
+        };
+        let green_ci = CiEvaluation {
+            state: CiState::Green,
+            conflict: false,
+            reason: None,
+            checks: vec![CheckOutcome {
+                name: "fmt + clippy + test (ubuntu-latest)".into(),
+                state: CheckState::Green,
+                status: Some("completed".into()),
+                conclusion: Some("success".into()),
+                id: Some(1),
+            }],
+        };
+        let ready_eval = PrGateEvaluation {
+            pr: 633,
+            base_ref: "main".into(),
+            merge: pr_merge_state(&approved, &clear_threads, &green_ci),
+            threads: clear_threads.clone(),
+            ci: green_ci.clone(),
+        };
+        assert_eq!(ready_eval.merge, MergeState::Ready);
+        let machine = pr_machine_line(&approved, "feature/x", &head, &ready_eval);
+        assert!(
+            machine.starts_with(&format!(
+                "gate=approved merge=ready ci=green threads=0 branch=feature/x head={head} verdict=pass "
+            )),
+            "{machine}"
+        );
+        assert!(machine.ends_with(" by=reviewer-1"), "{machine}");
+        let human = pr_human_line(&approved, "feature/x", &head, &ready_eval);
+        assert!(
+            human.starts_with("mergeable: #633 feature/x at aaaaaaaa"),
+            "{human}"
+        );
+
+        // Approved review but pending CI: gate=approved stays, merge=waiting.
+        let pending_ci = CiEvaluation {
+            state: CiState::Pending,
+            conflict: false,
+            reason: None,
+            checks: vec![CheckOutcome {
+                name: "fmt + clippy + test (macos-latest)".into(),
+                state: CheckState::Pending,
+                status: Some("in_progress".into()),
+                conclusion: None,
+                id: Some(2),
+            }],
+        };
+        let waiting_eval = PrGateEvaluation {
+            pr: 633,
+            base_ref: "main".into(),
+            merge: pr_merge_state(&approved, &clear_threads, &pending_ci),
+            threads: clear_threads.clone(),
+            ci: pending_ci,
+        };
+        assert_eq!(waiting_eval.merge, MergeState::Waiting);
+        assert!(
+            pr_machine_line(&approved, "feature/x", &head, &waiting_eval)
+                .starts_with("gate=approved merge=waiting ci=pending threads=0 ")
+        );
+        assert!(
+            pr_human_line(&approved, "feature/x", &head, &waiting_eval)
+                .contains("CI pending (fmt + clippy + test (macos-latest): in_progress)")
+        );
+
+        // Unconfigured CI still merges when review is approved and threads are 0 (L1).
+        let unconfigured_ci = CiEvaluation {
+            state: CiState::Unconfigured,
+            conflict: false,
+            reason: None,
+            checks: Vec::new(),
+        };
+        assert_eq!(
+            pr_merge_state(&approved, &clear_threads, &unconfigured_ci),
+            MergeState::Ready
+        );
+        // Open thread blocks merge even when review is approved and CI is green.
+        let open_threads = ThreadsEvaluation::Counted {
+            open: 2,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            pr_merge_state(&approved, &open_threads, &green_ci),
+            MergeState::Waiting
+        );
+        // Conflicting PR with missing CI explains why CI did not run.
+        let conflict_ci = CiEvaluation {
+            state: CiState::Missing,
+            conflict: true,
+            reason: None,
+            checks: vec![CheckOutcome {
+                name: "fmt + clippy + test (ubuntu-latest)".into(),
+                state: CheckState::Missing,
+                status: None,
+                conclusion: None,
+                id: None,
+            }],
+        };
+        let conflict_eval = PrGateEvaluation {
+            pr: 633,
+            base_ref: "main".into(),
+            merge: pr_merge_state(&approved, &clear_threads, &conflict_ci),
+            threads: clear_threads,
+            ci: conflict_ci,
+        };
+        assert!(
+            pr_human_line(&approved, "feature/x", &head, &conflict_eval)
+                .contains("pull request conflicts with main (no CI run until resolved)")
+        );
+    }
+
+    /// Fake `gh` end-to-end coverage of K5 + L1/L2: config read from base commit
+    /// (never head), unconfigured vs invalid base config, additive `--require-check`,
+    /// paginated review threads (open vs resolved/outdated), exact head_sha + latest
+    /// check-run attempt, and GitHub failure failing closed.
+    #[cfg(unix)]
+    #[test]
+    fn fake_github_pr_gate_reads_base_config_threads_and_check_runs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gh_path = tmp.path().join("fake-gh");
+        let log_path = tmp.path().join("gh.log");
+        let state_path = tmp.path().join("state.json");
+        let base_oid = "1".repeat(40);
+        let head_oid = "2".repeat(40);
+        let other_oid = "3".repeat(40);
+
+        std::fs::write(
+            &gh_path,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(json.dumps(args) + "\n")
+state = json.loads(pathlib.Path({state:?}).read_text())
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({{"owner": {{"login": "acme"}}, "name": "demo"}}))
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    query = args[args.index("-f") + 1]
+    vars_map = {{}}
+    i = 0
+    while i < len(args):
+        if args[i] == "-F" and i + 1 < len(args):
+            k, _, v = args[i + 1].partition("=")
+            vars_map[k] = v
+            i += 2
+        else:
+            i += 1
+    if "reviewThreads" in query:
+        page = 2 if vars_map.get("after") == "c1" else 1
+        threads = state["threads_page_1"] if page == 1 else state["threads_page_2"]
+        has_next = page == 1 and bool(state["threads_page_2"])
+        print(json.dumps({{"data": {{"repository": {{"pullRequest": {{
+            "headRefName": "feat/test",
+            "headRefOid": state["head_oid"],
+            "baseRefName": "main",
+            "baseRefOid": state["base_oid"],
+            "baseRef": {{"target": {{"oid": state["base_oid"]}}}},
+            "mergeable": state.get("mergeable", "MERGEABLE"),
+            "mergeStateStatus": state.get("merge_state", "CLEAN"),
+            "reviewThreads": {{
+                "pageInfo": {{"hasNextPage": has_next, "endCursor": "c1" if has_next else None}},
+                "nodes": threads
+            }}
+        }}}}}}}}))
+        sys.exit(0)
+    if "object(expression:" in query:
+        expr = vars_map["expr"]
+        cfg = state["configs"].get(expr)
+        print(json.dumps({{"data": {{"repository": {{"object": cfg}}}}}}))
+        sys.exit(0)
+if args[:1] == ["api"] and "/check-runs" in args[1]:
+    if state.get("check_runs_fail"):
+        sys.stderr.write("HTTP 500\n")
+        sys.exit(1)
+    print(json.dumps({{"check_runs": state["check_runs"]}}))
+    sys.exit(0)
+sys.stderr.write("unexpected: " + " ".join(args) + "\n")
+sys.exit(9)
+"#,
+                log = log_path.to_str().unwrap(),
+                state = state_path.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&gh_path, perms).unwrap();
+        let gh = gh_path.to_str().unwrap();
+
+        let base_expr = format!("{base_oid}:{GATE_CONFIG_PATH}");
+        let head_expr = format!("{head_oid}:{GATE_CONFIG_PATH}");
+        let write_state = |val: serde_json::Value| {
+            std::fs::write(&state_path, serde_json::to_string(&val).unwrap()).unwrap();
+        };
+
+        // 1. Base config read from base_oid (head_oid has a tampered config that must be ignored),
+        //    paginated threads ignore resolved/outdated and count open on page 2,
+        //    reruns pick latest attempt and ignore wrong-sha check run.
+        write_state(serde_json::json!({
+            "base_oid": base_oid,
+            "head_oid": head_oid,
+            "configs": {
+                base_expr.clone(): {"__typename": "Blob", "isBinary": false, "text": "required_checks = [\"linux\", \"macos\"]\n"},
+                head_expr.clone(): {"__typename": "Blob", "isBinary": false, "text": "required_checks = [\"tampered\"]\n"},
+            },
+            "threads_page_1": [
+                {"isResolved": true, "isOutdated": false, "path": "a.rs", "line": 1, "comments": {"nodes": []}},
+                {"isResolved": false, "isOutdated": true, "path": "b.rs", "line": 2, "comments": {"nodes": []}},
+            ],
+            "threads_page_2": [
+                {"isResolved": false, "isOutdated": false, "path": "c.rs", "line": 3, "comments": {"nodes": [{"author": {"login": "rev"}, "body": "fix c"}]}},
+            ],
+            "check_runs": [
+                {"id": 1, "name": "linux", "head_sha": head_oid, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                {"id": 2, "name": "linux", "head_sha": head_oid, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+                {"id": 3, "name": "macos", "head_sha": other_oid, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+                {"id": 4, "name": "macos", "head_sha": head_oid, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            ],
+        }));
+        let (branch, head, base_ref, threads, ci) =
+            evaluate_pr_github(gh, tmp.path(), 42, None, &[]).unwrap();
+        assert_eq!(
+            (branch.as_str(), head.as_str(), base_ref.as_str()),
+            ("feat/test", head_oid.as_str(), "main")
+        );
+        assert!(matches!(
+            threads,
+            ThreadsEvaluation::Counted { open: 1, .. }
+        ));
+        assert_eq!(ci.state, CiState::Green);
+        assert_eq!(ci.checks.len(), 2);
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains(&base_expr),
+            "queried base config: {log_text}"
+        );
+        assert!(
+            !log_text.contains(&head_expr),
+            "never queried head config: {log_text}"
+        );
+
+        // 2. Missing base config -> unconfigured (L1); --require-check adds check (L2).
+        write_state(serde_json::json!({
+            "base_oid": base_oid,
+            "head_oid": head_oid,
+            "configs": {},
+            "threads_page_1": [],
+            "threads_page_2": [],
+            "check_runs": [],
+        }));
+        let (_, _, _, _, ci) = evaluate_pr_github(gh, tmp.path(), 42, None, &[]).unwrap();
+        assert_eq!(ci.state, CiState::Unconfigured);
+        let (_, _, _, _, ci_added) =
+            evaluate_pr_github(gh, tmp.path(), 42, None, &["linux".into()]).unwrap();
+        assert_eq!(ci_added.state, CiState::Missing);
+
+        // 3. Present but invalid base config -> fails closed (`unknown`), even with --require-check.
+        write_state(serde_json::json!({
+            "base_oid": base_oid,
+            "head_oid": head_oid,
+            "configs": {
+                base_expr.clone(): {"__typename": "Blob", "isBinary": false, "text": "unknown_key = 1\n"},
+            },
+            "threads_page_1": [],
+            "threads_page_2": [],
+            "check_runs": [
+                {"id": 1, "name": "linux", "head_sha": head_oid, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            ],
+        }));
+        let (_, _, _, _, ci_bad) =
+            evaluate_pr_github(gh, tmp.path(), 42, None, &["linux".into()]).unwrap();
+        assert_eq!(ci_bad.state, CiState::Unknown);
+
+        // 4. GitHub check-runs failure -> fails closed (`unknown`).
+        write_state(serde_json::json!({
+            "base_oid": base_oid,
+            "head_oid": head_oid,
+            "configs": {
+                base_expr: {"__typename": "Blob", "isBinary": false, "text": "required_checks = [\"linux\"]\n"},
+            },
+            "threads_page_1": [],
+            "threads_page_2": [],
+            "check_runs": [],
+            "check_runs_fail": true,
+        }));
+        let (_, _, _, _, ci_err) = evaluate_pr_github(gh, tmp.path(), 42, None, &[]).unwrap();
+        assert_eq!(ci_err.state, CiState::Unknown);
+    }
+
+    #[test]
+    fn gate_args_accept_repeatable_require_check() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: GateArgs,
+        }
+        use clap::Parser as _;
+        let parsed = Cli::try_parse_from([
+            "gate",
+            "#633",
+            "--require-check",
+            "linux",
+            "--require-check",
+            "macos",
+            "--publish",
+            "--json",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(parsed.target, "#633");
+        assert_eq!(parsed.require_check, vec!["linux", "macos"]);
+        assert!(parsed.publish && parsed.json);
     }
 }
