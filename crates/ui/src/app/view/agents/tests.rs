@@ -143,8 +143,26 @@ fn evidence_changes_the_lenses_and_words_on_the_same_runtime() {
     app.awaiting_receipt.insert(agent.id.to_string(), 1);
     assert_eq!(lamp(app.input_readiness(&agent), false), Lamp::Amber);
     assert!(seen(app.session_rows(&[&agent], Colors::new(true))).reads(Readiness::Sending.label()));
-    let delivery = agent.input_delivery.as_mut().unwrap();
-    delivery.paused = true;
+    app.awaiting_receipt.clear();
+    let mut claude = session("claude-code");
+    claude.process_started_at = Some(born);
+    claude.input_delivery = agent.input_delivery.clone();
+    let delivery = claude.input_delivery.as_mut().unwrap();
+    delivery.received = Some(agentdocker_core::ReceivedInput {
+        messages: vec!["m1".to_owned().into()],
+        receipt: agentdocker_core::InputReceipt::ClaudeChannel,
+    });
+    delivery.received_at = Some(now);
+    check(
+        &mut app,
+        &claude,
+        State::Ready { receiving: true },
+        Lamp::Green,
+    );
+    agent.process_started_at = Some(born - Duration::minutes(1));
+    check(&mut app, &agent, State::Silent, Lamp::Red);
+    agent.process_started_at = Some(born);
+    agent.input_delivery.as_mut().unwrap().paused = true;
     check(&mut app, &agent, State::Paused, Lamp::Red);
     agent.provider_availability = Some(ProviderAvailability::blocked(
         born,

@@ -1063,6 +1063,14 @@ fn agent_signal_flap_and_fix_fit_with_zoom_and_the_inspector() {
                     .contains("Not receiving messages")
             );
             assert!(view.texts.iter().any(|s| s == "Not receiving messages"));
+            if table {
+                // The nested button must open review, not merely select
+                // the enclosing row or interact with its retained offer.
+                app.shell.review_delivery = false;
+                window.tap(&mut app, centre(fix));
+                assert_eq!(app.shell.selected.as_deref(), Some(id.as_str()));
+                assert!(app.shell.review_delivery);
+            }
         }
     }
 }

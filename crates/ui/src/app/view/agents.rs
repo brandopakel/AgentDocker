@@ -2,7 +2,7 @@
 use super::*;
 use crate::app::send_readiness::Readiness;
 use agentdocker_core::readiness::{Decision, Fix, State};
-use iced::Length::FillPortion;
+use iced::{Length::FillPortion, widget::column};
 
 impl App {
     pub(in crate::app) fn session_rows<'a>(

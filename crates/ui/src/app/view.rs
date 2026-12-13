@@ -620,15 +620,6 @@ pub(super) fn rows_list<'a>(rows: Vec<Element<'a, Message>>, c: Colors) -> Eleme
     list.into()
 }
 
-/// Rows in one card, each separated from the next by a rule.
-pub(super) fn rows_card<'a>(rows: Vec<Element<'a, Message>>, c: Colors) -> Element<'a, Message> {
-    container(rows_list(rows, c))
-        .width(Fill)
-        .padding(1)
-        .style(move |_| c.card_style())
-        .into()
-}
-
 /// Three faint rows in the shape of the list that will fill this place:
 /// a mark, a long bar and a short one, fading downwards. Static.
 pub(super) fn ghost_rows<'a>(c: Colors) -> Element<'a, Message> {
