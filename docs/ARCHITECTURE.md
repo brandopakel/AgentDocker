@@ -151,12 +151,16 @@ exceptions are `SubagentStart` and `SubagentStop`, which name the subagent
 parent conversation working on its own record and do nothing else — no record
 for the subagent, no inbox read, no receiver start, no answer. The `turn_id`
 Codex adds to turn-scoped events is not read. Native
-hook protocol 2 requires explicit root scope and a same-host monotonic expiry;
-old scope-less or expired requests are refused before queue reservation. The
-receiver never treats another conversation's exact hook text as root delivery.
-Hook and receiver binaries must both understand this protocol. The expiry limits
-the server to the original caller budget; uncertain committed offers still need
-receipt reconciliation or explicit manual disposition.
+hook protocol 3 requires explicit root scope, a same-host monotonic expiry
+and a readiness round trip on the same socket. After read-only lookup the
+hook must answer a content-free probe with the original nonce and enough
+time left for a durable reservation, any native queue removal and the reply.
+A protocol-2 hook gets no offer and a protocol-3 hook gets no context from
+an older receiver. Idle delivery continues during an upgrade. The receiver
+never treats another conversation's exact hook text as root delivery.
+Uncertain committed offers still need receipt reconciliation or explicit
+manual disposition. See [active input](CODEX-INPUT.md#active-input-in-an-existing-terminal)
+for deadlines and diagnostics.
 
 The existing-terminal Codex receiver starts from a verified `SessionStart` hook when the provider emits it. Codex delays that event until a turn, even on no-prompt resume, so a reopened terminal that has not been prompted is not bound. This hook records adapter contact and exact process/session identity, without asserting turn activity or consuming legacy inbox context; its answer carries the project's memory ([Project memory](#project-memory)). Native queue/history preflight and the durable daemon binding still decide whether the receiver owns delivery; see [Codex input](CODEX-INPUT.md).
 

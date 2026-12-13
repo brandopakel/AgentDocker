@@ -450,7 +450,18 @@ impl Ledger {
     }
 
     pub fn prepare(&mut self, envelope: &Envelope, anchor: Option<String>) -> Result<()> {
-        self.prepare_offer(envelope, anchor, None)
+        self.prepare_offer(envelope, anchor, None, None)
+    }
+
+    /// Publish a fresh input and its hook reservation together. A crash
+    /// cannot leave an intermediate Prepared attempt for the idle route.
+    pub fn prepare_hook(
+        &mut self,
+        envelope: &Envelope,
+        anchor: Option<String>,
+        hook: HookOffer,
+    ) -> Result<()> {
+        self.prepare_offer(envelope, anchor, None, Some(hook))
     }
 
     /// Record the input before it is steered into `turn`, the shared
@@ -472,6 +483,7 @@ impl Ledger {
                 turn: turn.into(),
                 accepted: false,
             }),
+            None,
         )
     }
 
@@ -506,6 +518,7 @@ impl Ledger {
         envelope: &Envelope,
         anchor: Option<String>,
         steer: Option<Steer>,
+        hook: Option<HookOffer>,
     ) -> Result<()> {
         ensure!(
             self.record.attempt.is_none(),
@@ -530,7 +543,7 @@ impl Ledger {
             input: input(envelope)?,
             queued: None,
             receipt: None,
-            hook: None,
+            hook,
             start: None,
             anchor,
             steer,

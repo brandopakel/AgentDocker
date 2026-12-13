@@ -1,6 +1,6 @@
 //! Active-turn delivery through the same controller that owns idle input.
-//! A live provider hook holds the TUI at a tool boundary. The controller reserves
-//! its offer, removes only its own queued submission, then returns context.
+//! After lookup the hook must still be listening and have time for a handoff.
+//! Only then reserve the offer, remove our own queued entry and return context.
 //! Output is not a receipt: only the exact persisted hookPrompt permits ACK.
 use super::super::mcp_answers::Origin;
 pub(super) use super::local::Listener;
@@ -14,13 +14,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    time::timeout,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    time::{Instant, timeout, timeout_at},
 };
+
+mod handoff;
+use handoff::{Candidate, Route, Trace};
 
 const LIMIT: usize = 6000;
 const BUDGET: Duration = Duration::from_secs(3);
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const OUTPUT_RESERVE: Duration = Duration::from_millis(200);
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -55,11 +58,14 @@ impl Request {
     }
 }
 
-async fn frame(stream: &mut Stream, limit: usize) -> Result<Vec<u8>> {
+async fn frame(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     BufReader::new(stream.take((limit + 1) as u64))
         .read_until(b'\n', &mut bytes)
         .await?;
+    if bytes.is_empty() {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     ensure!(
         bytes.last() == Some(&b'\n') && bytes.len() <= limit,
         "invalid native hook frame"
@@ -115,24 +121,84 @@ pub async fn context(
             session: session.into(),
             nonce: uuid::Uuid::new_v4().simple().to_string(),
         };
-        let mut data = serde_json::to_vec(&request)?;
-        data.push(b'\n');
-        stream.write_all(&data).await?;
-        let result: serde_json::Value =
-            serde_json::from_slice(&frame(&mut stream, 32 * 1024).await?)?;
-        ensure!(
-            result["nonce"].as_str() == Some(&request.nonce),
-            "native hook response changed identity"
-        );
-        let context = result["context"].as_str().map(str::to_owned);
-        ensure!(
-            context.as_ref().is_none_or(|s| s.len() <= LIMIT),
-            "native hook response exceeded limit"
-        );
-        Ok(context)
+        exchange(&mut stream, &request).await
     })
     .await
     .context("native hook response timed out; input retained for reconciliation")?
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    nonce: String,
+    kind: Kind,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Empty,
+    Probe,
+    Ready,
+    Context(String),
+}
+
+async fn send(stream: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
+    let mut data = serde_json::to_vec(value)?;
+    data.push(b'\n');
+    stream.write_all(&data).await?;
+    Ok(())
+}
+
+async fn receive(
+    stream: &mut (impl AsyncRead + Unpin),
+    request: &Request,
+    limit: usize,
+) -> Result<Kind> {
+    let reply: Reply = serde_json::from_slice(&frame(stream, limit).await?)?;
+    ensure!(
+        reply.nonce == request.nonce,
+        "native hook response changed identity"
+    );
+    Ok(reply.kind)
+}
+
+impl Request {
+    fn reply(&self, kind: Kind) -> Reply {
+        Reply {
+            nonce: self.nonce.clone(),
+            kind,
+        }
+    }
+}
+
+/// A protocol-2 receiver closes on the new request. Only the first read
+/// can treat a clean close or reset as no context. A truncated frame,
+/// changed nonce or disconnect after Ready is still an error.
+async fn exchange(stream: &mut Stream, request: &Request) -> Result<Option<String>> {
+    send(stream, request).await?;
+    match receive(stream, request, 256).await {
+        Ok(Kind::Empty) => return Ok(None),
+        Ok(Kind::Probe) => (),
+        Ok(_) => anyhow::bail!("unexpected native hook response before probe"),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                )
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    send(stream, &request.reply(Kind::Ready)).await?;
+    match receive(stream, request, 32 * 1024).await? {
+        Kind::Empty => Ok(None),
+        Kind::Context(text) if text.len() <= LIMIT => Ok(Some(text)),
+        _ => anyhow::bail!("invalid native hook handoff"),
+    }
 }
 
 fn verified(request: &Request, binding: &Binding) -> Result<bool> {
@@ -186,13 +252,13 @@ pub(super) fn compact_context(input: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-async fn authenticated_request(stream: &mut Stream) -> Result<Request> {
+async fn authenticated_request(stream: &mut Stream) -> Result<Option<Request>> {
     // Socket permissions admit this user, but its other processes must not be
     // able to claim the PID of a real hook. Bind the request to kernel identity.
     let peer = ipc::peer_pid(stream).context("native hook peer credentials unavailable")?;
     let request: Request = serde_json::from_slice(&frame(stream, 2048).await?)?;
     ensure!(
-        request.protocol == PROTOCOL && request.scope == Scope::Root,
+        matches!(request.protocol, 2 | PROTOCOL) && request.scope == Scope::Root,
         "native hook requires a root-scoped client"
     );
     request.remaining()?;
@@ -200,7 +266,13 @@ async fn authenticated_request(stream: &mut Stream) -> Result<Request> {
         peer == request.process.pid,
         "native hook process does not match its socket peer"
     );
-    Ok(request)
+    if request.protocol == 2 {
+        // A running old hook knows only this empty reply. It cannot
+        // answer a probe, so never give it access to the queue.
+        send(stream, &json!({"nonce":request.nonce,"context":null})).await?;
+        return Ok(None);
+    }
+    Ok(Some(request))
 }
 
 pub(super) async fn serve(
@@ -215,24 +287,51 @@ pub(super) async fn serve(
     // budget (up to three seconds), never cut short by the outer bound —
     // an offer already persisted must not lose its response to a cap
     // that was meant for the handshake.
-    let request = timeout(Duration::from_secs(2), authenticated_request(&mut stream))
+    let Some(request) = timeout(Duration::from_secs(2), authenticated_request(&mut stream))
         .await
-        .context("native hook authentication timed out; input retained")??;
-    let remaining = request.remaining()?;
-    timeout(remaining, async {
+        .context("native hook authentication timed out")??
+    else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + request.remaining()?;
+    let mut trace = Trace::new();
+    let result = timeout_at(deadline, async {
         ensure!(
             verified(&request, &ledger.record().binding)?,
             "native hook belongs to another provider generation"
         );
         identity(client, &ledger.record().binding).await?;
-        let text = offer(&request, client, provider, ledger, origin).await?;
-        let mut response = serde_json::to_vec(&json!({"nonce":request.nonce,"context":text}))?;
-        response.push(b'\n');
-        stream.write_all(&response).await?;
-        Ok(())
+        let Some(found) = candidate(&request, client, provider, ledger, origin, &mut trace).await?
+        else {
+            return send(&mut stream, &request.reply(Kind::Empty)).await;
+        };
+        ensure!(
+            verified(&request, &ledger.record().binding)?,
+            "hook ended before handoff"
+        );
+        let thread = ledger.record().binding.provider.session.clone();
+        handoff::offer(
+            &mut stream,
+            &request,
+            deadline,
+            ledger,
+            found,
+            &mut trace,
+            async |id: String| {
+                let result = provider
+                    .request(
+                        "thread/queue/delete",
+                        json!({"threadId":thread,"queuedSubmissionId":id}),
+                    )
+                    .await?;
+                Ok(result["deleted"] == true)
+            },
+        )
+        .await
     })
-    .await
-    .context("native hook client's deadline expired; input retained")?
+    .await;
+    trace.finish(&ledger.record().binding.agent, matches!(result, Ok(Ok(()))));
+    result.context("native hook client's deadline expired")?
 }
 
 fn can_offer(
@@ -247,13 +346,15 @@ fn can_offer(
     !uncertain.contains(&envelope.id) && answers::is_input(origin, envelope, answers_routed)
 }
 
-async fn offer(
+/// Look up the FIFO head without changing either queue or the ledger.
+async fn candidate(
     request: &Request,
     client: &Client,
     provider: &mut Provider,
-    ledger: &mut Ledger,
+    ledger: &Ledger,
     origin: &Origin,
-) -> Result<Option<String>> {
+    trace: &mut Trace,
+) -> Result<Option<Candidate>> {
     if ledger.resolved_hook_request(&request.nonce) {
         // A delayed/retried hook that was explicitly resolved must not reserve
         // a different queue head now that its original attempt is gone.
@@ -266,10 +367,10 @@ async fn offer(
         return Ok(None);
     }
     let (messages, uncertain, answers_routed) = queue(client, ledger, Vec::new()).await?;
-    let Some(envelope) = messages.first() else {
+    let Some(envelope) = messages.into_iter().next() else {
         return Ok(None);
     };
-    if !can_offer(envelope, origin, &uncertain, answers_routed) {
+    if !can_offer(&envelope, origin, &uncertain, answers_routed) {
         return Ok(None);
     }
     if ledger
@@ -280,12 +381,13 @@ async fn offer(
     {
         return Ok(None);
     }
+    trace.begin(&envelope.id);
     let input = ledger
         .record()
         .attempt
         .as_ref()
         .map(|a| Ok(a.input.clone()))
-        .unwrap_or_else(|| ledger::input(envelope))?;
+        .unwrap_or_else(|| ledger::input(&envelope))?;
     let Some(context) = compact_context(&input)? else {
         return Ok(None);
     };
@@ -305,43 +407,27 @@ async fn offer(
         .context("Codex does not expose its hook transcript")?;
     let transcript =
         super::hook_receipts::Snapshot::capture(Path::new(path), &ledger.record().binding)?;
-    if let Some(attempt) = ledger.record().attempt.clone() {
-        if let Some(receipt) =
-            receipts::find(provider, &thread, &attempt, &ledger.record().binding).await?
+    let route = if let Some(attempt) = &ledger.record().attempt {
+        if receipts::find(provider, &thread, attempt, &ledger.record().binding)
+            .await?
+            .is_some()
         {
-            ledger.received(receipt)?;
+            // The ordinary service loop records and acknowledges it.
             return Ok(None);
         }
-        let Some(id) = receipts::queued(provider, &thread, &attempt).await? else {
+        let Some(id) = receipts::queued(provider, &thread, attempt).await? else {
             return Ok(None);
         };
-        ensure!(
-            verified(request, &ledger.record().binding)?,
-            "hook ended before native handoff"
-        );
-        ledger.offer_hook(&request.nonce, context.clone(), Some(transcript))?;
-        let result = provider
-            .request(
-                "thread/queue/delete",
-                json!({"threadId":thread,"queuedSubmissionId":id}),
-            )
-            .await?;
-        // A false/lost reply cannot authorize a second input. Leave the original
-        // attempt for exact native/hook receipt recovery instead.
-        ensure!(
-            result["deleted"] == true,
-            "native input handoff was not confirmed; awaiting receipt"
-        );
+        Route::Native(id)
     } else {
-        let anchor = receipts::latest_item(provider, &thread).await?;
-        ensure!(
-            verified(request, &ledger.record().binding)?,
-            "hook ended before native offer"
-        );
-        ledger.prepare(envelope, anchor)?;
-        ledger.offer_hook(&request.nonce, context.clone(), Some(transcript))?;
-    }
-    Ok(Some(context))
+        Route::Fresh(receipts::latest_item(provider, &thread).await?)
+    };
+    Ok(Some(Candidate {
+        envelope,
+        context,
+        transcript,
+        route,
+    }))
 }
 
 #[cfg(test)]
