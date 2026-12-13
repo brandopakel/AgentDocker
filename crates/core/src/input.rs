@@ -582,6 +582,9 @@ pub enum InputReport {
     },
     Paused {
         reason: String,
+        /// The receiver has reserved this head and cannot prove delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained: Option<MessageId>,
     },
     /// The receiver is holding its next input because the person typed in
     /// its terminal within [`crate::typing::QUIET`]; it delivers once the
@@ -592,7 +595,16 @@ pub enum InputReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedInput {
+    pub message: MessageId,
+    /// Taken from the daemon's own queue, never supplied by the receiver.
+    pub from: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputDelivery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained: Option<RetainedInput>,
     /// The process generation that made the most recent report.
     pub process_started_at: DateTime<Utc>,
     pub paused: bool,
@@ -608,6 +620,12 @@ pub struct InputDelivery {
 }
 
 impl InputDelivery {
+    pub fn retained_for(&self, generation: Option<DateTime<Utc>>) -> Option<&RetainedInput> {
+        self.retained
+            .as_ref()
+            .filter(|_| self.paused_for(generation))
+    }
+
     pub fn paused_for(&self, process_started_at: Option<DateTime<Utc>>) -> bool {
         self.paused && process_started_at == Some(self.process_started_at)
     }
@@ -646,6 +664,18 @@ impl InputDelivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_can_name_one_head_but_never_its_sender() {
+        let mut value = serde_json::json!({"state":"paused", "reason":"waiting"});
+        let old = serde_json::from_value::<InputReport>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(old).unwrap(), value);
+        value["retained"] = "first".into();
+        let named = serde_json::from_value::<InputReport>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(named).unwrap(), value);
+        value["from"] = "spoofed".into();
+        assert!(serde_json::from_value::<InputReport>(value).is_err());
+    }
 
     #[test]
     fn a_session_nothing_of_has_reached_agentdocker_cannot_receive() {
@@ -766,6 +796,7 @@ mod tests {
                 InputReadiness::Unverified
             );
             agent.input_delivery = Some(InputDelivery {
+                retained: None,
                 process_started_at: birth,
                 paused: false,
                 pause_reason: None,
@@ -827,6 +858,7 @@ mod tests {
         assert!(!contact.current_for(None, birth));
         assert!(!contact.current_for(Some(birth + chrono::Duration::seconds(1)), birth));
         let mut delivery = InputDelivery {
+            retained: None,
             process_started_at: birth,
             paused: false,
             pause_reason: None,
@@ -866,6 +898,7 @@ mod tests {
         let birth = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let until = birth + crate::typing::QUIET;
         let mut delivery = InputDelivery {
+            retained: None,
             process_started_at: birth,
             paused: false,
             pause_reason: None,

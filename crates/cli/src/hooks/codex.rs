@@ -2373,6 +2373,7 @@ mod tests {
         managed.managed = true;
         let mut received = record.clone();
         received.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: false,
             pause_reason: None,

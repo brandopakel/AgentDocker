@@ -172,6 +172,7 @@ impl State {
             kind: envelope.kind.clone(),
             text: message_text(&envelope.payload),
             target: agentdocker_core::NotificationTarget {
+                review_delivery: false,
                 message: envelope.id.clone(),
                 agent: AgentId::from(envelope.from.as_str()),
                 project: match &envelope.to {
@@ -411,6 +412,7 @@ fn title(from: &str, kind: &str) -> String {
         "question" => format!("{from} asks"),
         "stale" => format!("{from}: your context is stale"),
         "handoff" => format!("{from} handed over"),
+        "delivery" => format!("{from} needs a delivery review"),
         _ => format!("{from} says"),
     }
 }
@@ -1036,6 +1038,7 @@ mod tests {
             kind: kind.into(),
             text: "Continue?".into(),
             target: agentdocker_core::NotificationTarget {
+                review_delivery: false,
                 message: MessageId::from("0123456789abcdef".to_owned()),
                 agent: AgentId::from("asker"),
                 project: None,

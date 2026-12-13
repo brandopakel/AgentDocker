@@ -26,7 +26,7 @@ pub struct Args {
     /// Message ID from the review. Omit action options for a read-only preview.
     #[arg(long, requires = "note")]
     pub message: Option<String>,
-    /// Confirm that you read the complete message, using the preview's digest.
+    /// Confirm you read the complete message. Give the preview digest or - to read it from stdin.
     #[arg(long, requires_all = ["message", "note"], conflicts_with = "start_queued")]
     pub confirm_read: Option<String>,
     /// Explicitly start the existing queued entry using its preview digest.
@@ -274,6 +274,7 @@ fn preview(ledger: &Ledger, project: bool, look: &Look) -> Result<Value> {
                 "queue": queue_words(look),
                 "next": {
                     "standing": standing(phase, look),
+                    "can_read_back": project && phase == Phase::HookOffered && matches!(look, Look::Found(Scheduled::Absent)),
                     "confirm_read": readback_next(phase, project, look),
                     "start_queued": start_next(
                         phase,
@@ -455,6 +456,19 @@ async fn handle(
                     .is_none(),
                     STILL_QUEUED
                 );
+                // The ledger digest covers this input, provider generation
+                // and hook nonce. The daemon must still have this exact head.
+                let (pending, uncertain, _) = super::queue(client, ledger, Vec::new()).await?;
+                let reviewed = serde_json::from_str::<Value>(&attempt.input)?;
+                ensure!(
+                    pending.first().is_some_and(|head| {
+                        head.id.as_str() == message
+                            && !uncertain.contains(&head.id)
+                            && serde_json::to_value(head)
+                                .is_ok_and(|value| value == reviewed["agentdocker_message"])
+                    }),
+                    "the pending head has changed; open the review again"
+                );
                 ledger.begin_manual_read(&message, &confirmation, &note, operator)?;
             }
             let id = ledger
@@ -483,14 +497,16 @@ pub(super) async fn serve(
         };
         let command =
             tokio::time::timeout(Duration::from_secs(2), frame(&mut stream, 16 * 1024)).await??;
-        handle(
-            serde_json::from_slice(&command)?,
-            operator,
-            client,
-            provider,
-            ledger,
-        )
-        .await
+        let command: Command = serde_json::from_slice(&command)?;
+        if matches!(command, Command::Confirm { .. }) {
+            let table = procinfo::processes()?;
+            ensure!(
+                procinfo::start_time(pid) == Some(operator.started_at),
+                "input recovery peer changed"
+            );
+            crate::sender::ensure_person_peer(pid, &table)?;
+        }
+        handle(command, operator, client, provider, ledger).await
     })
     .await;
     let response = match result {
@@ -543,7 +559,22 @@ pub(super) async fn while_paused(
     }
 }
 
-pub async fn run(client: Client, args: Args) -> Result<()> {
+pub async fn run(client: Client, mut args: Args) -> Result<()> {
+    if args.confirm_read.is_some() {
+        crate::sender::ensure_person_readback()?;
+        // The desktop passes the preview digest through a private pipe,
+        // so it never appears in a child process's arguments.
+        if args.confirm_read.as_deref() == Some("-") {
+            use std::io::Read;
+            let mut digest = String::new();
+            std::io::stdin().take(65).read_to_string(&mut digest)?;
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid readback digest"
+            );
+            args.confirm_read = Some(digest);
+        }
+    }
     let client = client.with_start_timeout(None);
     let Response::Agent { agent } = call(&client, Request::Inspect { agent: args.agent }).await?
     else {
@@ -1393,6 +1424,40 @@ mod tests {
             }
         }
 
+        #[tokio::test]
+        async fn a_replaced_head_invalidates_an_eligible_preview() {
+            let world = world(false, false, true);
+            let mut ledger = world.ledger();
+            let message = world.message("original");
+            take_to(&mut ledger, &message, Phase::HookOffered);
+            let asked = testing::daemon_with_head(
+                &world.binding.socket,
+                world.agent.clone(),
+                Some(world.message("later")),
+            );
+            let mut fake = codex(vec![]).await;
+            let shown = ask(&world, &mut ledger, &mut fake, None).await.unwrap();
+            assert_eq!(shown["pending"]["next"]["can_read_back"], true);
+            let before = world.stored();
+            let digest = shown["pending"]["confirmation"].as_str().unwrap();
+            assert!(
+                ask(
+                    &world,
+                    &mut ledger,
+                    &mut fake,
+                    Some(("read", &message, digest))
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(world.stored(), before);
+            assert!(asked.lock().unwrap().iter().all(|r| match r {
+                Request::Inspect { .. } => true,
+                Request::ProviderInbox { acknowledge, .. } => acknowledge.is_empty(),
+                _ => false,
+            }));
+        }
+
         /// A readback goes through once. Asked again with the same message
         /// and confirmation it answers that it was already applied, with
         /// another input pending by then: it reads nothing of the
@@ -1404,7 +1469,11 @@ mod tests {
             let mut ledger = world.ledger();
             let message = world.message("read this back");
             take_to(&mut ledger, &message, Phase::HookOffered);
-            let asked = daemon(&world.binding.socket, world.agent.clone());
+            let asked = testing::daemon_with_head(
+                &world.binding.socket,
+                world.agent.clone(),
+                Some(message.clone()),
+            );
             let mut fake = codex(Vec::new()).await;
             let shown = ask(&world, &mut ledger, &mut fake, None).await.unwrap();
             assert!(
@@ -1436,7 +1505,7 @@ mod tests {
                     .iter()
                     .filter(|kind| **kind != "inspect")
                     .collect::<Vec<_>>(),
-                [&"journal", &"inbox"]
+                [&"inbox", &"journal", &"inbox"]
             );
 
             // Another input is pending by the time it is asked again.

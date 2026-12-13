@@ -2717,6 +2717,7 @@ mod tests {
         ended.status = agentdocker_core::AgentStatus::Exited { code: None };
         ended.process_started_at = Some(now);
         ended.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: true,
             pause_reason: Some(agentdocker_core::input::PAUSE_CONTROLLER_ENDED.into()),

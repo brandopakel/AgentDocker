@@ -626,6 +626,7 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                 if state_changed || last_report.elapsed() >= Duration::from_secs(30) {
                     let observation = match &offered {
                         Some((id, _, true, _)) => agentdocker_core::InputReport::Paused {
+                            retained: None,
                             reason: agentdocker_core::input::receipt_missing_reason(id, adapter),
                         },
                         _ => agentdocker_core::InputReport::Ready,
@@ -1319,7 +1320,7 @@ mod tests {
                         reports.len() >= first + 2,
                         "missing retry/refresh after the first stalled report"
                     );
-                    assert!(reports[first..].iter().all(|r| matches!(r, InputReport::Paused { reason } if reason.contains(ids[0].as_str()))));
+                    assert!(reports[first..].iter().all(|r| matches!(r, InputReport::Paused { reason, .. } if reason.contains(ids[0].as_str()))));
                 }
                 assert_eq!(
                     server

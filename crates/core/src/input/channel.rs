@@ -156,6 +156,7 @@ mod tests {
 
     fn report(generation: i64, pause: Option<String>) -> InputDelivery {
         InputDelivery {
+            retained: None,
             process_started_at: at(generation),
             paused: pause.is_some(),
             pause_reason: pause,

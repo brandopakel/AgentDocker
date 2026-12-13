@@ -7933,6 +7933,7 @@ mod tests {
         let stalled_by = |adapter: &str, message: &Envelope| {
             let mut record = record.clone();
             record.input_delivery = Some(agentdocker_core::InputDelivery {
+                retained: None,
                 process_started_at: started,
                 paused: true,
                 pause_reason: Some(agentdocker_core::input::receipt_missing_reason(
@@ -8178,6 +8179,7 @@ mod tests {
         let head = message("user", "stalled");
         let next = message("user", "behind it");
         record.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: started,
             paused: true,
             pause_reason: Some(agentdocker_core::input::receipt_missing_reason(

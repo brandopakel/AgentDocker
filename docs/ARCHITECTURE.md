@@ -1652,7 +1652,27 @@ Setup receipt staging uses exclusive private-state creation: the current user ow
 
 ### Delivery review in the desktop
 
-Schema-13 `AgentRecord.input_delivery` persists the latest provider receipt and pause reason; `activity.queued_inputs` is the current durable inbox count and `activity.awaiting_receipt` the part of it no current receipt covers. Missing legacy fields remain unknown, and disconnected windows label cached status. Paused sessions stay in Needs input after process exit. Review is read-only and does not navigate to questions unless one exists. It preserves drafts and loads at most 100 retained log lines with a five-second deadline, bounded frames and total output, and either an explicit stream End or a visible truncation marker. The fixed read timeout is set before transmitting Logs, because macOS may reject socket-option changes after a fast peer has written and closed; partial frames, including split UTF-8, survive timeout polling.
+A bound receiver may name one `retained` message ID on a paused
+`report_input`. The daemon checks the token, live provider process and
+pending head, rejecting a legacy offer or an answer held for its asker.
+It records the ID and the sender from its own envelope in
+`input_delivery.retained`. A missing field reads as an ordinary pause.
+The transition emits `input_retained` once. A repeated report or a
+restart does not replay notices. A heartbeat cannot clear a pending head.
+An exact provider receipt, or resumed delivery after the receiver has
+acknowledged the reviewed head, emits `input_retention_cleared`.
+Its `received` flag says whether the provider supplied a receipt.
+
+On entry the daemon notifies the person and each waiting sender once.
+Later senders see `review_retained` in their send result. On exit the
+daemon tells the original sender the outcome and tells the other waiting
+senders that delivery has resumed. The paused session never receives its
+own notice. Status, events and notification targets carry no envelope,
+readback digest or confirmation. Only the external Codex receiver
+currently reports this condition. The readback protocol is described in
+[Codex input](CODEX-INPUT.md).
+
+Schema-13 `AgentRecord.input_delivery` persists the latest provider receipt and pause reason; `activity.queued_inputs` is the current durable inbox count and `activity.awaiting_receipt` the part of it no current receipt covers. Missing legacy fields remain unknown, and disconnected windows label cached status. Paused sessions stay in Needs input after process exit. Without a retained head, review is read-only and does not navigate to questions unless one exists. It preserves drafts and loads at most 100 retained log lines with a five-second deadline, bounded frames and total output, and either an explicit stream End or a visible truncation marker. The fixed read timeout is set before transmitting Logs, because macOS may reject socket-option changes after a fast peer has written and closed; partial frames, including split UTF-8, survive timeout polling.
 
 Managed Claude receipt binding: a root `SessionStart` hook joins its provider session ID to the existing managed record through `Register` after PID, process birth, runtime and physical checkout verification. The `AgentSessionBound` transaction preserves its ID, owner and queue. A child hook or conflicting session cannot bind or recover the root channel receipt. Native Windows ancestry uses the host process table rather than Unix `ps`.
 

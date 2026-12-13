@@ -305,6 +305,7 @@ mod tests {
         let now = Utc::now();
         limited.process_started_at = Some(now);
         limited.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: false,
             pause_reason: None,
@@ -356,6 +357,7 @@ mod tests {
         paused.status = AgentStatus::Exited { code: Some(1) };
         paused.process_started_at = Some(now);
         paused.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: true,
             pause_reason: Some("Retained input requires review".into()),
@@ -390,6 +392,7 @@ mod tests {
         ended.status = AgentStatus::Exited { code: None };
         ended.process_started_at = Some(now);
         ended.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: true,
             pause_reason: Some(agentdocker_core::input::PAUSE_CONTROLLER_ENDED.into()),
@@ -495,6 +498,7 @@ mod tests {
         let now = Utc::now();
         live.process_started_at = Some(now);
         live.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: true,
             pause_reason: None,

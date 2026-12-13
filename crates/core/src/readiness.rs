@@ -130,6 +130,8 @@ pub enum Fix {
     WaitForProvider,
     /// Review the paused delivery before reconnecting it.
     ReviewDelivery,
+    /// A held message needs the person's review before delivery can resume.
+    ReviewRetained,
     /// Nothing can wake it: the agent's own read of its inbox takes them.
     ReadInbox,
     /// It takes them when it checks in; nothing to do.
@@ -167,6 +169,7 @@ impl<'de> Deserialize<'de> for Fix {
                 Some("launch_live") => Self::LaunchLive,
                 Some("wait_for_provider") => Self::WaitForProvider,
                 Some("review_delivery") => Self::ReviewDelivery,
+                Some("review_retained") => Self::ReviewRetained,
                 Some("read_inbox") => Self::ReadInbox,
                 Some("wait_for_check_in") => Self::WaitForCheckIn,
                 Some("type_first_prompt") => Self::TypeFirstPrompt,
@@ -349,6 +352,15 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         // Only a line at its own prompt starts it listening again.
         State::StandbyEnded => Fix::None,
         State::ProviderBlocked(_) => Fix::WaitForProvider,
+        State::Paused
+            if agent
+                .input_delivery
+                .as_ref()
+                .and_then(|d| d.retained_for(agent.process_started_at))
+                .is_some() =>
+        {
+            Fix::ReviewRetained
+        }
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
         State::AwaitsFirstPrompt => Fix::TypeFirstPrompt,
@@ -408,6 +420,7 @@ impl Decision {
             }
             (Fix::LaunchLive, _) => "It takes messages at its next prompt.",
             (Fix::WaitForProvider, _) => "Resume delivery once the provider is back.",
+            (Fix::ReviewRetained, _) => "The person must review delivery. Do not resend.",
             (Fix::ReviewDelivery, _) => "Review its delivery before reconnecting it.",
             (Fix::ReadInbox, _) => "It takes messages when it reads its inbox.",
             (Fix::WaitForCheckIn, _) => "It takes messages when it checks in.",
@@ -461,6 +474,7 @@ impl Decision {
             Fix::LaunchLive if self.state == State::Unreachable => "A Codex started as plain `codex` names no conversation AgentDocker can find: start one from Launch agent, which takes them live.".into(),
             Fix::LaunchLive => "A Codex started from AgentDocker's Launch agent takes them live.".into(),
             Fix::WaitForProvider => "Check the provider limit or sign-in, then explicitly resume input after recovery.".into(),
+            Fix::ReviewRetained => "Your message is waiting behind one whose delivery is unconfirmed. The person must review delivery in AgentDocker. Do not send it again.".into(),
             Fix::ReviewDelivery => "Review its delivery in AgentDocker before reconnecting it.".into(),
             Fix::ReadInbox => format!(
                 "It takes them when the agent reads its inbox: agentdocker inbox --as {id}, watch --as {id} or the MCP read_inbox tool."
@@ -597,6 +611,7 @@ mod tests {
             );
         };
         let delivery = |paused: bool, reported_at| InputDelivery {
+            retained: None,
             process_started_at: birth,
             paused,
             pause_reason: None,

@@ -279,6 +279,7 @@ mod tests {
                 home: PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/private-\xff".to_vec())),
                 socket: PathBuf::from("/tmp/agentd.sock"),
                 target: agentdocker_core::NotificationTarget {
+                    review_delivery: false,
                     message: "message".to_owned().into(),
                     agent: "agent".into(),
                     project: None,
@@ -298,6 +299,7 @@ mod tests {
         let now = chrono::Utc::now();
         let target = |agent: &str, project: Option<&str>, channel: bool| {
             agentdocker_core::NotificationTarget {
+                review_delivery: false,
                 message: "0123456789abcdef".to_owned().into(),
                 agent: agent.into(),
                 project: project.map(Into::into),

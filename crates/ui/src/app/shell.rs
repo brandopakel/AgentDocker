@@ -11109,6 +11109,7 @@ mod tests {
             home: app.home.clone(),
             socket,
             target: agentdocker_core::NotificationTarget {
+                review_delivery: false,
                 message: MessageId::from("question-1".to_owned()),
                 agent: agentdocker_core::AgentId::from("sender-1"),
                 project: None,
@@ -12219,6 +12220,7 @@ mod tests {
         paused.status = agentdocker_core::AgentStatus::Running;
         paused.process_started_at = Some(now);
         paused.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: true,
             pause_reason: Some("Retained input requires review".into()),

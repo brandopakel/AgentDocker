@@ -2464,7 +2464,9 @@ impl App {
                     self.invalidate_restarts(Some(&agent));
                 }
             }
-            EventKind::InputDeliveryReported { .. }
+            EventKind::InputRetained { .. }
+            | EventKind::InputRetentionCleared { .. }
+            | EventKind::InputDeliveryReported { .. }
             | EventKind::AgentPtyChannelUpdated { .. }
             | EventKind::InputHeldForTyping { .. }
             | EventKind::InputBound { .. }
@@ -7100,6 +7102,7 @@ pub(crate) mod tests {
         let mut agent = AgentRecord::new(agentdocker_core::AgentSpec::default(), true, now);
         agent.process_started_at = Some(now);
         agent.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: true,
             pause_reason: Some("Retained input requires review".into()),

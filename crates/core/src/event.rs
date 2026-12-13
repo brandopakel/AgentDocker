@@ -233,6 +233,18 @@ pub enum EventKind {
         adapter: crate::AdapterKind,
         contact: crate::AdapterContact,
     },
+    /// A bound receiver reports an unresolved queue head. The sender
+    /// comes from that queue. Contents and recovery credentials stay private.
+    InputRetained {
+        agent: AgentId,
+        message: MessageId,
+        from: String,
+    },
+    InputRetentionCleared {
+        agent: AgentId,
+        message: MessageId,
+        received: bool,
+    },
     InputDeliveryReported {
         agent: AgentId,
         delivery: crate::InputDelivery,
@@ -1316,6 +1328,8 @@ impl EventKind {
         "agent_launched_by",
         "role_set",
         "adapter_contact_reported",
+        "input_retained",
+        "input_retention_cleared",
         "input_delivery_reported",
         "agent_pty_channel_updated",
         "input_held_for_typing",

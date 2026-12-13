@@ -6308,6 +6308,7 @@ async fn input_delivery_persists_receipts_and_pause_without_inventing_delivery()
     assert!(matches!(
         daemon
             .handle(request(InputReport::Paused {
+                retained: None,
                 reason: "Retained input requires review".into()
             }))
             .await,
@@ -6528,9 +6529,11 @@ async fn equal_input_observations_allow_exact_retries_but_reject_conflicting_sta
     let reports = vec![
         InputReport::Ready,
         InputReport::Paused {
+            retained: None,
             reason: "First pause".into(),
         },
         InputReport::Paused {
+            retained: None,
             reason: "Different pause".into(),
         },
         InputReport::Received {
@@ -10623,6 +10626,7 @@ async fn send_readiness_reports_only_queued_recipients_and_never_receipts() {
         agent.process_started_at = Some(now);
         agent.spec.runtime = "codex".into();
         agent.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             reported_at: now,
             paused: false,

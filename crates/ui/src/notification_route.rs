@@ -499,6 +499,7 @@ mod tests {
             home: std::path::PathBuf::from("/tmp/state"),
             socket: std::path::PathBuf::from("/tmp/state/agentd.sock"),
             target: NotificationTarget {
+                review_delivery: false,
                 message: MessageId::from(id.to_string()),
                 agent: AgentId::from("agent"),
                 project: None,

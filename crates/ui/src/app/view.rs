@@ -4930,6 +4930,7 @@ mod tests {
             "MCP contact does not prove idle wake"
         );
         agent.input_delivery = Some(InputDelivery {
+            retained: None,
             process_started_at: birth,
             paused: false,
             pause_reason: None,
@@ -6005,6 +6006,7 @@ mod tests {
         );
         ended.status = AgentStatus::Exited { code: Some(0) };
         ended.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: false,
             pause_reason: None,

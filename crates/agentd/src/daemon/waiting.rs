@@ -500,6 +500,7 @@ impl State {
         }
         let mut held = None;
         let mut delivery = record.input_delivery.clone().unwrap_or(InputDelivery {
+            retained: None,
             process_started_at,
             paused: false,
             pause_reason: None,
@@ -508,6 +509,9 @@ impl State {
             received_at: None,
             typing_until: None,
         });
+        let previous = delivery.retained_for(Some(process_started_at)).cloned();
+        delivery.retained = previous.clone();
+        let mut received = false;
         match report {
             InputReport::Received { mut input } => {
                 let provider_matches = bound
@@ -528,6 +532,9 @@ impl State {
                 if input.messages.is_empty() {
                     return Response::Ok;
                 }
+                received = previous
+                    .as_ref()
+                    .is_some_and(|old| input.messages.contains(&old.message));
                 if delivery.received.as_ref() != Some(&input) {
                     delivery.received_at = Some(now);
                     delivery.received = Some(input);
@@ -543,7 +550,7 @@ impl State {
                 delivery.paused = false;
                 delivery.pause_reason = None;
             }
-            InputReport::Paused { reason } => {
+            InputReport::Paused { reason, retained } => {
                 if reason.trim().is_empty()
                     || reason.len() > agentdocker_core::input::PAUSE_REASON_BYTES
                     || reason.chars().any(char::is_control)
@@ -552,6 +559,32 @@ impl State {
                         ErrorCode::Invalid,
                         "pause reason must be plain text, 1 to 2048 bytes",
                     );
+                }
+                if let Some(message) = retained {
+                    let Some(head) = self
+                        .inboxes
+                        .get(&id)
+                        .and_then(|queue| queue.front())
+                        .filter(|head| {
+                            bound
+                                && head.id == message
+                                && !self.held_answers.contains_key(&head.id)
+                                && record.input_binding.as_ref().is_some_and(|binding| {
+                                    binding.provider.process.started_at == process_started_at
+                                        && Some(binding.provider.process.pid) == record.pid
+                                        && !binding.uncertain.contains(&message)
+                                })
+                        })
+                    else {
+                        return Response::error(
+                            ErrorCode::Invalid,
+                            "retained input must name this bound receiver's pending head",
+                        );
+                    };
+                    delivery.retained = Some(agentdocker_core::input::RetainedInput {
+                        message,
+                        from: head.from.clone(),
+                    });
                 }
                 delivery.paused = true;
                 delivery.pause_reason = Some(reason);
@@ -571,6 +604,24 @@ impl State {
                 delivery.typing_until = Some(until);
             }
         }
+        if !delivery.paused {
+            // A heartbeat cannot undo a retained offer. A provider receipt
+            // arrives before ACK. A manual readback ACKs the exact head
+            // first and only then allows delivery to report ready.
+            if let Some(old) = &previous
+                && !received
+                && self
+                    .inboxes
+                    .get(&id)
+                    .is_some_and(|q| q.iter().any(|m| m.id == old.message))
+            {
+                return Response::error(
+                    ErrorCode::Conflict,
+                    "retained input is still waiting for review",
+                );
+            }
+            delivery.retained = None;
+        }
         delivery.process_started_at = process_started_at;
         delivery.reported_at = observed_at;
         if record.input_delivery.as_ref() == Some(&delivery) {
@@ -587,14 +638,25 @@ impl State {
             );
         }
         record.input_delivery = Some(delivery.clone());
-        let kind = match held {
-            Some(until) => agentdocker_core::EventKind::InputHeldForTyping {
+        let changed = delivery.retained != previous;
+        let kind = match (&delivery.retained, &previous, held) {
+            (Some(head), _, _) if changed => EventKind::InputRetained {
+                agent: id.clone(),
+                message: head.message.clone(),
+                from: head.from.clone(),
+            },
+            (None, Some(head), _) => EventKind::InputRetentionCleared {
+                agent: id.clone(),
+                message: head.message.clone(),
+                received,
+            },
+            (_, _, Some(until)) => EventKind::InputHeldForTyping {
                 agent: id.clone(),
                 until,
             },
-            None => agentdocker_core::EventKind::InputDeliveryReported {
+            _ => EventKind::InputDeliveryReported {
                 agent: id.clone(),
-                delivery,
+                delivery: delivery.clone(),
             },
         };
         let event = agentdocker_core::Event::new(kind, now);
@@ -606,7 +668,18 @@ impl State {
                 *state.registry.get_mut(&id).expect("resolved agent") = record.clone();
             },
         );
-        self.write_failure().unwrap_or(Response::Ok)
+        if let Some(error) = self.write_failure() {
+            return error;
+        }
+        if changed {
+            if let Some(head) = &previous {
+                self.retained_notices(&record, head, Some(received));
+            }
+            if let Some(head) = &delivery.retained {
+                self.retained_notices(&record, head, None);
+            }
+        }
+        Response::Ok
     }
 
     pub(super) fn report_activity(

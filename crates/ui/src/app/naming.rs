@@ -420,6 +420,7 @@ mod tests {
         // A receiver on the later record makes it the one that stays.
         let mut receiving = drifted.clone();
         receiving.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: born,
             paused: false,
             pause_reason: None,

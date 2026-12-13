@@ -399,6 +399,7 @@ mod tests {
                     Some(Fix::LaunchLive),
                     Some(Fix::WaitForProvider),
                     Some(Fix::ReviewDelivery),
+                    Some(Fix::ReviewRetained),
                     Some(Fix::ReadInbox),
                     Some(Fix::WaitForCheckIn),
                     Some(Fix::None),
@@ -554,6 +555,7 @@ mod tests {
             };
             assert_eq!(issue(&agent, None), Some(SendIssue::NoReceiver));
             agent.input_delivery = Some(InputDelivery {
+                retained: None,
                 process_started_at: now,
                 reported_at: now,
                 paused: false,

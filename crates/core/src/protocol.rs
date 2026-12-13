@@ -602,6 +602,8 @@ pub enum Request {
     },
     /// Provider evidence, bound to the exact live process generation.
     /// Receipt reports persist before the existing explicit queue ACK.
+    /// A paused report can name a retained head. Only its bound receiver
+    /// can report it. The daemon checks the head and looks up the sender.
     ReportInput {
         agent: String,
         process_started_at: chrono::DateTime<chrono::Utc>,
