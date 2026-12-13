@@ -11,8 +11,11 @@ fn app() -> App {
     let (_messages, results) = std::sync::mpsc::sync_channel(MESSAGE_CAPACITY);
     let mut app = App::bare(commands, results);
     app.link.open();
-    app.shell.width = 1400.0;
-    app.shell.height = 900.0;
+    // As on a real resize, the panes need the window's width before
+    // the first frame. Otherwise the first press itself reflows the list.
+    let _ = app.update(Message::Event(iced::Event::Window(
+        iced::window::Event::Resized(iced::Size::new(1400., 900.)),
+    )));
     app.screen = Screen::Agents;
     app
 }
@@ -65,8 +68,13 @@ fn centre(bounds: iced::Rectangle) -> iced::Point {
 /// apart — the row is focused without a ring.
 #[test]
 fn a_clicked_session_row_that_moves_is_focused_without_a_ring() {
-    for tap in [true, false] {
+    for (tap, width) in [(true, 1400.), (false, 1400.), (true, 1180.), (false, 1180.)] {
         let mut app = app();
+        if width != app.shell.width {
+            let _ = app.update(Message::Event(iced::Event::Window(
+                iced::window::Event::Resized(iced::Size::new(width, 900.)),
+            )));
+        }
         session(&mut app, "kestrel", &fixture_root("minio-lab"));
         session(&mut app, "heron", &fixture_root("keel"));
         let id = session(&mut app, "osprey", &fixture_root("minio-lab"));
