@@ -961,6 +961,14 @@ impl ActivityObservation {
     }
 }
 
+/// A board hold verified at the time of the activity read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldCard {
+    pub id: crate::TaskId,
+    pub key: String,
+    pub until: DateTime<Utc>,
+}
+
 /// One agent's activity, with enough of its identity to show it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentActivity {
@@ -969,6 +977,9 @@ pub struct AgentActivity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<crate::ProjectId>,
     pub activity: Activity,
+    /// Confirmed holds in key order. No evidence on older daemons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_cards: Vec<HeldCard>,
     /// Durable queue size. None when talking to a daemon predating this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_inputs: Option<usize>,

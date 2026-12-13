@@ -11,8 +11,11 @@ fn app() -> App {
     let (_messages, results) = std::sync::mpsc::sync_channel(MESSAGE_CAPACITY);
     let mut app = App::bare(commands, results);
     app.link.open();
-    app.shell.width = 1400.0;
-    app.shell.height = 900.0;
+    // As on a real resize, the panes need the window's width before
+    // the first frame. Otherwise the first press itself reflows the list.
+    let _ = app.update(Message::Event(iced::Event::Window(
+        iced::window::Event::Resized(iced::Size::new(1400., 900.)),
+    )));
     app.screen = Screen::Agents;
     app
 }
@@ -65,8 +68,13 @@ fn centre(bounds: iced::Rectangle) -> iced::Point {
 /// apart — the row is focused without a ring.
 #[test]
 fn a_clicked_session_row_that_moves_is_focused_without_a_ring() {
-    for tap in [true, false] {
+    for (tap, width) in [(true, 1400.), (false, 1400.), (true, 1180.), (false, 1180.)] {
         let mut app = app();
+        if width != app.shell.width {
+            let _ = app.update(Message::Event(iced::Event::Window(
+                iced::window::Event::Resized(iced::Size::new(width, 900.)),
+            )));
+        }
         session(&mut app, "kestrel", &fixture_root("minio-lab"));
         session(&mut app, "heron", &fixture_root("keel"));
         let id = session(&mut app, "osprey", &fixture_root("minio-lab"));
@@ -1009,4 +1017,68 @@ fn map_press_opens_and_closed_fold_accepts_a_drop() {
         cmd, Cmd::TaskMove { task, to, before: Some(before), .. }
         if task == id && to == "blocked" && before == blocked
     )));
+}
+
+#[test]
+fn agent_signal_flap_and_fix_fit_with_zoom_and_the_inspector() {
+    use super::view::testing::seen;
+    let mut app = app();
+    let root = fixture_root("garden");
+    project_page(&mut app, &root);
+    let mut agent = recovery::paused_receiver();
+    agent.project = Some(ProjectRef::directory(&root));
+    agent.spec.name = "a-very-long-name-which-should-never-push-the-action-out".into();
+    let id = agent.id.to_string();
+    app.agents.push(agent);
+    for dark in [false, true] {
+        app.shell.catalog.dark = dark;
+        for (width, size, inspector, table) in [
+            (1440., 14., false, true),
+            (1400., 14., true, false),
+            (760., 18., false, false),
+        ] {
+            app.shell.width = width;
+            app.settings.text_size = size;
+            app.panes.window_width(width / app.scale_factor());
+            app.shell.selected = inspector.then(|| id.clone());
+            let mut window = window(&app);
+            let bounds = window.bounds(&app, &format!("session-{id}")).unwrap();
+            let flap = window
+                .bounds(&app, &format!("session-standing-{id}"))
+                .unwrap();
+            let fix = window
+                .bounds(&app, &format!("row-review-delivery-{id}"))
+                .unwrap();
+            assert!(
+                flap.width >= 160. && fix.width > 80.,
+                "{width} {flap:?} {fix:?}"
+            );
+            for child in [flap, fix] {
+                assert!(
+                    child.x >= bounds.x
+                        && child.x + child.width <= bounds.x + bounds.width + 1.
+                        && child.y >= bounds.y
+                        && child.y + child.height <= bounds.y + bounds.height + 1.,
+                    "{width} {child:?} in {bounds:?}"
+                );
+            }
+            let view = seen(app.view());
+            assert_eq!(view.texts.iter().any(|s| s == "MESSAGES"), table);
+            assert!(
+                view.control(&format!("session-{id}"))
+                    .unwrap()
+                    .1
+                    .contains("Not receiving messages")
+            );
+            assert!(view.texts.iter().any(|s| s == "Not receiving messages"));
+            if table {
+                // The nested button must open review, not merely select
+                // the enclosing row or interact with its retained offer.
+                app.shell.review_delivery = false;
+                window.tap(&mut app, centre(fix));
+                assert_eq!(app.shell.selected.as_deref(), Some(id.as_str()));
+                assert!(app.shell.review_delivery);
+            }
+        }
+    }
 }

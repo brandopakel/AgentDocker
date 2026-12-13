@@ -1100,6 +1100,51 @@ pub(super) fn reports_turns(record: &AgentRecord) -> bool {
         .is_some_and(|hooks| Some(hooks.process_started_at) == record.process_started_at)
 }
 
+impl State {
+    /// The activity read spans projects and pages. Bound the work under
+    /// the lock, and omit the optional facts rather than give a partial
+    /// count when too many candidates exist.
+    pub(super) fn held_cards(&self, now: DateTime<Utc>) -> HashMap<AgentId, Vec<wait::HeldCard>> {
+        use agentdocker_core::hold::{Claim, Hold};
+
+        const LIMIT: usize = 128;
+        let mut held = HashMap::<AgentId, Vec<wait::HeldCard>>::new();
+        let ids: Vec<_> = self
+            .leases
+            .all()
+            .into_iter()
+            .filter(|l| {
+                l.mode == LeaseMode::Exclusive && !l.is_expired(now) && l.resource.kind() == "task"
+            })
+            .map(|l| l.resource.value())
+            .take(LIMIT + 1)
+            .collect();
+        if ids.is_empty() || ids.len() > LIMIT || self.storage_error.is_some() {
+            return held;
+        }
+        // An optional read must not take activity or coordination down.
+        let Ok(cards) = self.store.leased_cards(&ids) else {
+            return held;
+        };
+        for card in cards {
+            if let Claim::Held { holder, until } =
+                Hold::of(&card, &self.evidence_of(&card).at(now)).claim
+            {
+                let agent = self.registry.canonical_id(&holder);
+                held.entry(agent.clone()).or_default().push(wait::HeldCard {
+                    key: card.handle(),
+                    id: card.id,
+                    until,
+                });
+            }
+        }
+        for cards in held.values_mut() {
+            cards.sort_by(|a, b| (&a.key, &a.id).cmp(&(&b.key, &b.id)));
+        }
+        held
+    }
+}
+
 impl Daemon {
     pub(super) async fn activity(
         self: &Arc<Self>,
@@ -1138,6 +1183,7 @@ impl Daemon {
             })
             .cloned()
             .collect();
+        let mut held = state.held_cards(now);
         let mut activity: Vec<AgentActivity> = records
             .iter()
             .map(|record| {
@@ -1164,6 +1210,7 @@ impl Daemon {
                     name: record.spec.name.clone(),
                     project: record.project.as_ref().map(ProjectRef::id),
                     activity: current_act,
+                    held_cards: held.remove(&record.id).unwrap_or_default(),
                     queued_inputs: Some(queue.map_or(0, |queue| queue.len())),
                     awaiting_receipt: Some(queue.map_or(0, |queue| {
                         queue.iter().filter(|m| !receipted.contains(&m.id)).count()

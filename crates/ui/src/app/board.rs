@@ -26,9 +26,9 @@ use iced::{
 };
 
 mod map;
-pub(super) use map::Flap;
 #[cfg(test)]
 pub(super) use map::sample_track;
+pub(super) use map::{Flap, held_pill};
 
 /// A lane's own tone, for its glyph.
 fn lane_tone(kind: Column, c: Colors) -> iced::Color {

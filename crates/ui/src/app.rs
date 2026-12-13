@@ -694,6 +694,7 @@ pub struct App {
     /// What each agent is doing, keyed by id. Derived by the daemon, so
     /// it is read rather than computed here.
     activity: BTreeMap<String, Activity>,
+    held_cards: BTreeMap<String, Vec<agentdocker_core::wait::HeldCard>>,
     /// The daemon's three-part answer for each agent — state, status, what
     /// it waits for — with its evidence; absent from a daemon predating it.
     identity: BTreeMap<String, agentdocker_core::IdentityStatus>,
@@ -896,6 +897,7 @@ impl App {
             sending: std::collections::BTreeSet::new(),
             dismissing: std::collections::BTreeSet::new(),
             activity: BTreeMap::new(),
+            held_cards: BTreeMap::new(),
             identity: BTreeMap::new(),
             tasks: remote::Remote::default(),
             usage: remote::About::default(),
@@ -990,6 +992,7 @@ impl App {
             restarts_in_flight: None,
             sending: std::collections::BTreeSet::new(),
             activity: BTreeMap::new(),
+            held_cards: BTreeMap::new(),
             identity: BTreeMap::new(),
             tasks: remote::Remote::default(),
             usage: remote::About::default(),
@@ -1876,6 +1879,7 @@ impl App {
                 Msg::Paused(request, result) => self.complete_pause(request, result),
                 Msg::Activity(activity) => {
                     self.activity_seen = true;
+                    self.held_cards.clear();
                     self.queued_inputs = activity
                         .iter()
                         .filter_map(|a| a.queued_inputs.map(|count| (a.agent.to_string(), count)))
@@ -1892,7 +1896,13 @@ impl App {
                         .collect();
                     let fresh: BTreeMap<String, Activity> = activity
                         .into_iter()
-                        .map(|a| (a.agent.to_string(), a.activity))
+                        .map(|a| {
+                            let id = a.agent.to_string();
+                            if self.link.is_up() && !a.held_cards.is_empty() {
+                                self.held_cards.insert(id.clone(), a.held_cards);
+                            }
+                            (id, a.activity)
+                        })
                         .collect();
                     self.note_completions(&fresh);
                     self.activity = fresh;
@@ -2093,6 +2103,7 @@ impl App {
                     if self.link.lost(from, reason) {
                         self.check_recovery();
                         self.secrets.disconnect();
+                        self.held_cards.clear();
                         // Nothing the lost connection said, or still owes,
                         // is installed after it: every generation in flight
                         // ends.
@@ -2501,6 +2512,16 @@ impl App {
             | EventKind::TaskCommented { task, .. }
             | EventKind::TaskUnblocked { task, .. }
             | EventKind::TaskCommentChanged { task, .. } => {
+                if matches!(
+                    &event.kind,
+                    EventKind::TaskPulled { .. }
+                        | EventKind::TaskMoved { .. }
+                        | EventKind::TaskUpdated { .. }
+                        | EventKind::TaskArchived { .. }
+                        | EventKind::TaskUnarchived { .. }
+                ) {
+                    self.send(Cmd::Activity);
+                }
                 // An archived card is no place to go back to.
                 if let EventKind::TaskArchived { task, .. } = &event.kind {
                     self.shell.history.forget_card(task);
@@ -2613,13 +2634,17 @@ impl App {
             EventKind::AgentStatusChanged { .. } => self.send(Cmd::Activity),
             EventKind::RoleSet { .. }
             | EventKind::AgentRenamed { .. }
+            | EventKind::AgentModelReported { .. }
             | EventKind::AgentLaunchedBy { .. } => self.send(Cmd::Agents),
-            EventKind::LeaseClaimed { .. }
-            | EventKind::LeaseRenewed { .. }
-            | EventKind::LeaseReleased { .. }
-            | EventKind::LeaseExpired { .. }
-            | EventKind::LeaseTransferred { .. } => {
+            EventKind::LeaseClaimed { lease, .. }
+            | EventKind::LeaseRenewed { lease, .. }
+            | EventKind::LeaseReleased { lease, .. }
+            | EventKind::LeaseExpired { lease, .. }
+            | EventKind::LeaseTransferred { lease, .. } => {
                 self.send(Cmd::Leases);
+                if lease.resource.kind() == "task" {
+                    self.send(Cmd::Activity);
+                }
                 if self.screen == Screen::Board {
                     self.request_tasks();
                 }
@@ -7146,6 +7171,7 @@ pub(crate) mod tests {
         );
         messages
             .send(Msg::Activity(vec![AgentActivity {
+                held_cards: vec![],
                 agent: agent.id.clone(),
                 name: agent.spec.name.clone(),
                 project: None,
@@ -7197,6 +7223,7 @@ pub(crate) mod tests {
         // Old daemons omit counts; do not retain a stale zero/nonzero snapshot.
         messages
             .send(Msg::Activity(vec![AgentActivity {
+                held_cards: vec![],
                 agent: agent.id,
                 name: agent.spec.name,
                 project: None,
@@ -8851,6 +8878,7 @@ pub(crate) mod tests {
                 records
                     .iter()
                     .map(|(agent, activity)| AgentActivity {
+                        held_cards: vec![],
                         agent: agent.id.clone(),
                         name: agent.spec.name.clone(),
                         project: agent.project.as_ref().map(|p| p.id()),

@@ -441,6 +441,12 @@ mod tests {
         claude_installed(&mut app);
         let c = Colors::new(false);
         let view = seen(app.fix_view(&agent, "inspector", c).unwrap());
+        let row = seen(app.session_rows(&[&agent], c));
+        let reconnect = row.control(&format!("row-reconnect-{}", agent.id)).unwrap();
+        assert!(
+            reconnect.3 && reconnect.1 == format!("Reconnect {} here", app.display_name(&agent))
+        );
+        assert!(row.texts.contains(&"Reconnect here".into()));
         let button = view
             .control(&format!("reconnect-{}", agent.id))
             .expect("Reconnect here");
@@ -482,6 +488,8 @@ mod tests {
             agentdocker_core::readiness::State::Unreachable
         );
         let view = seen(app.fix_view(&agent, "tools", Colors::new(false)).unwrap());
+        let row = seen(app.session_rows(&[&agent], Colors::new(false)));
+        assert!(row.reads("Can't receive messages") && row.reads("Copy command"));
         assert!(view.reads("agentdocker setup claude-code"));
         assert!(view.reads("Run this, then restart it."));
         assert!(
@@ -549,6 +557,16 @@ mod tests {
                     .unwrap();
             assert_eq!(readiness.label(), decision.state.label());
             assert_eq!(readiness.fix.as_ref(), Some(&decision.fix));
+            let row = seen(app.session_rows(&[agent], c));
+            assert!(row.reads(decision.state.label()));
+            assert_eq!(
+                row.reads("Copy command"),
+                decision.command(&agent.spec.runtime).is_some()
+            );
+            assert_eq!(
+                row.reads("Start a live Codex"),
+                decision.fix == Fix::LaunchLive
+            );
             let view = seen(app.fix_view(agent, "tools", c).unwrap());
             assert!(view.reads(decision.hint()), "{}", agent.spec.name);
             if let Some(command) = decision.command(&agent.spec.runtime) {

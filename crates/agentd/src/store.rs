@@ -965,6 +965,17 @@ impl Store {
         Ok(())
     }
 
+    /// One primary-key lookup per candidate in a single statement. The
+    /// activity read supplies at most a bounded set of exact lease ids.
+    pub(crate) fn leased_cards(&self, ids: &[&str]) -> Result<Vec<agentdocker_core::Task>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json FROM documents WHERE kind='task'
+             AND id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = stmt.query_map([serde_json::to_string(ids)?], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     /// All the retained words for this page's bound branches. The literal
     /// expressions here match the partial index on verdicts.
     pub(crate) fn card_verdicts(

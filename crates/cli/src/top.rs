@@ -283,6 +283,7 @@ mod tests {
         let reviewer = agent("reviewer");
         let activity = vec![
             AgentActivity {
+                held_cards: vec![],
                 queued_inputs: None,
                 awaiting_receipt: None,
                 state: None,
@@ -298,6 +299,7 @@ mod tests {
                 },
             },
             AgentActivity {
+                held_cards: vec![],
                 queued_inputs: None,
                 awaiting_receipt: None,
                 state: None,

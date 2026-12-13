@@ -620,15 +620,6 @@ pub(super) fn rows_list<'a>(rows: Vec<Element<'a, Message>>, c: Colors) -> Eleme
     list.into()
 }
 
-/// Rows in one card, each separated from the next by a rule.
-pub(super) fn rows_card<'a>(rows: Vec<Element<'a, Message>>, c: Colors) -> Element<'a, Message> {
-    container(rows_list(rows, c))
-        .width(Fill)
-        .padding(1)
-        .style(move |_| c.card_style())
-        .into()
-}
-
 /// Three faint rows in the shape of the list that will fill this place:
 /// a mark, a long bar and a short one, fading downwards. Static.
 pub(super) fn ghost_rows<'a>(c: Colors) -> Element<'a, Message> {
@@ -1122,9 +1113,16 @@ impl App {
     /// What a session's readiness chip says: the one decision, unless the
     /// daemon is not connected, or words wait behind a ready receiver.
     pub(super) fn input_readiness(&self, agent: &AgentRecord) -> super::send_readiness::Readiness {
+        self.readiness_for(agent, self.readiness_decision(agent).state)
+    }
+
+    fn readiness_for(
+        &self,
+        agent: &AgentRecord,
+        state: agentdocker_core::readiness::State,
+    ) -> send_readiness::Readiness {
         use super::send_readiness::Readiness;
         use agentdocker_core::readiness::State;
-        let state = self.readiness_decision(agent).state;
         if state == State::Ended {
             return Readiness::Decided(state);
         }
@@ -2972,232 +2970,6 @@ impl App {
         panel_col.into()
     }
 
-    /// The rows of one list of sessions in one card, a rule between rows
-    /// and a project label before each project's rows when every project
-    /// is on view. A row reads left to right: who (the session's mark, its
-    /// name, its tool and branch on the pointer), how it is (its standing
-    /// chip, then the time left to answer or its pull request), and the
-    /// one thing to do with it, only when there is one.
-    fn session_rows<'a>(&'a self, records: &[&'a AgentRecord], c: Colors) -> Element<'a, Message> {
-        let mut items: Vec<Element<'a, Message>> = Vec::new();
-        let mut previous_project = None;
-        for (index, agent) in records.iter().enumerate() {
-            let project_root = agent.project.as_ref().map(|p| &p.root);
-            if self.all_projects() && (index == 0 || previous_project != project_root) {
-                items.push(
-                    container(eyebrow(
-                        agent
-                            .project
-                            .as_ref()
-                            .map(|p| {
-                                self.shell
-                                    .catalog
-                                    .projects
-                                    .iter()
-                                    .find(|entry| entry.project.root == p.root)
-                                    .map(|entry| entry.name())
-                                    .unwrap_or_else(|| p.name())
-                            })
-                            .unwrap_or_else(|| "Other sessions".into()),
-                        c,
-                    ))
-                    .padding([10, 14])
-                    .width(Fill)
-                    .style(move |_| container::Style {
-                        background: Some(alpha(c.text, 0.025).into()),
-                        ..Default::default()
-                    })
-                    .into(),
-                );
-                previous_project = project_root;
-            }
-            let id = agent.id.to_string();
-            let standing = self.standing(agent);
-            let activity = self.activity_label(agent);
-            let name = self.display_name(agent);
-            // The branch is in the name already when the record has one.
-            let branch = agent
-                .vcs
-                .as_ref()
-                .and_then(|v| v.branch.as_deref())
-                .filter(|b| !name.contains(b));
-            // What its provider reported over the last day, when collection
-            // is on and it has any.
-            let tokens = self
-                .agent_tokens
-                .get(&id)
-                .map(|t| format!("{} tokens in 24h", t.label()));
-            // One line: everything else is a point away, in the name's
-            // hint and in the session's details.
-            let tool = super::agent_tool_label(agent);
-            let mut facts = vec![activity.clone(), tool.clone()];
-            if let Some(branch) = branch {
-                facts.push(branch.to_owned());
-            }
-            if let Some(tokens) = tokens {
-                facts.push(tokens);
-            }
-            // How full its context is, where its provider's record says.
-            if let Some(label) = self.agent_context.get(&id).and_then(|c| c.label()) {
-                facts.push(label);
-            }
-            // Its roles, in the palette's words, said with the rest.
-            let roles = self.role_names(agent);
-            if !roles.is_empty() {
-                facts.push(roles.join(", "));
-            }
-            let spoken = format!(
-                "{name} · {}\n{}{}",
-                standing.label(),
-                facts.join(" · "),
-                if matches!(
-                    standing,
-                    agentdocker_core::standing::Standing::FinishedUnseen
-                ) {
-                    " · finished since you last looked"
-                } else {
-                    ""
-                }
-            );
-            // Heavier ink when something there is new or waits on the
-            // person; muted otherwise, so those rows are what the eye finds.
-            let attention = standing.calls_for_attention();
-            let name_text = text(name.clone())
-                .size(13.5)
-                .font(if attention { style::HEADING } else { style::UI })
-                .color(if attention || agent.status.is_live() {
-                    c.text
-                } else {
-                    c.muted
-                })
-                .wrapping(iced::widget::text::Wrapping::None);
-            let mut named = row![self.metered_name(
-                agent,
-                standing,
-                hint(name_text, facts[1..].join(" · "), c),
-                iced::Length::Shrink,
-                c
-            )]
-            .spacing(6)
-            .align_y(Center);
-            if let Some(chips) = self.role_chips(agent, Some(2), c) {
-                named = named.push(chips);
-            }
-            if let Some(team) = team_chip(agent, c) {
-                named = named.push(team);
-            }
-            // The name is cut before the chips are: the state always shows.
-            let word = match standing {
-                agentdocker_core::standing::Standing::Parked => "WAITING".to_owned(),
-                _ => standing.label().to_ascii_uppercase(),
-            };
-            let player = self.shell.motion.player(
-                format!("session-{id}"),
-                super::motion::Target {
-                    word,
-                    label: spoken,
-                    standing: Some(standing),
-                    station: None,
-                },
-                self.moves(),
-                false,
-            );
-            let settled = player.settled();
-            let spoken = settled.label;
-            let chip = super::chip::standing(
-                format!("session-standing-{id}"),
-                settled.standing.unwrap_or(standing),
-            );
-            let hover = chip.detail.clone().unwrap_or_else(|| chip.words.clone());
-            let flap = tip(
-                crate::controls::Control {
-                    content: Element::new(super::board::Flap { player, colors: c }),
-                    semantic: crate::accessibility::Semantic {
-                        role: accesskit::Role::Label,
-                        value: chip.detail,
-                        ..crate::accessibility::Semantic::button(chip.id, chip.words, None)
-                    },
-                    button: false,
-                },
-                hover,
-                c,
-            );
-            let mut content = row![
-                container(named).width(Fill).clip(true),
-                small(tool, c),
-                flap,
-            ]
-            .spacing(8)
-            .align_y(Center);
-            // A launch the daemon refused to go on with, and the way out.
-            if let Some(chip) = super::chip::dead_end(format!("session-dead-end-{id}"), agent) {
-                content = content.push(chip.view(c));
-            }
-            // Whether an ended run comes back.
-            if let Some(view) = self.restart_of(agent) {
-                content = content.push(
-                    super::chip::restart(format!("session-restart-{id}"), &view, Utc::now())
-                        .view(c),
-                );
-            }
-            // One more chip, the first that applies: the time left to
-            // answer, else the pull request.
-            if standing.needs_you() || standing == agentdocker_core::standing::Standing::Failed {
-                if let Some(question) = self.soonest_answer_window(&id) {
-                    content = content.push(
-                        approvals::time_left_chip(
-                            format!("session-time-left-{id}"),
-                            question,
-                            Utc::now(),
-                        )
-                        .view(c),
-                    );
-                }
-            } else if let Some(chip) = self.pull_request_chip(agent, c) {
-                content = content.push(chip);
-            }
-            // An ended Claude Code session whose decided fix is its
-            // reconnect, and that this window can do, says so on its row:
-            // the one thing to do with it is right there, not behind
-            // Details. While its resume is on its way the row says so; a
-            // blocker (no conversation id or folder, no tool) keeps the row
-            // quiet, and Details shows the fix there is.
-            if self.reconnects_here(agent) {
-                let reconnecting = self.shell.reconnecting(id.as_str());
-                content = content.push(custom(
-                    format!("row-reconnect-{id}"),
-                    format!("Reconnect {name} here"),
-                    text(if reconnecting {
-                        "Reconnecting…"
-                    } else {
-                        "Reconnect here"
-                    })
-                    .size(12.5)
-                    .font(style::UI),
-                    (!self.shell.starting() && self.link.is_up())
-                        .then_some(Message::Reconnect(id.clone())),
-                    false,
-                    Kind::Secondary,
-                    [4, 10],
-                ));
-            }
-            items.push(custom(
-                format!("session-{id}"),
-                spoken,
-                content,
-                Some(if self.all_projects() {
-                    Message::OpenSession(id.clone())
-                } else {
-                    Message::SelectSession(id.clone())
-                }),
-                self.shell.selected.as_deref() == Some(id.as_str()),
-                Kind::Quiet,
-                [if self.settings.roomy { 5 } else { 1 }, 6],
-            ));
-        }
-        rows_card(items, c)
-    }
-
     fn inspector(&self, agent: &AgentRecord, c: Colors) -> Element<'_, Message> {
         let id = agent.id.to_string();
         let stop_armed = self
@@ -4463,6 +4235,7 @@ fn unreachable_service(
     }
 }
 
+mod agents;
 mod approvals;
 mod changes;
 mod secret_reviews;

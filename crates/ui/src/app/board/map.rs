@@ -77,6 +77,37 @@ fn route(id: &TaskId) -> usize {
     (hash % 6) as usize
 }
 
+/// A live hold takes its colour from the same route as the map. A key
+/// without an id has no route.
+pub(in crate::app) fn held_pill(id: &TaskId, key: String, c: Colors) -> Element<'static, Message> {
+    let (fill, ink) = if id.as_str().is_empty() {
+        (c.raised, c.text)
+    } else {
+        Colors::route(c.dark, route(id))
+    };
+    pill(key, Some(fill), ink)
+}
+
+fn pill(key: String, fill: Option<Color>, ink: Color) -> Element<'static, Message> {
+    container(
+        text(key)
+            .size(13)
+            .font(style::HEADING)
+            .color(ink)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    )
+    .padding([4, 9])
+    .style(move |_| container::Style {
+        background: fill.map(Into::into),
+        border: iced::Border::default()
+            .rounded(30)
+            .color(style::LISTENING)
+            .width(if fill.is_none() { 2. } else { 0. }),
+        ..Default::default()
+    })
+    .into()
+}
+
 fn station(board: &Workflow, task: &Task, times: Option<&CardTimes>) -> usize {
     let slug = if task.column.is_station() {
         Some(board.lane_of(task).slug.as_str())
@@ -154,22 +185,11 @@ impl Route {
     pub(super) fn title(&self, task: &Task, grid: Grid, c: Colors) -> Element<'static, Message> {
         use iced::widget::{rich_text, span};
         let closed = task.column == Column::Cancelled;
-        let (fill, ink) = (self.fill, self.ink);
-        let pill = container(
-            text(task.handle())
-                .size(13)
-                .font(style::HEADING)
-                .color(if closed { c.muted } else { ink }),
-        )
-        .padding([4, 9])
-        .style(move |_| container::Style {
-            background: (!closed).then_some(fill.into()),
-            border: iced::Border::default()
-                .rounded(30)
-                .color(style::LISTENING)
-                .width(if closed { 2. } else { 0. }),
-            ..Default::default()
-        });
+        let pill = pill(
+            task.handle(),
+            (!closed).then_some(self.fill),
+            if closed { c.muted } else { self.ink },
+        );
         let title = first_line(&task.title, 120);
         let label: Element<'_, Message> = if closed {
             rich_text![
