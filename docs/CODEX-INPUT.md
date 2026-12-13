@@ -224,13 +224,32 @@ additional context without replacing the tool result.
 
 A lost hook result without an exact native receipt stays unresolved; increasing
 transcript capacity cannot turn missing evidence into delivery. An uncertain hook
-offer blocks later messages until it is resolved.
+offer blocks later messages until it is resolved. The external Codex receiver
+reports the retained ID on that pause. The daemon checks it against the
+receiver's pending head, then names the session and sender in **Needs you**
+and a desktop notification. Other pauses keep their ordinary review.
+A running receiver must be upgraded to report a retained ID.
+
+Each sender already in the queue is told once when the pause starts.
+Later senders see the reason in their send result. Leave the message in
+place. Sending it again could duplicate it. On resumption the original
+sender learns whether an exact receipt arrived or the person read it.
+In the latter case whether Codex received the message is still unknown.
+Other senders learn that their waiting messages are being delivered.
+
+Open **Review delivery** to read and optionally copy the complete message.
+Only the person can choose **I read this message. Resume delivery**.
+The app uses the CLI beside it, passing the preview digest through a
+private pipe (`--confirm-read -`). Opening a notification only opens the
+review. Closing the review or changing sessions discards the preview.
+An older receiver that cannot establish eligibility offers no app
+confirmation. The CLI equivalent follows.
 
 `agentdocker codex-queue-resolve --agent <id>` asks the owning receiver for a
 read-only preview of its complete retained envelope and a confirmation digest.
 The preview also says where the retained input stands and what each of the two
 commands below would meet (see *What the preview says of the input's state*).
-After actually reading that message, an operator can run:
+After reading the whole message, the person can run
 
 ```sh
 agentdocker codex-queue-resolve --agent <id> --message <message-id> \
@@ -254,9 +273,15 @@ resolution ID; a lost ACK or reply, or a restart, resumes the same disposition
 without another input. At most 256 manual records are retained separately from
 the 128 rotating native receipts; reaching that bound refuses further resolution
 without discarding the audit. Resolved hook nonces cannot advance a later head.
-The receiver serves recovery while paused. A same-user local process can make
-this explicit administrative request; this permission does not prove a human or
-provider child made it. Windows uses the same generation-bound recovery protocol
+The receiver serves recovery while paused. The CLI refuses confirmation
+from an agent identity, provider environment or provider process tree.
+The receiver separately checks the connecting process and refuses
+provider descendants or unverifiable ancestry. The app uses those same
+checks. They guard against agent callers, without authenticating a person
+against arbitrary software running under their account. Before recording
+the intent the receiver compares the complete envelope with the daemon's
+current head. A changed head, provider generation or digest requires
+another review. Windows uses the same generation-bound recovery protocol
 over a private named pipe. Kernel peer identity binds the caller and receiver
 before retained input is read or acknowledged. Provider receipt and task
 completion remain separate from manual readback.
@@ -339,6 +364,9 @@ always had (`message`, `envelope`, `confirmation`, `hook_offer`,
   failed, did not finish or found two entries for one input. It is `null` in the
   other phases, where the queue is not read. The preview reads the whole queue
   before it answers and writes nothing: a queue id it sees is not recorded.
+- `next.can_read_back` is true for an unresolved hook offer with a project
+  journal and no matching scheduled entry. It enables the app's readback
+  action. The receiver checks the queue again before accepting a choice.
 - `next`: `standing`, a sentence on what the input waits on, and for each
   command, `confirm_read` and `start_queued`, one of:
   - `eligible …`: the request is eligible from the retained record and that one
@@ -1008,8 +1036,8 @@ bridge is not a general replacement for the provider terminal.
 
 Ordinary-input receipts and bounded pause reasons are persisted for the desktop.
 The selected session shows queue count and the latest receipt; **Review delivery**
-opens the reason and recent saved logs without resending input, restarting a
-provider or changing the draft. Paused exited sessions remain in **Needs input**.
+shows the complete retained hook offer or, for other pauses, the reason and
+recent saved logs. Opening it leaves the queue, provider and draft unchanged. Paused exited sessions remain in **Needs input**.
 The latest UI receipt covers ordinary inputs; native question and MCP answer
 receipts keep their existing ledger paths.
 
@@ -1261,8 +1289,9 @@ private daemon has started, before the terminal reader or input binding exists.
   receipts and same-turn delivery.
 - `--scenario active-hook-lost` discards one offered hook output and requires the
   original queued IDs to remain paused without receipt or automatic resubmission.
-- `--scenario active-hook-resolve` covers dropped hook output, full readback,
-  stale-confirmation refusal, a lost reply and receiver restart.
+- `--scenario active-hook-resolve` checks the complete read-only preview,
+  eligibility and unchanged queue after dropped hook output. Only fake
+  peers exercise confirmation, a changed head and a lost reply in tests.
 - `--scenario subagent-hook` checks that child tool hooks leave the root queue and
   ledger unchanged and that one exact root receipt names the root turn.
 - `--scenario controller-upgrade` with `--initial-receiver-cli` pointing to an

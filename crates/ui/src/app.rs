@@ -27,6 +27,7 @@ pub(crate) mod panes;
 mod plans;
 mod project_chat;
 pub(crate) mod queue;
+mod recovery;
 mod remote;
 mod route;
 mod secret_reviews;
@@ -1481,6 +1482,7 @@ impl App {
                         }
                     }
                     self.agents = agents;
+                    self.check_recovery();
                     self.request_agent_tokens();
                     self.ask_palettes();
                     // A reconnected session's pane opens when the list shows
@@ -2089,6 +2091,7 @@ impl App {
                 // the daemon of that time: it says nothing of this one.
                 Msg::Disconnected(from, reason) => {
                     if self.link.lost(from, reason) {
+                        self.check_recovery();
                         self.secrets.disconnect();
                         // Nothing the lost connection said, or still owes,
                         // is installed after it: every generation in flight

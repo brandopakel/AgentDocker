@@ -128,11 +128,12 @@ async fn identity(client: &Client, binding: &Binding) -> Result<AgentRecord> {
 }
 
 async fn report(client: &Client, ledger: &Ledger, mut report: InputReport) -> Result<()> {
-    if let InputReport::Paused { retained, .. } = &mut report
+    if let InputReport::Paused { retained, reason } = &mut report
         && ledger.phase() == ledger::Phase::HookOffered
         && let Some(attempt) = &ledger.record().attempt
     {
         *retained = Some(attempt.message.clone().into());
+        *reason = unsettled(ledger::Phase::HookOffered).into();
     }
     let binding = &ledger.record().binding;
     ensure!(

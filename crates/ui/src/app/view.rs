@@ -3413,7 +3413,13 @@ impl App {
                     self.link.is_up().then_some(Message::ReviewDelivery),
                     false,
                 ));
-                if self.shell.review_delivery {
+                if self.shell.review_delivery
+                    && delivery
+                        .and_then(|d| d.retained_for(agent.process_started_at))
+                        .is_some()
+                {
+                    body = body.push(self.recovery_panel());
+                } else if self.shell.review_delivery {
                     if let Some(reason) = delivery.and_then(|d| d.pause_reason.as_deref()) {
                         body = body.push(error_line(
                             "delivery-paused",

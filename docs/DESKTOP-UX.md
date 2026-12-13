@@ -304,9 +304,19 @@ process takes its place, or when the judge is turned off. Its notification says 
 that name (e.g. *Claude Code seems to want permission*, *Judged from its
 screen, 87% likely*). Seen across
 projects, each row starts with its project's name (*&lt;project&gt; · Claude Code · Badger*).
-A session that is blocked by its provider, not receiving messages,
-or ended with messages no model took is not a decision for you, so it is not
-here: its row's **Needs you** chip marks it, with the reason in the chip's
+When a receiver retains a message whose delivery it cannot confirm,
+**Needs you** and a desktop notification name both the session and the
+sender. Open **Review delivery** in the row or click the notification to
+read the whole message. **Copy message** copies it without sending it.
+If the receiver confirms the message can be resolved, choose **I read this
+message. Resume delivery** after reading it. That marks this message as
+read by you and lets delivery of the rest continue. Nothing is sent again.
+Whether the session received it is still unknown. There is no default
+confirmation or reply from the notification. Only the external Codex
+receiver currently reports a retained offer.
+
+A provider block, an ordinary delivery pause or an ended session with
+unread messages stays on the session itself. In each case its row's **Needs you** chip marks it, with the reason in the chip's
 detail, and opening it shows the details — a provider's limit is a chip with
 its name (*Usage limit*) and when it lifts on your own clock printed beside it
 (*resets in 42 min (15:00)*), or for a passing provider outage, which

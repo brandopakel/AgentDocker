@@ -80,23 +80,34 @@ fn ensure_person_for(explicit: Option<&str>, action: &str) -> Result<()> {
     {
         bail!("only the person may {action}");
     }
-    if let Some(agent_id) = std::env::var_os("AGENTDOCKER_AGENT_ID")
+    let table =
+        procinfo::processes().context("cannot determine the CLI caller's process ancestry")?;
+    check_person(action, std::process::id(), &table, |name| {
+        std::env::var_os(name)
+    })
+}
+
+fn check_person(
+    action: &str,
+    pid: u32,
+    table: &[Process],
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<()> {
+    if let Some(agent_id) = get("AGENTDOCKER_AGENT_ID")
         && !agent_id.is_empty()
         && agent_id != agentdocker_core::HUMAN
     {
         bail!("only the person may {action}");
     }
-    let table =
-        procinfo::processes().context("cannot determine the CLI caller's process ancestry")?;
     let parent = table
         .iter()
-        .find(|process| process.pid == std::process::id())
+        .find(|process| process.pid == pid)
         .context("CLI caller is missing from the process snapshot; cannot verify person caller")?
         .ppid;
-    if let Some((_, runtime)) = provider_ancestor(parent, &table)? {
+    if let Some((_, runtime)) = provider_ancestor(parent, table)? {
         bail!("only the person may {action} (this command runs inside a {runtime} session)");
     }
-    if let Some(variable) = provider_environment(|name| std::env::var_os(name)) {
+    if let Some(variable) = provider_environment(get) {
         bail!(
             "only the person may {action} (this command runs inside a provider session; {variable} is set)"
         );
@@ -233,11 +244,20 @@ mod tests {
             process(20, 30, "zsh"),
             process(30, 1, "codex"),
         ];
+        let client = |processes: &[Process], variable: &str| {
+            check_person("confirm a readback", 10, processes, |name| {
+                (name == variable).then(|| "agent".into())
+            })
+        };
+        assert!(client(&table, "").is_err());
         assert!(ensure_person_peer(10, &table).is_err());
         assert!(ensure_person_peer(30, &table).is_err());
         assert!(ensure_person_peer(10, &table[..2]).is_err());
         table[2] = process(30, 1, "terminal");
         assert!(ensure_person_peer(10, &table).is_ok());
+        assert!(client(&table, "").is_ok());
+        assert!(client(&table, "AGENTDOCKER_AGENT_ID").is_err());
+        assert!(client(&table, "CODEX_THREAD_ID").is_err());
     }
 
     #[test]

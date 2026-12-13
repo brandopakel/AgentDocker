@@ -333,6 +333,7 @@ mod peers {
                             .unwrap(),
                         }
                     }
+                    Request::ReportInput { .. } => Response::Ok,
                     Request::ProviderInbox { agent, .. } => Response::InputBatch {
                         agent: agent.clone().into(),
                         messages: head.clone().into_iter().collect(),

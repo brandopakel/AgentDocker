@@ -81,7 +81,8 @@ impl Viewing {
         now: chrono::DateTime<chrono::Utc>,
     ) -> bool {
         let fresh = now >= self.at && now - self.at < VIEWING_FRESH;
-        fresh
+        !target.review_delivery
+            && fresh
             && self.focused
             && (self.agent.as_deref() == Some(target.agent.as_str())
                 || (target.channel.is_none()
@@ -313,6 +314,12 @@ mod tests {
             at: now,
         };
         assert!(viewing.shows(&target("worker", None, false), now));
+        let mut review = target("worker", Some("project-a"), false);
+        review.review_delivery = true;
+        assert!(
+            !viewing.shows(&review, now),
+            "a conversation is not a delivery review"
+        );
         assert!(viewing.shows(&target("other", Some("project-a"), false), now));
         assert!(!viewing.shows(&target("other", Some("project-b"), false), now));
         assert!(

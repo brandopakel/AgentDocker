@@ -414,6 +414,7 @@ pub(super) struct State {
     /// The changed file whose diff is open in the session's Changes.
     pub diff_file: Option<String>,
     pub review_delivery: bool,
+    pub recovery: recovery::State,
     pub session_message: bool,
     pub session_drafts: BTreeMap<String, SessionDraft>,
     /// Denial notes on their way to their agents, by question.
@@ -1224,6 +1225,7 @@ pub enum Message {
     /// Remove an ended session's own worktree once its work is merged.
     RemoveWorktree(String),
     ReviewDelivery,
+    Recovery(recovery::Update),
     /// The Needs-you strip's **Review**: open that session with its
     /// delivery review already unfolded, wherever the person was.
     ReviewSession(String),
@@ -3415,6 +3417,7 @@ impl App {
                     self.shell.changed();
                 }
             }
+            Message::Recovery(update) => tasks.push(self.recover(update)),
             Message::ReviewDelivery => {
                 if self.link.is_up()
                     && let Some(id) = self.shell.selected.clone()
@@ -3427,8 +3430,19 @@ impl App {
                     })
                 {
                     self.shell.review_delivery = !self.shell.review_delivery;
+                    self.shell.recovery.clear();
                     if self.shell.review_delivery {
-                        self.request_session_log(id);
+                        if self.agents.iter().any(|a| {
+                            a.id.as_str() == id
+                                && a.input_delivery
+                                    .as_ref()
+                                    .and_then(|d| d.retained_for(a.process_started_at))
+                                    .is_some()
+                        }) {
+                            tasks.push(self.open_recovery());
+                        } else {
+                            self.request_session_log(id);
+                        }
                     }
                 }
             }
@@ -4727,6 +4741,7 @@ impl App {
                 self.desktop.later = self.desktop.update_available().map(str::to_owned);
             }
         }
+        self.check_recovery();
         // A menu the keyboard opened, closed by an entry chosen from the
         // keyboard, gives the focus back to its opener — unless the choice
         // opened a dialog or the palette, which takes it; a dialog the menu
@@ -5425,6 +5440,28 @@ impl App {
             return Task::none();
         };
         let target = &action.target;
+        // A retained head belongs to its receiver. It must never fall
+        // through to the conversation, reply or mark-as-read routes.
+        if target.review_delivery {
+            if self.link.is_up()
+                && self.agents.iter().any(|a| {
+                    a.id == target.agent
+                        && a.status.is_live()
+                        && a.input_delivery
+                            .as_ref()
+                            .and_then(|d| d.retained_for(a.process_started_at))
+                            .is_some_and(|head| head.message == target.message)
+                })
+            {
+                self.shell.route.end();
+                return self.update(Message::ReviewSession(target.agent.to_string()));
+            }
+            if started.elapsed() >= Duration::from_secs(10) {
+                self.shell.route.end();
+                self.say("This delivery is no longer available to review.");
+            }
+            return Task::none();
+        }
         let question = self.questions.iter().find(|q| {
             q.id == target.message
                 && self.canonical_agent(&q.from) == self.canonical_agent(target.agent.as_str())
@@ -5840,7 +5877,7 @@ impl App {
 /// This app's own `agentdocker`, beside its executable, or why not. No
 /// `PATH` fallback: a session pinned to a stranger's CLI is worse than no
 /// session.
-fn sibling_cli() -> Result<PathBuf, String> {
+pub(super) fn sibling_cli() -> Result<PathBuf, String> {
     let me = agentdocker_host::procinfo::executable_path()
         .map_err(|error| format!("Cannot locate this app: {error}"))?;
     let cli = me

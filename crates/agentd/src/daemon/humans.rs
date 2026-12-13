@@ -513,13 +513,17 @@ pub async fn notifier(mut notices: mpsc::Receiver<Notice>, home: PathBuf, socket
     let mut last: HashMap<String, Instant> = HashMap::new();
     while let Some(notice) = notices.recv().await {
         let now = Instant::now();
-        if last
-            .get(&notice.from)
-            .is_some_and(|at| now.duration_since(*at) < NOTIFY_EVERY)
-        {
-            continue;
+        // A delivery review has its own bound, once per retained head.
+        // A recent chat with the receiver must not hide this decision.
+        if !notice.target.review_delivery {
+            if last
+                .get(&notice.from)
+                .is_some_and(|at| now.duration_since(*at) < NOTIFY_EVERY)
+            {
+                continue;
+            }
+            last.insert(notice.from.clone(), now);
         }
-        last.insert(notice.from.clone(), now);
         // Forget senders that have gone quiet, so a long-lived daemon does
         // not keep an entry for every agent that ever spoke.
         last.retain(|_, at| now.duration_since(*at) < NOTIFY_EVERY * 10);
@@ -541,8 +545,15 @@ fn notification(notice: Notice, home: &Path, socket: &Path) -> Notification {
     Notification {
         title: title(&notice.from, &notice.kind),
         body: notify::summarise(&notice.text, NOTICE_CHARS),
-        tag: (notice.kind == "question")
-            .then(|| notify::question_tag(notice.target.message.as_str())),
+        tag: if notice.target.review_delivery {
+            Some(format!(
+                "delivery.{}.{}",
+                notice.target.agent, notice.target.message
+            ))
+        } else {
+            (notice.kind == "question")
+                .then(|| notify::question_tag(notice.target.message.as_str()))
+        },
         action: Some(notify::Action {
             home: home.to_path_buf(),
             socket: socket.to_path_buf(),

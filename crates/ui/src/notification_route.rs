@@ -194,6 +194,9 @@ pub fn reply_request(to: String, message: &agentdocker_core::MessageId, text: &s
 /// have committed the message.
 #[cfg(any(target_os = "macos", test))]
 pub fn deliver(client: &crate::client::Client, action: &Action, text: &str) -> Result<(), Failure> {
+    if action.target.review_delivery {
+        return Err(Failure::certain("A delivery review has no reply."));
+    }
     let original = match client.call(&Request::Thread {
         message: action.target.message.clone(),
         after_seq: None,
@@ -234,6 +237,9 @@ pub fn deliver(client: &crate::client::Client, action: &Action, text: &str) -> R
 /// draft with the reason, within the bounds [`report_failure`] states.
 #[cfg(target_os = "macos")]
 pub fn reply(action: Action, text: String) -> Result<(), String> {
+    if action.target.review_delivery {
+        return Err("A delivery review has no reply.".into());
+    }
     let text = match reply_text(&text) {
         Ok(Some(text)) => text,
         Ok(None) => return Ok(()),

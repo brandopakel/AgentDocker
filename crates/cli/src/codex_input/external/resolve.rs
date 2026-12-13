@@ -144,9 +144,7 @@ fn readback_next(phase: Phase, project: bool, look: &Look) -> String {
             Phase::ManualRead { .. } => {
                 format!("{ELIGIBLE}. With the confirmation it was begun with, it resumes.")
             }
-            _ => format!(
-                "{ELIGIBLE}. Use `confirmation`, after reading the complete envelope back in the session."
-            ),
+            _ => format!("{ELIGIBLE}. Use `confirmation`, after you read the complete envelope."),
         },
         Look::NotMade | Look::NotEstablished(_) => UNREAD.to_owned(),
     }
@@ -228,7 +226,7 @@ fn standing(phase: Phase, look: &Look) -> &'static str {
             "A matching native entry is still scheduled; Codex may yet run it, and a readback waits until it is gone."
         }
         (Phase::HookOffered, Look::Found(Scheduled::Absent)) => {
-            "Offered through a hook, with no receipt recorded and nothing matching scheduled. Whether the session received it is for whoever reads it back to say."
+            "Offered through a hook, with no receipt recorded and nothing matching scheduled. Whether the session received it is unknown."
         }
         (Phase::ManualRead { .. }, Look::Found(Scheduled::Absent)) => {
             "A manual readback is recorded and not finished; nothing matching is scheduled."
@@ -1421,6 +1419,46 @@ mod tests {
                         "{phase:?}"
                     );
                 }
+            }
+        }
+
+        #[tokio::test]
+        async fn only_a_paused_hook_offer_reports_a_retained_id_and_no_input() {
+            use agentdocker_core::InputReport;
+            for phase in [Phase::Queued, Phase::HookOffered] {
+                let world = world(false, false, true);
+                let mut ledger = world.ledger();
+                let message = world.message("private content");
+                take_to(&mut ledger, &message, phase);
+                let asked = daemon(&world.binding.socket, world.agent.clone());
+                crate::codex_input::external::report(
+                    &client(&world),
+                    &ledger,
+                    InputReport::Paused {
+                        retained: None,
+                        reason: "network error".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                let requests = asked.lock().unwrap();
+                let [
+                    Request::ReportInput {
+                        report: InputReport::Paused { retained, reason },
+                        ..
+                    },
+                ] = requests.as_slice()
+                else {
+                    panic!()
+                };
+                assert_eq!(
+                    retained.as_ref(),
+                    (phase == Phase::HookOffered).then_some(&message.id)
+                );
+                assert!(
+                    !reason.contains("private content")
+                        && !reason.contains(&ledger.confirmation().unwrap())
+                );
             }
         }
 

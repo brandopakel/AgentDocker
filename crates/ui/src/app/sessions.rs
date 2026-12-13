@@ -40,6 +40,7 @@ impl App {
         self.shell.session_details = false;
         self.close_menu();
         self.shell.review_delivery = false;
+        self.shell.recovery.clear();
         self.shell.session_message = false;
     }
 

@@ -45,9 +45,10 @@ impl State {
             if from == DAEMON || from == agentdocker_core::HUMAN {
                 continue;
             }
-            let Ok(sender) = self.registry.resolve(from) else {
-                continue;
-            };
+            let sender = self
+                .registry
+                .canonical_id(&AgentId::from(from.as_str()))
+                .clone();
             if sender != record.id
                 && self
                     .registry
