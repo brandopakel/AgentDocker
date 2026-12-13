@@ -101,4 +101,4 @@ mod tests {
 }
 
 mod rows;
-pub(super) use rows::{Player, Rows, Target, step};
+pub(super) use rows::{Ink, Player, Rows, Target, step};

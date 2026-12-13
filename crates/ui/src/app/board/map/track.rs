@@ -1,7 +1,7 @@
 //! One non-interactive drawing per row. The enclosing card owns the
 //! accessible words and the press, including during a drag.
 use super::*;
-use crate::app::motion::Player;
+use crate::app::motion::{Ink, Player};
 use iced::{
     Border, Rectangle, Size,
     advanced::{
@@ -174,24 +174,29 @@ impl Track {
         }
     }
 }
-fn draw_word(player: &Player, p: &mut Paint<'_>, start: f32, y: f32, c: Colors, word: &str) {
+fn draw_word(player: &Player, p: &mut Paint<'_>, start: f32, y: f32, c: Colors) {
     let (black, white) = c.header();
-    let letters = match word {
-        "BLOCKED" | "CHANGES" | "OVERDUE" | "FAILED" => style::DARK_LETTERS[1],
-        "CANCELLED" => style::DARK_LETTERS[2],
-        _ => white,
-    };
     let split = if c.dark { c.line } else { c.muted };
     for i in 0..9 {
-        let (ch, turning) = player.tile(i);
+        let face = player.tile(i);
+        let letters = match face.ink {
+            Ink::Alarm => style::DARK_LETTERS[1],
+            Ink::Cancelled => style::DARK_LETTERS[2],
+            Ink::Normal => white,
+        };
         let x = start + 18. * i as f32;
         // Keep the same two quads and one glyph per tile even when
         // turning edge-on or going from a short word to a long one.
-        let h = if turning { 6. } else { 24. };
+        let h = if face.turning { 6. } else { 24. };
         let tile = bounds(x, y - h / 2., 16., h);
         p.shape(tile, 2., black, c.line, if c.dark { 1. } else { 0. });
-        let letter = ch.filter(|_| !turning).unwrap_or(' ');
-        p.label(tile, &letter.to_string(), style::MONO_BOLD, 13., letters);
+        p.label(
+            tile,
+            &face.letter.to_string(),
+            style::MONO_BOLD,
+            13.,
+            letters,
+        );
         p.fill(bounds(x, y, 16., 1.), split);
     }
 }
@@ -200,7 +205,6 @@ fn draw_word(player: &Player, p: &mut Paint<'_>, start: f32, y: f32, c: Colors, 
 pub(in crate::app) struct Flap {
     pub player: Player,
     pub colors: Colors,
-    pub word: String,
 }
 
 impl Widget<Message, iced::Theme, iced::Renderer> for Flap {
@@ -234,7 +238,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Flap {
                 area.x,
                 area.center_y(),
                 self.colors,
-                &self.word,
             );
         }
     }
@@ -294,7 +297,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Track {
                 area.x + self.grid.track() + self.grid.reserve + self.grid.tail + GAP,
                 area.center_y(),
                 self.colors,
-                &self.route.word,
             );
         }
     }
@@ -354,6 +356,5 @@ pub(in crate::app) fn sample_track(
         area.x + track.grid.track() + GAP,
         area.center_y(),
         c,
-        &track.route.word,
     );
 }

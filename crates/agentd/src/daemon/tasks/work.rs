@@ -7,8 +7,117 @@ use std::collections::BTreeMap;
 // A truncated interval list cannot establish uniqueness. Fetch one
 // extra row and decline the binding instead of guessing from a prefix.
 const LIMIT: usize = 128;
+// A board with no live agent can have several stale worktrees at once.
+const PAGE_READ: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Daemon {
+    /// The tick covers live projects only. A board may be the first reader
+    /// after a restart or the only reader left after the last agent exits.
+    pub(super) async fn refresh_card_work(
+        &self,
+        page: &Response,
+        named: Option<ProjectRef>,
+    ) -> bool {
+        let Response::Tasks { tasks, times, .. } = page else {
+            return false;
+        };
+        let projects = lock(&self.state).stale_work_projects(tasks, times, Utc::now(), named);
+        if projects.is_empty() {
+            return false;
+        }
+        // One budget for the entire page, including discovery of linked
+        // worktrees. Never keep State over a Git call or retry in a loop.
+        let deadline = std::time::Instant::now() + self.cold_read(PAGE_READ);
+        for (project, refs) in projects {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            self.list_project_checkouts(&project, &refs, deadline).await;
+            let dirs = lock(&self.state).stale_dirs(&project, Utc::now());
+            self.read_standings(
+                &project,
+                dirs,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            .await;
+        }
+        true
+    }
+}
 
 impl State {
+    fn stale_dirs(&self, project: &ProjectId, now: DateTime<Utc>) -> Vec<PathBuf> {
+        use agentdocker_core::brief::CheckoutRead;
+        self.project_checkout_dirs(project)
+            .into_iter()
+            .filter(|dir| {
+                !matches!(self.checkout_reads.get(dir), Some((owner, CheckoutRead::Read { at, .. }))
+                if owner == project && *at <= now && now - *at < card_state::CHECKOUT_MAX_AGE)
+            })
+            .collect()
+    }
+
+    fn stale_work_projects(
+        &self,
+        tasks: &[Task],
+        times: &[CardTimes],
+        now: DateTime<Utc>,
+        named: Option<ProjectRef>,
+    ) -> BTreeMap<ProjectId, Vec<ProjectRef>> {
+        let mut projects = BTreeMap::<ProjectId, Vec<ProjectRef>>::new();
+        for (task, times) in tasks.iter().zip(times) {
+            if !projects.contains_key(&task.project) && self.work_holder(task, times, now).is_some()
+            {
+                projects.insert(task.project.clone(), Vec::new());
+            }
+        }
+        projects.retain(|id, _| {
+            self.project_checkouts.get(id).is_none_or(Vec::is_empty)
+                || !self.stale_dirs(id, now).is_empty()
+        });
+        if !projects.is_empty() {
+            // Ended agents still tell us where the repository is.
+            for p in named
+                .iter()
+                .chain(self.registry.all().filter_map(|a| a.project.as_ref()))
+            {
+                if matches!(p.source, ProjectSource::Git | ProjectSource::Agentfile)
+                    && let Some(refs) = projects.get_mut(&p.id())
+                    && !refs.iter().any(|r| r.root == p.root)
+                {
+                    refs.push(p.clone());
+                }
+            }
+            projects.retain(|id, refs| {
+                !refs.is_empty()
+                    || self
+                        .project_checkouts
+                        .get(id)
+                        .is_some_and(|dirs| !dirs.is_empty())
+            });
+        }
+        projects
+    }
+
+    fn work_holder<'a>(
+        &self,
+        task: &'a Task,
+        times: &CardTimes,
+        now: DateTime<Utc>,
+    ) -> Option<&'a AgentId> {
+        let agent = task.assignee.as_ref()?;
+        (task.open()
+            && (times.pulled_at.is_some()
+                || self
+                    .leases
+                    .holders_of(&task_resource(task))
+                    .iter()
+                    .any(|l| {
+                        &l.holder == agent && l.mode == LeaseMode::Exclusive && !l.is_expired(now)
+                    })))
+        .then_some(agent)
+    }
+
     pub(super) fn page_work(
         &mut self,
         tasks: &[Task],
@@ -17,13 +126,7 @@ impl State {
     ) -> Result<(), Box<Response>> {
         let mut groups = BTreeMap::<(&ProjectId, &AgentId), Vec<usize>>::new();
         for (i, t) in tasks.iter().enumerate() {
-            if t.open()
-                && let Some(agent) = &t.assignee
-                && (times[i].pulled_at.is_some()
-                    || self.leases.holders_of(&task_resource(t)).iter().any(|l| {
-                        &l.holder == agent && l.mode == LeaseMode::Exclusive && !l.is_expired(now)
-                    }))
-            {
+            if let Some(agent) = self.work_holder(t, &times[i], now) {
                 groups.entry((&t.project, agent)).or_default().push(i);
             }
         }
@@ -197,6 +300,16 @@ mod tests {
     use tempfile::TempDir;
 
     fn page(state: &mut State, now: DateTime<Utc>, n: usize) -> Vec<Task> {
+        page_for(state, now, n, "p", &"a".repeat(40))
+    }
+
+    fn page_for(
+        state: &mut State,
+        now: DateTime<Utc>,
+        n: usize,
+        project: &str,
+        head: &str,
+    ) -> Vec<Task> {
         let mut docs = vec![];
         let tasks = (0..n)
             .map(|i| {
@@ -209,7 +322,7 @@ mod tests {
                     Column::Done
                 };
                 let mut t = Task::new(
-                    ProjectId::from("p"),
+                    ProjectId::from(project),
                     "Work in this project",
                     "",
                     Some(column),
@@ -241,7 +354,7 @@ mod tests {
                     )));
                     state
                         .store
-                        .seed_card_work(&holder, t.id.as_str(), &branch, now);
+                        .seed_card_work(project, &holder, t.id.as_str(), &branch, head, now);
                     state.checkout_reads.insert(
                         PathBuf::from(&branch),
                         (
@@ -250,7 +363,7 @@ mod tests {
                                 at: now,
                                 standing: Standing {
                                     branch: Some(branch),
-                                    head: Some("a".repeat(40)),
+                                    head: Some(head.to_owned()),
                                     base: Some("origin/main".into()),
                                     ..Default::default()
                                 },
@@ -264,11 +377,118 @@ mod tests {
             .collect();
         for i in 0..if n > 8 { 1900 } else { 1 } {
             let id = format!("verdict-{i}");
-            let v = serde_json::json!({"id":id,"seq":i+1,"project":"p","branch":format!("topic/{i}"),"head":"a".repeat(40),"by":"one","by_name":"one","roles":["reviewer"],"verdict":"changes","note":"Please revise","at":now-Duration::seconds(1)});
+            let v = serde_json::json!({"id":id,"seq":i+1,"project":project,"branch":format!("topic/{i}"),"head":head,"by":"one","by_name":"one","roles":["reviewer"],"verdict":"changes","note":"Please revise","at":now-Duration::seconds(1)});
             docs.push(doc(verdicts::VERDICT, id, &v));
         }
         state.store.documents_change(&docs, &[], &[]).unwrap();
         tasks
+    }
+
+    #[tokio::test]
+    async fn page_evidence_refreshes_cold_and_stale_checkouts_without_a_live_agent() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-qm", "base"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-qb", "topic/0"]);
+        git(&["commit", "--allow-empty", "-qm", "review"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let daemon =
+            Arc::new(Daemon::open(dir.path().to_owned(), dir.path().join("sock")).unwrap());
+        daemon.set_cold_read_for_test(std::time::Duration::from_secs(30));
+        let agent = super::super::tests::register(&daemon, "author", &repo).await;
+        let project = agent.project.unwrap().id();
+        daemon
+            .handle(Request::Deregister {
+                agent: agent.id.to_string(),
+            })
+            .await;
+        {
+            let mut state = lock(&daemon.state);
+            assert_eq!(state.registry.live().count(), 0);
+            page_for(
+                &mut state,
+                Utc::now() - Duration::seconds(90),
+                1,
+                project.as_str(),
+                &head,
+            );
+            state.checkout_reads.clear();
+            state.project_checkouts.clear();
+        }
+        let list = |open| {
+            daemon.handle(Request::Tasks {
+                project: None,
+                column: None,
+                archived: false,
+                offset: 0,
+                limit: 0,
+                board: None,
+                lane: None,
+                assignee: None,
+                agent: None,
+                open,
+                query: None,
+                tag: None,
+            })
+        };
+        let expected = Some(Work {
+            changes: true,
+            requests: Some(1),
+            writing: false,
+        });
+        // Concurrent readers share a cold scan. Both pages need its result.
+        let (a, b) = tokio::join!(list(false), list(true));
+        for page in [a, b] {
+            let Response::Tasks { times, .. } = page else {
+                panic!("cold page")
+            };
+            assert_eq!(times[0].work, expected);
+        }
+        {
+            let mut state = lock(&daemon.state);
+            let (_, CheckoutRead::Read { at, .. }) =
+                state.checkout_reads.values_mut().next().unwrap()
+            else {
+                panic!("fresh standing")
+            };
+            *at = Utc::now() - Duration::seconds(61);
+        }
+        let Response::Tasks { times, .. } = list(true).await else {
+            panic!("stale page")
+        };
+        assert_eq!(times[0].work, expected);
+        // Stale means read again. A real change to HEAD ends the binding.
+        git(&["commit", "--allow-empty", "-qm", "new head"]);
+        lock(&daemon.state).checkout_reads.clear();
+        let Response::Tasks { times, .. } = list(false).await else {
+            panic!("new head")
+        };
+        assert_eq!(times[0].work, None);
     }
 
     #[test]

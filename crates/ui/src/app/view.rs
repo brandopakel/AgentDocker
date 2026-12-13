@@ -3094,7 +3094,7 @@ impl App {
             let player = self.shell.motion.player(
                 format!("session-{id}"),
                 super::motion::Target {
-                    word: word.clone(),
+                    word,
                     label: spoken,
                     standing: Some(standing),
                     station: None,
@@ -3111,11 +3111,7 @@ impl App {
             let hover = chip.detail.clone().unwrap_or_else(|| chip.words.clone());
             let flap = tip(
                 crate::controls::Control {
-                    content: Element::new(super::board::Flap {
-                        player,
-                        colors: c,
-                        word,
-                    }),
+                    content: Element::new(super::board::Flap { player, colors: c }),
                     semantic: crate::accessibility::Semantic {
                         role: accesskit::Role::Label,
                         value: chip.detail,

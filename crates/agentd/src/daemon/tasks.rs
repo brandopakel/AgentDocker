@@ -2362,13 +2362,24 @@ impl Daemon {
     }
 
     pub(super) async fn tasks(self: &Arc<Self>, query: TaskQuery) -> Response {
-        let project = match &query.project {
-            Some(selector) => match self.resolve_project(selector).await {
-                Ok(id) => Some(id),
+        let (project, named) = match &query.project {
+            Some(selector) => match self.resolve_project_ref(selector).await {
+                Ok((id, named)) => (Some(id), named),
                 Err(response) => return *response,
             },
-            None => None,
+            None => (None, None),
         };
+        let page = self.tasks_snapshot(&query, project.clone());
+        if self.refresh_card_work(&page, named).await {
+            // A card, its history or its holder may have changed while Git ran.
+            // Return a single snapshot, including a fresh byte cut.
+            self.tasks_snapshot(&query, project)
+        } else {
+            page
+        }
+    }
+
+    fn tasks_snapshot(&self, query: &TaskQuery, project: Option<ProjectId>) -> Response {
         let limit = if query.limit == 0 {
             TASKS_LIMIT
         } else {
@@ -2602,7 +2613,11 @@ mod tests {
         Arc::new(Daemon::open(home.clone(), home.join("sock")).unwrap())
     }
 
-    async fn register(daemon: &Arc<Daemon>, name: &str, workdir: &std::path::Path) -> AgentRecord {
+    pub(super) async fn register(
+        daemon: &Arc<Daemon>,
+        name: &str,
+        workdir: &std::path::Path,
+    ) -> AgentRecord {
         match daemon
             .handle(Request::Register {
                 spec: AgentSpec {

@@ -56,6 +56,9 @@ pub fn cycle(task: &Task, board: &Board, times: &CardTimes) -> Option<DateTime<U
     Some(task.created_at)
 }
 
+/// A board page refreshes older reads before asking for a binding.
+pub const CHECKOUT_MAX_AGE: chrono::Duration = chrono::Duration::seconds(60);
+
 /// The caller supplies same-project checkout observations and the complete
 /// bounded evidence for this holder. Never resolve two matches by iteration order.
 pub fn bind<'a>(
@@ -88,7 +91,7 @@ pub fn bind<'a>(
         };
         if *at < since
             || *at > now
-            || now.signed_duration_since(*at) > chrono::Duration::seconds(60)
+            || now.signed_duration_since(*at) > CHECKOUT_MAX_AGE
             || !gate::full_commit(head)
             || !gate::branch_name(branch)
             || branch == base
@@ -198,7 +201,7 @@ pub fn word(
 mod tests {
     use super::*;
     use crate::{
-        AgentId, Link, ProjectId,
+        AgentId, Link, ProjectId, TaskAction, TaskEntry,
         brief::{CheckoutRead, Standing},
         timing::card_times,
     };
@@ -229,6 +232,90 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn a_review_binds_across_lanes_but_a_link_cannot_cross_done() {
+        let mut task = card();
+        let board = Board::main(task.project.clone(), "p", at(0));
+        task.lane_since = Some(at(4));
+        let moved = |n, from: &str, to: &str| {
+            TaskEntry::new(
+                &task,
+                "author",
+                TaskAction::Moved {
+                    from: from.into(),
+                    to: to.into(),
+                },
+                at(n),
+            )
+        };
+        let mut history = vec![
+            TaskEntry::new(
+                &task,
+                "user",
+                TaskAction::Created {
+                    lane: "ready".into(),
+                },
+                at(0),
+            ),
+            TaskEntry::new(
+                &task,
+                "author",
+                TaskAction::Pulled {
+                    lane: "in_progress".into(),
+                    from: None,
+                },
+                at(1),
+            ),
+            moved(4, "in_progress", "review"),
+        ];
+        let mut holds = vec![Held {
+            card: task.id.clone(),
+            since: at(1),
+            until: at(5),
+        }];
+        let mut receipts = [Receipt {
+            branch: "refs/heads/work".into(),
+            commit: "a".repeat(40),
+            basis: Basis::HookSession,
+            at: at(3),
+        }];
+        let reads = [read("work", at(9))];
+        let start = |task: &Task, history: &[TaskEntry]| {
+            cycle(task, &board, &card_times(task, history, true, at(10))).unwrap()
+        };
+        let first = start(&task, &history);
+        assert_eq!(first, at(0));
+        assert_eq!(
+            bind(&task, first, at(10), reads.iter(), &receipts, &holds)
+                .unwrap()
+                .since,
+            at(1)
+        );
+
+        history.extend([
+            moved(5, "review", "done"),
+            moved(6, "done", "in_progress"),
+            moved(8, "in_progress", "review"),
+        ]);
+        task.links.push(Link::new(LinkKind::Commit, "a".repeat(40)));
+        task.lane_since = Some(at(8));
+        holds.push(Held {
+            card: task.id.clone(),
+            since: at(6),
+            until: at(9),
+        });
+        let reopened = start(&task, &history);
+        assert_eq!(reopened, at(6));
+        assert!(bind(&task, reopened, at(10), reads.iter(), &receipts, &holds).is_none());
+        receipts[0].at = at(7);
+        assert_eq!(
+            bind(&task, reopened, at(10), reads.iter(), &receipts, &holds)
+                .unwrap()
+                .since,
+            at(6)
+        );
     }
 
     #[test]

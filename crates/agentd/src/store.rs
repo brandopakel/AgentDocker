@@ -995,7 +995,15 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub(crate) fn seed_card_work(&self, agent: &str, card: &str, branch: &str, at: DateTime<Utc>) {
+    pub(crate) fn seed_card_work(
+        &self,
+        project: &str,
+        agent: &str,
+        card: &str,
+        branch: &str,
+        head: &str,
+        at: DateTime<Utc>,
+    ) {
         let stamp = |n| usage::text(at - chrono::Duration::seconds(n));
         self.conn
             .execute(
@@ -1006,10 +1014,11 @@ impl Store {
         self.conn
             .execute(
                 "INSERT INTO authorship_history(project,branch,commit_id,agent,witness,basis,at)
-             VALUES ('p',?1,?2,?3,'session','hook_session',?4)",
+             VALUES (?1,?2,?3,?4,'session','hook_session',?5)",
                 params![
+                    project,
                     format!("refs/heads/{branch}"),
-                    "a".repeat(40),
+                    head,
                     agent,
                     stamp(6)
                 ],

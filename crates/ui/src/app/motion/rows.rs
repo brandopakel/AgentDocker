@@ -189,6 +189,19 @@ pub(in crate::app) struct Player {
     tick: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum Ink {
+    Normal,
+    Alarm,
+    Cancelled,
+}
+
+pub(in crate::app) struct Tile {
+    pub letter: char,
+    pub turning: bool,
+    pub ink: Ink,
+}
+
 impl Player {
     pub(in crate::app) fn settled(&self) -> Target {
         self.row.borrow().settled.clone()
@@ -204,14 +217,27 @@ impl Player {
         r.target.word == "CHANGES" && !r.alarm.is_some_and(|t| self.tick.saturating_sub(t) == 1)
     }
     /// Edge-on, the middle of a hinged tile closes to the rule.
-    pub(in crate::app) fn tile(&self, i: usize) -> (Option<char>, bool) {
+    pub(in crate::app) fn tile(&self, i: usize) -> Tile {
         let r = self.row.borrow();
         let phase = r.flip.map_or(10, |t| self.tick.saturating_sub(t));
         let boundary = (i / 2) as u64;
-        let old = r.settled.word.as_bytes().get(i).copied();
-        let new = r.target.word.as_bytes().get(i).copied();
-        let ch = if phase < boundary { old } else { new };
-        (ch.map(char::from), phase == boundary && old != new)
+        let old = r.settled.word.as_str();
+        let new = r.target.word.as_str();
+        let word = if phase < boundary { old } else { new };
+        let turning = phase == boundary && old.as_bytes().get(i) != new.as_bytes().get(i);
+        Tile {
+            letter: if turning {
+                ' '
+            } else {
+                word.as_bytes().get(i).copied().map_or(' ', char::from)
+            },
+            turning,
+            ink: match word {
+                "BLOCKED" | "CHANGES" | "OVERDUE" | "FAILED" => Ink::Alarm,
+                "CANCELLED" => Ink::Cancelled,
+                _ => Ink::Normal,
+            },
+        }
     }
 
     pub(in crate::app) fn advance(&mut self, tick: u64, visible: bool) -> (bool, bool) {
@@ -288,6 +314,23 @@ mod tests {
     }
 
     #[test]
+    fn tile_ink_stays_with_the_visible_word_through_a_flip() {
+        let rows = Rows::default();
+        let show = |word, tick| rows.at("row".into(), target(word, "review", 2), true, false, tick);
+        show("ROUND 2", 0).advance(0, true);
+        let mut player = show("CHANGES", 1);
+        player.advance(2, true);
+        let first = player.tile(0);
+        let last = player.tile(6);
+        assert_eq!((first.letter, first.ink), ('C', Ink::Alarm));
+        assert_eq!((last.letter, last.ink), ('2', Ink::Normal));
+        assert!(player.tile(2).turning);
+        player.advance(6, true);
+        let last = player.tile(6);
+        assert_eq!((last.letter, last.ink), ('S', Ink::Alarm));
+    }
+
+    #[test]
     fn interrupted_journeys_use_the_current_position_and_only_the_last_word_settles() {
         let rows = Rows::default();
         let show = |w: &str, s: &str, i, t| {
@@ -301,8 +344,8 @@ mod tests {
         assert_eq!(a.advance(7, true), (false, false));
         assert_eq!(a.position(), 1.5);
         let mut b = show("ROUND 123", "review", 2, 8);
-        assert!(b.tile(0).1);
-        assert_eq!(b.tile(4), (Some('I'), false));
+        assert!(b.tile(0).turning);
+        assert_eq!(b.tile(4).letter, 'I');
         assert_eq!(b.advance(10, true), (true, false));
         let pos = b.position();
         assert!(pos > 1.5 && pos < 2.5);

@@ -582,6 +582,8 @@ or too large to fit. The number counts visits to Review or one more than
 the requests for changes on the card's work, whichever is greater.
 Only an In progress card without a live hold reads UNHELD. A card in
 Review keeps its round and the empty train shows the lapsed hold.
+The board checks for review evidence even after the last agent exits.
+When a checkout cannot be verified, only the known visits count.
 
 BLOCKED takes precedence, then a standing request for CHANGES, then
 OVERDUE, then WAITING. An open prerequisite or an outside wait keeps
@@ -598,8 +600,9 @@ holder, standing, pull request and wait, including *Not being worked on*
 for a lapsed hold or *Ready to pull* for a free card without a wait.
 A mark identifies high priority. The line grows on opening the map.
 A train moves when its station changes. Dashes ahead of a working train
-move while its holder works. The word flips when it changes. A request
-for changes flashes the train red once, then leaves it red. Only the
+move while its holder works. When the word changes, each tile keeps the
+colour of the letter it shows until it turns. A request for changes
+flashes the train red once, then leaves it red. Only the
 focused row speaks the new word, once it settles. Reduce Motion shows
 the result immediately.
 
