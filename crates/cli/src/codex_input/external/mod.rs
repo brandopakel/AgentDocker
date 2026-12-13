@@ -597,8 +597,10 @@ async fn wait_for_hook(
         }
         stream = hooks.accept() => {
             match stream {
-                Ok(stream) => if let Err(error) = hooks::serve(stream, client, provider, ledger, origin).await {
-                    eprintln!("Native hook delivery retained: {error:#}");
+                Ok(stream) => if hooks::serve(stream, client, provider, ledger, origin).await.is_err() {
+                    // Details belong to the bounded stage log. A provider
+                    // error can contain a path or part of the input.
+                    eprintln!("Native hook delivery interrupted");
                 },
                 Err(error) => return Err(error.into()),
             }

@@ -153,10 +153,36 @@ private local socket, so an app pause does not wait behind older messages
 throughout an active turn. The receiver remains the only daemon queue consumer;
 the hook never acknowledges messages itself.
 
-The private receiver ledger reserves the exact hook context before removing its
-own native queue entry and returning output. A false or lost removal response, a
-lost hook response, or missing exact history keeps the original input for
-reconciliation without automatic resubmission. The receiver accepts the matching
+The receiver first looks up the head of the queue, the matching native
+entry if there is one, and the transcript boundary. This stage reads only.
+It verifies the hook process again and sends a probe carrying only the
+request nonce and the probe kind. The root hook must return that nonce
+with a ready reply on the same connection. A missing, mismatched or late
+reply leaves the message in place for ordinary delivery. The probe proves
+only that the hook answered at that instant.
+
+The hook gives the exchange at most three seconds within its original
+monotonic deadline and keeps 200 ms for output. After lookup and again
+after the ready reply, more than one second must remain. That second allows
+250 ms for a single durable publication, 500 ms for removing the matching
+native entry, 150 ms for the response and 100 ms of margin. A fresh offer
+keeps the same allowance and skips removal. The ledger saves the input and
+the exact hook offer together. A synchronous publication can run long.
+After it returns the receiver checks the time again. It limits removal to
+the lesser of 500 ms and the time left before the response and margin,
+and ends the response within 150 ms while keeping the final 100 ms in reserve.
+
+After reservation, a false or lost removal response, a lost hook response
+or missing exact history keeps the input for reconciliation without
+automatic resubmission. A hook can still close after answering the probe.
+A successful socket write alone cannot prove that Codex recorded the input.
+
+The private `hook.log` beside the receiver ledger records a timestamp,
+message ID, elapsed milliseconds and stage after a candidate exchange.
+It starts over before an entry would cross 64 KiB. Message contents, socket
+paths, confirmation digests and credentials stay out of the log.
+
+The receiver accepts the matching
 complete provider context receipt. Codex records Pre/PostToolUse context as a
 developer message tagged `hooks.additional_context`, with a provider item ID and
 turn ID, but omits it from `thread/items/list`. A bounded reader therefore
@@ -195,14 +221,14 @@ receiver startup or legacy/native queue access. Either non-null field, including
 an empty string, means the hook cannot act for the root. Root hooks omit the
 child fields; child hooks supply `agent_id` and an `agent_type` (`default` for an
 ordinary child). A receipt that reaches a child rather than the root conversation
-does not count, and the root retains the offer. Native hook protocol 2 requires
-explicit root scope: older clients that discarded the child identity are refused
-before queue access. Both the hook executable and the receiver must be upgraded;
-replacing only the receiver cannot restore active-turn hook delivery from an old
-client. Idle queue delivery is unaffected. The request carries the original
-monotonic deadline, leaving output time within the caller's four-second budget;
-delayed or expired requests cannot reserve a head. A timeout after reservation
-remains uncertain and is never automatically replayed.
+does not count, and the root retains the offer. Native hook protocol 3 requires
+explicit root scope and the readiness exchange. Older clients without
+scope are refused before queue access. A protocol-2 hook receives an empty
+reply from a new receiver. A new hook treats the old receiver closing on
+the new request as no context and exits normally. Neither pairing reserves
+input or denies a write because of the version difference. Idle delivery
+continues. After an install, active hook delivery resumes when the running
+receiver restarts with the matching protocol.
 
 The hook endpoint follows the host socket's owning-user trust boundary. Kernel
 peer credentials establish the connecting process, and the claimed hook PID is
