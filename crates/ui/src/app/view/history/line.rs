@@ -105,7 +105,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Rail {
         let Some((first, _)) = events().next() else {
             return;
         };
-        let last = events().last().map_or(first, |(y, _)| y);
+        let last = events().next_back().map_or(first, |(y, _)| y);
         // Arrive across the viewport, not all 200 rows in one tick.
         let progress = self.player.position() * 2.;
         let end = if progress >= 1. {
