@@ -2983,6 +2983,15 @@ mod tests {
                     daemon.handle(report(receipt, birth, TOKEN)).await,
                     Response::Ok
                 ));
+                assert!(
+                    matches!(
+                        daemon
+                            .handle(report(pause(Some(held.clone())), birth, TOKEN))
+                            .await,
+                        Response::Error { .. }
+                    ),
+                    "a repeated pause must not reopen a settled head before ACK"
+                );
             }
             // A fake controller ACK, with or without the preceding native receipt.
             let ack = daemon

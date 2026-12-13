@@ -756,8 +756,14 @@ impl App {
             };
             let sender = if held.from == agentdocker_core::HUMAN {
                 "you".to_owned()
+            } else if held.from == agentdocker_core::conversation::DAEMON {
+                "AgentDocker".to_owned()
             } else {
-                self.name_of(&held.from)
+                self.agents
+                    .iter()
+                    .find(|a| a.id.as_str() == self.canonical_agent(&held.from))
+                    .map(|a| self.display_name(a))
+                    .unwrap_or_else(|| held.from.clone())
             };
             let what = format!("needs you to review a message from {sender}");
             rows.push(waiting_row(

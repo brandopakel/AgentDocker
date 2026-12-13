@@ -1464,36 +1464,42 @@ mod tests {
 
         #[tokio::test]
         async fn a_replaced_head_invalidates_an_eligible_preview() {
-            let world = world(false, false, true);
-            let mut ledger = world.ledger();
-            let message = world.message("original");
-            take_to(&mut ledger, &message, Phase::HookOffered);
-            let asked = testing::daemon_with_head(
-                &world.binding.socket,
-                world.agent.clone(),
-                Some(world.message("later")),
-            );
-            let mut fake = codex(vec![]).await;
-            let shown = ask(&world, &mut ledger, &mut fake, None).await.unwrap();
-            assert_eq!(shown["pending"]["next"]["can_read_back"], true);
-            let before = world.stored();
-            let digest = shown["pending"]["confirmation"].as_str().unwrap();
-            assert!(
-                ask(
-                    &world,
-                    &mut ledger,
-                    &mut fake,
-                    Some(("read", &message, digest))
-                )
-                .await
-                .is_err()
-            );
-            assert_eq!(world.stored(), before);
-            assert!(asked.lock().unwrap().iter().all(|r| match r {
-                Request::Inspect { .. } => true,
-                Request::ProviderInbox { acknowledge, .. } => acknowledge.is_empty(),
-                _ => false,
-            }));
+            for same_id in [false, true] {
+                let world = world(false, false, true);
+                let mut ledger = world.ledger();
+                let message = world.message("original");
+                take_to(&mut ledger, &message, Phase::HookOffered);
+                let mut replacement = world.message("later");
+                if same_id {
+                    replacement.id = message.id.clone();
+                }
+                let asked = testing::daemon_with_head(
+                    &world.binding.socket,
+                    world.agent.clone(),
+                    Some(replacement),
+                );
+                let mut fake = codex(vec![]).await;
+                let shown = ask(&world, &mut ledger, &mut fake, None).await.unwrap();
+                assert_eq!(shown["pending"]["next"]["can_read_back"], true);
+                let before = world.stored();
+                let digest = shown["pending"]["confirmation"].as_str().unwrap();
+                assert!(
+                    ask(
+                        &world,
+                        &mut ledger,
+                        &mut fake,
+                        Some(("read", &message, digest))
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(world.stored(), before);
+                assert!(asked.lock().unwrap().iter().all(|r| match r {
+                    Request::Inspect { .. } => true,
+                    Request::ProviderInbox { acknowledge, .. } => acknowledge.is_empty(),
+                    _ => false,
+                }));
+            }
         }
 
         /// A readback goes through once. Asked again with the same message

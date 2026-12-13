@@ -568,6 +568,9 @@ impl State {
                         .filter(|head| {
                             bound
                                 && head.id == message
+                                // A receipt precedes its ACK. The head can
+                                // still be queued when it is already settled.
+                                && !delivery.received.as_ref().is_some_and(|r| r.messages.contains(&head.id))
                                 && !self.held_answers.contains_key(&head.id)
                                 && record.input_binding.as_ref().is_some_and(|binding| {
                                     binding.provider.process.started_at == process_started_at

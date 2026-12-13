@@ -351,8 +351,9 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         }
         // Only a line at its own prompt starts it listening again.
         State::StandbyEnded => Fix::None,
-        State::ProviderBlocked(_) => Fix::WaitForProvider,
-        State::Paused
+        // A simultaneous provider limit keeps its label. Waiting for
+        // the limit to lift cannot settle a retained message.
+        State::Paused | State::ProviderBlocked(_)
             if agent
                 .input_delivery
                 .as_ref()
@@ -361,6 +362,7 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         {
             Fix::ReviewRetained
         }
+        State::ProviderBlocked(_) => Fix::WaitForProvider,
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
         State::AwaitsFirstPrompt => Fix::TypeFirstPrompt,
