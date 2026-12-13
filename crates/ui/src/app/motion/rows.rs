@@ -42,6 +42,7 @@ pub(in crate::app) struct Rows {
 pub(in crate::app) struct Target {
     pub word: String,
     pub label: String,
+    pub standing: Option<agentdocker_core::standing::Standing>,
     pub station: Option<(String, usize)>,
 }
 
@@ -62,7 +63,9 @@ impl Rows {
         let scope = (
             app.screen,
             app.selected_project_root(),
-            map.then(|| app.board_on_view().map(|b| b.slug)).flatten(),
+            (app.screen == Screen::Board)
+                .then(|| app.board_on_view().map(|b| b.slug))
+                .flatten(),
         );
         let mut current = self.scope.borrow_mut();
         if current.as_ref() != Some(&scope) {
@@ -272,6 +275,7 @@ mod tests {
         Target {
             word: word.into(),
             label: format!("{word} in {slug}"),
+            standing: None,
             station: Some((slug.into(), index)),
         }
     }
@@ -330,6 +334,7 @@ mod tests {
         assert_eq!(reduced.advance(3, true), (false, false));
         assert_eq!(reduced.ahead(), None);
         let now = Instant::now();
-        assert_eq!(step(now + FRAME).0, step(now).0 + 1);
+        let current = step(now).0;
+        assert_eq!(step(now + FRAME).0, current + 1);
     }
 }

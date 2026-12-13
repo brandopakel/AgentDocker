@@ -170,7 +170,7 @@ pub fn word(
         _ if waiting => "WAITING",
         Column::Backlog => "BACKLOG",
         Column::Ready => "QUEUED",
-        _ if !held && (task.column == Column::InProgress || task.assignee.is_some()) => "UNHELD",
+        Column::InProgress if !held => "UNHELD",
         Column::InProgress if work.writing => "WRITING",
         Column::InProgress => "WORKING",
         Column::Review => {
@@ -380,6 +380,8 @@ mod tests {
         task.due = Some(today);
         assert_eq!(show(&task, &times, true, true), "WAITING");
         assert_eq!(show(&task, &times, false, true), "ROUND 2");
+        task.assignee = Some(AgentId::from("retired"));
+        assert_eq!(show(&task, &times, false, false), "ROUND 2");
         times.work.as_mut().unwrap().requests = Some(999);
         assert_eq!(show(&task, &times, false, true), "REVIEW");
         task.column = Column::InProgress;

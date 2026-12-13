@@ -580,7 +580,8 @@ WORKING, WRITING while the sole active card's holder has an edit lease,
 or ROUND followed by the review number. REVIEW means the round is unknown
 or too large to fit. The number counts visits to Review or one more than
 the requests for changes on the card's work, whichever is greater.
-A working card without a live hold reads UNHELD.
+Only an In progress card without a live hold reads UNHELD. A card in
+Review keeps its round and the empty train shows the lapsed hold.
 
 BLOCKED takes precedence, then a standing request for CHANGES, then
 OVERDUE, then WAITING. An open prerequisite or an outside wait keeps

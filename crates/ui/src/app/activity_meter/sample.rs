@@ -126,6 +126,7 @@ fn board(r: &mut iced::Renderer, scene: Scene, frame: usize, c: Colors) {
         let target = |index: usize, word: &str| Target {
             word: word.into(),
             label: word.into(),
+            standing: None,
             station: Some((index.to_string(), index)),
         };
         let mut first = rows.at(String::new(), target(1, "WORKING"), true, false, 0);

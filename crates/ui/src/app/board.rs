@@ -1203,7 +1203,7 @@ impl App {
         let dense = self.shell.board_dense;
         let initial = holder
             .as_ref()
-            .filter(|_| !lapsed && !left)
+            .filter(|_| matches!(hold.claim, Claim::Held { .. }))
             .and_then(|(name, _)| name.chars().next())
             .map(|ch| ch.to_uppercase().take(1).collect())
             .unwrap_or_default();
@@ -1240,6 +1240,7 @@ impl App {
             format!("card-{}-{}-{id}", task.project, board.slug),
             super::motion::Target {
                 word: route.word.clone(),
+                standing: None,
                 label,
                 station: station
                     .filter(|s| board.lane(s).is_some_and(|l| l.category.is_station()))
@@ -1810,9 +1811,6 @@ impl App {
         chips.wrap().into()
     }
 
-    /// Every card of the project, each a row — key, title, its lane's
-    /// mark, its holder, priority, due day and tags — through the same
-    /// search and filters; a row opens its card under the table.
     // A PR action belongs beside the table row, never inside its button.
     // Reuse only already known data. No PR status drives a map word.
     fn card_pull_request<'a>(
@@ -1832,13 +1830,13 @@ impl App {
             .filter(|l| l.kind == agentdocker_core::LinkKind::Pr)
             .collect();
         let id = format!("task-{place}-pr-{}", task.id);
-        if !links.is_empty() {
+        if let Some(link) = links
+            .iter()
+            .find(|l| crate::pull_request::is_github_url(&l.target))
+        {
             if place == "detail" {
-                return None;
+                return None; // the typed URL has its own open action here
             }
-            let link = links
-                .iter()
-                .find(|l| crate::pull_request::is_github_url(&l.target))?;
             return Some(ghost(
                 id,
                 "Pull request",
@@ -1846,6 +1844,17 @@ impl App {
             ));
         }
         let pr = pull?;
+        if !links.is_empty()
+            && !links.iter().any(|link| {
+                link.target == format!("#{}", pr.number)
+                    || link.target.split_once('#').is_some_and(|(repo, n)| {
+                        n.parse::<u64>() == Ok(pr.number)
+                            && pr.url == format!("https://github.com/{repo}/pull/{n}")
+                    })
+            })
+        {
+            return None;
+        }
         Some(crate::controls::custom(
             id,
             pr.spoken(),
@@ -1857,6 +1866,9 @@ impl App {
         ))
     }
 
+    /// Every card of the project, each a row — key, title, its lane's
+    /// mark, its holder, priority, due day and tags — through the same
+    /// search and filters; a row opens its card under the table.
     fn board_table(&self, all: &[Task], c: Colors) -> Element<'_, Message> {
         let boards = self
             .selected_project_root()

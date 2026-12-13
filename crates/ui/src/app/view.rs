@@ -3096,6 +3096,7 @@ impl App {
                 super::motion::Target {
                     word: word.clone(),
                     label: spoken,
+                    standing: Some(standing),
                     station: None,
                 },
                 self.moves(),
@@ -3103,25 +3104,25 @@ impl App {
             );
             let settled = player.settled();
             let spoken = settled.label;
-            let mut chip = super::chip::standing(format!("session-standing-{id}"), standing);
-            if word != settled.word {
-                chip.words = match settled.word.as_str() {
-                    "WAITING" => "Waiting on a lease".into(),
-                    old => super::chip::sentence(&old.to_ascii_lowercase()),
-                };
-                chip.detail = None;
-            }
+            let chip = super::chip::standing(
+                format!("session-standing-{id}"),
+                settled.standing.unwrap_or(standing),
+            );
             let hover = chip.detail.clone().unwrap_or_else(|| chip.words.clone());
             let flap = tip(
-                said(
-                    chip.id,
-                    chip.words,
-                    Element::new(super::board::Flap {
+                crate::controls::Control {
+                    content: Element::new(super::board::Flap {
                         player,
                         colors: c,
                         word,
                     }),
-                ),
+                    semantic: crate::accessibility::Semantic {
+                        role: accesskit::Role::Label,
+                        value: chip.detail,
+                        ..crate::accessibility::Semantic::button(chip.id, chip.words, None)
+                    },
+                    button: false,
+                },
                 hover,
                 c,
             );

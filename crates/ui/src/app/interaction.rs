@@ -745,6 +745,63 @@ fn map_accesskit_publishes_one_settled_word_and_keeps_the_wait() {
 }
 
 #[test]
+fn a_comment_and_another_cards_move_leave_a_settled_row_alone() {
+    let mut app = mapped_board();
+    app.shell.motion_allowed = true;
+    let mut w = window(&app);
+    w.redraw(&app);
+    let later = iced::time::Instant::now() + Duration::from_secs(3);
+    assert!(w.frame(&app, later).1.is_empty());
+    let cards = &app.tasks.value().unwrap().cards;
+    let project = cards[0].project.clone();
+    let first = cards[0].id.clone();
+    let second = cards[1].id.clone();
+    let id = format!("task-{first}");
+    let name = w.node(&app, &id).label().unwrap().to_owned();
+    for event in [
+        EventKind::TaskCommented {
+            task: first,
+            project: project.clone(),
+            by: "user".into(),
+            comment: String::from("test").into(),
+        },
+        EventKind::TaskMoved {
+            task: second,
+            project,
+            by: "user".into(),
+            column: agentdocker_core::Column::Review,
+            lane: Some("testing".into()),
+        },
+    ] {
+        app.on_event(Event::new(event, Utc::now()));
+        let (request, msgs) = w.frame(&app, later);
+        assert_eq!(request, iced::window::RedrawRequest::Wait);
+        assert!(msgs.is_empty());
+        assert_eq!(w.node(&app, &id).label(), Some(name.as_str()));
+    }
+}
+
+#[test]
+fn a_lapsed_review_keeps_its_round_and_names_the_absent_holder() {
+    let mut app = mapped_board();
+    let board = app.tasks.value_mut().unwrap();
+    board.cards[3].assignee = Some(agentdocker_core::AgentId::from("reader"));
+    board.times[3].work = Some(agentdocker_core::card_state::Work {
+        requests: Some(1),
+        ..Default::default()
+    });
+    let id = format!("task-{}", board.cards[3].id);
+    let mut w = window(&app);
+    let node = w.node(&app, &id);
+    let name = node.label().unwrap();
+    assert!(
+        name.contains("ROUND 2") && name.contains("not being worked on"),
+        "{name}"
+    );
+    assert!(!name.contains("UNHELD"));
+}
+
+#[test]
 fn map_keeps_the_actual_lanes_and_reveals_opened_cards() {
     use super::view::testing::seen;
     let mut app = mapped_board();
