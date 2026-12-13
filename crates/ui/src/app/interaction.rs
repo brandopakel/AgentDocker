@@ -1111,13 +1111,20 @@ fn measure_frames(mut app: App, what: &str, mut prepare: impl FnMut(&mut App, u6
         let mut previous: Vec<Layer> = Vec::new();
         let mut times = Vec::new();
         let mut cache = Default::default();
+        let mut opening = Instant::now();
         for frame in 0..128 {
             let phase = frame % 8;
             prepare(&mut app, phase);
             let start = Instant::now();
             let mut ui =
                 iced_runtime::UserInterface::build(app.view(), bounds.size(), cache, &mut renderer);
-            let now = start + Duration::from_millis(200 * phase);
+            // Feed exactly one map step per frame. A cold font cache can
+            // take a whole journey to draw. Do not also advance by that
+            // wall time when synthesising the next redraw.
+            if phase == 0 {
+                opening = start;
+            }
+            let now = opening + Duration::from_millis(200 * phase);
             let (state, _) = ui.update(
                 &[iced::Event::Window(iced::window::Event::RedrawRequested(
                     now,
