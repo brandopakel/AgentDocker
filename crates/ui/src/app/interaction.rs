@@ -1010,3 +1010,59 @@ fn map_press_opens_and_closed_fold_accepts_a_drop() {
         if task == id && to == "blocked" && before == blocked
     )));
 }
+
+#[test]
+fn agent_signal_flap_and_fix_fit_with_zoom_and_the_inspector() {
+    use super::view::testing::seen;
+    let mut app = app();
+    let root = fixture_root("garden");
+    project_page(&mut app, &root);
+    let mut agent = recovery::paused_receiver();
+    agent.project = Some(ProjectRef::directory(&root));
+    agent.spec.name = "a-very-long-name-which-should-never-push-the-action-out".into();
+    let id = agent.id.to_string();
+    app.agents.push(agent);
+    for dark in [false, true] {
+        app.shell.catalog.dark = dark;
+        for (width, size, inspector, table) in [
+            (1440., 14., false, true),
+            (1400., 14., true, false),
+            (760., 18., false, false),
+        ] {
+            app.shell.width = width;
+            app.settings.text_size = size;
+            app.panes.window_width(width / app.scale_factor());
+            app.shell.selected = inspector.then(|| id.clone());
+            let mut window = window(&app);
+            let bounds = window.bounds(&app, &format!("session-{id}")).unwrap();
+            let flap = window
+                .bounds(&app, &format!("session-standing-{id}"))
+                .unwrap();
+            let fix = window
+                .bounds(&app, &format!("row-review-delivery-{id}"))
+                .unwrap();
+            assert!(
+                flap.width >= 160. && fix.width > 80.,
+                "{width} {flap:?} {fix:?}"
+            );
+            for child in [flap, fix] {
+                assert!(
+                    child.x >= bounds.x
+                        && child.x + child.width <= bounds.x + bounds.width + 1.
+                        && child.y >= bounds.y
+                        && child.y + child.height <= bounds.y + bounds.height + 1.,
+                    "{width} {child:?} in {bounds:?}"
+                );
+            }
+            let view = seen(app.view());
+            assert_eq!(view.texts.iter().any(|s| s == "MESSAGES"), table);
+            assert!(
+                view.control(&format!("session-{id}"))
+                    .unwrap()
+                    .1
+                    .contains("Not receiving messages")
+            );
+            assert!(view.texts.iter().any(|s| s == "Not receiving messages"));
+        }
+    }
+}

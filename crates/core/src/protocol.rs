@@ -2618,6 +2618,8 @@ pub enum Response {
     SecretReply {
         reply: crate::secret::SecretReply,
     },
+    /// Each row can also carry held_cards (id, key, until). Omitted
+    /// when no current hold can be shown for that agent.
     Activity {
         activity: Vec<crate::AgentActivity>,
     },

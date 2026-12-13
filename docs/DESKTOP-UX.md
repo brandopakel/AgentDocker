@@ -456,8 +456,38 @@ Search applies to the
 selected project, both filters and the Earlier group. Switching projects
 returns to Current. Nothing is deleted when a row moves to Earlier.
 
-Session rows show the ring, name, meter and tool, then a nine-tile standing word and one chip
-(the time left to answer while it waits on you, else the pull request chip). Pointing at the name shows its tool, branch and the tokens
+On **Agents**, each row shows the ring with the first role initial, name and
+meter, then the roles, tool, reported model, held card, nine-tile standing
+word and message signal. The model comes from the latest root turn reported
+for this conversation. Without a report the cell stays empty. Details keeps
+the model and effort chosen at launch.
+
+The card takes the colour of its line on the board. When a session holds
+several cards, the first key in order has a count beside it. Point to it
+or focus the row for all the keys. A name on a card alone proves no hold.
+The key disappears when the hold lapses. Without current evidence, including
+on an older daemon or a lost connection, the cell stays empty.
+
+The signal always has words beside the three lamps. The words and the fix
+wrap as the list narrows. On a small screen they move within the same row.
+
+| Lamp | Words |
+| --- | --- |
+| Green | Ready for messages · Receiving messages · Standing by for messages |
+| Amber | Sent · waiting for the agent to take it · Messages may wait for its next prompt · Waits until it checks in · Waiting for its first prompt · type "ready" · Waiting for the person to stop typing · Waiting for an unsent draft in its composer · Readiness unavailable |
+| Red | Not receiving messages · Not heard from recently · Can't receive messages · Standby ended: not listening · Session ended with a delivery notice such as *2 not delivered* |
+| Red | Usage limit · Rate limit · Session budget reached · Provider credit unavailable · Provider capacity reached · Conversation context full · Provider sign-in needed · Provider unavailable · Provider availability unknown |
+| All dark | Session ended |
+
+Standby includes its remaining or elapsed time. A paused terminal can add
+the reason to its words. **Review delivery** opens the session's review,
+including a message awaiting confirmation even during a provider limit.
+**Copy command** copies the exact command shown on hover and in Details.
+**Start a live Codex** opens the launch form in that session's project.
+
+Beside the standing word, a chip shows time left to answer while the
+session waits on you, otherwise its pull request when known.
+Pointing at the name shows its tool, branch and the tokens
 its provider reported over the last 24 hours when collection is on
 (`1.23M tokens in 24h`, `~` where some samples did not say, nothing where
 none did), and how full its context is where its provider's own record

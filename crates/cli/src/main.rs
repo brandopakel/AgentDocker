@@ -6920,6 +6920,11 @@ async fn print_activity(client: &Client, activity: &[AgentActivity]) {
                 state,
                 status,
                 waiting_for,
+                a.held_cards
+                    .iter()
+                    .map(|card| card.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 detail,
                 since.map(format::ago).unwrap_or_else(|| "-".to_owned()),
             ]
@@ -6932,6 +6937,7 @@ async fn print_activity(client: &Client, activity: &[AgentActivity]) {
             "STATE",
             "STATUS",
             "WAITING FOR",
+            "CARDS",
             "DETAIL",
             "SINCE",
         ],

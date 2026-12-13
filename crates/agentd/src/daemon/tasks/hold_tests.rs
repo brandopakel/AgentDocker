@@ -663,3 +663,102 @@ async fn writing_needs_one_live_in_progress_hold_even_across_pages() {
     board.release_all("editor").await;
     assert!(!writing(Utc::now()));
 }
+
+/// Only the board can say a lease and a named agent make a live hold.
+#[tokio::test]
+async fn activity_shows_only_verified_card_holds_across_projects() {
+    let board = Board::new().await;
+    let alice = board.agent("alice").await;
+    let work = board.work.with_file_name("other");
+    std::fs::create_dir(&work).unwrap();
+    let bob = register(&board.daemon, "bob", &work).await;
+    let Response::Task { task: third } = board
+        .ask(serde_json::json!({
+            "op":"task_create","from":HUMAN,"project":work.display().to_string(),
+            "title":"Other project","column":"ready"
+        }))
+        .await
+    else {
+        panic!("other card")
+    };
+    let first = board.card("First", Column::Ready, "").await;
+    let second = board.card("Second", Column::Ready, "").await;
+    let named = board.card("Only assigned", Column::Ready, "").await;
+    board.hand(&named, &alice).await;
+    for (who, card) in [("alice", &second), ("alice", &first), ("bob", &third)] {
+        let response = board.pull(who, card, None).await;
+        assert!(
+            matches!(response, Response::TaskDetail { .. }),
+            "{response:?}"
+        );
+    }
+    let read = || async {
+        let Response::Activity { activity } = board.daemon.activity(None, None, true).await else {
+            panic!("activity unavailable")
+        };
+        activity
+            .into_iter()
+            .map(|row| (row.agent, row.held_cards))
+            .collect::<HashMap<_, _>>()
+    };
+    let rows = read().await;
+    assert_eq!(
+        rows[&alice.id]
+            .iter()
+            .map(|held| &held.key)
+            .collect::<Vec<_>>(),
+        [&first.key, &second.key]
+    );
+    assert_eq!(rows[&bob.id][0].id, third.id);
+    let until = rows[&bob.id][0].until;
+    assert!(until > Utc::now());
+    assert!(
+        !lock(&board.daemon.state)
+            .held_cards(until)
+            .contains_key(&bob.id)
+    );
+    board.release_all("alice").await;
+    assert!(read().await[&alice.id].is_empty());
+    // Even a real exclusive lease of someone else's lapsed card is no hold.
+    let claimed = board.claim("bob", &first, "exclusive", None).await;
+    assert!(matches!(claimed, Response::Lease { .. }), "{claimed:?}");
+    assert_eq!(read().await[&bob.id].len(), 1);
+    lock(&board.daemon.state).storage_error = Some("injected failure".into());
+    assert!(read().await[&bob.id].is_empty());
+}
+
+#[tokio::test]
+#[ignore = "measure added time under the state lock in release with --nocapture"]
+async fn activity_hold_cost() {
+    let board = Board::new().await;
+    let alice = board.agent("alice").await;
+    lock(&board.daemon.state).store.seed_card_history();
+    for count in 1..=128 {
+        let card = board
+            .card(&format!("Card {count}"), Column::Ready, "")
+            .await;
+        assert!(matches!(
+            board.pull("alice", &card, None).await,
+            Response::TaskDetail { .. }
+        ));
+        if !matches!(count, 1 | 8 | 128) {
+            continue;
+        }
+        let state = lock(&board.daemon.state);
+        let now = Utc::now();
+        let mut times = vec![];
+        for _ in 0..110 {
+            let start = Instant::now();
+            let cards = state.held_cards(now);
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(cards[&alice.id].len(), count);
+        }
+        let times = &mut times[10..];
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{count} holds, median {:.3} ms p95 {:.3} ms",
+            (times[49] + times[50]) / 2.,
+            times[94]
+        );
+    }
+}

@@ -125,8 +125,8 @@ names a state, and motion shows a change or continuing work.
   **Idle** is only an adapter's explicit report (`Activity::Idle`); a live
   session with no fresh report, or none ever (`Activity::Unknown`, no
   observation), is **running**, which claims neither work nor rest. Every
-  view draws it the same way, as its chip (`chip::standing`,
-  `view::standing_chip`) after the agent's name: `Standing::label` is its
+  view takes its words from `chip::standing`. Agents uses the flap and
+  the inspector uses the chip. `Standing::label` is its
   word (*Needs you*, *Failed*, *Working*, *Waiting on a lease*, *Starting*,
   *Finished*, *Running*, *Idle*, *Ended*) and `Standing::word` its detail
   where it says more (which need, *finished since you looked*); attention for
@@ -149,7 +149,7 @@ names a state, and motion shows a change or continuing work.
 - **Whether an ended run comes back.** `chip::restart` draws the daemon's restart view (`RestartView::words`, from the last `restarts` answer of the current generation, joined to the record by its run; an `agent_restart_changed` only drops the agent's answer and asks again) beside an ended agent's standing chip, in the session row (`session-restart-<agent>`) and the inspector's header (`inspector-restart`): alert tone for a policy that gave up, neutral otherwise. Nothing is drawn for a live agent, for an answer read against another run of the record, or where the daemon could not say.
 - **A launch at a dead end.** A managed container the daemon refused to go on
   launching (`AgentRecord::container_dead_end`) is drawn by `chip::dead_end`
-  beside the standing chip, in the session row (`session-dead-end-<agent>`)
+  beside the standing word, in the session row (`session-dead-end-<agent>`)
   and the inspector's header (`inspector-dead-end`): `ContainerDeadEnd::words`
   as its words (*Start unknown: stop it before retrying*, *Preparation
   unfinished: stop it before retrying*, *Launch blocked: stop it before
@@ -738,15 +738,23 @@ names a state, and motion shows a change or continuing work.
   `dismiss-error-<source>`) in that order. A source's line is replaced only by
   that source and cleared only by its own operation going through or beginning
   again, or by its Dismiss; no operation clears another's.
-  The agents list is one card of one-line rows separated by rules: the
-  tool's small mark, the name (semibold when it calls for the person, muted
-  when ended, cut before the chips), the standing chip, and one more chip: the
-  time left to answer while the agent needs the person, else the pull
-  request chip; no age is printed. Tool, branch
-  and tokens are in the name's tooltip, the row's spoken name adds what it is
-  doing, and an action shows only where there is one
-  (**Reconnect here**). The chat's agent list uses the same row, with what the
-  agent is doing and for how long on the name's tooltip. An empty list shows three faint static rows in
+  Agents uses ruled rows (`view/agents.rs`). At 980 points of list width
+  after the rail, scale and any inspector, the columns are AGENT, ROLE,
+  TOOL, MODEL, CARD, STATE and MESSAGES. Below that, identity stays together
+  above the card, state and signal. Below 580 points these wrap again.
+  One session action owns the whole name, activity, tool, branch, reported
+  model, usage, roles, held keys, standing and signal words. The name's
+  tooltip carries the same facts. A held key uses the map's pill and route
+  over the stable card id, with no separate focus stop. The list rechecks
+  expiry on draw. The existing activity queue coalesces card and lease
+  changes across projects.
+  The nine tiles use the board's player. Its settled label includes the
+  signal words. No live region announces a lens or card change. The three
+  static 12-point lenses sit in ink, red, amber and green from left to
+  right. The [desktop guide](DESKTOP-UX.md) lists the words for each.
+  The action beside them opens review, copies the command, starts a live
+  session or reconnects here when offered. The inspector keeps the guidance.
+  The chat's agent list keeps activity and duration on the name's tooltip. An empty list shows three faint static rows in
   the shape of what will fill it; an empty project adds its next step, **Launch agent…**
   (`empty-launch`), and no words; a search that finds nothing
   offers **Clear search** (`session-search-clear`) alone. A
