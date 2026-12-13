@@ -85,11 +85,32 @@ impl Rows {
             .borrow_mut()
             .retain(|_, row| row.borrow().seen == previous);
         self.generation.set(previous.wrapping_add(1));
-        self.opening.set(map && !self.arrived.get());
+        self.opening
+            .set((map || app.screen == Screen::Journal) && !self.arrived.get());
     }
 
     pub(in crate::app) fn published(&self) {
         self.notify.set(false);
+    }
+
+    /// A single silent journey for the whole History line. Forgetting it
+    /// on a refresh leaves the scope's opening spent.
+    pub(in crate::app) fn history(&self, animate: bool) -> Player {
+        self.player(
+            "history".into(),
+            Target {
+                word: String::new(),
+                label: String::new(),
+                standing: None,
+                station: Some(("history".into(), 0)),
+            },
+            animate,
+            false,
+        )
+    }
+
+    pub(in crate::app) fn journal_refreshed(&self) {
+        self.rows.borrow_mut().remove("history");
     }
 
     /// A receipt moves only on forward evidence. Losing evidence snaps

@@ -278,9 +278,13 @@ names a state, and motion shows a change or continuing work.
   Iced runs operations over overlays too, so the popup's controls are
   focusable, carry accessibility nodes and are found by the workflow driver.
   The project row's **⋯** menu (Rename…, Pin, Remove from list),
-  the **More** tab's menu (History, Files in use, Usage, AgentDocker commands,
-  then Pin and Forget project, the screen on view ticked) and the
-  **Launch agent** split button's menu of installed tools all float this way.
+  the **More** tab's menu and the **Launch agent** split button's menu of
+  installed tools all float this way. More aligns a bordered panel with a
+  hard shadow to the right edge of its tab. It opens immediately. Plans,
+  History, Files in use, Usage and AgentDocker commands precede a rule and
+  Pin or Unpin project and Forget project. The current destination reverses
+  the ink and exposes its selected state to AccessKit. Keyboard focus starts
+  on History. Short windows reduce the row height to keep every entry in reach.
   A project row's **⋯** shows only under the pointer, on the selected row and
   while its menu is open; elsewhere it is drawn transparent but stays a
   control for the keyboard and assistive technology.
@@ -489,10 +493,22 @@ names a state, and motion shows a change or continuing work.
   A lane heading or closed fold takes a drop at the end of that lane.
   Dropping on a row inserts before the card in its actual lane.
   The editor's moves are icon buttons named in their tooltips.
-  **Save** is its one filled action. History is one row
-  grammar in one card: an icon tile per journal kind, the line, a muted line
-  of kind, branch and short sha, the time at the right. Usage has no
-  heading (the More tab names it): it leads with range and grouping as
+  **Save** is its one filled action.
+- **History, Files in use, Usage and AgentDocker commands** share a single
+  screen title and a three-point ink rule. History connects the centres of
+  its journal rows with a six-point line. Named local day dividers separate
+  days. Each row carries the local time (moment and age on hover), station,
+  role ring, author, kind in capitals, optional passive card pill and journal
+  details. The fields wrap together as space narrows. A single accessible
+  label gives the facts in order with the kind in sentence case. A unique
+  task resource, or in its absence a unique whole summary key matched as in
+  Chat, must resolve in the selected project's loaded board. The station and
+  pill use the map route for that id. Otherwise the station uses ink alone.
+  The shared rows player draws the line down once on opening, bringing in
+  stations as it passes. Labels are final from the first frame. There is no
+  pulse, speech or replay on refresh. Reduced motion settles immediately.
+  Files in use keeps the lease meters. Commands keeps the configured
+  terminal colours and output size. Usage leads with range and grouping as
   segmented controls and the collection chip (its progress and the
   overhead its detail), then four totals, then one framed table with
   sentence-case headers and right-aligned numbers (a share bar from 1180
@@ -630,8 +646,7 @@ names a state, and motion shows a change or continuing work.
 - **Meters.** A lease row carries a thin bar of the time left on it, the time
   on its tooltip; it turns amber under one fifth. A question's time left to
   answer is a chip in words, not a meter, red under one fifth. Rows do not say when a session
-  started, and a screen that holds a series (History, Files in use) is its
-  card of rows with no pane header.
+  started.
 - **Rail glyphs are drawn, not shipped.** `app/icons.rs` strokes five icons
   (folder, envelope, joined nodes, sliders, plus) on a sixteen-point grid
   through the canvas widget, inked in the row's own colour, so they stay crisp

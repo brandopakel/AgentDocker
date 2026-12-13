@@ -381,7 +381,7 @@ impl App {
         // away) says neither.
         let read = self.usage.of(project.as_str());
         let report = read.value();
-        // No heading: the More tab names the screen. The window and the
+        // Below the heading, the window and the
         // grouping it is read by are the tracks, and where collection
         // stands is a chip beside them, its detail how far it has got and
         // the overhead AgentDocker injected.
@@ -547,7 +547,8 @@ impl App {
             .iter()
             .map(|r| moved(&r.counters))
             .fold(0, u64::saturating_add);
-        let mut table = column![container(header).padding([10, 0]), rule(c)].width(Fill);
+        let mut table =
+            column![container(header).padding([10, 0]), super::view::top_rule(c)].width(Fill);
         for (index, row_) in rows.iter().copied().enumerate() {
             if index > 0 {
                 table = table.push(rule(c));
@@ -678,9 +679,14 @@ impl App {
             );
         }
         line = line.push(
-            container(text(thousands(row_.samples)).size(13).color(c.muted))
-                .width(SAMPLES)
-                .align_x(iced::alignment::Horizontal::Right),
+            container(
+                text(thousands(row_.samples))
+                    .font(style::MONO)
+                    .size(13)
+                    .color(c.muted),
+            )
+            .width(SAMPLES)
+            .align_x(iced::alignment::Horizontal::Right),
         );
         for (label, pick) in COUNTERS {
             line = line.push(cell(label, counter(pick(&row_.counters)), NUMBER));

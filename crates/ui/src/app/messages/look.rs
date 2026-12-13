@@ -53,13 +53,28 @@ pub(in crate::app) fn tinted<'a>(
     }
 }
 
-/// A bare rule where the day turns; the day is its name.
-pub(in crate::app) fn day_divider<'a>(label: String, c: Colors) -> Element<'a, Message> {
+/// Chat names a bare rule. History also prints the day beyond the line.
+pub(in crate::app) fn day_divider<'a>(
+    label: String,
+    c: Colors,
+    inset: Option<f32>,
+) -> Element<'a, Message> {
+    let line = container(Space::new().width(Fill).height(1)).style(move |_| c.rule());
+    let content: Element<'a, Message> = match inset {
+        Some(left) => row![
+            Space::new().width(left),
+            text(label.clone()).size(13).color(c.muted),
+            line
+        ]
+        .spacing(8)
+        .align_y(iced::Center)
+        .into(),
+        None => line.into(),
+    };
     super::super::view::said(
         format!("day-{label}"),
         label,
-        container(container(Space::new().width(Fill).height(1)).style(move |_| c.rule()))
-            .padding([10, 8]),
+        container(content).padding([10, 8]),
     )
 }
 

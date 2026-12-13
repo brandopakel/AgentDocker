@@ -7,7 +7,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 
 /// Whether the person reads a 12-hour clock: what the system's own time
 /// format says, asked once. Unknown means the 24-hour clock.
-fn hour12() -> bool {
+pub(crate) fn hour12() -> bool {
     static HOUR12: OnceLock<bool> = OnceLock::new();
     *HOUR12.get_or_init(|| system_pattern().is_some_and(|p| hour12_from(&p)))
 }
@@ -95,7 +95,7 @@ fn hour12_from(pattern: &str) -> bool {
     false
 }
 
-fn clock_of<Tz: TimeZone>(at: &DateTime<Tz>, hour12: bool) -> String
+pub(crate) fn clock_of<Tz: TimeZone>(at: &DateTime<Tz>, hour12: bool) -> String
 where
     Tz::Offset: std::fmt::Display,
 {

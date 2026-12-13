@@ -373,6 +373,15 @@ fn meter<'a>(fraction: f32, fill: iced::Color, c: Colors) -> Element<'a, Message
         .style(move |_| c.dot(alpha(c.text, 0.08)))
         .into()
 }
+pub(super) fn top_rule(c: Colors) -> Element<'static, Message> {
+    container(Space::new().width(Fill).height(3))
+        .style(move |_| container::Style {
+            background: Some(c.text.into()),
+            ..Default::default()
+        })
+        .into()
+}
+
 pub(super) fn rule<'a>(c: Colors) -> Element<'a, Message> {
     container(Space::new().width(Fill).height(1))
         .style(move |_| c.rule())
@@ -1279,14 +1288,15 @@ impl App {
             let more_tab = tab(
                 "project-more",
                 more_label,
-                None,
+                Some(icon(Icon::ChevronDown, c.tab(more_selected).1, 11.)),
                 Some(Message::More),
                 more_selected,
             );
             let more_menu = self.shell.menu_is(&Menu::More).then(|| self.more_menu(c));
             tabs = tabs.push(
                 crate::controls::popover(more_tab, more_menu)
-                    .width(232.0)
+                    .width(220.)
+                    .align_end()
                     .on_dismiss(Message::More),
             );
             let tabs: Element<'_, Message> = if self.narrow() {
@@ -1516,6 +1526,27 @@ impl App {
             Screen::Console => self.console_view(c),
             Screen::Settings => self.settings_view(c),
             Screen::Desktop => self.installation_view(c),
+        };
+        let section = match self.screen {
+            Screen::Journal => Some("History"),
+            Screen::Leases => Some("Files in use"),
+            Screen::Usage => Some("Usage"),
+            Screen::Console => Some("AgentDocker commands"),
+            _ => None,
+        };
+        let body = if let Some(label) = section {
+            let fit = self.panes.workspace_width() / (label.len() as f32 * 0.56);
+            let heading = text(label)
+                .font(style::HEADING)
+                .size(fit.clamp(16., 44.))
+                .line_height(iced::widget::text::LineHeight::Relative(1.1))
+                .color(c.text);
+            column![heading, column![top_rule(c), body]]
+                .spacing(14)
+                .width(Fill)
+                .into()
+        } else {
+            body
         };
         // Chat owns the remaining viewport so its composer never depends on
         // scrolling past the header. Large forms and notices scroll above it.
@@ -2401,64 +2432,86 @@ impl App {
     /// The project's other places and its management, in the menu that
     /// floats from the More tab: the screen on view is marked.
     fn more_menu(&self, c: Colors) -> Element<'_, Message> {
-        let place = |id: &'static str, label: String, screen: Screen| {
-            let selected = self.screen == screen;
+        // Leave room for the header and frame even at maximum text
+        // size. All seven entries stay reachable without scrolling.
+        let height = ((self.shell.height / self.scale_factor() - 72.) / 7.).clamp(24., 44.);
+        let item = |id: &'static str, label: &'static str, action, selected, kind| {
             custom(
                 id,
-                label.clone(),
-                row![
-                    text(label).size(13).width(Fill),
-                    if selected {
-                        icon(Icon::Check, c.accent_ink, 12.0)
-                    } else {
-                        Space::new().width(12).height(12).into()
-                    }
-                ]
-                .align_y(Center),
-                Some(Message::Navigate(screen)),
+                label,
+                container(text(label).size(15).font(style::UI))
+                    .width(Fill)
+                    .center_y(height),
+                Some(action),
                 selected,
-                Kind::Quiet,
-                [5, 8],
+                kind,
+                [0, 12],
+            )
+        };
+        let place = |id, label, screen| {
+            item(
+                id,
+                label,
+                Message::Navigate(screen),
+                self.screen == screen,
+                Kind::More,
             )
         };
         let mut items = column![
-            place("project-tab-Plans", "Plans".to_owned(), Screen::Plans),
-            place("project-tab-Journal", "History".to_owned(), Screen::Journal),
-            place(
-                "project-tab-Leases",
-                "Files in use".to_owned(),
-                Screen::Leases
-            ),
-            place("project-tab-Usage", "Usage".to_owned(), Screen::Usage),
+            place("project-tab-Plans", "Plans", Screen::Plans),
+            place("project-tab-Journal", "History", Screen::Journal),
+            place("project-tab-Leases", "Files in use", Screen::Leases),
+            place("project-tab-Usage", "Usage", Screen::Usage),
             place(
                 "project-tab-Console",
-                "AgentDocker commands".to_owned(),
+                "AgentDocker commands",
                 Screen::Console
             ),
         ]
-        .spacing(1)
         .width(Fill);
         if let Some(entry) = self.shell.catalog.selected() {
             items = items
-                .push(menu_separator(c))
-                .push(menu_item(
+                .push(
+                    container(Space::new().width(Fill).height(2)).style(move |_| {
+                        container::Style {
+                            background: Some(c.text.into()),
+                            ..Default::default()
+                        }
+                    }),
+                )
+                .push(item(
                     "pin-selected",
                     if entry.pinned {
                         "Unpin project"
                     } else {
                         "Pin project"
                     },
-                    Some(Message::Unpin),
+                    Message::Unpin,
                     false,
+                    Kind::Quiet,
                 ))
-                .push(menu_item(
+                .push(item(
                     "forget-project",
                     "Forget project",
-                    Some(Message::ForgetProject),
-                    true,
+                    Message::ForgetProject,
+                    false,
+                    Kind::Destructive,
                 ));
         }
-        menu(items, c)
+        container(items)
+            .padding(2)
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(c.overlay.into()),
+                border: iced::Border::default().color(c.text).width(2.),
+                shadow: iced::Shadow {
+                    offset: iced::Vector::new(5., 5.),
+                    color: if c.dark { iced::Color::BLACK } else { c.text },
+                    blur_radius: 0.,
+                },
+                ..Default::default()
+            })
+            .into()
     }
 
     /// Hold or release the project's agents, in the header: a quiet
@@ -3963,103 +4016,7 @@ impl App {
         window
     }
 
-    /// History: one row per journal entry, newest first, in one card —
-    /// what kind of thing happened on a tile, the line itself, what kind
-    /// and where under it, and how long ago at the right.
-    fn journal_view(&self, c: Colors) -> Element<'_, Message> {
-        if self.journal.is_empty() {
-            return empty(None, c);
-        }
-        let mut rows = column![].width(Fill);
-        for (index, entry) in self.journal.iter().rev().enumerate() {
-            if index > 0 {
-                rows = rows.push(rule(c));
-            }
-            rows = rows.push(self.history_row(entry, c));
-        }
-        container(rows)
-            .width(Fill)
-            .style(move |_| c.card_style())
-            .into()
-    }
-
-    /// One journal entry as a row. The kind is said under the line, with
-    /// the branch, the commit and the worktree it happened in where the
-    /// entry has them; the branch leaves the line so it is said once.
-    fn history_row(
-        &self,
-        entry: &agentdocker_core::JournalEntry,
-        c: Colors,
-    ) -> Element<'_, Message> {
-        use agentdocker_core::JournalKind;
-        let (glyph, kind) = match entry.kind {
-            JournalKind::Commit => (Icon::Commit, "Commit"),
-            JournalKind::Release => (Icon::Check, "Finished work"),
-            JournalKind::Note => (Icon::Note, "Note"),
-            JournalKind::Join => (Icon::Join, "Joined"),
-            JournalKind::Leave => (Icon::Leave, "Left"),
-            JournalKind::Handoff => (Icon::Handoff, "Hand-off"),
-            JournalKind::Review => (Icon::Hash, "Channel"),
-        };
-        let mut line = self.journal_line(entry);
-        let mut detail = row![small(kind, c)].spacing(0).align_y(Center);
-        let mut part = |value: String, code: bool| {
-            let shown = if code {
-                text(value).size(11).font(style::MONO).color(c.muted)
-            } else {
-                small(value, c)
-            };
-            detail = std::mem::replace(&mut detail, row![])
-                .push(small(" · ", c).color(c.faint))
-                .push(shown);
-        };
-        if let Some(branch) = &entry.branch {
-            line = line.replacen(&format!(" [{branch}]"), "", 1);
-            // An arrival says its branch in its own words already.
-            if !line.contains(branch.as_str()) {
-                part(branch.clone(), true);
-            }
-        }
-        if entry.kind == JournalKind::Commit
-            && let Some(head) = &entry.head_after
-        {
-            part(head.chars().take(7).collect(), true);
-        }
-        if let Some(worktree) = &entry.worktree {
-            part(
-                format!(
-                    "worktree {}",
-                    worktree.file_name().map_or_else(
-                        || shorten_home(worktree),
-                        |n| n.to_string_lossy().into_owned()
-                    )
-                ),
-                false,
-            );
-        }
-        container(
-            row![
-                icon_tile(icon(glyph, c.muted, 14.0), 28.0, c),
-                column![
-                    text(line)
-                        .size(13)
-                        .font(style::UI)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                    detail.wrap(),
-                ]
-                .spacing(3)
-                .width(Fill),
-                text(ago(Utc::now(), entry.at)).size(11).color(c.faint),
-            ]
-            .spacing(12)
-            .align_y(Center),
-        )
-        .padding([10, 16])
-        .width(Fill)
-        .into()
-    }
-
-    /// Files in use: every lease in the project as a row in one card —
+    /// Files in use: every lease in the project as a row —
     /// what is held, in monospace, over who holds it and why; a short
     /// meter of the time left that turns amber under one fifth; and the
     /// time itself.
@@ -4142,10 +4099,7 @@ impl App {
         if count == 0 {
             return empty(None, c);
         }
-        container(rows)
-            .width(Fill)
-            .style(move |_| c.card_style())
-            .into()
+        rows.push(rule(c)).into()
     }
 }
 
@@ -4238,6 +4192,7 @@ fn unreachable_service(
 mod agents;
 mod approvals;
 mod changes;
+mod history;
 mod secret_reviews;
 #[cfg(test)]
 pub(super) mod testing;

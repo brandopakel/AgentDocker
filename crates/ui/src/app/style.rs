@@ -478,6 +478,8 @@ mod tests {
             for (fill, ink) in [c.header(), c.tab(true), c.tab(false)] {
                 assert!(contrast(fill, ink) > 16.);
             }
+            assert!(contrast(c.overlay, c.text) >= 4.5);
+            assert!(contrast(c.red, c.overlay) >= 4.5);
             assert!(contrast(c.done, c.ground) >= 4.5);
             assert!(contrast(c.red, c.ground) >= 4.5);
             assert!(contrast(LISTENING, c.ground) >= 3.);

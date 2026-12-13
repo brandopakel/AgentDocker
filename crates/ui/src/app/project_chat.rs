@@ -296,9 +296,7 @@ impl App {
             }
             rows = rows.push(line).push(rule(c));
         }
-        body.push(super::messages::log::top_rule(c))
-            .push(rows)
-            .into()
+        body.push(super::view::top_rule(c)).push(rows).into()
     }
 
     /// The same, in a narrow window: one line of agents above the chat —

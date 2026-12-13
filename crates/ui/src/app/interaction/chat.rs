@@ -238,17 +238,6 @@ fn both_rosters_name_each_runtime_and_its_actual_readiness() {
 #[test]
 #[ignore = "tiny-skia timings, run in release with --nocapture"]
 fn two_hundred_messages() {
-    use iced::{Rectangle, Size, mouse::Cursor};
-    use iced_tiny_skia::{
-        Layer,
-        graphics::{Viewport, damage, text::font_system},
-    };
-    for font in style::FACES {
-        font_system()
-            .write()
-            .unwrap()
-            .load_font(std::borrow::Cow::Borrowed(font));
-    }
     let mut app = chat();
     let agent = session(&mut app, "Orchard", &fixture_root("garden"));
     for i in 0..200 {
@@ -264,83 +253,12 @@ fn two_hundred_messages() {
         }
     }
     let last = MessageId::from("m199".to_owned());
-    let size = Size::new(2800, 1800);
-    let viewport = Viewport::with_physical_size(size, 2.);
-    let bounds = Rectangle::with_size(viewport.logical_size());
-    let mut pixels = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
-    let mut mask = tiny_skia::Mask::new(size.width, size.height).unwrap();
-    let c = Colors::new(false);
-    let mut renderer = iced::Renderer::new(style::UI, 14.0.into());
-    for fresh in [false, true] {
-        let mut previous: Vec<Layer> = Vec::new();
-        let mut times = Vec::new();
-        let mut cache = Default::default();
-        for frame in 0..128 {
-            let phase = frame % 8;
-            if phase == 0 {
-                deliver(&mut app, &last, &[D::WaitingToTake]);
-            }
-            if phase == 1 {
-                deliver(&mut app, &last, &[D::Delivered]);
-            }
-            let start = Instant::now();
-            let mut ui =
-                iced_runtime::UserInterface::build(app.view(), bounds.size(), cache, &mut renderer);
-            let now = start + Duration::from_millis(200 * phase);
-            let (state, _) = ui.update(
-                &[iced::Event::Window(iced::window::Event::RedrawRequested(
-                    now,
-                ))],
-                Cursor::Unavailable,
-                &mut renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut Vec::new(),
-            );
-            if phase == 3 {
-                assert!(matches!(
-                    state,
-                    iced_runtime::user_interface::State::Updated {
-                        redraw_request: iced::window::RedrawRequest::At(_),
-                        ..
-                    }
-                ));
-            }
-            ui.draw(
-                &mut renderer,
-                &c.theme(),
-                &Default::default(),
-                Cursor::Unavailable,
-            );
-            let dirty = if fresh {
-                pixels = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
-                vec![bounds]
-            } else {
-                damage::diff(
-                    &previous,
-                    renderer.layers(),
-                    |l| vec![l.bounds],
-                    Layer::damage,
-                )
-            };
-            previous = renderer.layers().to_vec();
-            renderer.draw(
-                &mut pixels.as_mut(),
-                &mut mask,
-                &viewport,
-                &damage::group(dirty, bounds),
-                c.ground,
-            );
-            cache = ui.into_cache();
-            if frame >= 8 && phase != 0 {
-                times.push(start.elapsed().as_secs_f64() * 1000.);
-            }
+    measure_frames(app, "messages", |app, phase| {
+        if phase == 0 {
+            deliver(app, &last, &[D::WaitingToTake]);
         }
-        times.sort_by(f64::total_cmp);
-        println!(
-            "200 messages, 2x, fresh={fresh}, n={} median {:.3} ms p95 {:.3} ms",
-            times.len(),
-            times[times.len() / 2],
-            times[times.len() * 95 / 100]
-        );
-    }
+        if phase == 1 {
+            deliver(app, &last, &[D::Delivered]);
+        }
+    });
 }
