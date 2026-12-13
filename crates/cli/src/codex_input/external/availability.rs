@@ -41,7 +41,7 @@ pub(super) async fn check(
         let issue = crate::provider_status::codex(&turn["error"]);
         crate::provider_status::report(client, agent, ProviderReport::Blocked { issue }).await?;
         ledger.failed_turn(id)?;
-        report(client, ledger, InputReport::Paused { reason: "The provider stopped this conversation. Check its limit or sign-in status before resuming queued input.".into() }).await?;
+        report(client, ledger, InputReport::Paused { retained: None, reason: "The provider stopped this conversation. Check its limit or sign-in status before resuming queued input.".into() }).await?;
     }
     if let Some(receipt) = ledger.latest_receipt()
         && let Some(turn) = turns

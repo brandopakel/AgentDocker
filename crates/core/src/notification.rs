@@ -6,6 +6,9 @@ use crate::{AgentId, ChannelId, MessageId, ProjectId};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationTarget {
+    /// Opens the retained input on the receiving session. No reply or ACK.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_delivery: bool,
     pub message: MessageId,
     pub agent: AgentId,
     pub project: Option<ProjectId>,
@@ -36,6 +39,7 @@ mod tests {
     #[test]
     fn destinations_round_trip_and_refuse_paths_or_oversized_identifiers() {
         let mut target = NotificationTarget {
+            review_delivery: false,
             message: MessageId::from("message-1".to_owned()),
             agent: AgentId::from("agent-1"),
             project: Some(ProjectId::from("project-1")),

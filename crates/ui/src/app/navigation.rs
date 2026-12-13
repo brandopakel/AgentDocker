@@ -163,6 +163,9 @@ pub(super) fn moved(message: &Message) -> Moved {
         | Message::CatalogSaved(..)
         | Message::ExclusionsSynced(..)
         | Message::PullRequests(_)
+        | Message::Recovery(
+            super::recovery::Update::Loaded(..) | super::recovery::Update::Finished(..),
+        )
         | Message::PullRequestOpened(_)
         | Message::EditorsFound(_)
         | Message::EditorOpened(_)

@@ -453,7 +453,7 @@ async fn settle_start<B: Backend>(
                 &server.backend,
                 &server.identity.id,
                 server.identity.host_started_at,
-                agentdocker_core::InputReport::Paused { reason },
+                agentdocker_core::InputReport::Paused { reason, retained: None },
             )
             .await
             {
@@ -4004,7 +4004,7 @@ mod tests {
         let [(Request::ReportInput { report, .. }, during)] = seen.as_slice() else {
             panic!("one report: {seen:?}");
         };
-        let agentdocker_core::InputReport::Paused { reason } = report else {
+        let agentdocker_core::InputReport::Paused { reason, .. } = report else {
             panic!("{report:?}");
         };
         assert_eq!(pause_kind(reason), PauseKind::ChannelNotStarted);
@@ -5812,6 +5812,7 @@ mod tests {
         };
         let birth = Utc::now() - chrono::Duration::minutes(10);
         let delivery = |paused: bool, reported_at| InputDelivery {
+            retained: None,
             process_started_at: birth,
             paused,
             pause_reason: None,
@@ -5910,6 +5911,7 @@ mod tests {
         receiver.status = AgentStatus::Running;
         receiver.process_started_at = Some(now);
         receiver.input_delivery = Some(InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: false,
             pause_reason: None,

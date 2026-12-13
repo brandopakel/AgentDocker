@@ -85,6 +85,7 @@ pub mod reload;
 mod repo_clean;
 mod restarts;
 mod restore;
+mod retained;
 mod retention;
 mod review;
 mod roles;

@@ -235,6 +235,7 @@ fn ps_does_not_hide_a_quota_block_from_an_ended_session_outside_its_rows() {
         .labels
         .insert("provider-quota".into(), "shared".into());
     receiver.input_delivery = Some(InputDelivery {
+        retained: None,
         process_started_at: now,
         reported_at: now,
         paused: false,

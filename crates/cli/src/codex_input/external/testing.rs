@@ -295,6 +295,14 @@ mod peers {
         socket: &Path,
         agent: AgentRecord,
     ) -> Seen<Request> {
+        daemon_with_head(socket, agent, None)
+    }
+
+    pub(in crate::codex_input::external) fn daemon_with_head(
+        socket: &Path,
+        agent: AgentRecord,
+        head: Option<Envelope>,
+    ) -> Seen<Request> {
         let listener = ipc::Listener::bind(socket).unwrap();
         let seen: Seen<Request> = Arc::default();
         let log = seen.clone();
@@ -325,9 +333,10 @@ mod peers {
                             .unwrap(),
                         }
                     }
+                    Request::ReportInput { .. } => Response::Ok,
                     Request::ProviderInbox { agent, .. } => Response::InputBatch {
                         agent: agent.clone().into(),
-                        messages: vec![],
+                        messages: head.clone().into_iter().collect(),
                         uncertain: vec![],
                         answers_routed: true,
                     },

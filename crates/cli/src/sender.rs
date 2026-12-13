@@ -56,33 +56,60 @@ pub async fn resolve(client: &Client, explicit: Option<String>) -> Result<Option
 /// running inside a provider session or passing `--as <agent>` can never run
 /// a person-only offline operation such as `agentdocker repo clean`.
 pub fn ensure_person_offline(explicit: Option<&str>) -> Result<()> {
+    ensure_person_for(explicit, "clean a repository")
+}
+
+pub(crate) fn ensure_person_readback() -> Result<()> {
+    ensure_person_for(None, "confirm a readback")
+}
+
+/// Check the connecting process itself as well as its parents. The
+/// receiver cannot rely on the client having run its own CLI checks.
+pub(crate) fn ensure_person_peer(pid: u32, table: &[Process]) -> Result<()> {
+    ensure!(
+        pid > 1 && provider_ancestor(pid, table)?.is_none(),
+        "only the person may confirm a readback"
+    );
+    Ok(())
+}
+
+fn ensure_person_for(explicit: Option<&str>, action: &str) -> Result<()> {
     if let Some(who) = explicit
         && !who.is_empty()
         && who != agentdocker_core::HUMAN
     {
-        bail!("only the person may clean a repository");
-    }
-    if let Some(agent_id) = std::env::var_os("AGENTDOCKER_AGENT_ID")
-        && !agent_id.is_empty()
-        && agent_id != agentdocker_core::HUMAN
-    {
-        bail!("only the person may clean a repository");
+        bail!("only the person may {action}");
     }
     let table =
         procinfo::processes().context("cannot determine the CLI caller's process ancestry")?;
+    check_person(action, std::process::id(), &table, |name| {
+        std::env::var_os(name)
+    })
+}
+
+fn check_person(
+    action: &str,
+    pid: u32,
+    table: &[Process],
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<()> {
+    if let Some(agent_id) = get("AGENTDOCKER_AGENT_ID")
+        && !agent_id.is_empty()
+        && agent_id != agentdocker_core::HUMAN
+    {
+        bail!("only the person may {action}");
+    }
     let parent = table
         .iter()
-        .find(|process| process.pid == std::process::id())
+        .find(|process| process.pid == pid)
         .context("CLI caller is missing from the process snapshot; cannot verify person caller")?
         .ppid;
-    if let Some((_, runtime)) = provider_ancestor(parent, &table)? {
-        bail!(
-            "only the person may clean a repository (this command runs inside a {runtime} session)"
-        );
+    if let Some((_, runtime)) = provider_ancestor(parent, table)? {
+        bail!("only the person may {action} (this command runs inside a {runtime} session)");
     }
-    if let Some(variable) = provider_environment(|name| std::env::var_os(name)) {
+    if let Some(variable) = provider_environment(get) {
         bail!(
-            "only the person may clean a repository (this command runs inside a provider session; {variable} is set)"
+            "only the person may {action} (this command runs inside a provider session; {variable} is set)"
         );
     }
     Ok(())
@@ -207,6 +234,30 @@ mod tests {
             ppid,
             argv: vec![program.into()],
         }
+    }
+
+    #[test]
+    fn readback_rejects_agent_clients_and_peers_even_when_nested() {
+        assert!(ensure_person_for(Some("agent"), "confirm a readback").is_err());
+        let mut table = [
+            process(10, 20, "agentdocker"),
+            process(20, 30, "zsh"),
+            process(30, 1, "codex"),
+        ];
+        let client = |processes: &[Process], variable: &str| {
+            check_person("confirm a readback", 10, processes, |name| {
+                (name == variable).then(|| "agent".into())
+            })
+        };
+        assert!(client(&table, "").is_err());
+        assert!(ensure_person_peer(10, &table).is_err());
+        assert!(ensure_person_peer(30, &table).is_err());
+        assert!(ensure_person_peer(10, &table[..2]).is_err());
+        table[2] = process(30, 1, "terminal");
+        assert!(ensure_person_peer(10, &table).is_ok());
+        assert!(client(&table, "").is_ok());
+        assert!(client(&table, "AGENTDOCKER_AGENT_ID").is_err());
+        assert!(client(&table, "CODEX_THREAD_ID").is_err());
     }
 
     #[test]

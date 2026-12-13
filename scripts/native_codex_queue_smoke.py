@@ -1780,9 +1780,9 @@ try:
                     report["lost_hook_output"] = {"retained_messages":sent, "paused":True,
                         "no_provider_receipt":True, "no_blind_resubmission":True}
                     if args.scenario == "active-hook-resolve":
-                        def recovery_command(*options):
+                        def recovery_command():
                             return subprocess.run([str(cli), "--socket", str(sock),
-                                "codex-queue-resolve", "--agent", aid, *options],
+                                "codex-queue-resolve", "--agent", aid],
                                 env=daemon_env, cwd=repo, capture_output=True, text=True, timeout=95)
 
                         review = recovery_command()
@@ -1791,55 +1791,14 @@ try:
                         assert reviewed["message"] == sent[0]
                         assert reviewed["envelope"]["payload"]["text"] == markers[0]
                         assert reviewed["native_receipt"] is None
-                        wrong = recovery_command("--message", sent[0], "--confirm-read", "0" * 64,
-                            "--note", "fixture deliberately stale confirmation")
-                        assert wrong.returncode != 0, "stale confirmation was accepted"
+                        # An automated run may preview but never give a person's
+                        # confirmation, even against a disposable receiver.
+                        # The fake peers in the receiver tests exercise disposition.
+                        assert reviewed["next"]["can_read_back"] is True
                         assert not json.loads(ledgerpath.read_text()).get("manual_reads")
                         assert [m["id"] for m in rpc({"op":"peek_input", "agent":aid})["messages"]] == sent
-
-                        # Simulate the explicit operator reading the complete CLI
-                        # preview, then losing the confirmation response. Never
-                        # present this as a native model receipt for the first ID.
-                        accepted = rpc({"op":"inspect", "agent":aid})["agent"]["input_binding"]
-                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as admin:
-                            admin.connect(str(adhome / "codex-queue" / aid / "resolve.sock"))
-                            admin.sendall((json.dumps({"action":"confirm", "agent":aid,
-                                "provider":accepted["provider"], "socket":str(sock),
-                                "message":sent[0], "confirmation":reviewed["confirmation"],
-                                "note":"fixture operator reviewed the full original envelope"}) + "\n").encode())
-                            admin.shutdown(socket.SHUT_WR)
-                            wait(lambda: any(r["acknowledged"] for r in
-                                json.loads(ledgerpath.read_text()).get("manual_reads", [])), 75)
-                            # Close without receiving the reply; retry after a
-                            # real receiver replacement must be idempotent.
-                        controller_pid = rpc({"op":"inspect", "agent":aid})["agent"]["input_binding"]["controller"]["pid"]
-                        controller_pids.add(controller_pid)
-                        controller_pid = restart_with_ledger(ledgerpath, controller_pid, lambda _: None)
-                        controller_pids.add(controller_pid)
-                        repeated = recovery_command("--message", sent[0], "--confirm-read", reviewed["confirmation"],
-                            "--note", "retry after response loss and receiver restart")
-                        assert repeated.returncode == 0, repeated.stderr
-                        # A confirmation prints the resolution id alone on stdout;
-                        # its report (already_applied included) goes to stderr.
-                        assert json.loads(repeated.stderr)["already_applied"] is True
-                        assert repeated.stdout.strip() == json.loads(repeated.stderr)["resolution"]
-                        wait(lambda: not rpc({"op":"peek_input", "agent":aid})["messages"], 45)
-                        wait(lambda: all(m in json.dumps(report["requests"][-1]["body"].get("input", [])) for m in markers[1:]), 30)
-                        wait(lambda: set(sent[1:]).issubset(
-                            {r["message"] for r in json.loads(ledgerpath.read_text())["completed"]}), 15)
-                        final = json.loads(ledgerpath.read_text())
-                        manual = final["manual_reads"]
-                        assert len(manual) == 1 and manual[0]["message"] == sent[0] and manual[0]["acknowledged"]
-                        assert [r["message"] for r in final["completed"] if r["message"] in sent] == sent[1:]
-                        visible = json.dumps(report["requests"][-1]["body"].get("input", []))
-                        assert markers[0] not in visible, "manual recovery replayed the original input"
-                        assert all(visible.count(m) == 1 for m in markers[1:])
-                        assert visible.index(markers[1]) < visible.index(markers[2])
-                        report["manual_readback_recovery"] = {
-                            "message":sent[0], "resolution":manual[0]["id"],
-                            "native_receipt_for_manually_read_message":False,
-                            "stale_confirmation_refused":True, "lost_response_retry_after_restart":True,
-                            "later_inputs_received_in_order":sent[1:], "original_not_replayed":True}
+                        report["manual_readback_preview"] = {
+                            "message": sent[0], "eligible": True, "queue_unchanged": True}
                 else:
                     wait(lambda: all(m in json.dumps(report["requests"][-1]["body"].get("input", [])) for m in markers), 45)
                     wait(lambda: not rpc({"op":"peek_input", "agent":aid})["messages"], 15)

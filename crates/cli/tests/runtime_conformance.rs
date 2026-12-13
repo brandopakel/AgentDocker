@@ -3926,6 +3926,7 @@ mod unix_suite {
         live.status = AgentStatus::Running;
         live.process_started_at = Some(birth);
         live.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: birth,
             paused: false,
             pause_reason: None,

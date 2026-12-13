@@ -358,6 +358,27 @@ pub fn event_line(event: &Event) -> String {
         EventKind::AdapterContactReported { agent, adapter, .. } => {
             format!("adapter contact   {} {:?}", agent.short(), adapter)
         }
+        EventKind::InputRetained {
+            agent,
+            message,
+            from,
+        } => format!(
+            "input retained   {} message {message} from {from}",
+            agent.short()
+        ),
+        EventKind::InputRetentionCleared {
+            agent,
+            message,
+            received,
+        } => format!(
+            "input resumed    {} message {message} {}",
+            agent.short(),
+            if *received {
+                "received"
+            } else {
+                "read by the person"
+            }
+        ),
         EventKind::InputDeliveryReported { agent, delivery } => {
             format!(
                 "input delivery   {} {}",

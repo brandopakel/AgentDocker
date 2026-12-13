@@ -127,7 +127,14 @@ async fn identity(client: &Client, binding: &Binding) -> Result<AgentRecord> {
     Ok(agent)
 }
 
-async fn report(client: &Client, ledger: &Ledger, report: InputReport) -> Result<()> {
+async fn report(client: &Client, ledger: &Ledger, mut report: InputReport) -> Result<()> {
+    if let InputReport::Paused { retained, reason } = &mut report
+        && ledger.phase() == ledger::Phase::HookOffered
+        && let Some(attempt) = &ledger.record().attempt
+    {
+        *retained = Some(attempt.message.clone().into());
+        *reason = unsettled(ledger::Phase::HookOffered).into();
+    }
     let binding = &ledger.record().binding;
     ensure!(
         matches!(
@@ -459,6 +466,7 @@ async fn service(
                             client,
                             ledger,
                             InputReport::Paused {
+                                retained: None,
                                 reason: control::UNLOADED.into(),
                             },
                         )

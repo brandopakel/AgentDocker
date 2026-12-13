@@ -8727,6 +8727,7 @@ mod ps_table_tests {
             );
         }
         receiver.input_delivery = Some(InputDelivery {
+            retained: None,
             process_started_at: at(birth),
             paused: false,
             pause_reason: None,

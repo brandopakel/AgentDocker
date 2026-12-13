@@ -84,6 +84,7 @@ fn pause_delivery(record: &mut AgentRecord, reason: &str, now: DateTime<Utc>) {
     let delivery = record
         .input_delivery
         .get_or_insert_with(|| agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: record.process_started_at.unwrap_or(now),
             paused: false,
             pause_reason: None,
@@ -2854,6 +2855,192 @@ mod tests {
         // Attempt two is not due yet.
         daemon.tend_controllers();
         assert_eq!(events_since(&daemon, seq).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_retained_head_reports_one_pause_and_one_outcome_to_each_waiting_sender() {
+        use agentdocker_core::{InputReceipt, ReceivedInput};
+        for native in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let daemon = open(&dir);
+            let receiver = provider(&daemon, "receiver", "sess-1").await;
+            let first = peer(&daemon, "first").await;
+            let second = peer(&daemon, "second").await;
+            let later = peer(&daemon, "later").await;
+            let (tx, mut notices) = mpsc::channel(8);
+            lock(&daemon.state).notifier = Some(tx);
+            assert!(matches!(
+                daemon.handle(bind(&receiver, "sess-1", me(), TOKEN)).await,
+                Response::InputBound { .. }
+            ));
+            let held = send(&daemon, &first, &receiver, "private content").await;
+            let other = send(&daemon, &second, &receiver, "two").await;
+            send(&daemon, &second, &receiver, "three").await;
+            let birth = receiver.process_started_at.unwrap();
+            let report = |report, process_started_at, token: &str| Request::ReportInput {
+                agent: receiver.id.to_string(),
+                process_started_at,
+                observed_at: Utc::now(),
+                report,
+                token: Some(token.into()),
+            };
+            let pause = |retained| InputReport::Paused {
+                reason: "unconfirmed".into(),
+                retained,
+            };
+            for bad in [
+                report(pause(Some(other)), birth, TOKEN),
+                report(pause(Some(held.clone())), birth, OTHER_TOKEN),
+                report(
+                    pause(Some(held.clone())),
+                    birth - chrono::Duration::seconds(1),
+                    TOKEN,
+                ),
+            ] {
+                assert!(matches!(daemon.handle(bad).await, Response::Error { .. }));
+            }
+            assert!(notices.try_recv().is_err());
+            for id in [Some(held.clone()), None, Some(held.clone())] {
+                let answer = daemon.handle(report(pause(id), birth, TOKEN)).await;
+                assert!(matches!(answer, Response::Ok), "{answer:?}");
+            }
+            let notice = notices.try_recv().unwrap();
+            assert!(notice.text.contains("first") && notice.text.contains("receiver"));
+            assert!(notice.target.review_delivery && notice.target.message == held);
+            assert!(!notice.text.contains("private content"));
+            assert!(notices.try_recv().is_err());
+            let messages = |agent: &AgentRecord| -> Vec<String> {
+                lock(&daemon.state)
+                    .inboxes
+                    .get(&agent.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|m| m.payload["text"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            assert_eq!(messages(&first).len(), 1);
+            assert!(messages(&first)[0].contains("Do not send it again"));
+            assert_eq!(messages(&second).len(), 1);
+            assert!(messages(&second)[0].contains("waiting behind"));
+            assert!(matches!(
+                daemon
+                    .handle(report(InputReport::Ready, birth, TOKEN))
+                    .await,
+                Response::Error { .. }
+            ));
+            {
+                let state = lock(&daemon.state);
+                let delivery = state
+                    .registry
+                    .get(&receiver.id)
+                    .unwrap()
+                    .input_delivery
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(
+                    delivery.retained_for(Some(birth)).unwrap().from,
+                    first.id.to_string()
+                );
+                assert!(delivery.retained_for(None).is_none());
+                let wire = serde_json::to_string(delivery).unwrap();
+                for secret in ["private content", "confirmation", "digest", TOKEN] {
+                    assert!(!wire.contains(secret));
+                }
+            }
+            let result = daemon
+                .handle(Request::Send {
+                    from: later.id.to_string(),
+                    to: receiver.id.to_string(),
+                    kind: "chat".into(),
+                    payload: json!({"text":"four"}),
+                    reply_to: None,
+                    links: Vec::new(),
+                    idempotency_key: None,
+                })
+                .await;
+            let Response::Sent {
+                recipient_readiness: Some(summary),
+                ..
+            } = result
+            else {
+                panic!("{result:?}")
+            };
+            let advice = summary.details[0].guidance();
+            assert!(
+                advice.contains("waiting behind") && advice.contains("Do not send it again"),
+                "{advice}"
+            );
+            assert!(messages(&later).is_empty());
+            assert_eq!(messages(&receiver).len(), 4);
+            if native {
+                let receipt = InputReport::Received {
+                    input: ReceivedInput {
+                        messages: vec![held.clone()],
+                        receipt: InputReceipt::ClaudeChannel,
+                    },
+                };
+                assert!(matches!(
+                    daemon.handle(report(receipt, birth, TOKEN)).await,
+                    Response::Ok
+                ));
+                assert!(
+                    matches!(
+                        daemon
+                            .handle(report(pause(Some(held.clone())), birth, TOKEN))
+                            .await,
+                        Response::Error { .. }
+                    ),
+                    "a repeated pause must not reopen a settled head before ACK"
+                );
+            }
+            // A fake controller ACK, with or without the preceding native receipt.
+            let ack = daemon
+                .handle(Request::ProviderInbox {
+                    agent: receiver.id.to_string(),
+                    acknowledge: vec![held.clone()],
+                    token: Some(TOKEN.into()),
+                })
+                .await;
+            assert!(matches!(ack, Response::InputBatch { .. }));
+            for _ in 0..2 {
+                assert!(matches!(
+                    daemon
+                        .handle(report(InputReport::Ready, birth, TOKEN))
+                        .await,
+                    Response::Ok
+                ));
+            }
+            let outcomes = messages(&first);
+            assert_eq!(outcomes.len(), 2);
+            assert!(outcomes[1].contains(if native {
+                "received your message"
+            } else {
+                "Whether the session received it is unknown"
+            }));
+            assert_eq!(messages(&second).len(), 2);
+            assert_eq!(messages(&later).len(), 1);
+            assert!(messages(&later)[0].contains("being delivered"));
+            assert_eq!(messages(&receiver), ["two", "three", "four"]);
+            let events = events_since(&daemon, 0).await;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, EventKind::InputRetained { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(events.iter().filter(|e| matches!(e, EventKind::InputRetentionCleared {received,..} if *received == native)).count(),1);
+            let state = lock(&daemon.state);
+            let delivery = state
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .input_delivery
+                .as_ref()
+                .unwrap();
+            assert_eq!(delivery.received.is_some(), native);
+            assert!(delivery.retained.is_none());
+        }
     }
 
     /// A controller binds once, binds again as a no-op, reads the queue

@@ -731,10 +731,56 @@ impl App {
                 ),
             ));
         }
-        // Nothing else: a session that is blocked, paused or ended with
-        // messages queued says so on its own row and in its details. It is
-        // not a decision for the person, and listing it here buried the
-        // questions that are.
+        // An ordinary pause stays on the session row. A retained
+        // message asks for the person's decision, whatever the runtime.
+        for agent in self
+            .agents
+            .iter()
+            .filter(|a| self.live_session(a) && self.agent_on_view(a.id.as_str()))
+        {
+            let Some(held) = agent
+                .input_delivery
+                .as_ref()
+                .and_then(|d| d.retained_for(agent.process_started_at))
+            else {
+                continue;
+            };
+            let id = agent.id.to_string();
+            let name = match self
+                .all_projects()
+                .then(|| self.project_name_of(&id))
+                .flatten()
+            {
+                Some(project) => format!("{project} · {}", self.display_name(agent)),
+                None => self.display_name(agent),
+            };
+            let sender = if held.from == agentdocker_core::HUMAN {
+                "you".to_owned()
+            } else if held.from == agentdocker_core::conversation::DAEMON {
+                "AgentDocker".to_owned()
+            } else {
+                self.agents
+                    .iter()
+                    .find(|a| a.id.as_str() == self.canonical_agent(&held.from))
+                    .map(|a| self.display_name(a))
+                    .unwrap_or_else(|| held.from.clone())
+            };
+            let what = format!("needs you to review a message from {sender}");
+            rows.push(waiting_row(
+                spoken(
+                    format!("needs-you-line-retained-{id}"),
+                    format!("{name} {what}"),
+                    waiting_words(name, None, Some(what), narrow, c),
+                ),
+                None,
+                compact(
+                    format!("needs-you-review-{id}"),
+                    "Review delivery",
+                    self.link.is_up().then(|| Message::ReviewSession(id)),
+                    Kind::Secondary,
+                ),
+            ));
+        }
         // Nobody waiting: on a fresh install the card turns into the two
         // things that get a person started, then disappears for good.
         // Finished sessions are not in it; they are not asking for anything
@@ -2691,6 +2737,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_retained_head_asks_the_person_once_and_names_both_sessions() {
+        let (mut app, _commands) = app();
+        let mut receiver = crate::app::recovery::paused_receiver();
+        receiver.spec.runtime = "custom".into();
+        let mut sender = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "author".into(),
+                ..Default::default()
+            },
+            false,
+            Utc::now(),
+        );
+        sender.id = "writer".into();
+        let id = receiver.id.to_string();
+        app.agents.extend([receiver, sender]);
+        let view = seen(app.needs_you(Colors::new(true)).unwrap());
+        assert!(view.reads("reader needs you to review a message from author"));
+        assert!(view.control(&format!("needs-you-review-{id}")).unwrap().3);
+        app.agents[0].input_delivery.as_mut().unwrap().retained = None;
+        if let Some(card) = app.needs_you(Colors::new(true)) {
+            assert!(
+                seen(card)
+                    .control(&format!("needs-you-review-{id}"))
+                    .is_none()
+            );
+        }
+    }
+
     /// Needs you holds questions only, each naming its project while every
     /// project is on view; a session that ended with messages queued says
     /// so on its own row, not here.
@@ -2717,6 +2792,7 @@ mod tests {
         ended.status = agentdocker_core::AgentStatus::Exited { code: None };
         ended.process_started_at = Some(now);
         ended.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
             process_started_at: now,
             paused: true,
             pause_reason: Some(agentdocker_core::input::PAUSE_CONTROLLER_ENDED.into()),

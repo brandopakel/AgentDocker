@@ -3007,6 +3007,7 @@ mod tests {
             )
         );
         let delivery = |paused: bool, reported_at| InputDelivery {
+            retained: None,
             process_started_at: birth,
             paused,
             pause_reason: None,

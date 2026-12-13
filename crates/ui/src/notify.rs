@@ -318,7 +318,9 @@ pub(crate) fn notification_content(
             unsafe { objc2::rc::Retained::cast_unchecked::<objc2_foundation::NSDictionary>(info) };
         unsafe { content.setUserInfo(&info) };
         // A message can be answered from the notification itself.
-        content.setCategoryIdentifier(&NSString::from_str(REPLY_CATEGORY));
+        if !action.target.review_delivery {
+            content.setCategoryIdentifier(&NSString::from_str(REPLY_CATEGORY));
+        }
     }
     Ok(content)
 }

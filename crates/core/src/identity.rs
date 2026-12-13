@@ -534,6 +534,7 @@ mod tests {
             );
         }
         second.input_delivery = Some(crate::InputDelivery {
+            retained: None,
             process_started_at: second.process_started_at.unwrap(),
             paused: false,
             pause_reason: None,

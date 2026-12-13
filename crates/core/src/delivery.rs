@@ -268,6 +268,7 @@ mod tests {
         let mut held = live("codex");
         held.process_started_at = Some(now - chrono::Duration::minutes(1));
         held.input_delivery = Some(crate::InputDelivery {
+            retained: None,
             process_started_at: now - chrono::Duration::minutes(1),
             paused: false,
             pause_reason: None,

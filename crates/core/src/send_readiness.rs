@@ -399,6 +399,7 @@ mod tests {
                     Some(Fix::LaunchLive),
                     Some(Fix::WaitForProvider),
                     Some(Fix::ReviewDelivery),
+                    Some(Fix::ReviewRetained),
                     Some(Fix::ReadInbox),
                     Some(Fix::WaitForCheckIn),
                     Some(Fix::None),
@@ -554,6 +555,7 @@ mod tests {
             };
             assert_eq!(issue(&agent, None), Some(SendIssue::NoReceiver));
             agent.input_delivery = Some(InputDelivery {
+                retained: None,
                 process_started_at: now,
                 reported_at: now,
                 paused: false,
@@ -569,6 +571,17 @@ mod tests {
             );
             agent.input_delivery.as_mut().unwrap().paused = true;
             assert_eq!(issue(&agent, None), Some(SendIssue::DeliveryPaused));
+            agent.input_delivery.as_mut().unwrap().retained = Some(crate::input::RetainedInput {
+                message: "held".to_owned().into(),
+                from: "sender".into(),
+            });
+            let limited =
+                RecipientReadiness::for_agent(&agent, now, Some(ProviderIssueKind::Usage)).unwrap();
+            assert_eq!(
+                limited.issue,
+                SendIssue::ProviderBlocked(ProviderIssueKind::Usage)
+            );
+            assert!(limited.guidance().contains("Do not send it again"));
             agent.input_delivery.as_mut().unwrap().paused = false;
             agent.process_started_at = Some(now + chrono::Duration::seconds(1));
             assert_eq!(issue(&agent, None), Some(SendIssue::ReceiverSilent));

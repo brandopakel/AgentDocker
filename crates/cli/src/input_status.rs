@@ -68,7 +68,10 @@ pub fn paused(error: &anyhow::Error) -> InputReport {
         reason = "Input delivery stopped before completion. Review the session before restarting."
             .into();
     }
-    InputReport::Paused { reason }
+    InputReport::Paused {
+        reason,
+        retained: None,
+    }
 }
 
 pub async fn report<B: Backend>(
@@ -209,7 +212,7 @@ mod tests {
             "outer context".into(),
         ] {
             let error = anyhow::anyhow!("private inner provider details").context(message);
-            let InputReport::Paused { reason } = paused(&error) else {
+            let InputReport::Paused { reason, .. } = paused(&error) else {
                 panic!("pause summary")
             };
             assert!(!reason.trim().is_empty() && reason.len() <= 2048);
