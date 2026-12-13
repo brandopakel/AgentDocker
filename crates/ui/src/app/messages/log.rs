@@ -2,6 +2,7 @@
 //! delivery facts and composer still belong to Messages.
 use super::*;
 use agentdocker_core::{TaskId, delivery::State};
+use iced::widget::column;
 use std::ops::Range;
 
 pub(in crate::app) fn top_rule(c: Colors) -> Element<'static, Message> {

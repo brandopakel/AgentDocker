@@ -156,6 +156,8 @@ fn only_a_visible_forward_delivery_requests_frames() {
     let id = message(&mut app, 0, HUMAN, "A message");
     deliver(&mut app, &id, &[D::WaitingToTake]);
     let mut w = window(&app);
+    // On entry the composer requests its initial status paint.
+    w.redraw(&app);
     assert_eq!(w.redraw(&app), Wait);
     deliver(&mut app, &id, &[D::Delivered, D::Shown]);
     assert_eq!(w.redraw(&app), Wait);
@@ -179,6 +181,7 @@ fn only_a_visible_forward_delivery_requests_frames() {
     w.show(&app);
     app.screen = Screen::Chat;
     deliver(&mut app, &id, &[D::Answered]);
+    w.redraw(&app);
     assert_eq!(w.redraw(&app), Wait);
 }
 
