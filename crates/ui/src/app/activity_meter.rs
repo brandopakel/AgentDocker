@@ -22,6 +22,45 @@ const PULSE: f32 = 10.0;
 const BARS: f32 = 28.0;
 
 impl App {
+    /// The face is still in a message. Only the live meter paints a pulse.
+    fn role_face(
+        &self,
+        agent: Option<&AgentRecord>,
+        human: bool,
+        c: Colors,
+    ) -> iced::widget::Container<'static, Message> {
+        let letter = if human {
+            "Y".to_owned()
+        } else {
+            agent
+                .and_then(|a| self.role_names(a).first().and_then(|name| initial(name)))
+                .unwrap_or_default()
+        };
+        container(text(letter).font(style::HEADING).size(13).color(if human {
+            c.ground
+        } else {
+            c.text
+        }))
+        .center(RING)
+    }
+
+    pub(super) fn sender_ring(&self, from: &str, c: Colors) -> Element<'static, Message> {
+        let human = self.is_human(from);
+        let agent = self.naming().record(from);
+        let edge = if human || agent.is_some() {
+            c.text
+        } else {
+            style::LISTENING
+        };
+        self.role_face(agent, human, c)
+            .style(move |_| container::Style {
+                background: Some(if human { c.text } else { c.raised }.into()),
+                border: Border::default().rounded(RING).color(edge).width(4.),
+                ..Default::default()
+            })
+            .into()
+    }
+
     pub(super) fn metered_name<'a>(
         &self,
         agent: &AgentRecord,
@@ -30,23 +69,13 @@ impl App {
         width: Length,
         c: Colors,
     ) -> Element<'a, Message> {
-        let initial = self
-            .role_names(agent)
-            .first()
-            .and_then(|name| initial(name));
         let activity = Meter {
             working: standing == Standing::Working,
             animate: self.moves(),
             ink: c.text,
             time: None,
         };
-        let ring = container(
-            text(initial.unwrap_or_default())
-                .font(style::HEADING)
-                .size(13)
-                .color(c.text),
-        )
-        .center(RING);
+        let ring = self.role_face(Some(agent), false, c);
         let row = iced::widget::row![
             ring,
             container(container(name).width(width).clip(true))

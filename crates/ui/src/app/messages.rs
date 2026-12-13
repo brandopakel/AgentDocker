@@ -23,7 +23,14 @@ use iced::{
 };
 use look::{count_divider, day_divider, disc, link, status_line, tinted, unread_divider};
 
+pub(super) mod log;
 pub(super) mod look;
+
+enum Surface<'a> {
+    Messages,
+    Thread,
+    Chat(&'a log::Log<'a>),
+}
 
 /// Whether a direct conversation's agent is live, as a chip beside its
 /// name: *Live*, or *Ended* once its session has.
@@ -266,18 +273,23 @@ impl App {
         })
     }
 
+    /// The room left for the log with the roster and any thread beside it.
+    fn chat_log_width(&self) -> f32 {
+        self.panes.workspace_width()
+            - super::project_chat::ROSTER_WIDTH
+            - 19.
+            - if self.shell.thread.is_some() {
+                319.
+            } else {
+                0.
+            }
+    }
+
     pub(super) fn messages_compact(&self) -> bool {
         if self.screen == Screen::Chat {
             // Chat has a different pair of side panes from Messages. Reserve
             // the same usable composer width before showing them together.
-            let side_width = super::project_chat::ROSTER_WIDTH
-                + 18.0
-                + if self.shell.thread.is_some() {
-                    318.0
-                } else {
-                    0.0
-                };
-            return self.narrow() || self.panes.workspace_width() < side_width + 320.0;
+            return self.narrow() || self.chat_log_width() < 320.;
         }
         self.narrow() || self.panes.compact_messages()
     }
@@ -742,11 +754,16 @@ impl App {
         &self,
         message: &ArchivedMessage,
         previous: Option<&ArchivedMessage>,
-        in_thread: bool,
+        surface: Surface<'_>,
         unread: bool,
         mention_names: &[String],
         c: Colors,
     ) -> Element<'_, Message> {
+        let in_thread = matches!(surface, Surface::Thread);
+        let log = match surface {
+            Surface::Chat(log) => Some(log),
+            Surface::Messages | Surface::Thread => None,
+        };
         let from = message.envelope.from.as_str();
         let system = from == "agentd";
         let name = if self.is_human(from) {
@@ -758,13 +775,15 @@ impl App {
         };
         let body_text = line_of(&message.envelope);
         let mentions_me = agentdocker_core::conversation::mentions_any(&body_text, mention_names);
-        let head = Self::starts_run(previous, message, mentions_me);
+        let head = log.is_some() || Self::starts_run(previous, message, mentions_me);
         let id = message.envelope.id.clone();
         let expanded = self.shell.message_detail.as_ref() == Some(&id);
         let long = body_text.chars().count() > 600 || body_text.lines().count() > 10;
+        let mut full = None;
         let shown: String = if long && !expanded {
             let head: String = body_text.lines().take(10).collect::<Vec<_>>().join("\n");
             let head: String = head.chars().take(600).collect();
+            full = Some(body_text);
             format!("{head}…")
         } else {
             body_text
@@ -788,7 +807,7 @@ impl App {
         };
 
         let mut words = column![].spacing(3).width(Fill);
-        if system {
+        if system && log.is_none() {
             // A notice: who says it, then the sentence, quiet, its time on
             // the pointer.
             words = words.push(
@@ -815,20 +834,21 @@ impl App {
                 // The sender and the time, the day on the pointer; a
                 // question or a hand-off says so in a chip. A mention is the
                 // row's amber tint.
-                let mut header = row![
-                    super::view::tip(
-                        text(name.clone())
-                            .size(13.5)
-                            .font(style::HEADING)
-                            .color(c.text),
-                        time.clone(),
-                        c
-                    ),
-                    text(clock).size(12).color(c.faint)
-                ]
-                .spacing(7)
-                .align_y(Center);
-                match Self::kind_word(&message.envelope.kind) {
+                let mut header = row![].spacing(7).align_y(Center);
+                if log.is_none() {
+                    header = header
+                        .push(super::view::tip(
+                            text(name.clone())
+                                .size(13.5)
+                                .font(style::HEADING)
+                                .color(c.text),
+                            time.clone(),
+                            c,
+                        ))
+                        .push(text(clock.clone()).size(12).color(c.faint));
+                }
+                let kind = Self::kind_word(&message.envelope.kind);
+                match kind {
                     Some("question") => {
                         header = header.push(super::chip::chip(
                             format!("kind-{id}"),
@@ -849,14 +869,22 @@ impl App {
                     }
                     _ => {}
                 }
-                words = words.push(header);
+                if log.is_none() || matches!(kind, Some("question" | "handoff")) {
+                    words = words.push(header);
+                }
             }
-            words = words.push(
-                text(shown)
-                    .size(14)
-                    .line_height(iced::widget::text::LineHeight::Relative(1.5))
-                    .color(c.text),
-            );
+            if system {
+                words = words.push(text(shown).size(12.5).color(c.muted).width(Fill));
+            } else if let Some(log) = log {
+                words = words.push(log.body(&id, full.as_deref(), shown, c));
+            } else {
+                words = words.push(
+                    text(shown)
+                        .size(14)
+                        .line_height(iced::widget::text::LineHeight::Relative(1.5))
+                        .color(c.text),
+                );
+            }
         }
         if !message.envelope.links.is_empty() {
             words = words.push(super::view::links(&message.envelope.links, c));
@@ -912,17 +940,23 @@ impl App {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if let Some(chip) = super::chip::delivery(format!("delivery-{id}"), &states) {
-                words = words.push(
-                    container(chip.detail(every).view(c)).padding(iced::Padding {
-                        top: 4.0,
-                        ..iced::Padding::ZERO
-                    }),
-                );
+            if let Some((chip, lead)) = super::chip::delivery(format!("delivery-{id}"), &states) {
+                let chip = chip.detail(every);
+                let progress = if log.is_some() {
+                    log::delivery(self, chip, lead, &states, c)
+                } else {
+                    chip.view(c)
+                };
+                words = words.push(container(progress).padding(iced::Padding {
+                    top: 4.0,
+                    ..iced::Padding::ZERO
+                }));
             }
         }
         let mark: Element<'_, Message> = if system {
             disc(Icon::Pulse, mark_size, c)
+        } else if log.is_some() {
+            self.sender_ring(from, c)
         } else if head {
             super::view::agent_mark(self.runtime_of(from), &name, from, mark_size, c)
         } else {
@@ -972,17 +1006,28 @@ impl App {
         } else {
             (None, None)
         };
-        let base = tinted(
+        let content = if let Some(log) = log {
+            log.row(clock, mark, name, time, words.into(), c)
+        } else {
             container(row![mark, words].spacing(10).align_y(if system {
                 Center
             } else {
                 iced::Alignment::Start
             }))
-            .padding(pad),
+            .padding(pad)
+            .into()
+        };
+        let base = tinted(
+            content,
             tint,
             rail,
             Some(format!("notification-message-{id}")),
         );
+        let base = if log.is_some() {
+            column![base, rule(c)].into()
+        } else {
+            base
+        };
         if in_thread || replies > 0 {
             return base;
         }
@@ -1504,6 +1549,7 @@ impl App {
             })
         });
 
+        let log = log::Log::for_pane(self, &key);
         let history = self.history.get(&key);
         let mut list = column![].width(Fill);
         if history.is_some_and(|m| !m.is_empty()) && !self.history_complete.contains(&key) {
@@ -1587,7 +1633,7 @@ impl App {
                     list = list.push(self.archived_message(
                         message,
                         previous,
-                        false,
+                        log.as_ref().map_or(Surface::Messages, Surface::Chat),
                         unread,
                         &mention_names,
                         c,
@@ -1631,6 +1677,8 @@ impl App {
         let mut top = column![];
         if let Some(header) = header {
             top = top.push(header).push(rule(c));
+        } else if log.is_some() {
+            top = top.push(log::top_rule(c));
         }
         column![
             top,
@@ -1700,7 +1748,14 @@ impl App {
             Some((root, replies)) if root.envelope.id == *root_id => {
                 // The message the thread answers, quoted on the accent
                 // rail: it is the open thread's own message.
-                list = list.push(self.archived_message(root, None, true, false, &mention_names, c));
+                list = list.push(self.archived_message(
+                    root,
+                    None,
+                    Surface::Thread,
+                    false,
+                    &mention_names,
+                    c,
+                ));
                 list = list.push(count_divider(
                     match replies.len() {
                         0 => "No replies yet".to_owned(),
@@ -1714,7 +1769,7 @@ impl App {
                     list = list.push(self.archived_message(
                         reply,
                         previous,
-                        true,
+                        Surface::Thread,
                         false,
                         &mention_names,
                         c,
@@ -2484,7 +2539,7 @@ mod tests {
         let view = super::super::view::testing::seen(app.archived_message(
             &message,
             None,
-            false,
+            Surface::Messages,
             false,
             &[],
             Colors::new(false),

@@ -1,5 +1,10 @@
 use super::*;
 use crate::app::view::testing::{Seen, seen};
+use crate::app::{
+    send_readiness::Readiness,
+    signal::{Lamp, lamp},
+};
+use agentdocker_core::readiness::State;
 use agentdocker_core::{
     AgentSpec, AgentStatus, InputDelivery, ProjectRef, ProviderAvailability, ProviderIssue,
     ProviderIssueKind,

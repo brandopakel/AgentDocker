@@ -34,6 +34,7 @@ mod secret_reviews;
 mod send_readiness;
 mod sessions;
 mod shell;
+mod signal;
 pub(crate) mod style;
 mod todo;
 mod tools_view;
