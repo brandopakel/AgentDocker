@@ -66,7 +66,11 @@ impl Paint<'_> {
                 line_height: text::LineHeight::Absolute(size.into()),
                 align_x: text::Alignment::Center,
                 align_y: iced::alignment::Vertical::Center,
-                shaping: text::Shaping::Advanced,
+                shaping: if value.is_ascii() {
+                    text::Shaping::Basic
+                } else {
+                    text::Shaping::Advanced
+                },
                 wrapping: text::Wrapping::None,
             },
             bounds.center(),
@@ -103,15 +107,25 @@ impl Track {
         } else {
             p.fill(bounds(area.x, y - 4., x - area.x, 8.), self.route.fill);
         }
-        if let Some(offset) = self.player.ahead() {
-            let mut start = x + offset;
-            while start < area.x + width {
-                p.fill(
-                    bounds(start, y - 3., 8f32.min(area.x + width - start), 6.),
-                    self.route.fill,
-                );
-                start += 16.;
-            }
+        // tiny-skia compares quads by index within a layer. Dropping a
+        // dash at the edge would invalidate every row below this one.
+        // Give each cell one quad, clipped to the untravelled line.
+        let end = area.x + width;
+        let ahead = self.player.ahead();
+        let mut cell = area.x;
+        while cell < end {
+            let at = cell + ahead.unwrap_or_default();
+            let start = at.max(x).min(end);
+            let length = if ahead.is_some() {
+                ((at + 8.).min(end) - start).max(0.)
+            } else {
+                0.
+            };
+            p.fill(
+                bounds(if length > 0. { start } else { cell }, y - 3., length, 6.),
+                self.route.fill,
+            );
+            cell += 16.;
         }
         for i in 0..self.grid.stations {
             let at = area.x + self.grid.center(i);
@@ -171,15 +185,13 @@ fn draw_word(player: &Player, p: &mut Paint<'_>, start: f32, y: f32, c: Colors, 
     for i in 0..9 {
         let (ch, turning) = player.tile(i);
         let x = start + 18. * i as f32;
-        let tile = bounds(x, y - 12., 16., 24.);
+        // Keep the same two quads and one glyph per tile even when
+        // turning edge-on or going from a short word to a long one.
+        let h = if turning { 6. } else { 24. };
+        let tile = bounds(x, y - h / 2., 16., h);
         p.shape(tile, 2., black, c.line, if c.dark { 1. } else { 0. });
-        if let Some(ch) = ch {
-            p.label(tile, &ch.to_string(), style::MONO_BOLD, 13., letters);
-        }
-        if turning {
-            p.fill(bounds(x + 1., y - 5., 14., 10.), black);
-            p.fill(bounds(x + 1., y - 3., 14., 3.), split);
-        }
+        let letter = ch.filter(|_| !turning).unwrap_or(' ');
+        p.label(tile, &letter.to_string(), style::MONO_BOLD, 13., letters);
         p.fill(bounds(x, y, 16., 1.), split);
     }
 }
