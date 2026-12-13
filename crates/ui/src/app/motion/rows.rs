@@ -28,9 +28,16 @@ impl App {
     }
 }
 
+#[derive(PartialEq)]
+struct Scope {
+    screen: Screen,
+    project: Option<String>,
+    board: Option<String>,
+}
+
 #[derive(Default)]
 pub(in crate::app) struct Rows {
-    scope: RefCell<Option<(Screen, Option<String>, Option<String>)>>,
+    scope: RefCell<Option<Scope>>,
     rows: RefCell<HashMap<String, Rc<RefCell<Row>>>>,
     generation: Cell<u64>,
     opening: Cell<bool>,
@@ -60,13 +67,13 @@ struct Row {
 impl Rows {
     pub(in crate::app) fn begin(&self, app: &App) {
         let map = app.screen == Screen::Board && app.shell.board_layout == BoardLayout::Lanes;
-        let scope = (
-            app.screen,
-            app.selected_project_root(),
-            (app.screen == Screen::Board)
+        let scope = Scope {
+            screen: app.screen,
+            project: app.selected_project_root(),
+            board: (app.screen == Screen::Board)
                 .then(|| app.board_on_view().map(|b| b.slug))
                 .flatten(),
-        );
+        };
         let mut current = self.scope.borrow_mut();
         if current.as_ref() != Some(&scope) {
             self.rows.borrow_mut().clear();
