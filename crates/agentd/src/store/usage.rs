@@ -1403,6 +1403,41 @@ impl Store {
         Ok(())
     }
 
+    // The board needs every overlapping interval to reject ambiguities.
+    pub(crate) fn card_intervals(
+        &self,
+        agent: &AgentId,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<agentdocker_core::card_state::Held>> {
+        let mut statement=self.conn.prepare_cached(
+            "SELECT since,until,value FROM usage_holdings WHERE agent=?1 AND kind=?2 AND until>?3 ORDER BY until DESC LIMIT ?4")?;
+        let rows = statement.query_map(
+            params![
+                agent.as_str(),
+                HELD_CARD,
+                text(since),
+                i64::try_from(limit)?
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (start, end, card) = row?;
+            Ok(agentdocker_core::card_state::Held {
+                card: card.into(),
+                since: start.parse()?,
+                until: end.parse()?,
+            })
+        })
+        .collect()
+    }
+
     /// A card `agent` held at `at` and holds no longer, with when it took
     /// it; the latest taken when it held several.
     pub(crate) fn usage_card_held(

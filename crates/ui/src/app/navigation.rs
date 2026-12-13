@@ -157,6 +157,7 @@ pub(super) fn moved(message: &Message) -> Moved {
     match message {
         Message::GoBack | Message::GoForward => Moved::Travel,
         Message::Tick
+        | Message::WordsSettled
         | Message::MotionAllowed(_)
         | Message::DraftsSaved(..)
         | Message::CatalogSaved(..)

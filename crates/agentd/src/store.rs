@@ -222,6 +222,9 @@ CREATE INDEX IF NOT EXISTS documents_author ON documents (kind, json_extract(jso
 CREATE INDEX IF NOT EXISTS documents_version ON documents (kind, json_extract(json, '$.checkout'), json_extract(json, '$.before'));
 CREATE INDEX IF NOT EXISTS documents_task ON documents (kind, json_extract(json, '$.task'));
 CREATE INDEX IF NOT EXISTS documents_project ON documents (kind, json_extract(json, '$.project'));
+CREATE INDEX IF NOT EXISTS documents_verdict_branch
+ ON documents (json_extract(json, '$.project'),json_extract(json, '$.branch'))
+ WHERE kind='code_verdict';
 CREATE INDEX IF NOT EXISTS documents_key ON documents (kind, json_extract(json, '$.key'));
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -416,6 +419,8 @@ CREATE TABLE IF NOT EXISTS authorship_history (
     at        TEXT NOT NULL,
     UNIQUE (project, branch, commit_id)
 );
+CREATE INDEX IF NOT EXISTS authorship_history_holder_time ON authorship_history (project, agent, at);
+CREATE INDEX IF NOT EXISTS usage_holdings_card_end ON usage_holdings (agent, kind, until);
 CREATE INDEX IF NOT EXISTS authorship_history_project ON authorship_history (project, seq);
 CREATE INDEX IF NOT EXISTS authorship_history_branch ON authorship_history (project, branch, seq);
 CREATE TABLE IF NOT EXISTS authorship_history_bounds (
@@ -958,6 +963,78 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// All the retained words for this page's bound branches. The literal
+    /// expressions here match the partial index on verdicts.
+    pub(crate) fn card_verdicts(
+        &self,
+        project: &ProjectId,
+        branches: &[&str],
+    ) -> Result<Vec<agentdocker_core::gate::CodeVerdict>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json FROM documents WHERE kind='code_verdict'
+             AND json_extract(json,'$.project')=?1
+             AND json_extract(json,'$.branch') IN (SELECT value FROM json_each(?2))
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                project.as_str(),
+                serde_json::to_string(branches)?,
+                i64::try_from(agentdocker_core::gate::VERDICTS_PER_PROJECT + 1)?
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes_for_test(&self) -> u64 {
+        self.conn.total_changes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_card_work(
+        &self,
+        project: &str,
+        agent: &str,
+        card: &str,
+        branch: &str,
+        head: &str,
+        at: DateTime<Utc>,
+    ) {
+        let stamp = |n| usage::text(at - chrono::Duration::seconds(n));
+        self.conn
+            .execute(
+                "INSERT INTO usage_holdings VALUES (?1,'card',?2,?3,?4)",
+                params![agent, stamp(8), stamp(2), card],
+            )
+            .unwrap();
+        self.conn
+            .execute(
+                "INSERT INTO authorship_history(project,branch,commit_id,agent,witness,basis,at)
+             VALUES (?1,?2,?3,?4,'session','hook_session',?5)",
+                params![
+                    project,
+                    format!("refs/heads/{branch}"),
+                    head,
+                    agent,
+                    stamp(6)
+                ],
+            )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_card_history(&self) {
+        self.conn.execute_batch("BEGIN;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<19000)
+            INSERT INTO authorship_history(project,branch,commit_id,agent,witness,basis,at)
+            SELECT 'p','refs/heads/x',printf('%040x',i),'retired','session','hook_session','2025-01-01T00:00:00Z' FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
+            INSERT INTO usage_holdings SELECT 'retired','card','2025-01-01T00:00:00Z','2025-01-02T00:00:00Z',printf('%d',i) FROM n;
+            COMMIT;").unwrap();
     }
 
     /// Documents of a kind whose JSON field `field` (`task`, `project`,

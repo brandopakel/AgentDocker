@@ -139,6 +139,9 @@ impl Prerequisites {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardTimes {
     pub task: TaskId,
+    /// List only. Local evidence for this card's review and editing state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<crate::card_state::Work>,
     /// List only. Where the card was before it was blocked or cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_lane: Option<String>,
@@ -518,6 +521,7 @@ pub fn card_times(
         .flatten();
     CardTimes {
         task: task.id.clone(),
+        work: None,
         prior_lane: None,
         prerequisites: None,
         stays,

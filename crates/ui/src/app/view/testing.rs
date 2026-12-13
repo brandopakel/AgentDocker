@@ -129,24 +129,39 @@ impl Window {
         self.with(app, |_, _| ());
     }
 
+    pub fn node(&mut self, app: &crate::app::App, id: &str) -> accesskit::Node {
+        self.with(app, |ui, renderer| {
+            crate::accessibility::test_node(ui, renderer, id)
+        })
+    }
+
     /// Run a frame without user input. Timed widgets can ask for a
     /// deadline, but a redraw alone must not drive the application.
     pub fn redraw(&mut self, app: &crate::app::App) -> iced::window::RedrawRequest {
+        let (deadline, messages) = self.frame(app, iced::time::Instant::now());
+        assert!(messages.is_empty());
+        deadline
+    }
+
+    pub fn frame(
+        &mut self,
+        app: &crate::app::App,
+        now: iced::time::Instant,
+    ) -> (iced::window::RedrawRequest, Vec<Message>) {
         self.with(app, |ui, renderer| {
             let mut messages = Vec::new();
             let (state, _) = ui.update(
                 &[iced::Event::Window(iced::window::Event::RedrawRequested(
-                    iced::time::Instant::now(),
+                    now,
                 ))],
                 iced::mouse::Cursor::Unavailable,
                 renderer,
                 &mut iced::advanced::clipboard::Null,
                 &mut messages,
             );
-            assert!(messages.is_empty());
             match state {
                 iced_runtime::user_interface::State::Updated { redraw_request, .. } => {
-                    redraw_request
+                    (redraw_request, messages)
                 }
                 iced_runtime::user_interface::State::Outdated => {
                     panic!("redraw invalidated the UI")

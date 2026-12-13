@@ -25,6 +25,7 @@ mod plans;
 mod roles;
 mod rules;
 pub(in crate::daemon) mod verdicts;
+mod work;
 
 pub(in crate::daemon) use memory::MemorySearchArgs;
 pub(in crate::daemon) use plans::FilePutArgs;
@@ -339,11 +340,21 @@ impl State {
     /// left for the next page.
     fn timed_page(
         &mut self,
-        mut tasks: Vec<Task>,
+        tasks: Vec<Task>,
         now: DateTime<Utc>,
         budget: usize,
     ) -> Result<(Vec<Task>, Vec<CardTimes>, bool), Box<Response>> {
-        let times = self.card_times(&tasks, now)?;
+        let mut times = self.card_times(&tasks, now)?;
+        self.page_work(&tasks, &mut times, now)?;
+        self.fit_page(tasks, times, budget)
+    }
+
+    fn fit_page(
+        &mut self,
+        mut tasks: Vec<Task>,
+        times: Vec<CardTimes>,
+        budget: usize,
+    ) -> Result<(Vec<Task>, Vec<CardTimes>, bool), Box<Response>> {
         let mut size = 0usize;
         let mut kept = Vec::with_capacity(times.len());
         // Read only boards needed for exceptional stays and dependencies
@@ -2351,13 +2362,24 @@ impl Daemon {
     }
 
     pub(super) async fn tasks(self: &Arc<Self>, query: TaskQuery) -> Response {
-        let project = match &query.project {
-            Some(selector) => match self.resolve_project(selector).await {
-                Ok(id) => Some(id),
+        let (project, named) = match &query.project {
+            Some(selector) => match self.resolve_project_ref(selector).await {
+                Ok((id, named)) => (Some(id), named),
                 Err(response) => return *response,
             },
-            None => None,
+            None => (None, None),
         };
+        let page = self.tasks_snapshot(&query, project.clone());
+        if self.refresh_card_work(&page, named).await {
+            // A card, its history or its holder may have changed while Git ran.
+            // Return a single snapshot, including a fresh byte cut.
+            self.tasks_snapshot(&query, project)
+        } else {
+            page
+        }
+    }
+
+    fn tasks_snapshot(&self, query: &TaskQuery, project: Option<ProjectId>) -> Response {
         let limit = if query.limit == 0 {
             TASKS_LIMIT
         } else {
@@ -2591,7 +2613,11 @@ mod tests {
         Arc::new(Daemon::open(home.clone(), home.join("sock")).unwrap())
     }
 
-    async fn register(daemon: &Arc<Daemon>, name: &str, workdir: &std::path::Path) -> AgentRecord {
+    pub(super) async fn register(
+        daemon: &Arc<Daemon>,
+        name: &str,
+        workdir: &std::path::Path,
+    ) -> AgentRecord {
         match daemon
             .handle(Request::Register {
                 spec: AgentSpec {

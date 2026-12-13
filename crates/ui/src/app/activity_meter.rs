@@ -16,7 +16,7 @@ use iced::{
 use std::time::{Duration, Instant};
 
 // Leave time for input even when the backend repaints the entire window.
-const FRAME: Duration = Duration::from_millis(200);
+pub(super) const FRAME: Duration = Duration::from_millis(200);
 const RING: f32 = 30.0;
 const PULSE: f32 = 10.0;
 const BARS: f32 = 28.0;
@@ -36,10 +36,7 @@ impl App {
             .and_then(|name| initial(name));
         let activity = Meter {
             working: standing == Standing::Working,
-            animate: self.shell.motion_allowed
-                && !self.shell.unfocused
-                && !self.shell.launch
-                && !self.shell.palette.open,
+            animate: self.moves(),
             ink: c.text,
             time: None,
         };
@@ -98,12 +95,9 @@ impl Meter {
         {
             return None;
         }
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let start = *START.get_or_init(|| now);
-        let elapsed = now.saturating_duration_since(start);
-        let remainder = Duration::from_nanos((elapsed.as_nanos() % FRAME.as_nanos()) as u64);
-        self.time = Some((elapsed - remainder).as_secs_f32());
-        Some(now + (FRAME - remainder))
+        let (step, deadline) = super::motion::step(now);
+        self.time = Some(step as f32 * FRAME.as_secs_f32());
+        Some(deadline)
     }
 
     fn heights(&self) -> [f32; 5] {

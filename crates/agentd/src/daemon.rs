@@ -786,13 +786,13 @@ struct State {
     /// memory only: read again on the next tick.
     team_rosters: HashMap<AgentId, agentdocker_core::Team>,
     /// Where each checkout stood when git was last asked, by path, with
-    /// its project: read off the lock on the checkout tick and by a brief
-    /// that finds none read. In memory only: a restarted daemon reads them
-    /// again.
+    /// its project: read off the lock on the checkout tick, by a brief
+    /// or by a board page that needs fresh evidence. In memory only: a
+    /// restarted daemon reads them again.
     checkout_reads: HashMap<PathBuf, (ProjectId, agentdocker_core::brief::CheckoutRead)>,
     /// The projects whose checkouts are being read right now, so a tick
-    /// and a brief never read the same project at once.
-    checkout_scans: HashSet<ProjectId>,
+    /// and a reader can share a scan. Dropping the sender wakes readers.
+    checkout_scans: HashMap<ProjectId, watch::Sender<()>>,
     /// Checkouts the daemon is committing in right now. The watcher polls
     /// on its own schedule and will see HEAD move part-way through, so
     /// without this it writes its own guessed-at entry for a commit the
@@ -2268,7 +2268,7 @@ impl Daemon {
                     team_processes: HashMap::new(),
                     team_rosters: HashMap::new(),
                     checkout_reads: HashMap::new(),
-                    checkout_scans: HashSet::new(),
+                    checkout_scans: HashMap::new(),
                     committing: std::collections::BTreeSet::new(),
                     removing: BTreeMap::new(),
                     cleaning_repos: HashSet::new(),

@@ -13,7 +13,10 @@ use iced::{
 };
 
 mod track;
+pub(in crate::app) use track::Flap;
 pub(super) use track::Track;
+#[cfg(test)]
+pub(in crate::app) use track::sample_track;
 
 const RESERVE: f32 = 108.;
 const STATE: f32 = 164.;
@@ -26,6 +29,7 @@ pub(super) struct Grid {
     pitch: f32,
     pub(super) title: f32,
     reserve: f32,
+    tail: f32,
     pub(super) viewport: f32,
 }
 
@@ -48,6 +52,7 @@ impl Grid {
             pitch,
             title,
             reserve,
+            tail: 0.,
             viewport,
         }
     }
@@ -56,7 +61,7 @@ impl Grid {
         self.stations as f32 * self.pitch
     }
     pub(super) fn width(self) -> f32 {
-        self.title + self.track() + self.reserve + GAP + STATE + SINCE
+        self.title + self.track() + self.reserve + self.tail + GAP + STATE + SINCE
     }
     fn center(self, station: usize) -> f32 {
         (station as f32 + 0.5) * self.pitch
@@ -86,23 +91,26 @@ fn station(board: &Workflow, task: &Task, times: Option<&CardTimes>) -> usize {
         .unwrap_or(0)
 }
 
-fn state(task: &Task, waiting: bool, held: bool) -> &'static str {
-    match task.column {
-        Column::Blocked => "BLOCKED",
-        Column::Cancelled => "CANCELLED",
-        Column::Done => "DONE",
-        _ if waiting => "WAITING",
-        Column::Backlog => "BACKLOG",
-        Column::Ready => "QUEUED",
-        Column::InProgress if !held => "UNHELD",
-        Column::InProgress => "WORKING",
-        Column::Review => "REVIEW",
+fn blocker(task: &Task, times: Option<&CardTimes>, loaded: &[Task]) -> Option<OpenBlocker> {
+    if task.column.terminal() || task.blocked_by.is_empty() {
+        return None;
     }
+    if let Some(facts) = times.and_then(|t| t.prerequisites.as_ref()) {
+        return facts.first_open.clone();
+    }
+    Prerequisites::of(task, |id| {
+        loaded
+            .iter()
+            .find(|t| &t.id == id && t.project == task.project && t.open())
+            .map(Task::handle)
+    })
+    .first_open
 }
 
 pub(super) struct Route {
-    station: usize,
-    pub(super) word: &'static str,
+    pub(super) station: usize,
+    pub(super) word: String,
+    pub(super) waiting: bool,
     pub(super) blocker: Option<OpenBlocker>,
     fill: Color,
     ink: Color,
@@ -117,24 +125,16 @@ impl Route {
         held: bool,
         c: Colors,
     ) -> Self {
-        let blocker = if task.column.terminal() || task.blocked_by.is_empty() {
-            None
-        } else if let Some(facts) = times.and_then(|t| t.prerequisites.as_ref()) {
-            facts.first_open.clone()
-        } else {
-            // An older daemon: never guess that an off-page card is open.
-            Prerequisites::of(task, |id| {
-                loaded
-                    .iter()
-                    .find(|t| &t.id == id && t.project == task.project && t.open())
-                    .map(Task::handle)
-            })
-            .first_open
-        };
-        let word = state(
+        let blocker = blocker(task, times, loaded);
+        let waiting = !task.column.terminal()
+            && (blocker.is_some() || !task.external_blocker.trim().is_empty());
+        let word = agentdocker_core::card_state::word(
             task,
-            blocker.is_some() || !task.external_blocker.trim().is_empty(),
+            board,
+            times,
+            waiting,
             held,
+            chrono::Local::now().date_naive(),
         );
         let (fill, ink) = if task.column.terminal() {
             (c.done, if c.dark { style::INK } else { Color::WHITE })
@@ -144,6 +144,7 @@ impl Route {
         Self {
             station: station(board, task, times),
             word,
+            waiting,
             blocker,
             fill,
             ink,
@@ -191,15 +192,11 @@ impl Route {
         if task.priority == Priority::High {
             head = head.push(tip(icon(Icon::Alert, c.text, 14.), "High priority", c));
         }
-        container(head.push(tip(
-            container(label).width(Fill).clip(true),
-            task.title.clone(),
-            c,
-        )))
-        .padding(iced::padding::right(10))
-        .width(grid.title)
-        .clip(true)
-        .into()
+        container(head.push(container(label).width(Fill).clip(true)))
+            .padding(iced::padding::right(10))
+            .width(grid.title)
+            .clip(true)
+            .into()
     }
 }
 
@@ -288,9 +285,25 @@ impl App {
     ) -> Element<'a, Message> {
         // The vertical workspace scrollbar takes ten points and twelve
         // of spacing when the board is taller than the window.
-        let grid = Grid::new(board, self.panes.workspace_width() - 22.);
+        let mut grid = Grid::new(board, self.panes.workspace_width() - 22.);
+        // Each pitch must clear the following station ring. Reserve the
+        // same room after the terminus, before the drop targets.
+        let loaded = self.tasks.value().map_or(&[][..], |b| b.cards.as_slice());
+        for card in cards.iter().filter(|t| self.shown(t, board)) {
+            if let Some(key) = blocker(card, times.get(&card.id).copied(), loaded) {
+                let end = 46. + track::key_width(&key);
+                if station(board, card, times.get(&card.id).copied()) + 1 == grid.stations {
+                    grid.tail = grid.tail.max(end + 4. - grid.pitch / 2.);
+                } else {
+                    grid.pitch = grid.pitch.max(end + 12.);
+                }
+            }
+        }
         let mut header = row![Space::new().width(grid.title)].align_y(iced::Bottom);
         for station in [true, false] {
+            if !station {
+                header = header.push(Space::new().width(grid.tail));
+            }
             for lane in board
                 .lanes
                 .iter()
@@ -499,9 +512,15 @@ mod tests {
         let board = agents();
         let colors = Colors::new(false);
         let mut task = card(Column::InProgress);
-        assert_eq!(state(&task, false, false), "UNHELD");
+        assert_eq!(
+            Route::new(&task, &board, None, &[], false, colors).word,
+            "UNHELD"
+        );
         task.assignee = Some("worker".into());
-        assert_eq!(state(&task, false, true), "WORKING");
+        assert_eq!(
+            Route::new(&task, &board, None, &[], true, colors).word,
+            "WORKING"
+        );
         let other = card(Column::Ready);
         task.blocked_by.push(other.id.clone());
         let known = std::slice::from_ref(&other);
@@ -509,6 +528,19 @@ mod tests {
         let row = Route::new(&task, &board, None, known, true, colors);
         assert_eq!(row.word, "WAITING");
         assert_eq!(row.blocker.unwrap().id, other.id);
+        task.due = chrono::Local::now().date_naive().pred_opt();
+        let alarm = Route::new(&task, &board, None, known, false, colors);
+        assert_eq!(alarm.word, "OVERDUE");
+        assert!(alarm.waiting && alarm.blocker.is_some());
+        times.work = Some(agentdocker_core::card_state::Work {
+            changes: true,
+            ..Default::default()
+        });
+        let alarm = Route::new(&task, &board, Some(&times), known, false, colors);
+        assert_eq!(alarm.word, "CHANGES");
+        assert!(alarm.waiting && alarm.blocker.is_some());
+        task.due = None;
+        times.work = None;
         // A newer summary supersedes an older loaded page.
         times.prerequisites = Some(Prerequisites::default());
         assert_eq!(
@@ -525,7 +557,10 @@ mod tests {
             (Column::Done, "DONE"),
         ] {
             task.column = column;
-            assert_eq!(state(&task, true, true), word);
+            assert_eq!(
+                Route::new(&task, &board, Some(&times), known, true, colors).word,
+                word
+            );
         }
     }
 }

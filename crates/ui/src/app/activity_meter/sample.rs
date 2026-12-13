@@ -15,6 +15,8 @@ enum Scene {
     Flip(usize),
     Travel(usize),
     Working(usize),
+    Arrive,
+    Ahead(usize),
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
@@ -114,42 +116,37 @@ fn board(r: &mut iced::Renderer, scene: Scene, frame: usize, c: Colors) {
             style::UI,
             c.text,
         );
-        let progress = if matches!(scene, Scene::Travel(n) if i < n) {
-            let phase = (time / 1.4) % 2.0;
-            1.0 - (phase - 1.0).abs()
-        } else {
-            0.0
+        use crate::app::{
+            board::sample_track,
+            motion::{Rows, Target},
         };
-        let x = 580. + 108. * progress;
-        fill(r, rect(472., y - 3., 324., 6.), 0., c.line);
-        fill(r, rect(472., y - 3., x - 472., 6.), 0., line);
-        for station in 0..4 {
-            let at = 472. + station as f32 * 108.;
-            fill(r, rect(at - 9., y - 9., 18., 18.), 9., c.text);
-            fill(r, rect(at - 5., y - 5., 10., 10.), 5., c.ground);
-        }
-        let train = rect(x - 19., y - 12., 38., 24.);
-        fill(r, train, 7., c.text);
-        fill(r, train.shrink(3.), 4., line);
-        label(r, "R", train, style::HEADING, ink);
-        for (j, ch) in "WORKING ".chars().enumerate() {
-            let moving = matches!(scene, Scene::Flip(n) if i < n) && (frame / 2) % 8 == j;
-            let height = if moving && frame.is_multiple_of(2) {
-                6.
-            } else {
-                26.
-            };
-            let tile = rect(838. + j as f32 * 20., y - height / 2., 18., height);
-            fill(r, tile, 2., black);
-            label(
-                r,
-                if moving { 'X' } else { ch }.to_string(),
-                tile,
-                style::MONO_BOLD,
-                white,
-            );
-            fill(r, rect(tile.x, y, 18., 1.), 0., c.muted);
-        }
+        let flip = matches!(scene, Scene::Flip(n) if i<n);
+        let travel = matches!(scene, Scene::Travel(n) if i<n);
+        let rows = Rows::default();
+        let target = |index: usize, word: &str| Target {
+            word: word.into(),
+            label: word.into(),
+            standing: None,
+            station: Some((index.to_string(), index)),
+        };
+        let mut first = rows.at(String::new(), target(1, "WORKING"), true, false, 0);
+        first.advance(0, true);
+        let station = if travel { 2 } else { 1 };
+        let word = if flip { "ROUND 123" } else { "WORKING" };
+        let mut player = if matches!(scene, Scene::Arrive) {
+            Rows::sample_arrival(target(3, word))
+        } else {
+            rows.at(
+                String::new(),
+                target(station, word),
+                true,
+                matches!(scene, Scene::Ahead(n) if i<n),
+                0,
+            )
+        };
+        let cycle = if flip { 6 } else { 8 };
+        player.advance((frame % cycle) as u64, true);
+        sample_track(r, rect(450., y - 22., 544., 44.), c, (line, ink), player);
         label(
             r,
             "12 min",
@@ -157,6 +154,30 @@ fn board(r: &mut iced::Renderer, scene: Scene, frame: usize, c: Colors) {
             style::MONO,
             c.muted,
         );
+    }
+}
+
+// A changing number of quads or glyphs in the first row used to
+// invalidate the following 49 rows too. Check the actual damage list.
+#[test]
+fn an_animated_row_does_not_damage_its_neighbours() {
+    let bounds = rect(0., 0., 1120., 2464.);
+    let mut r = iced::Renderer::new(style::UI, 14.0.into());
+    for scene in [Scene::Flip(1), Scene::Travel(1), Scene::Ahead(1)] {
+        let mut last = Vec::new();
+        for frame in 0..9 {
+            r.reset(bounds);
+            board(&mut r, scene, frame, Colors::new(false));
+            if frame > 0 {
+                let regions = damage::diff(&last, r.layers(), |l| vec![l.bounds], Layer::damage);
+                assert!(!regions.is_empty());
+                assert!(
+                    regions.iter().all(|d| d.y >= 64. && d.y + d.height <= 112.),
+                    "{scene:?} frame {frame} damages other rows"
+                );
+            }
+            last = r.layers().to_vec();
+        }
     }
 }
 
@@ -185,6 +206,8 @@ fn fifty_rows() {
                 Scene::Travel(1),
                 Scene::Flip(50),
                 Scene::Travel(50),
+                Scene::Arrive,
+                Scene::Ahead(50),
                 Scene::Working(1),
                 Scene::Working(8),
                 Scene::Working(50),
