@@ -1500,7 +1500,7 @@ pub enum Message {
     OpenAgentTerminal(String),
     NativeTerminalOpened(Result<crate::native_terminal::Opened, String>),
     /// A round of pull request lookups came back, one answer per branch.
-    PullRequests(Vec<(PullRequestKey, PullRequestAnswer)>),
+    PullRequests(u64, Vec<(PullRequestKey, PullRequestAnswer)>),
     /// Open a pull request's page in the browser; and how that went.
     OpenPullRequest(String),
     PullRequestOpened(Result<(), String>),
@@ -4287,7 +4287,10 @@ impl App {
                     Err(error) => self.shell.alerts.raise(Source::Terminal, error),
                 }
             }
-            Message::PullRequests(answers) => {
+            Message::PullRequests(round, answers) => {
+                if round != self.shell.pull_requests.round {
+                    return Task::none();
+                }
                 self.shell.pull_requests.answered(answers, Instant::now());
                 self.move_cards_by_pull_request();
             }
@@ -6065,10 +6068,12 @@ impl App {
         if due.is_empty() {
             return Task::none();
         }
+        let targets = self.shell.pull_requests.targets.clone();
+        let round = self.shell.pull_requests.round;
         Task::perform(
             async move {
                 let keys = due.clone();
-                tokio::task::spawn_blocking(move || crate::pull_request::lookup_all(due))
+                tokio::task::spawn_blocking(move || crate::pull_request::lookup_all(due, targets))
                     .await
                     .unwrap_or_else(|e| {
                         keys.into_iter()
@@ -6076,7 +6081,7 @@ impl App {
                             .collect()
                     })
             },
-            Message::PullRequests,
+            move |answers| Message::PullRequests(round, answers),
         )
     }
 }
@@ -9763,16 +9768,21 @@ mod tests {
             pending_more: None,
         });
         let key = Key::new(std::path::Path::new("/work/alpha"), "feat/x").unwrap();
-        let answer = |status| {
-            Message::PullRequests(vec![(
-                key.clone(),
-                Ok(Some(PullRequest {
-                    number: 7,
-                    url: "https://example.com/7".into(),
-                    status,
-                    head: None,
-                })),
-            )])
+        let answer = |round, status| {
+            Message::PullRequests(
+                round,
+                vec![(
+                    key.clone(),
+                    Ok(Some(PullRequest {
+                        target_hold: (status != Status::Merged)
+                            .then(|| "Target main pending".into()),
+                        number: 7,
+                        url: "https://example.com/7".into(),
+                        status,
+                        head: None,
+                    })),
+                )],
+            )
         };
         let moves = |commands: &CommandReceiver| -> Vec<Column> {
             commands
@@ -9783,11 +9793,17 @@ mod tests {
                 })
                 .collect()
         };
-        let _ = app.update(answer(Status::Running));
+        let _ = app.update(answer(0, Status::Running));
         assert_eq!(moves(&commands), [Column::Review], "a pull request opened");
-        let _ = app.update(answer(Status::Running));
+        let _ = app.update(answer(0, Status::Running));
         assert!(moves(&commands).is_empty(), "asked once");
-        let _ = app.update(answer(Status::Merged));
+        app.shell.pull_requests.round = 1;
+        let _ = app.update(answer(0, Status::Merged));
+        assert!(
+            moves(&commands).is_empty(),
+            "a lost round cannot replace the current chip"
+        );
+        let _ = app.update(answer(1, Status::Merged));
         assert_eq!(moves(&commands), [Column::Done], "merged");
         assert!(
             app.shell

@@ -20,6 +20,7 @@ pub mod procinfo;
 pub mod program;
 pub mod project;
 pub mod provider_input;
+pub mod target;
 pub mod usage;
 pub mod vcs;
 

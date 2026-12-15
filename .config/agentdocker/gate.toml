@@ -6,3 +6,8 @@ required_checks = [
   "fmt + clippy + test (ubuntu-latest)",
   "fmt + clippy + test (macos-latest)",
 ]
+
+# Also require successful runs on the default branch. Scheduled workflows
+# can be run manually there after a fix, even between scheduled runs.
+default_branch_push_workflows = ["ci.yml", "containers.yml", "desktop.yml", "cli-release.yml", "performance.yml"]
+scheduled_workflows = ["fuzz.yml"]

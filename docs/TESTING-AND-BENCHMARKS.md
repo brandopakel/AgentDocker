@@ -164,12 +164,17 @@ logs and final statistics. Limits follow [libFuzzer's documented options](https:
 A pull request's desktop packaging and CLI archives are built on Linux only;
 the macOS ones run for main, for a `batch/**` branch (main with several
 approved pull requests merged in, which also runs the CI suite) and on demand,
-since macOS runners are few. A pull request merges only when it is approved at its head, no review thread
-is open, and CI's required Linux and macOS jobs (`.config/agentdocker/gate.toml`
-on the base branch: `documentation is current`, `fmt + clippy + test (ubuntu-latest)`
-and `fmt + clippy + test (macos-latest)`) are green on that same head
-(`agentdocker gate <PR>` reports `merge=ready` and exits 0; running, failed,
-cancelled, missing or conflicting CI heads do not read as mergeable). The
+since macOS runners are few. A pull request needs approval at its head,
+zero open review threads and the required checks from the base branch's
+`.config/agentdocker/gate.toml`. The head must pass `documentation is current`,
+`fmt + clippy + test (ubuntu-latest)` and `fmt + clippy + test (macos-latest)`.
+
+For a pull request into the default branch, the gate also checks the latest
+push attempts at its tip for CI, containers, desktop, CLI release and
+performance, plus the newest scheduled or manually dispatched fuzz run
+on that branch. Only a fix for explicitly named failed or cancelled runs
+can use `--repair`. Unfinished, missing or unreadable results always hold.
+Only `merge=ready` from `agentdocker gate <PR>` exits 0. The
 Windows workflow holds no merge, and a red main is still fixed forward before
 anything else merges. A batch
 branch is for wanting the macOS packages of several changes at once. A new

@@ -533,15 +533,31 @@ impl App {
         c: Colors,
     ) -> Option<Element<'a, Message>> {
         let pull = self.pull_request_of(agent)?;
-        Some(custom(
+        Some(pull_request_button(
             format!("pull-request-{}", agent.id),
-            pull.spoken(),
-            pull_request_look(pull).look(c),
-            Some(Message::OpenPullRequest(pull.url.clone())),
-            false,
-            Kind::Inline,
-            [0, 0],
+            pull,
+            c,
         ))
+    }
+}
+
+pub(super) fn pull_request_button<'a>(
+    id: String,
+    pull: &crate::pull_request::PullRequest,
+    c: Colors,
+) -> Element<'a, Message> {
+    let control = custom(
+        id,
+        pull.spoken(),
+        pull_request_look(pull).look(c),
+        Some(Message::OpenPullRequest(pull.url.clone())),
+        false,
+        Kind::Inline,
+        [0, 0],
+    );
+    match &pull.target_hold {
+        Some(reason) => tip(control, reason.clone(), c),
+        None => control,
     }
 }
 
@@ -559,8 +575,16 @@ pub(super) fn pull_request_look(pull: &crate::pull_request::PullRequest) -> supe
     Chip::new(
         format!("pull-request-state-{}", pull.number),
         glyph,
-        format!("#{} · {word}", pull.number),
-        tone,
+        if pull.target_hold.is_some() {
+            format!("#{} · {word} · Held", pull.number)
+        } else {
+            format!("#{} · {word}", pull.number)
+        },
+        if pull.target_hold.is_some() && pull.status != Status::Failed {
+            Tone::Attention
+        } else {
+            tone
+        },
     )
 }
 
@@ -5627,6 +5651,7 @@ mod tests {
         use crate::pull_request::{PullRequest, Status};
         let words = |status| {
             super::pull_request_look(&PullRequest {
+                target_hold: None,
                 number: 12,
                 url: "https://example.invalid/pull/12".into(),
                 status,
@@ -5639,6 +5664,14 @@ mod tests {
         assert_eq!(words(Status::Failed), "#12 · Failed");
         assert_eq!(words(Status::Merged), "#12 · Merged");
         assert_eq!(words(Status::Open), "#12 · Open");
+        let held = PullRequest {
+            target_hold: Some("Target main pending".into()),
+            number: 12,
+            url: "https://example.invalid/pull/12".into(),
+            status: Status::Passed,
+            head: None,
+        };
+        assert_eq!(super::pull_request_look(&held).words, "#12 · Passed · Held");
     }
 
     /// Words on screen: the restart strip is its question and what it

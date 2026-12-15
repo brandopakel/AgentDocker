@@ -651,3 +651,111 @@ fn a_repository_stays_its_project_s_whatever_its_head_comes_to() {
         assert_eq!(requests[2]["branch"], branch.as_str(), "{name} named");
     }
 }
+
+/// Exercise the command through its real exit status, including a red
+/// schedule older than the default tip and a later manual run.
+#[test]
+fn target_health_is_distinct_from_head_checks_and_review() {
+    let setting = setting();
+    let gh = setting.bin.join("gh");
+    std::fs::write(&gh,r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+assert not os.getenv("GH_REPO") and not os.getenv("GIT_DIR")
+args=sys.argv[1:]
+mode=pathlib.Path("mode").read_text()
+base,head="a"*40,"b"*40
+def emit(**data):
+    print(json.dumps(data))
+    sys.exit()
+if args[:2]==["repo","view"]:
+    emit(owner=dict(login="example"),name="app")
+assert args[0]=="api"
+url=args[1]
+if url=="graphql":
+    query=args[args.index("-f")+1]
+    if "object(expression:" in query:
+        assert "expr="+base+":.config/agentdocker/gate.toml" in args
+        if mode=="partial":
+            emit(data=dict(repository={}))
+        policy="required_checks=['linux']\ndefault_branch_push_workflows=['ci.yml']\nscheduled_workflows=['fuzz.yml']"
+        blob=dict(__typename="Blob",isBinary=False,isTruncated=False,text=policy)
+        emit(data=dict(repository=dict(object=blob)))
+    tip="d"*40 if mode=="moved" and "reviewThreads" not in query else base
+    pr=dict(headRefName="feature/a",headRefOid=head,baseRefName="stack" if mode=="stack" else "main",
+            baseRefOid=base,baseRef=None if mode=="deleted" else dict(target=dict(oid=tip)),
+            reviewThreads=dict(pageInfo=dict(hasNextPage=False),nodes=[]))
+    emit(data=dict(repository=dict(pullRequest=pr,defaultBranchRef=dict(name="main"))))
+assert url.startswith("repos/example/app/")
+if "/check-runs" in url:
+    sha=head if head in url else base
+    check=dict(id=101,name="linux",head_sha=sha,status="completed",conclusion="success",
+               app=dict(slug="github-actions"),check_suite=dict(id=17))
+    emit(total_count=1,check_runs=[check])
+assert "branch=main" in args
+run=dict(id=41,event="push",path=".github/workflows/ci.yml",head_branch="main",head_sha=base,
+         check_suite_id=17,run_attempt=1,status="completed",conclusion="success")
+if "/actions/runs?" in url:
+    assert "event=push" in url and "head_sha="+base in url
+else:
+    assert "/workflows/fuzz.yml/runs?" in url
+    run.update(path=".github/workflows/fuzz.yml",head_sha="c"*40,check_suite_id=18)
+    if "event=workflow_dispatch" in url:
+        if mode!="fixed":
+            emit(total_count=0,workflow_runs=[])
+        run.update(id=44,event="workflow_dispatch")
+    else:
+        assert "event=schedule" in url
+        run.update(id=42,event="schedule",run_attempt=2,conclusion="failure")
+emit(total_count=1,workflow_runs=[run])
+"#).unwrap();
+    let approved = json!({"type":"review_gate","gate":{"state":"approved","verdict":{
+        "id":"test","project":setting.here_id,"branch":"feature/a","head":"b".repeat(40),
+        "by":"r","by_name":"reviewer-1","verdict":"approve","note":"","at":chrono::Utc::now()
+    }}});
+    let gate = |mode: &str, flags: &[&str], exit: i32| {
+        std::fs::write(setting.here.join("mode"), mode).unwrap();
+        let mut args = vec![
+            "gate",
+            "7",
+            "--as",
+            "user",
+            "--project",
+            setting.here.to_str().unwrap(),
+        ];
+        args.extend_from_slice(flags);
+        let (out, requests) = run(&setting, mode, &setting.here, &args, vec![approved.clone()]);
+        assert_eq!(out.status.code(), Some(exit), "{mode}: {out:?}");
+        assert_eq!(requests[0]["op"], "review_gate");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let red = gate("red", &[], 1);
+    assert!(
+        red.contains("gate=approved merge=waiting ci=green threads=0"),
+        "{red}"
+    );
+    assert!(red.contains("fuzz.yml schedule run 42 attempt 2"), "{red}");
+    assert!(red.contains("linux green") && red.contains("ci.yml green"));
+    let repair = gate("repair", &["--repair", "42"], 0);
+    assert!(repair.contains("merge=ready") && repair.contains("target=failed repair=42"));
+    for (mode, state, exit) in [
+        ("fixed", "green", 0),
+        ("stack", "unconfigured", 0),
+        ("deleted", "unknown", 1),
+        ("partial", "unknown", 1),
+        ("moved", "failed", 1),
+    ] {
+        let flags: &[&str] = if mode == "moved" {
+            &["--repair", "42", "--json"]
+        } else {
+            &["--json"]
+        };
+        let json: Value = serde_json::from_str(&gate(mode, flags, exit)).unwrap();
+        assert_eq!(json["target"]["state"], state, "{mode}: {json}");
+        assert_eq!(json["mergeable"], exit == 0);
+        if mode == "moved" {
+            assert_eq!(json["target"]["items"][2]["run"]["id"], 42);
+            assert_eq!(json["target"]["items"][3]["state"], "unknown");
+            assert_eq!(json["repair"], json!([42]));
+        }
+    }
+}

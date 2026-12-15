@@ -257,6 +257,14 @@ agents and those that ended within a day. A default branch (main, master,
 develop), a project whose remote is not on GitHub, a closed pull request, or a
 missing or signed-out `gh` shows no chip.
 
+**#&lt;n&gt; · Passed · Held** means the pull request's checks passed and its
+target branch is holding up the merge. The tooltip, spoken name and
+**Changes** give the reason. This can be a running workflow or an unreadable
+result as well as a failure. The target refreshes at most once every two
+minutes across the repository, including when you return to the window.
+A target hold leaves board moves and **Ask to fix checks** tied to the pull
+request itself. Run `agentdocker gate <PR>` for a fresh decision.
+
 An agent you gave **roles** shows them after its name in the session list as
 coloured labels, in its project's palette order — two, then **+N** — and its
 spoken name reads them. Roles are yours to give and nothing has one until you
