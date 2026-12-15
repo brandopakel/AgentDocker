@@ -119,10 +119,12 @@ impl TargetCache {
         &self,
         repo: &str,
         base: &str,
-        sha: &str,
         now: Instant,
         read: impl FnOnce() -> Target,
     ) -> Option<String> {
+        if base.is_empty() {
+            return Some("Target unknown · missing PR base".into());
+        }
         let cell = {
             let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
             slots.retain(|_, (start, _)| now.saturating_duration_since(*start) < REFRESH);
@@ -133,19 +135,10 @@ impl TargetCache {
                 .clone()
         };
         let target = cell.get_or_init(read);
-        if base.is_empty() || !agentdocker_core::gate::full_commit(sha) {
-            return Some("Target unknown · missing PR base".into());
-        }
-        if target.branch.is_empty() {
-            return target.hold();
-        }
-        if base != target.branch {
+        // The PR's recorded base commit can predate the live tip.
+        // read_default checks that tip twice. Only match the branch here.
+        if !target.branch.is_empty() && base != target.branch {
             return None;
-        }
-        if sha != target.sha {
-            return Some(format!(
-                "Target {base} unknown · branch moved since the last read"
-            ));
         }
         target.hold()
     }
@@ -265,7 +258,7 @@ fn lookup(key: &Key, targets: &TargetCache) -> Result<Option<PullRequest>, Strin
         "--limit".into(),
         "5".into(),
         "--json".into(),
-        "number,state,url,headRefOid,baseRefName,baseRefOid,statusCheckRollup".into(),
+        "number,state,url,headRefOid,baseRefName,statusCheckRollup".into(),
     ];
     let quiet = Some(std::ffi::OsStr::new("1"));
     let output = agentdocker_host::command::run_with_env(
@@ -283,8 +276,8 @@ fn lookup(key: &Key, targets: &TargetCache) -> Result<Option<PullRequest>, Strin
     if !output.success {
         return Err(output.text.trim().chars().take(200).collect());
     }
-    parse_with_target(&output.stdout, |base, sha| {
-        targets.hold(&repo, base, sha, Instant::now(), || {
+    parse_with_target(&output.stdout, |base| {
+        targets.hold(&repo, base, Instant::now(), || {
             agentdocker_host::target::Reader::new(
                 &argv[0],
                 &key.root,
@@ -324,8 +317,6 @@ struct RawPull {
     head: Option<String>,
     #[serde(default, rename = "baseRefName")]
     base: Option<String>,
-    #[serde(default, rename = "baseRefOid")]
-    sha: Option<String>,
     #[serde(default, rename = "statusCheckRollup")]
     checks: Option<Vec<RawCheck>>,
 }
@@ -370,13 +361,13 @@ impl RawCheck {
     }
 }
 
-/// `gh pr list --json number,state,url,headRefOid,baseRefName,baseRefOid,statusCheckRollup` read as the chip:
+/// `gh pr list --json number,state,url,headRefOid,baseRefName,statusCheckRollup` read as the chip:
 /// the open pull request if there is one, else the newest if it merged,
 /// else none — a closed one says nothing. Any failed check is a failure,
 /// then any unfinished one is running; skipped and neutral ones pass.
 fn parse_with_target(
     json: &str,
-    hold: impl FnOnce(&str, &str) -> Option<String>,
+    hold: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Option<PullRequest>, String> {
     let mut pulls: Vec<RawPull> =
         serde_json::from_str(json).map_err(|e| format!("unreadable answer from gh: {e}"))?;
@@ -410,10 +401,7 @@ fn parse_with_target(
     let target_hold = if status == Status::Merged {
         None
     } else {
-        hold(
-            chosen.base.as_deref().unwrap_or_default(),
-            chosen.sha.as_deref().unwrap_or_default(),
-        )
+        hold(chosen.base.as_deref().unwrap_or_default())
     };
     Ok(Some(PullRequest {
         target_hold,
@@ -426,7 +414,7 @@ fn parse_with_target(
 
 #[cfg(test)]
 fn parse(json: &str) -> Result<Option<PullRequest>, String> {
-    parse_with_target(json, |_, _| None)
+    parse_with_target(json, |_| None)
 }
 
 /// Only a GitHub page is opened from a chip.
@@ -866,7 +854,7 @@ mod tests {
                 s.spawn(|| {
                     assert!(
                         cache
-                            .hold("Org/App", "main", &sha, start, read)
+                            .hold("Org/App", "main", start, read)
                             .unwrap()
                             .contains("rate limited")
                     )
@@ -879,7 +867,6 @@ mod tests {
                     .hold(
                         "org/app",
                         "main",
-                        &sha,
                         start + Duration::from_secs(seconds),
                         read
                     )
@@ -887,31 +874,63 @@ mod tests {
             );
         }
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert!(cache.hold("org/app", "stack", &sha, start, read).is_none());
+        assert!(cache.hold("org/app", "stack", start, read).is_none());
         assert!(
             cache
-                .hold("org/app", "main", &"c".repeat(40), start, read)
+                .hold("org/app", "", start, read)
                 .unwrap()
-                .contains("moved")
+                .contains("missing PR base")
         );
         assert!(
             cache
-                .hold("org/app", "main", &sha, start + REFRESH, || {
+                .hold("org/app", "main", start + REFRESH, || {
                     Target::unconfigured("main", &sha, "no gate.toml")
                 })
                 .is_none()
         );
         assert!(
             cache
-                .hold("org/second", "main", &sha, start + REFRESH, read)
+                .hold("org/second", "main", start + REFRESH, read)
                 .is_some()
         );
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[test]
+    fn an_older_recorded_pr_base_gets_the_live_target_answer() {
+        let mut pr: serde_json::Value = serde_json::from_str(&pull(7, "OPEN", PASSED)).unwrap();
+        pr["baseRefName"] = "main".into();
+        pr["baseRefOid"] = "a".repeat(40).into();
+        let json = serde_json::json!([pr]).to_string();
+        let cache = TargetCache::default();
+        let start = Instant::now();
+        let tip = "b".repeat(40);
+        let lookup = |now, target| {
+            parse_with_target(&json, |base| cache.hold("org/app", base, now, || target))
+                .unwrap()
+                .unwrap()
+        };
+
+        let green = Target {
+            branch: "main".into(),
+            sha: tip.clone(),
+            state: agentdocker_core::target::CiState::Green,
+            items: Vec::new(),
+        };
+        let healthy = lookup(start, green);
+        assert_eq!(healthy.status, Status::Passed);
+        assert_eq!(healthy.target_hold, None);
+
+        let unknown = Target::unknown("main", &tip, "rate limited");
+        let expected = unknown.hold();
+        let held = lookup(start + REFRESH, unknown);
+        assert_eq!(held.status, Status::Passed);
+        assert_eq!(held.target_hold, expected);
+    }
+
+    #[test]
     fn target_hold_is_spoken_separately_and_a_merge_drops_it() {
-        let open = parse_with_target(&list(&[pull(7, "OPEN", PASSED)]), |_, _| {
+        let open = parse_with_target(&list(&[pull(7, "OPEN", PASSED)]), |_| {
             Some("Target main pending".into())
         })
         .unwrap()
@@ -921,7 +940,7 @@ mod tests {
             open.spoken()
                 .contains("checks passed. Held. Target main pending")
         );
-        let merged = parse_with_target(&list(&[pull(7, "MERGED", PASSED)]), |_, _| {
+        let merged = parse_with_target(&list(&[pull(7, "MERGED", PASSED)]), |_| {
             panic!("merged PR queried its target")
         })
         .unwrap()

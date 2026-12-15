@@ -186,9 +186,11 @@ names a state, and motion shows a change or continuing work.
   The **Held** suffix, tooltip, spoken name and Changes section explain a
   target hold separately from the PR's checks. Every open PR and worktree
   in a repository shares one target read per 120 seconds, including failures
-  and focus refreshes. A changed base SHA waits for a fresh result. Nothing
-  is persisted. With one scheduled workflow a normal read takes seven
-  `gh api` calls — two live tip reads, one policy, one push page, one
+  and focus refreshes. The chip matches the PR's base branch by name
+  because its recorded base commit can be older than the live tip.
+  If the default tip moves during the shared read, the chip shows **Held**.
+  Nothing is persisted. With one scheduled workflow a normal read takes
+  seven `gh api` calls — two live tip reads, one policy, one push page, one
   checks page and two event queries. Each extra schedule costs two calls.
   Each paged list stops at 20 pages. The whole target read has 40 seconds.
 - **Colour roles** live in `app/style.rs`. The rail shares the ground.
