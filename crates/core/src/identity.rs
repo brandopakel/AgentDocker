@@ -110,6 +110,17 @@ fn session_id(record: &AgentRecord) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// The active provider session or conversation id a record represents:
+/// the runtime's reported `conversation` when it switched after registration,
+/// otherwise the `session_id` label recorded at registration.
+fn resumed_session_id(record: &AgentRecord) -> Option<&str> {
+    record
+        .conversation
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .or_else(|| session_id(record))
+}
+
 /// Only an unambiguous pair of external local sessions is eligible for a
 /// maintenance repair. The host must separately prove the daemon and provider
 /// processes are quiescent, and the store must validate every affected object.
@@ -169,7 +180,7 @@ pub fn repair_pair<'a>(
         {
             return Err("managed, remote or restorable ownership requires a separate transfer");
         }
-        if !matches!(record.spec.runtime.as_str(), "claude-code" | "codex") {
+        if !crate::runtime::vouches_session_identity(&record.spec.runtime) {
             return Err("this provider does not have established session identity evidence");
         }
     }
@@ -203,8 +214,8 @@ pub fn repair_pair<'a>(
 
 /// The ended records a fresh registration is the return of, the one to
 /// stay first: the same provider session (a non-empty `session_id`, which
-/// only a hooks adapter vouches for), the same runtime, project and
-/// physical checkout, ended rather than live, neither side managed,
+/// only a vouching hooks or plugin adapter supplies), the same runtime,
+/// project and physical checkout, ended rather than live, neither side managed,
 /// remote, contained or in a pane — a supervised process is its
 /// supervisor's to bring back — and not the fresh record itself. Names
 /// prove nothing and are not consulted. A live namesake is not a
@@ -214,7 +225,8 @@ pub fn repair_pair<'a>(
 /// queued messages, so every one of them is returned, the one that ended
 /// last first (`finished_at`, then the id, so the order does not depend on
 /// iteration): that one stays canonical and the others are folded into
-/// it with the fresh record. Whether a record's process is in fact gone
+/// it with the fresh record. Whether a record's process (and any transient
+/// Antigravity PTY controller binding on an ended record) is in fact gone
 /// is the host's to check.
 pub fn resumed_session<'a>(
     records: impl IntoIterator<Item = &'a AgentRecord>,
@@ -223,7 +235,7 @@ pub fn resumed_session<'a>(
     let Some(session) = session_id(fresh) else {
         return Vec::new();
     };
-    if !resumable(fresh) || !matches!(fresh.spec.runtime.as_str(), "claude-code" | "codex") {
+    if !resumable(fresh) || !crate::runtime::vouches_session_identity(&fresh.spec.runtime) {
         return Vec::new();
     }
     let Some(project) = fresh.project.as_ref().map(ProjectRef::id) else {
@@ -240,11 +252,11 @@ pub fn resumed_session<'a>(
     let mut ended: Vec<&AgentRecord> = records
         .into_iter()
         .filter(|prior| prior.id != fresh.id && !prior.status.is_live())
-        .filter(|prior| session_id(prior) == Some(session))
+        .filter(|prior| resumed_session_id(prior) == Some(session))
         .filter(|prior| prior.spec.runtime == fresh.spec.runtime)
         .filter(|prior| prior.project.as_ref().map(ProjectRef::id) == Some(project.clone()))
         .filter(|prior| prior.spec.workdir.as_ref() == Some(checkout))
-        .filter(|prior| resumable(prior))
+        .filter(|prior| resumable_prior(prior))
         .collect();
     ended.sort_by(|a, b| {
         b.finished_at
@@ -323,8 +335,14 @@ pub fn relaunch_check(ended: &AgentRecord, launch: &crate::AgentSpec) -> Result<
 /// supervised, contained, paned, restored or bound). Anything else would
 /// come back as a fresh record beside the one holding the queue.
 pub fn resumes_from_a_terminal(record: &AgentRecord) -> bool {
-    resumable(record)
-        && session_id(record).is_some_and(plain_session_id)
+    let eligible = if record.status.is_live() {
+        resumable(record)
+    } else {
+        resumable_prior(record)
+    };
+    eligible
+        && crate::runtime::vouches_session_identity(&record.spec.runtime)
+        && resumed_session_id(record).is_some_and(plain_session_id)
         && record.project.is_some()
         && record
             .spec
@@ -347,9 +365,8 @@ pub fn relaunches_here(record: &AgentRecord) -> bool {
         && record.spec.workdir.is_some()
 }
 
-/// A record whose process is nobody else's to run: not supervised,
-/// restored, contained or paned, and on this host.
-fn resumable(record: &AgentRecord) -> bool {
+/// A record whose process is nobody else's to run, ignoring `input_binding`.
+fn resumable_without_binding(record: &AgentRecord) -> bool {
     record.host == "local"
         && !record.managed
         && record.container.is_none()
@@ -357,7 +374,25 @@ fn resumable(record: &AgentRecord) -> bool {
         && !record.spec.in_pane
         && !record.spec.restore
         && record.spec.restart.is_no()
-        && record.input_binding.is_none()
+}
+
+/// A record whose process is nobody else's to run: not supervised,
+/// restored, contained or paned, on this host, and not input-bound.
+fn resumable(record: &AgentRecord) -> bool {
+    resumable_without_binding(record) && record.input_binding.is_none()
+}
+
+/// An ended prior record that may be resumed: either [`resumable`], or an
+/// Antigravity record carrying only a transient PTY channel binding
+/// (`launch: None`), which the daemon verifies is dead and clears on fold.
+fn resumable_prior(record: &AgentRecord) -> bool {
+    resumable(record)
+        || (record.spec.runtime == "antigravity"
+            && resumable_without_binding(record)
+            && record
+                .input_binding
+                .as_ref()
+                .is_some_and(|binding| binding.launch.is_none()))
 }
 
 #[cfg(test)]
@@ -825,5 +860,98 @@ mod tests {
         let mut placeless = ended.clone();
         placeless.project = None;
         assert!(!resumes_from_a_terminal(&placeless));
+    }
+
+    #[test]
+    fn resumed_session_follows_runtime_vouching_conversation_and_transient_agy_binding() {
+        let mut agy_prior = record("agy-old", Some("conv-1"));
+        agy_prior.spec.runtime = "antigravity".into();
+        agy_prior.status = crate::AgentStatus::Exited { code: Some(0) };
+        agy_prior.conversation = Some("conv-2".into());
+
+        let mut agy_fresh = record("agy-new", Some("conv-2"));
+        agy_fresh.spec.runtime = "antigravity".into();
+        assert_eq!(
+            resumed_session([&agy_prior, &agy_fresh], &agy_fresh)
+                .into_iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agy-old"],
+            "matches the switched conversation reported on the ended Antigravity record"
+        );
+
+        let mut agy_old_conv = record("agy-stale", Some("conv-1"));
+        agy_old_conv.spec.runtime = "antigravity".into();
+        assert!(
+            resumed_session([&agy_prior, &agy_old_conv], &agy_old_conv).is_empty(),
+            "does not match an superseded session_id once conversation moved on"
+        );
+
+        let mut transient_binding = crate::InputBinding {
+            provider: crate::ProviderGeneration {
+                process: crate::ProcessIdentity {
+                    pid: 4243,
+                    started_at: agy_prior.created_at,
+                },
+                session: "conv-2".into(),
+                profile: String::new(),
+            },
+            controller: crate::ProcessIdentity {
+                pid: 4242,
+                started_at: agy_prior.created_at,
+            },
+            controller_since: agy_prior.created_at,
+            token_sha256: String::new(),
+            bound_at: agy_prior.created_at,
+            controller_generations: 1,
+            uncertain: Vec::new(),
+            launch: None,
+            restart: Default::default(),
+        };
+        agy_prior.input_binding = Some(transient_binding.clone());
+        assert_eq!(
+            resumed_session([&agy_prior, &agy_fresh], &agy_fresh).len(),
+            1,
+            "ended Antigravity record with transient launch: None binding stays eligible"
+        );
+        assert!(resumes_from_a_terminal(&agy_prior));
+
+        let mut codex_prior = agy_prior.clone();
+        codex_prior.spec.runtime = "codex".into();
+        let mut codex_fresh = agy_fresh.clone();
+        codex_fresh.spec.runtime = "codex".into();
+        assert!(
+            resumed_session([&codex_prior, &codex_fresh], &codex_fresh).is_empty(),
+            "transient binding allowance is restricted to Antigravity"
+        );
+
+        transient_binding.launch = Some(crate::ControllerLaunch {
+            executable: std::path::PathBuf::from("/usr/bin/agy"),
+            args: Vec::new(),
+            cwd: agy_prior.spec.workdir.clone().unwrap(),
+            env: Default::default(),
+        });
+        agy_prior.input_binding = Some(transient_binding);
+        assert!(
+            resumed_session([&agy_prior, &agy_fresh], &agy_fresh).is_empty(),
+            "non-transient Antigravity input binding is refused"
+        );
+
+        let mut oc_prior = record("oc-old", Some("ses-1"));
+        oc_prior.spec.runtime = "opencode".into();
+        oc_prior.status = crate::AgentStatus::Exited { code: Some(0) };
+        let mut oc_fresh = record("oc-new", Some("ses-1"));
+        oc_fresh.spec.runtime = "opencode".into();
+        assert_eq!(resumed_session([&oc_prior, &oc_fresh], &oc_fresh).len(), 1);
+
+        let mut gemini_prior = record("gem-old", Some("g-1"));
+        gemini_prior.spec.runtime = "gemini-cli".into();
+        gemini_prior.status = crate::AgentStatus::Exited { code: Some(0) };
+        let mut gemini_fresh = record("gem-new", Some("g-1"));
+        gemini_fresh.spec.runtime = "gemini-cli".into();
+        assert!(
+            resumed_session([&gemini_prior, &gemini_fresh], &gemini_fresh).is_empty(),
+            "non-vouching MCP-only runtime is refused"
+        );
     }
 }

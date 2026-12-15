@@ -288,6 +288,9 @@ pub enum Capability {
     /// `ps` and the desktop app's Tools and Agents views distinguish live,
     /// listening, waiting-for-prompt, and unconfigured states truthfully.
     TruthfulStatus,
+    /// Resuming an ended conversation returns to the same agent record, keeping
+    /// its id, name, role, cards, and leases.
+    ResumeOwnRecord,
 }
 
 impl Capability {
@@ -304,6 +307,7 @@ impl Capability {
         Self::IdleWake,
         Self::ManagedLaunch,
         Self::TruthfulStatus,
+        Self::ResumeOwnRecord,
     ];
 
     /// Short human-readable name for tables, chips, and prose.
@@ -319,6 +323,7 @@ impl Capability {
             Self::IdleWake => "idle wake",
             Self::ManagedLaunch => "managed launch",
             Self::TruthfulStatus => "truthful status",
+            Self::ResumeOwnRecord => "resume own record",
         }
     }
 }
@@ -373,7 +378,175 @@ const OPENCODE_CAPABILITIES: &[Capability] = &[
     Capability::MidTurnMessages,
     Capability::IdleWake,
     Capability::TruthfulStatus,
+    Capability::ResumeOwnRecord,
 ];
+
+/// How a runtime's command line asks to resume an earlier session.
+///
+/// A parsed request is only what the process asked for; the runtime's hooks or
+/// plugin still vouch for which session actually started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeSyntax {
+    /// Option flags anywhere before `--`.
+    Flags {
+        /// Flags that take an optional session or conversation id
+        /// (`--flag id`, `--flag=id`, or bare `--flag` for a picker).
+        session_flags: &'static [&'static str],
+        /// Flags that resume without naming a session id (for example
+        /// `--continue`, `-c`, or `--from-pr`).
+        continue_flags: &'static [&'static str],
+        /// Flags that unconditionally consume the next argument as their value,
+        /// so a value matching a resume flag is skipped.
+        value_flags: &'static [&'static str],
+    },
+    /// A dedicated subcommand (`<runtime> [options] <name> [options] [session]`).
+    Subcommand {
+        /// Subcommand word (for example `"resume"`).
+        name: &'static str,
+        /// Boolean flags after `name` that select the latest session without an id.
+        last_flags: &'static [&'static str],
+        /// Known flags that take the next word (unless followed by `=`).
+        value_flags: &'static [&'static str],
+        /// Known boolean flags (without `=`).
+        bool_flags: &'static [&'static str],
+        /// When true, any unrecognised option rejects the command line instead
+        /// of guessing whether it consumed the next word.
+        strict: bool,
+    },
+}
+
+const CLAUDE_CODE_RESUME: ResumeSyntax = ResumeSyntax::Flags {
+    session_flags: &["--resume", "-r"],
+    continue_flags: &["--continue", "-c", "--from-pr"],
+    value_flags: &[
+        "--add-dir",
+        "--agent",
+        "--agents",
+        "--allowed-tools",
+        "--allowedTools",
+        "--append-system-prompt",
+        "--append-system-prompt-file",
+        "--autocompact",
+        "--betas",
+        "--channels",
+        "--debug-file",
+        "--disallowed-tools",
+        "--disallowedTools",
+        "--effort",
+        "--environment",
+        "--fallback-model",
+        "--file",
+        "--input-format",
+        "--json-schema",
+        "--max-budget-usd",
+        "--max-turns",
+        "--mcp-config",
+        "--model",
+        "-n",
+        "--name",
+        "--output-format",
+        "--permission-mode",
+        "--permission-prompts",
+        "--plugin-dir",
+        "--plugin-url",
+        "--remote-control-session-name-prefix",
+        "--session-id",
+        "--setting-sources",
+        "--settings",
+        "--system-prompt",
+        "--system-prompt-file",
+        "--system-prompt-snapshot",
+        "--tools",
+    ],
+};
+
+// `--yolo` is the bypass flag's hidden spelling.
+const CODEX_RESUME: ResumeSyntax = ResumeSyntax::Subcommand {
+    name: "resume",
+    last_flags: &["--last"],
+    value_flags: &[
+        "-c",
+        "--config",
+        "--enable",
+        "--disable",
+        "--remote",
+        "--remote-auth-token-env",
+        "-m",
+        "--model",
+        "--local-provider",
+        "-p",
+        "--profile",
+        "-s",
+        "--sandbox",
+        "-C",
+        "--cd",
+        "--add-dir",
+        "-a",
+        "--ask-for-approval",
+    ],
+    bool_flags: &[
+        "--strict-config",
+        "--oss",
+        "--approve-for-me",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "--full-auto",
+        "--dangerously-bypass-hook-trust",
+        "--worktree",
+        "--search",
+        "--no-alt-screen",
+        "--no-daemon",
+        "--all",
+        "--include-non-interactive",
+    ],
+    strict: true,
+};
+
+const ANTIGRAVITY_RESUME: ResumeSyntax = ResumeSyntax::Flags {
+    session_flags: &["--conversation", "--resume", "-r"],
+    continue_flags: &["--continue", "-c"],
+    value_flags: &[
+        "--add-dir",
+        "--agent",
+        "--effort",
+        "-i",
+        "--prompt-interactive",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--output-format",
+        "-p",
+        "--print",
+        "--prompt",
+        "--print-timeout",
+        "--project",
+        "--remote-agent",
+        "--settings",
+    ],
+};
+
+const OPENCODE_RESUME: ResumeSyntax = ResumeSyntax::Flags {
+    session_flags: &["--session", "-s"],
+    continue_flags: &["--continue", "-c"],
+    value_flags: &[
+        "--agent",
+        "--attach",
+        "--command",
+        "-f",
+        "--file",
+        "--format",
+        "--hostname",
+        "--log-level",
+        "-m",
+        "--model",
+        "--port",
+        "--prompt",
+        "--title",
+        "--variant",
+    ],
+};
 
 /// How AgentDocker binds a pre-launch role/standby grant when a person starts
 /// an interactive terminal session through `agentdocker start`.
@@ -410,6 +583,11 @@ pub struct RuntimeSpec {
     pub mcp: McpWiring,
     /// AgentDocker ships a hooks adapter for it.
     pub hooks: bool,
+    /// Its hooks or plugin adapter supplies a trusted provider `session_id`
+    /// that can vouch for session identity on resume and offline repair.
+    pub vouches_session_identity: bool,
+    /// Command-line syntax this runtime uses to resume an earlier session.
+    pub resume: Option<ResumeSyntax>,
     /// Its turn-end hook can stand by for messages (with an idle-wake standby
     /// fallback option in `agentdocker start` and `agentdocker standby`).
     pub standby: bool,
@@ -439,6 +617,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".claude.json",
         },
         hooks: true,
+        vouches_session_identity: true,
+        resume: Some(CLAUDE_CODE_RESUME),
         standby: false,
         launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
@@ -462,6 +642,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             McpWiring::None
         },
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
@@ -482,6 +664,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -501,6 +685,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codex/config.toml",
         },
         hooks: true,
+        vouches_session_identity: true,
+        resume: Some(CODEX_RESUME),
         standby: false,
         launch_binding: Some(LaunchBinding::OwnedLauncher),
         capabilities: Capability::ALL,
@@ -518,6 +704,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -535,6 +723,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -555,6 +745,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -574,6 +766,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/settings.json",
         },
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
@@ -597,6 +791,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".gemini/config/mcp_config.json",
         },
         hooks: true,
+        vouches_session_identity: true,
+        resume: Some(ANTIGRAVITY_RESUME),
         standby: true,
         launch_binding: Some(LaunchBinding::ExecPid),
         capabilities: Capability::ALL,
@@ -616,6 +812,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".cursor/mcp.json",
         },
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
@@ -635,6 +833,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".codeium/windsurf/mcp_config.json",
         },
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
@@ -652,6 +852,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".copilot"),
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -674,6 +876,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         // An editor bundle does not prove an agent extension is installed.
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -691,6 +895,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: None,
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -708,6 +914,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/goose"),
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -725,6 +933,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/amp"),
         mcp: McpWiring::None,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: DISCOVERY_ONLY,
@@ -744,6 +954,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
             file: ".config/opencode/opencode.json",
         },
         hooks: false,
+        vouches_session_identity: true,
+        resume: Some(OPENCODE_RESUME),
         standby: false,
         launch_binding: None,
         capabilities: OPENCODE_CAPABILITIES,
@@ -766,6 +978,8 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         config_dir: Some(".config/cagent"),
         mcp: McpWiring::AgentConfig,
         hooks: false,
+        vouches_session_identity: false,
+        resume: None,
         standby: false,
         launch_binding: None,
         capabilities: MCP_ONLY_CAPABILITIES,
@@ -781,6 +995,12 @@ pub const IN_BROWSER: &str = "Sessions in the browser run there and on the vendo
 /// The table row for a runtime name.
 pub fn spec(name: &str) -> Option<&'static RuntimeSpec> {
     RUNTIMES.iter().find(|r| r.name == name)
+}
+
+/// Whether `runtime` ships a hook or plugin adapter whose `session_id` vouches
+/// for the provider session on resume and offline identity repair.
+pub fn vouches_session_identity(runtime: &str) -> bool {
+    spec(runtime).is_some_and(|spec| spec.vouches_session_identity)
 }
 
 /// Whether AgentDocker is wired into one of a runtime's channels.
@@ -1283,6 +1503,30 @@ mod tests {
                 vec![Capability::ModelReport, Capability::ManagedLaunch]
             );
         }
+        for r in RUNTIMES {
+            let resumes = r.capabilities.contains(&Capability::ResumeOwnRecord);
+            assert_eq!(
+                r.vouches_session_identity, resumes,
+                "{}: vouches_session_identity must match ResumeOwnRecord capability",
+                r.name
+            );
+            assert_eq!(
+                r.resume.is_some(),
+                resumes,
+                "{}: resume syntax must be declared iff ResumeOwnRecord is supported",
+                r.name
+            );
+            assert_eq!(vouches_session_identity(r.name), r.vouches_session_identity);
+            if r.capabilities == MCP_ONLY_CAPABILITIES || r.capabilities == MCP_ONLY_NO_DISCOVERY {
+                assert!(
+                    r.missing_capabilities_on("macos")
+                        .contains(&Capability::ResumeOwnRecord),
+                    "{} lacks ResumeOwnRecord",
+                    r.name
+                );
+            }
+        }
+        assert!(!vouches_session_identity("nope"));
         assert_eq!(
             spec("antigravity").unwrap().support_tier_on("windows"),
             SupportTier::Partial

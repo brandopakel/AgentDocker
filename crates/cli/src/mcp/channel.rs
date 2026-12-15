@@ -17,10 +17,14 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 mod stdio;
 
-/// Serve the channel as the instance `adapter` names (its token).
-pub(super) async fn serve(server: &McpServer<impl Backend>, adapter: &str) -> Result<()> {
+/// Serve the channel, acquiring `owner` lazily once a deferred resumed session
+/// binds so the caller keeps ownership held through any final status write.
+pub(super) async fn serve(
+    server: &McpServer<impl Backend>,
+    owner: &mut Option<Owner>,
+) -> Result<()> {
     let (input, output) = stdio::open()?;
-    pump(server, input, output, adapter).await
+    pump_inner(server, input, output, owner, None, true).await
 }
 
 const FRAME_BYTES: usize = 1024 * 1024;
@@ -403,28 +407,63 @@ pub(crate) async fn held(
 
 type Pending<'a> = Pin<Box<dyn Future<Output = Option<Value>> + 'a>>;
 
+enum VouchLook {
+    Bound(String),
+    AlreadyBound,
+    StillUnbound,
+    Vouched(Option<String>),
+}
+
+async fn ensure_owner<B: Backend>(
+    server: &McpServer<B>,
+    owner: &mut Option<Owner>,
+    manage: bool,
+) -> Result<()> {
+    if manage && owner.is_none() && !server.is_unbound_resume() {
+        let identity = server.identity();
+        if !identity.id.is_empty() {
+            *owner = Some(super::settle_start(server, acquire(&identity).await).await?);
+        }
+    }
+    Ok(())
+}
+
 /// The channel transport keeps receipt calls responsive even while another
 /// tool waits for a human answer. All stdout frames use this single writer.
+#[cfg(test)]
 async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
+    server: &McpServer<B>,
+    input: R,
+    output: W,
+    adapter: &str,
+) -> Result<()> {
+    pump_inner(server, input, output, &mut None, Some(adapter), false).await
+}
+
+async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
     server: &McpServer<B>,
     mut input: R,
     mut output: W,
-    adapter: &str,
+    owner: &mut Option<Owner>,
+    fixed_adapter: Option<&str>,
+    manage_owner: bool,
 ) -> Result<()> {
     let mut pending: Vec<Pending<'_>> = Vec::new();
     let mut frame = Vec::new();
     let mut initialized = false;
     // Input delivery is bound — readiness reported — once the handshake
     // is done and, for a session that asked to resume an earlier one,
-    // once its hooks have said which session runs (or the wait expired).
+    // once its hooks have said which session runs (or the wait expired when no
+    // hooks are installed).
     let mut ready = false;
+    let mut vouched_early = false;
     let mut first_offer_at = None;
     let mut vouch_deadline: Option<tokio::time::Instant> = None;
     let mut vouch_tick = tokio::time::interval(POLL_EVERY);
     vouch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // One look at the daemon's record at a time, polled beside the
     // transport so a slow daemon never holds up control or receipts.
-    let mut look: Option<Pin<Box<dyn Future<Output = Option<String>> + '_>>> = None;
+    let mut look: Option<Pin<Box<dyn Future<Output = VouchLook> + '_>>> = None;
     let mut tick = tokio::time::interval(POLL_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The head on offer: its id, when it was last written, whether the
@@ -452,16 +491,23 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                 };
                 if value["method"] == "notifications/initialized" && value.get("id").is_none() {
                     if !initialized {
-                        match &server.resume_vouch {
-                            None => {
-                                crate::input_status::report(&server.backend, &server.identity.id, server.identity.host_started_at,
-                                    agentdocker_core::InputReport::Ready).await?;
-                                ready = true;
-                                first_offer_at = Some(tokio::time::Instant::now() + FIRST_OFFER_SETTLE);
+                        ensure_owner(server, owner, manage_owner).await?;
+                        if server.is_unbound_resume() {
+                            if !server.deferred_hooks_installed()
+                                && let Some(vouch) = &server.resume_vouch
+                            {
+                                vouch_deadline = Some(tokio::time::Instant::now() + vouch.wait);
                             }
+                        } else if vouched_early || server.resume_vouch.is_none() {
+                            let identity = server.identity();
+                            crate::input_status::report(&server.backend, &identity.id, identity.host_started_at,
+                                agentdocker_core::InputReport::Ready).await?;
+                            ready = true;
+                            first_offer_at = Some(tokio::time::Instant::now() + FIRST_OFFER_SETTLE);
+                        } else if let Some(vouch) = &server.resume_vouch {
                             // The handshake completes now; readiness waits
                             // for the hooks' word, below, or the deadline.
-                            Some(vouch) => vouch_deadline = Some(tokio::time::Instant::now() + vouch.wait),
+                            vouch_deadline = Some(tokio::time::Instant::now() + vouch.wait);
                         }
                     }
                     initialized = true;
@@ -475,6 +521,7 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                     let receipt = carries_receipt(&value);
                     match tokio::time::timeout(IO_TIMEOUT, server.handle_incoming(value)).await {
                         Ok(Some(response)) => {
+                            ensure_owner(server, owner, manage_owner).await?;
                             // A receipt the daemon accepted proves the
                             // handler is there, whichever offer it names:
                             // from here on no offer is repeated.
@@ -505,6 +552,7 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                 Poll::Pending
             }), if !pending.is_empty() => {
                 drop(pending.swap_remove(index));
+                ensure_owner(server, owner, manage_owner).await?;
                 if let Some(response) = response { write(server, &mut output, &response).await?; }
             }
             // Waiting for the hooks adapter to vouch for a resumed session:
@@ -513,10 +561,13 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
             // the hook names is accepted as it is, even when it differs
             // from what the command line asked for; a record for some
             // other or unknown process generation vouches for nothing.
-            // Past the deadline, input is bound unvouched and the daemon's
-            // own guard keeps an earlier record separate — said so, not
-            // hidden.
-            _ = vouch_tick.tick(), if initialized && !ready && look.is_none() => {
+            // When hooks are installed, a deferred session stays unbound and
+            // keeps polling with no deadline so it cannot split into a
+            // separate record; when hooks are not installed, past the
+            // deadline input is bound unvouched and the daemon's own guard
+            // keeps an earlier record separate — said so, not hidden.
+            _ = vouch_tick.tick(), if (server.is_unbound_resume() || (initialized && !ready)) && look.is_none() => {
+                ensure_owner(server, owner, manage_owner).await?;
                 // A look never outlives the wait: the last one is cut at the
                 // deadline, so the bound is the ten seconds, not ten plus
                 // one transport timeout.
@@ -525,54 +576,106 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                     .unwrap_or(IO_TIMEOUT)
                     .min(IO_TIMEOUT)
                     .max(Duration::from_millis(1));
-                look = Some(Box::pin(async move {
-                    let record = tokio::time::timeout(remaining, server.backend.call(Request::Inspect {
-                        agent: server.identity.id.clone(),
-                    })).await;
-                    match record {
-                        Ok(Ok(Response::Agent { agent }))
-                            if agent.pid.is_some()
-                                && agent.pid == server.identity.host_pid
-                                && agent.process_started_at.is_some()
-                                && agent.process_started_at == server.identity.host_started_at =>
-                        {
-                            agent.spec.labels.get("session_id").filter(|id| !id.is_empty()).cloned()
+                if server.is_unbound_resume() {
+                    look = Some(Box::pin(async move {
+                        match server.try_bind_from_hooks_within(remaining).await {
+                            Ok(super::BindAttempt::Bound { session }) => VouchLook::Bound(session),
+                            Ok(super::BindAttempt::AlreadyBound) => VouchLook::AlreadyBound,
+                            Ok(super::BindAttempt::Pending) => VouchLook::StillUnbound,
+                            Err(error) => {
+                                eprintln!("agentdocker channel: could not register resumed session yet: {error:#}");
+                                VouchLook::StillUnbound
+                            }
                         }
-                        _ => None,
-                    }
-                }));
+                    }));
+                } else {
+                    let identity = server.identity();
+                    look = Some(Box::pin(async move {
+                        let record = tokio::time::timeout(remaining, server.backend.call(Request::Inspect {
+                            agent: identity.id.clone(),
+                        })).await;
+                        let found = match record {
+                            Ok(Ok(Response::Agent { agent }))
+                                if agent.pid.is_some()
+                                    && agent.pid == identity.host_pid
+                                    && agent.process_started_at.is_some()
+                                    && agent.process_started_at == identity.host_started_at =>
+                            {
+                                agent.spec.labels.get("session_id").filter(|id| !id.is_empty()).cloned()
+                            }
+                            _ => None,
+                        };
+                        VouchLook::Vouched(found)
+                    }));
+                }
             }
-            vouched = poll_fn(|cx| match look.as_mut() {
+            outcome = poll_fn(|cx| match look.as_mut() {
                 Some(pending) => pending.as_mut().poll(cx),
                 None => Poll::Pending,
             }), if look.is_some() => {
                 look = None;
-                let vouch = server.resume_vouch.as_ref().expect("waiting only for a resume");
                 let expired = vouch_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
-                if let Some(session) = vouched {
-                    match &vouch.requested {
-                        Some(requested) if requested != &session => eprintln!(
-                            "agentdocker channel: hooks name session {session}, not the {requested} the command line asked for; following the hooks"
-                        ),
-                        _ => eprintln!("agentdocker channel: hooks vouched for session {session}; binding input"),
+                match outcome {
+                    VouchLook::Bound(session) => {
+                        ensure_owner(server, owner, manage_owner).await?;
+                        let requested = server.resume_vouch.as_ref().and_then(|v| v.requested.as_deref());
+                        match requested {
+                            Some(requested) if requested != session => eprintln!(
+                                "agentdocker channel: hooks name session {session}, not the {requested} the command line asked for; following the hooks"
+                            ),
+                            _ => eprintln!("agentdocker channel: hooks vouched for session {session}; binding input"),
+                        }
+                        if !initialized {
+                            vouched_early = true;
+                            continue;
+                        }
                     }
-                } else if expired {
-                    eprintln!(
-                        "agentdocker channel: no hooks vouched for the resumed session within {}s; binding input unverified — an earlier record of this session stays separate",
-                        vouch.wait.as_secs()
-                    );
-                } else {
-                    continue;
+                    VouchLook::AlreadyBound => {
+                        ensure_owner(server, owner, manage_owner).await?;
+                        continue;
+                    }
+                    VouchLook::StillUnbound => {
+                        if initialized && !ready && !server.deferred_hooks_installed() && expired {
+                            let wait_secs = server.resume_vouch.as_ref().map_or(0, |v| v.wait.as_secs());
+                            let note = format!(
+                                "agentdocker channel: no hooks vouched for the resumed session within {wait_secs}s and no hooks are installed; binding input unverified — an earlier record of this session stays separate"
+                            );
+                            server.bind_sessionless(&note).await?;
+                            ensure_owner(server, owner, manage_owner).await?;
+                        } else {
+                            continue;
+                        }
+                    }
+                    VouchLook::Vouched(vouched) => {
+                        let vouch = server.resume_vouch.as_ref().expect("waiting only for a resume");
+                        if let Some(session) = vouched {
+                            match &vouch.requested {
+                                Some(requested) if requested != &session => eprintln!(
+                                    "agentdocker channel: hooks name session {session}, not the {requested} the command line asked for; following the hooks"
+                                ),
+                                _ => eprintln!("agentdocker channel: hooks vouched for session {session}; binding input"),
+                            }
+                        } else if expired {
+                            eprintln!(
+                                "agentdocker channel: no hooks vouched for the resumed session within {}s; binding input unverified — an earlier record of this session stays separate",
+                                vouch.wait.as_secs()
+                            );
+                        } else {
+                            continue;
+                        }
+                    }
                 }
-                crate::input_status::report(&server.backend, &server.identity.id, server.identity.host_started_at,
+                let identity = server.identity();
+                crate::input_status::report(&server.backend, &identity.id, identity.host_started_at,
                     agentdocker_core::InputReport::Ready).await?;
                 ready = true;
                 first_offer_at = Some(tokio::time::Instant::now() + FIRST_OFFER_SETTLE);
                 last_report = tokio::time::Instant::now();
             }
             _ = tick.tick(), if ready => {
+                let identity = server.identity();
                 let reply = tokio::time::timeout(IO_TIMEOUT, server.backend.call(Request::DeliveryQueue {
-                    agent: server.identity.id.clone(),
+                    agent: identity.id.clone(),
                 })).await;
                 let messages = match reply {
                     Ok(Ok(Response::Messages { messages })) => { unavailable = false; provider_blocked = None; messages },
@@ -624,6 +727,11 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                 // an offer. Keep a missing-receipt state visible until that ID
                 // leaves the queue, including after failed diagnostic writes.
                 if state_changed || last_report.elapsed() >= Duration::from_secs(30) {
+                    let adapter = owner
+                        .as_ref()
+                        .map(|o| o.token.as_str())
+                        .or(fixed_adapter)
+                        .unwrap_or("");
                     let observation = match &offered {
                         Some((id, _, true, _)) => agentdocker_core::InputReport::Paused {
                             retained: None,
@@ -631,8 +739,8 @@ async fn pump<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                         },
                         _ => agentdocker_core::InputReport::Ready,
                     };
-                    let refreshed = crate::input_status::refresh_report(&server.backend, &server.identity.id,
-                        server.identity.host_started_at, observation).await;
+                    let refreshed = crate::input_status::refresh_report(&server.backend, &identity.id,
+                        identity.host_started_at, observation).await;
                     if !refreshed && !readiness_unavailable {
                         eprintln!("agentdocker channel: readiness refresh unavailable; current status will expire without changing the message queue");
                     }
@@ -857,7 +965,10 @@ async fn write<B: Backend>(
     } else {
         agentdocker_core::usage::emission::Channel::Mcp
     };
-    crate::emission::json_line(&server.backend, &server.identity.id, channel, value).await;
+    let id = server.identity().id;
+    if !id.is_empty() {
+        crate::emission::json_line(&server.backend, &id, channel, value).await;
+    }
     Ok(())
 }
 

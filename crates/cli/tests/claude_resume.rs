@@ -261,3 +261,396 @@ fn a_resumed_session_whose_mcp_server_starts_first_resumes_its_record() {
     drop(staged);
     drop(daemon);
 }
+
+fn has_node() -> bool {
+    Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn wait_for_serving(stderr: &Path, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let log = std::fs::read_to_string(stderr).unwrap_or_default();
+        if let Some(line) = log.lines().find(|line| line.contains("serving as")) {
+            return line.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the MCP server never registered within {timeout:?}:\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        if content.contains(needle) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never contained {needle:?} within {timeout:?}:\n{content}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn antigravity_resumed_with_both_conversation_flag_forms_resumes_its_record() {
+    use std::os::unix::process::CommandExt;
+    if !has_node() {
+        eprintln!("node is not installed here; skipping staged Antigravity resumption");
+        return;
+    }
+    for flag_form in [
+        vec!["--conversation=conv-agy"],
+        vec!["--conversation", "conv-agy"],
+    ] {
+        let tmp = tempfile::Builder::new()
+            .prefix("ad-agy-res-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let home = tmp.path().join("home");
+        let user_home = tmp.path().join("userhome");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&user_home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let work = std::fs::canonicalize(&work).unwrap();
+        let hooks_file = user_home.join(".gemini/config/hooks.json");
+        std::fs::create_dir_all(hooks_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hooks_file,
+            json!({
+                "agentdocker": {
+                    "SessionStart": [{
+                        "type": "command",
+                        "command": "agentdocker hook antigravity"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let socket = tmp.path().join("d.sock");
+        let daemon = RunningDaemon::start(&home, &socket);
+
+        let mut earlier = Command::new("sleep").arg("30").spawn().unwrap();
+        let registered = rpc(
+            &socket,
+            json!({"op": "register", "pid": earlier.id(), "spec": {
+                "name": "agy-c", "runtime": "antigravity", "workdir": work,
+                "labels": {"session_id": "conv-agy"}}}),
+        )
+        .unwrap();
+        assert_eq!(registered["type"], "agent", "{registered}");
+        let c = registered["agent"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            rpc(
+                &socket,
+                json!({
+                    "op": "role_save", "from": "user", "project": work,
+                    "role": "implementer", "name": "Implementer", "tools": []
+                })
+            )
+            .unwrap()["type"],
+            "role_def"
+        );
+        assert_eq!(
+            rpc(
+                &socket,
+                json!({
+                    "op": "role_assign", "from": "user", "agent": c,
+                    "add": ["implementer"], "remove": []
+                })
+            )
+            .unwrap()["type"],
+            "agent"
+        );
+        let created = rpc(
+            &socket,
+            json!({
+                "op": "task_create", "from": "user", "project": work,
+                "title": "keep card", "acceptance": "stays assigned"
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["type"], "task", "{created}");
+        let task_id = created["task"]["id"].as_str().unwrap().to_owned();
+        let pulled = from_outside(
+            &socket,
+            &json!({"op": "task_pull", "agent": c, "task": task_id}),
+        );
+        assert_eq!(pulled["type"], "task_detail", "{pulled}");
+        assert_eq!(
+            rpc(
+                &socket,
+                json!({"op": "send", "from": "user", "to": c, "kind": "chat", "payload": "for agy"})
+            )
+            .unwrap()["type"],
+            "sent"
+        );
+        let gone = from_outside(&socket, &json!({"op": "deregister", "agent": c}));
+        assert_eq!(gone["type"], "agent", "{gone}");
+        let _ = earlier.kill();
+        let _ = earlier.wait();
+
+        let driver = tmp.path().join("driver.js");
+        std::fs::write(
+            &driver,
+            "const {spawn}=require('child_process');\n\
+             const fs=require('fs');\n\
+             const [exe,work,said,rpcOut]=[process.env.AD_EXE,process.env.AD_WORK,process.env.AD_SAID,process.env.AD_RPC_OUT];\n\
+             const mcp=spawn(exe,['mcp','--runtime','antigravity'],{cwd:work,stdio:['pipe',fs.openSync(rpcOut,'w'),'inherit']});\n\
+             mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\\n');\n\
+             mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'ping'})+'\\n');\n\
+             setTimeout(()=>{\n\
+               const hook=spawn(exe,['hook','antigravity'],{cwd:work,stdio:['pipe',fs.openSync(said,'w'),'ignore']});\n\
+               hook.stdin.end(JSON.stringify({hookEventName:'SessionStart',conversationId:'conv-agy',cwd:work}));\n\
+             },1200);\n\
+             setInterval(()=>{},1000);\n",
+        )
+        .unwrap();
+        let stderr = tmp.path().join("mcp.err");
+        let said = tmp.path().join("hook.out");
+        let rpc_out = tmp.path().join("mcp.out");
+        let mut cmd = Command::new("node");
+        cmd.arg0("agy")
+            .arg(&driver)
+            .args(&flag_form)
+            .current_dir(&work)
+            .env("HOME", &user_home)
+            .env("AGENTDOCKER_HOME", &home)
+            .env("AGENTDOCKER_SOCKET", &socket)
+            .env("AGENTDOCKER_NO_AUTOSTART", "1")
+            .env("AD_EXE", env!("CARGO_BIN_EXE_agentdocker"))
+            .env("AD_WORK", &work)
+            .env("AD_SAID", &said)
+            .env("AD_RPC_OUT", &rpc_out)
+            .env_remove("AGENTDOCKER_AGENT_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap());
+        let staged = Staged(cmd.spawn().unwrap());
+        let session = staged.0.id();
+
+        // Handshake responds immediately while MCP stays unbound waiting for SessionStart.
+        wait_for_file_contains(&rpc_out, "\"id\":2", Duration::from_secs(2));
+        let serving = wait_for_serving(&stderr, Duration::from_secs(20));
+        assert!(
+            serving.contains(&format!("serving as agy-c ({c})")),
+            "{flag_form:?}: {serving}"
+        );
+        let current = rpc(&socket, json!({"op": "inspect", "agent": c})).unwrap();
+        assert_eq!(current["agent"]["pid"], session, "{flag_form:?}: {current}");
+        assert_eq!(
+            current["agent"]["spec"]["labels"]["role"], "implementer",
+            "{flag_form:?}: {current}"
+        );
+        let task = rpc(&socket, json!({"op": "task_get", "task": task_id})).unwrap();
+        assert_eq!(
+            task["task"]["assignee"],
+            c.as_str(),
+            "{flag_form:?}: {task}"
+        );
+        let listed = rpc(&socket, json!({"op": "list"})).unwrap();
+        let on_session = listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["pid"] == session)
+            .count();
+        assert_eq!(on_session, 1, "{flag_form:?}: {listed}");
+        wait_for_file_contains(&said, "for agy", Duration::from_secs(10));
+        drop(staged);
+        drop(daemon);
+    }
+}
+
+#[test]
+fn fresh_antigravity_registers_immediately_without_waiting() {
+    use std::os::unix::process::CommandExt;
+    if !has_node() {
+        eprintln!("node is not installed here; skipping fresh Antigravity test");
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix("ad-agy-fresh-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = tmp.path().join("home");
+    let user_home = tmp.path().join("userhome");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let socket = tmp.path().join("d.sock");
+    let daemon = RunningDaemon::start(&home, &socket);
+
+    let driver = tmp.path().join("driver.js");
+    std::fs::write(
+        &driver,
+        "const {spawn}=require('child_process');\n\
+         spawn(process.env.AD_EXE,['mcp','--runtime','antigravity'],{cwd:process.env.AD_WORK,stdio:['pipe','ignore','inherit']});\n\
+         setInterval(()=>{},1000);\n",
+    )
+    .unwrap();
+    let stderr = tmp.path().join("mcp.err");
+    let started = Instant::now();
+    let mut cmd = Command::new("node");
+    cmd.arg0("agy")
+        .arg(&driver)
+        .current_dir(&work)
+        .env("HOME", &user_home)
+        .env("AGENTDOCKER_HOME", &home)
+        .env("AGENTDOCKER_SOCKET", &socket)
+        .env("AGENTDOCKER_NO_AUTOSTART", "1")
+        .env("AD_EXE", env!("CARGO_BIN_EXE_agentdocker"))
+        .env("AD_WORK", &work)
+        .env_remove("AGENTDOCKER_AGENT_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr).unwrap());
+    let staged = Staged(cmd.spawn().unwrap());
+    let serving = wait_for_serving(&stderr, Duration::from_secs(3));
+    assert!(serving.contains("serving as "), "{serving}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "fresh session waited {:?}",
+        started.elapsed()
+    );
+    drop(staged);
+    drop(daemon);
+}
+
+#[test]
+fn slow_resumed_session_past_ten_seconds_stays_unbound_and_folds_cleanly() {
+    if !has_node() {
+        eprintln!("node is not installed here; skipping slow resumption test");
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix("ad-slow-res-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = tmp.path().join("home");
+    let user_home = tmp.path().join("userhome");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let settings = user_home.join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "agentdocker hook claude-code"
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let socket = tmp.path().join("d.sock");
+    let daemon = RunningDaemon::start(&home, &socket);
+
+    let mut earlier = Command::new("sleep").arg("30").spawn().unwrap();
+    let registered = rpc(
+        &socket,
+        json!({"op": "register", "pid": earlier.id(), "spec": {
+            "name": "claude-slow", "runtime": "claude-code", "workdir": work,
+            "labels": {"session_id": "session-slow"}}}),
+    )
+    .unwrap();
+    let c = registered["agent"]["id"].as_str().unwrap().to_owned();
+    let gone = from_outside(&socket, &json!({"op": "deregister", "agent": c}));
+    assert_eq!(gone["type"], "agent", "{gone}");
+    let _ = earlier.kill();
+    let _ = earlier.wait();
+
+    let cli = work.join("node_modules/@anthropic-ai/claude-code/cli.js");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cli,
+        "const {spawn}=require('child_process');\n\
+         const fs=require('fs');\n\
+         const [exe,work,said,rpcOut]=process.argv.slice(4);\n\
+         const mcp=spawn(exe,['mcp','--runtime','claude-code'],{cwd:work,stdio:['pipe',fs.openSync(rpcOut,'w'),'inherit']});\n\
+         mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\\n');\n\
+         mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'ping'})+'\\n');\n\
+         mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/list'})+'\\n');\n\
+         setTimeout(()=>{\n\
+           const hook=spawn(exe,['hook','claude-code'],{cwd:work,stdio:['pipe',fs.openSync(said,'w'),'ignore']});\n\
+           hook.stdin.end(JSON.stringify({session_id:'session-slow',hook_event_name:'SessionStart',source:'resume',cwd:work}));\n\
+         },11200);\n\
+         setInterval(()=>{},1000);\n",
+    )
+    .unwrap();
+    let stderr = tmp.path().join("mcp.err");
+    let said = tmp.path().join("hook.out");
+    let rpc_out = tmp.path().join("mcp.out");
+    let staged = Staged(
+        Command::new("node")
+            .arg(&cli)
+            .args(["--resume", "session-slow"])
+            .arg(env!("CARGO_BIN_EXE_agentdocker"))
+            .arg(&work)
+            .arg(&said)
+            .arg(&rpc_out)
+            .current_dir(&work)
+            .env("HOME", &user_home)
+            .env("AGENTDOCKER_HOME", &home)
+            .env("AGENTDOCKER_SOCKET", &socket)
+            .env("AGENTDOCKER_NO_AUTOSTART", "1")
+            .env_remove("AGENTDOCKER_AGENT_ID")
+            .env_remove("AGENTDOCKER_CLAUDE_CHANNEL_INPUT")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let session = staged.0.id();
+
+    wait_for_file_contains(&rpc_out, "\"id\":3", Duration::from_secs(3));
+    std::thread::sleep(Duration::from_millis(10_400));
+    let listed = rpc(&socket, json!({"op": "list"})).unwrap();
+    let on_session = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["pid"] == session)
+        .count();
+    assert_eq!(
+        on_session, 0,
+        "must remain unbound past 10s with hooks installed: {listed}"
+    );
+    let serving = wait_for_serving(&stderr, Duration::from_secs(10));
+    assert!(
+        serving.contains(&format!("serving as claude-slow ({c})")),
+        "{serving}"
+    );
+    let current = rpc(&socket, json!({"op": "inspect", "agent": c})).unwrap();
+    assert_eq!(current["agent"]["pid"], session, "{current}");
+    let listed = rpc(&socket, json!({"op": "list"})).unwrap();
+    let on_session = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["pid"] == session)
+        .count();
+    assert_eq!(on_session, 1, "{listed}");
+    drop(staged);
+    drop(daemon);
+}

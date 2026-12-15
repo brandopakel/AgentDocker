@@ -116,27 +116,35 @@ still disable coordination. An initialized fresh input receiver
 also stays separate: it may already have offered its queue head, so folding old
 backlog in front would change delivery order. Its old queue remains retained.
 
-So that the hooks get there first, the MCP server waits for them when the
-session asked to resume, within one ten-second budget. It reads its parent
-Claude command line (`--resume <id>`, `-r <id>`, a bare `--resume` picker or
-`--continue`) and, when it finds one, registers only once the daemon lists a
-live record of that very process (the same pid and process birth, both known)
-naming one session, and names that session itself, so it joins the record the
-hooks made or resumed rather than making one their registration would have to
-join (which the daemon refuses an ended session's resumption); past the budget
-it registers naming none. The channel then answers the MCP handshake as usual
-but does not report its readiness — the step that binds input delivery —
-until the daemon's record for this very process carries the `session_id` the
-hooks registered, or the rest of the budget has passed. Each look at
-the record is bounded by the transport timeout and cut at the deadline, and is
-polled beside the transport, so a slow daemon neither holds up control or
-receipts nor stretches the wait. The hook's word is followed even
-when it names a different session from the one the command line asked for;
-a command-line id is a claim and is never registered as identity. Arguments after `--` are prompt text and do not select the wait. Past the
-wait, input is bound anyway and the adapter says so on stderr — the daemon's
-guard then keeps the earlier record separate, as before. Control calls, `ping`
-and receipts are served throughout; no message is offered before readiness.
-A session started fresh binds at the handshake as it always did.
+So that the hooks get there first, the MCP server defers registration whenever
+the parent session asked to resume (read via `procinfo::resume_request` from
+the runtime's `ResumeSyntax` in `crates/core/src/runtime.rs` — for Claude Code,
+`--resume <id>`, `-r <id>`, `-r=<id>`, `--resume=<id>`, a bare `--resume`
+picker, `--continue` / `-c`, or `--from-pr`, skipping known valued flags and
+stopping at `--`). At startup it polls once for a live record of its host
+process (same pid and process birth, both known) naming one session. If found,
+it registers naming that session and acquires channel ownership immediately.
+Otherwise it stays unbound without calling `register` or acquiring the channel
+owner lock, answers `initialize`, `ping` and `tools/list` immediately, and
+polls for the hook record beside the transport. Once hooks register, it joins
+that record, acquires channel ownership lazily (still held through any final
+paused-status write), and reports `Ready` once `notifications/initialized` has
+arrived. The wait policy is derived from setup state (user- and project-scope
+hooks, or the OpenCode plugin): when hooks are installed, there is no
+ten-second cutoff while waiting for the hook, and a `tools/call` that arrives
+before the hook registers waits up to `HookBudgets::for_runtime(runtime).session_start`
+and then returns JSON-RPC `-32000` rather than creating a sessionless record
+that would split the session (`agentdocker setup --health` diagnoses a missing
+hook). When hooks are not installed, a `tools/call` falls back to a sessionless
+registration after a 2 s grace period, and the channel binds unverified after
+its ten-second `ResumeVouch` deadline — logging the fallback on stderr so the
+daemon's own guard keeps the earlier record separate. Each look at the daemon
+is bounded by the transport timeout (without cancelling an in-flight
+registration once a session is seen), and the hook's word is always followed
+even when it differs from the command-line id; a command-line id is a claim and
+is never registered as identity. Control calls and `ping` are served
+throughout; no message is offered before readiness. A session started fresh
+registers and binds at the handshake as it always did.
 
 This is how a session started plainly is relaunched with channel input
 without becoming a second agent: with the user-level entry carrying

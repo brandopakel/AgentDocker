@@ -146,7 +146,11 @@ impl Mode {
     /// messages arrive in this mode. `project` is the served project's
     /// name, which only a remote agent is told.
     pub(super) fn instructions(&self, name: &str, id: &str, project: &str) -> String {
-        let me = format!("You are agent `{name}` (id {id}) in AgentDocker.");
+        let me = if id.is_empty() {
+            "You are resuming an earlier AgentDocker session; your agent identity binds once the session's hooks report in. Call whoami to inspect it once bound.".to_owned()
+        } else {
+            format!("You are agent `{name}` (id {id}) in AgentDocker.")
+        };
         match self {
             Mode::Pull | Mode::PullHeld(_) => {
                 format!("{me}\n\n{}", crate::skill::instructions(true))

@@ -201,6 +201,12 @@ pub struct McpServer<B> {
     /// anything here. Shared with the server bound for one conversation
     /// of a shared Codex host, so the reading outlives the call.
     role_tools: Option<Arc<RoleTools>>,
+    /// Deferred registration state for a resumed session whose hooks have not
+    /// yet named the conversation. While unresolved, `initialize`, `ping`, and
+    /// `tools/list` answer immediately without creating a sessionless record
+    /// that would block the daemon from folding the resumed session back into
+    /// its ended record.
+    deferred: Option<Arc<DeferredResume>>,
 }
 
 /// How long what an agent's roles offer it is kept before the daemon is
@@ -248,7 +254,7 @@ impl ResumeVouch {
     pub const DEFAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 }
 
-/// What the parent Claude session asked for on its command line, found
+/// What the parent runtime session asked for on its command line, found
 /// by walking up from this process to the session that started it.
 fn parent_resume_request(start: u32) -> Option<agentdocker_host::procinfo::ResumeRequest> {
     let table = agentdocker_host::procinfo::processes().ok()?;
@@ -268,6 +274,136 @@ fn parent_resume_request(start: u32) -> Option<agentdocker_host::procinfo::Resum
 
 /// How often a resumed session's MCP server looks for its hooks' record.
 const HOOKS_POLL: Duration = Duration::from_millis(100);
+/// Short timeout for a single non-blocking poll of the daemon's live agents.
+const HOOKS_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Grace period a `tools/call` waits on a resumed session when no hooks or
+/// plugin are installed for this runtime in user or project scope.
+const HOOKLESS_RESUME_GRACE: Duration = Duration::from_secs(2);
+/// JSON-RPC server error returned when a `tools/call` arrives while hooks are
+/// installed for a resumed session and have not registered yet.
+const RESUME_BINDING_PENDING: i64 = -32000;
+
+/// Deferred identity state for a resumed session awaiting its hook or plugin
+/// registration.
+pub(crate) struct DeferredResume {
+    args: McpArgs,
+    host_pid: u32,
+    born: chrono::DateTime<chrono::Utc>,
+    workdir: Option<std::path::PathBuf>,
+    requested: Option<String>,
+    hooks_installed: bool,
+    tool_wait: Duration,
+    resolved: std::sync::Mutex<Option<Identity>>,
+    gate: tokio::sync::Mutex<()>,
+}
+
+/// Outcome of a single attempt to bind a deferred resumed MCP session.
+pub(crate) enum BindAttempt {
+    Bound { session: String },
+    AlreadyBound,
+    Pending,
+}
+
+enum Established {
+    Bound {
+        identity: Identity,
+        already_vouched: bool,
+    },
+    Deferred {
+        identity: Identity,
+        deferred: Arc<DeferredResume>,
+        requested: Option<String>,
+    },
+}
+
+enum SessionLookup {
+    None,
+    One(String),
+    Ambiguous,
+}
+
+/// Whether `runtime` has AgentDocker's hooks (or OpenCode plugin) installed in
+/// user or project scope for `workdir`.
+fn hooks_installed_for_runtime(runtime: &str, workdir: Option<&std::path::Path>) -> bool {
+    let roots = agentdocker_host::runtimes::Roots::from_env();
+    hooks_installed_with_roots(runtime, &roots, workdir)
+}
+
+fn hooks_installed_with_roots(
+    runtime: &str,
+    roots: &agentdocker_host::runtimes::Roots,
+    workdir: Option<&std::path::Path>,
+) -> bool {
+    if runtime == "opencode" {
+        return crate::opencode_plugin::path(roots).is_file()
+            || workdir.is_some_and(|dir| {
+                dir.join(".opencode/plugins/agentdocker.js").is_file()
+                    || dir.join(".opencode/plugin/agentdocker.js").is_file()
+            });
+    }
+    let Some(spec) = agentdocker_core::runtime::spec(runtime) else {
+        return false;
+    };
+    if !spec.hooks {
+        return false;
+    }
+    let user_file = agentdocker_host::runtimes::hook_config_path(spec, roots);
+    if agentdocker_host::runtimes::hooks_file_runs_adapter(runtime, &user_file, "agentdocker") {
+        return true;
+    }
+    workdir.is_some_and(|dir| {
+        !agentdocker_host::runtimes::project_hook_files_running(
+            spec,
+            roots,
+            &[dir.to_path_buf()],
+            "agentdocker",
+        )
+        .is_empty()
+    })
+}
+
+async fn hooks_session_once<B: Backend>(
+    backend: &B,
+    runtime: &str,
+    pid: u32,
+    born: chrono::DateTime<chrono::Utc>,
+    timeout: Duration,
+) -> SessionLookup {
+    let listed = tokio::time::timeout(
+        timeout.max(Duration::from_millis(1)),
+        backend.call(Request::List {
+            all: false,
+            project: None,
+            labels: BTreeMap::new(),
+        }),
+    )
+    .await;
+    if let Ok(Ok(Response::Agents { agents, .. })) = listed {
+        let sessions: BTreeSet<&str> = agents
+            .iter()
+            .filter(|agent| {
+                agent.status.is_live()
+                    && agent.pid == Some(pid)
+                    && agent.process_started_at == Some(born)
+                    && agent.spec.runtime == runtime
+            })
+            .filter_map(|agent| agent.spec.labels.get("session_id"))
+            .map(String::as_str)
+            .filter(|session| !session.is_empty())
+            .collect();
+        return match sessions.len() {
+            0 => SessionLookup::None,
+            1 => SessionLookup::One(
+                sessions
+                    .first()
+                    .map(|session| (*session).to_owned())
+                    .unwrap_or_default(),
+            ),
+            _ => SessionLookup::Ambiguous,
+        };
+    }
+    SessionLookup::None
+}
 
 /// The session the hooks adapter registered `pid`, born `born`, under: the
 /// one session the live `runtime` records of that very process name, looked
@@ -282,33 +418,10 @@ async fn hooks_session<B: Backend>(
 ) -> Option<String> {
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let listed = tokio::time::timeout(
-            left.max(Duration::from_millis(1)),
-            backend.call(Request::List {
-                all: false,
-                project: None,
-                labels: BTreeMap::new(),
-            }),
-        )
-        .await;
-        if let Ok(Ok(Response::Agents { agents, .. })) = listed {
-            let sessions: BTreeSet<&str> = agents
-                .iter()
-                .filter(|agent| {
-                    agent.status.is_live()
-                        && agent.pid == Some(pid)
-                        && agent.process_started_at == Some(born)
-                        && agent.spec.runtime == runtime
-                })
-                .filter_map(|agent| agent.spec.labels.get("session_id"))
-                .map(String::as_str)
-                .filter(|session| !session.is_empty())
-                .collect();
-            match sessions.len() {
-                0 => {}
-                1 => return sessions.first().map(|session| (*session).to_owned()),
-                _ => return None,
-            }
+        match hooks_session_once(backend, runtime, pid, born, left.min(HOOKS_POLL_TIMEOUT)).await {
+            SessionLookup::One(session) => return Some(session),
+            SessionLookup::Ambiguous => return None,
+            SessionLookup::None => {}
         }
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
@@ -360,18 +473,28 @@ pub async fn serve(client: Client, args: McpArgs) -> Result<()> {
         );
     }
     let native_context = native_identity::Context::detect(&args)?;
-    // One wait for a resumed session's hooks, shared by its registration and
-    // its channel's readiness: ten seconds from here, not ten each.
-    let hooks_deadline = tokio::time::Instant::now() + ResumeVouch::DEFAULT_WAIT;
-    let identity = match &native_context {
-        Some(context) => context.unbound_identity(),
-        None => establish_identity(&client, &args, hooks_deadline).await?,
+    let (identity, deferred, deferred_requested, already_vouched) = match &native_context {
+        Some(context) => (context.unbound_identity(), None, None, true),
+        None => match establish_identity_or_defer(&client, &args).await? {
+            Established::Bound {
+                identity,
+                already_vouched,
+            } => {
+                eprintln!(
+                    "agentdocker mcp: serving as {} ({})",
+                    identity.name, identity.id
+                );
+                (identity, None, None, already_vouched)
+            }
+            Established::Deferred {
+                identity,
+                deferred,
+                requested,
+            } => (identity, Some(deferred), Some(requested), false),
+        },
     };
-    eprintln!(
-        "agentdocker mcp: serving as {} ({})",
-        identity.name, identity.id
-    );
     let mut server = McpServer::new(client, identity).limit_by_roles();
+    server.deferred = deferred;
     // One mode, chosen once. A shared Codex host is detected only without
     // the bridge's variable, and the bridge's identity was checked against
     // its own ancestor above, so it comes before the channel: a session is
@@ -385,38 +508,61 @@ pub async fn serve(client: Client, args: McpArgs) -> Result<()> {
         None => Mode::Pull,
     };
     let claude_channel = server.mode.is_channel();
-    if claude_channel
-        && let Some(request) = server.identity.host_pid.and_then(parent_resume_request)
-    {
-        let wait = hooks_deadline.saturating_duration_since(tokio::time::Instant::now());
-        eprintln!(
-            "agentdocker mcp: the session asked to resume {}; waiting up to {}s for its hooks to say which session runs before binding input",
-            request.session.as_deref().unwrap_or("an earlier session"),
-            wait.as_secs()
-        );
-        server.resume_vouch = Some(ResumeVouch {
-            requested: request.session,
-            wait,
-        });
+    if claude_channel {
+        if let Some(requested) = deferred_requested {
+            if server.deferred_hooks_installed() {
+                eprintln!(
+                    "agentdocker mcp: the session asked to resume {}; deferring input binding until its hooks register (hooks installed)",
+                    requested.as_deref().unwrap_or("an earlier session"),
+                );
+            } else {
+                eprintln!(
+                    "agentdocker mcp: the session asked to resume {}; waiting up to {}s for its hooks to say which session runs before binding input",
+                    requested.as_deref().unwrap_or("an earlier session"),
+                    ResumeVouch::DEFAULT_WAIT.as_secs()
+                );
+            }
+            server.resume_vouch = Some(ResumeVouch {
+                requested,
+                wait: ResumeVouch::DEFAULT_WAIT,
+            });
+        } else if !already_vouched
+            && let Some(request) = server.identity().host_pid.and_then(parent_resume_request)
+        {
+            eprintln!(
+                "agentdocker mcp: the session asked to resume {}; waiting up to {}s for its hooks to say which session runs before binding input",
+                request.session.as_deref().unwrap_or("an earlier session"),
+                ResumeVouch::DEFAULT_WAIT.as_secs()
+            );
+            server.resume_vouch = Some(ResumeVouch {
+                requested: request.session,
+                wait: ResumeVouch::DEFAULT_WAIT,
+            });
+        }
     }
     // Transport shutdown preserves a live provider identity; cleanup below
     // only retires a registration whose owning process has ended.
     // Hold ownership through the final status write so a successor adapter's
     // ready report cannot be overwritten after this adapter releases its lock.
-    let channel_owner = if claude_channel {
-        Some(settle_start(&server, channel::acquire(&server.identity).await).await?)
+    let mut channel_owner = if claude_channel && !server.is_unbound_resume() {
+        Some(settle_start(&server, channel::acquire(&server.identity()).await).await?)
     } else {
         None
     };
-    let outcome = match &channel_owner {
-        Some(owner) => channel::serve(&server, &owner.token).await,
-        None => pump(&server).await,
+    let outcome = if claude_channel {
+        channel::serve(&server, &mut channel_owner).await
+    } else {
+        pump(&server).await
     };
-    if claude_channel && let Err(cause) = &outcome {
+    let final_identity = server.identity();
+    if claude_channel
+        && !final_identity.id.is_empty()
+        && let Err(cause) = &outcome
+    {
         if let Err(error) = crate::input_status::report(
             &server.backend,
-            &server.identity.id,
-            server.identity.host_started_at,
+            &final_identity.id,
+            final_identity.host_started_at,
             crate::input_status::paused(cause),
         )
         .await
@@ -424,6 +570,7 @@ pub async fn serve(client: Client, args: McpArgs) -> Result<()> {
             eprintln!("agentdocker channel: could not persist paused delivery status: {error:#}");
         }
     }
+    drop(channel_owner);
     server.shutdown().await;
     outcome
 }
@@ -449,13 +596,18 @@ async fn settle_start<B: Backend>(
         channel::Start::Failed { cause, held } => {
             let reason =
                 agentdocker_core::input::channel_not_started_reason(&format!("{cause:#}"));
-            if let Err(error) = crate::input_status::report(
-                &server.backend,
-                &server.identity.id,
-                server.identity.host_started_at,
-                agentdocker_core::InputReport::Paused { reason, retained: None },
-            )
-            .await
+            let identity = server.identity();
+            if !identity.id.is_empty()
+                && let Err(error) = crate::input_status::report(
+                    &server.backend,
+                    &identity.id,
+                    identity.host_started_at,
+                    agentdocker_core::InputReport::Paused {
+                        reason,
+                        retained: None,
+                    },
+                )
+                .await
             {
                 eprintln!("agentdocker channel: could not report the failed start: {error:#}");
             }
@@ -469,7 +621,21 @@ async fn settle_start<B: Backend>(
 async fn pump<B: Backend>(server: &McpServer<B>) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
+    let mut poll = tokio::time::interval(HOOKS_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) => line,
+                None => return Ok(()),
+            },
+            _ = poll.tick(), if server.is_unbound_resume() => {
+                if let Err(error) = server.try_bind_from_hooks_within(HOOKS_POLL_TIMEOUT).await {
+                    eprintln!("agentdocker mcp: could not register resumed session yet: {error:#}");
+                }
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -488,7 +654,6 @@ async fn pump<B: Backend>(server: &McpServer<B>) -> Result<()> {
             response.write(&server.backend, &mut stdout).await?;
         }
     }
-    Ok(())
 }
 
 async fn write_line(
@@ -519,14 +684,10 @@ fn codex_mcp_ancestor(mut pid: u32, table: &[agentdocker_host::procinfo::Process
     None
 }
 
-/// Reuse the identity of the agent that spawned us, or register a new one
-/// on behalf of the MCP host, waiting until `hooks_deadline` for a resumed
-/// host's hooks to name its session.
-async fn establish_identity(
-    client: &Client,
-    args: &McpArgs,
-    hooks_deadline: tokio::time::Instant,
-) -> Result<Identity> {
+/// Reuse the identity of the agent that spawned us, register immediately for a
+/// fresh or already-vouched session, or defer registration when a resumable
+/// vouching runtime started with a resume flag before its hooks registered.
+async fn establish_identity_or_defer(client: &Client, args: &McpArgs) -> Result<Established> {
     let inherited = std::env::var("AGENTDOCKER_AGENT_ID")
         .ok()
         .filter(|id| !id.is_empty());
@@ -552,12 +713,15 @@ async fn establish_identity(
                         "MCP server does not belong to the managed Codex input session"
                     );
                 }
-                Ok(Identity {
-                    id: agent.id.to_string(),
-                    name: agent.spec.name,
-                    registered_here: false,
-                    host_pid: agent.pid,
-                    host_started_at: agent.process_started_at,
+                Ok(Established::Bound {
+                    identity: Identity {
+                        id: agent.id.to_string(),
+                        name: agent.spec.name,
+                        registered_here: false,
+                        host_pid: agent.pid,
+                        host_started_at: agent.process_started_at,
+                    },
+                    already_vouched: false,
                 })
             }
             Ok(other) => bail!("unexpected reply to inspect: {other:?}"),
@@ -568,35 +732,81 @@ async fn establish_identity(
     }
 
     let host_pid = args.pid.unwrap_or_else(parent_id);
-    // A resumed session starts its MCP servers and runs its SessionStart
-    // hooks at once, and a hook that registers second joins the record its
-    // MCP server made, which counts as another agent's: the ended session it
-    // resumes is refused it. Only the hooks name the session that runs (this
-    // process's own CLAUDE_CODE_SESSION_ID, under the picker, names a fresh
-    // one that never does), so a server whose host resumes waits for their
-    // record of the host and joins it, naming its session. Past the wait it
-    // registers naming none, as a fresh session's server does.
-    let session = match (
-        parent_resume_request(host_pid),
-        agentdocker_host::procinfo::start_time(host_pid),
-    ) {
-        (Some(_), Some(born)) => {
-            eprintln!(
-                "agentdocker mcp: the session resumes an earlier one; waiting up to {}s for its hooks to name it before registering",
-                hooks_deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .as_secs()
-            );
-            let named = hooks_session(client, &args.runtime, host_pid, born, hooks_deadline).await;
-            if named.is_none() {
-                eprintln!(
-                    "agentdocker mcp: no hooks named the resumed session in time; registering without one"
-                );
-            }
-            named
+    let workdir = registration_workdir(&args.runtime, host_pid);
+    // A resumed session starts its MCP servers and runs its SessionStart hooks
+    // at once. Registering sessionless first would make the hook join a record
+    // created without a session id, which `fold_refusal` treats as another
+    // agent's record. Instead, check once for an existing hook registration;
+    // if none is there yet, stay unbound and keep answering `initialize`,
+    // `ping`, and `tools/list` while polling for the hook to register.
+    if agentdocker_core::runtime::vouches_session_identity(&args.runtime)
+        && let (Some(request), Some(born)) = (
+            parent_resume_request(host_pid),
+            agentdocker_host::procinfo::start_time(host_pid),
+        )
+    {
+        if let SessionLookup::One(session) =
+            hooks_session_once(client, &args.runtime, host_pid, born, HOOKS_POLL_TIMEOUT).await
+        {
+            let identity =
+                register_with_session(client, args, host_pid, workdir, Some(session)).await?;
+            return Ok(Established::Bound {
+                identity,
+                already_vouched: true,
+            });
         }
-        _ => None,
-    };
+        let hooks_installed = hooks_installed_for_runtime(&args.runtime, workdir.as_deref());
+        let tool_wait = if hooks_installed {
+            crate::hooks::HookBudgets::for_runtime(&args.runtime).session_start
+        } else {
+            HOOKLESS_RESUME_GRACE
+        };
+        let requested_label = request.session.as_deref().unwrap_or("an earlier session");
+        if hooks_installed {
+            eprintln!(
+                "agentdocker mcp: the session asked to resume {requested_label}; staying unbound until its hooks register (hooks installed)"
+            );
+        } else {
+            eprintln!(
+                "agentdocker mcp: the session asked to resume {requested_label}; staying unbound while waiting for its hooks to name it"
+            );
+        }
+        return Ok(Established::Deferred {
+            identity: Identity {
+                id: String::new(),
+                name: String::new(),
+                registered_here: false,
+                host_pid: Some(host_pid),
+                host_started_at: Some(born),
+            },
+            deferred: Arc::new(DeferredResume {
+                args: args.clone(),
+                host_pid,
+                born,
+                workdir,
+                requested: request.session.clone(),
+                hooks_installed,
+                tool_wait,
+                resolved: std::sync::Mutex::new(None),
+                gate: tokio::sync::Mutex::new(()),
+            }),
+            requested: request.session,
+        });
+    }
+    let identity = register_with_session(client, args, host_pid, workdir, None).await?;
+    Ok(Established::Bound {
+        identity,
+        already_vouched: false,
+    })
+}
+
+async fn register_with_session<B: Backend>(
+    backend: &B,
+    args: &McpArgs,
+    host_pid: u32,
+    workdir: Option<std::path::PathBuf>,
+    session: Option<String>,
+) -> Result<Identity> {
     let name = args
         .name
         .clone()
@@ -611,10 +821,9 @@ async fn establish_identity(
     // participant on the way out. Only the spec that was actually stored
     // carries this nonce, so finding it back is proof.
     let registrar = uuid::Uuid::new_v4().to_string();
-    let workdir = registration_workdir(&args.runtime, host_pid);
     let spec = registration_spec(args, name, &registrar, session, workdir);
-    match client
-        .call(&Request::Register {
+    match backend
+        .call(Request::Register {
             spec,
             pid: Some(host_pid),
             // Read here rather than by the daemon: this process is
@@ -725,7 +934,223 @@ impl<B: Backend> McpServer<B> {
             last_contact: std::sync::Mutex::new(None),
             resume_vouch: None,
             role_tools: None,
+            deferred: None,
         }
+    }
+
+    /// Current resolved identity (the deferred hook-bound identity once known,
+    /// otherwise the initial identity).
+    pub(crate) fn identity(&self) -> Identity {
+        if let Some(deferred) = &self.deferred
+            && let Some(resolved) = deferred
+                .resolved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            return resolved;
+        }
+        self.identity.clone()
+    }
+
+    /// Whether this server is a resumed session still waiting to bind.
+    pub(crate) fn is_unbound_resume(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|deferred| {
+            deferred
+                .resolved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        })
+    }
+
+    /// Whether the deferred resumed session's runtime has hooks installed in
+    /// user or project scope.
+    pub(crate) fn deferred_hooks_installed(&self) -> bool {
+        self.deferred
+            .as_ref()
+            .is_some_and(|deferred| deferred.hooks_installed)
+    }
+
+    async fn finish_bind(
+        &self,
+        deferred: &DeferredResume,
+        session: Option<String>,
+        sessionless_note: Option<&str>,
+    ) -> Result<Identity> {
+        if let Some(existing) = deferred
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(existing);
+        }
+        if let Some(note) = sessionless_note {
+            eprintln!("{note}");
+        }
+        let identity = register_with_session(
+            &self.backend,
+            &deferred.args,
+            deferred.host_pid,
+            deferred.workdir.clone(),
+            session,
+        )
+        .await?;
+        *deferred.resolved.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity.clone());
+        eprintln!(
+            "agentdocker mcp: serving as {} ({})",
+            identity.name, identity.id
+        );
+        if !identity.id.is_empty() {
+            *self.last_contact.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            crate::input_status::adapter_contact(
+                &self.backend,
+                &identity.id,
+                identity.host_started_at,
+                agentdocker_core::AdapterKind::Mcp,
+            )
+            .await;
+        }
+        Ok(identity)
+    }
+
+    /// Poll once (bounded by `timeout`) for a hook-registered session and bind
+    /// into it when present. The registration call itself is never cut short
+    /// by `timeout` once a session is observed.
+    pub(crate) async fn try_bind_from_hooks_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<BindAttempt> {
+        let Some(deferred) = &self.deferred else {
+            return Ok(BindAttempt::AlreadyBound);
+        };
+        if deferred
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Ok(BindAttempt::AlreadyBound);
+        }
+        let Ok(_guard) = deferred.gate.try_lock() else {
+            return Ok(BindAttempt::Pending);
+        };
+        if deferred
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Ok(BindAttempt::AlreadyBound);
+        }
+        let SessionLookup::One(session) = hooks_session_once(
+            &self.backend,
+            &deferred.args.runtime,
+            deferred.host_pid,
+            deferred.born,
+            timeout,
+        )
+        .await
+        else {
+            return Ok(BindAttempt::Pending);
+        };
+        if let Some(requested) = &deferred.requested
+            && requested != &session
+        {
+            eprintln!(
+                "agentdocker mcp: hooks name session {session}, not the {requested} the command line asked for; following the hooks"
+            );
+        }
+        self.finish_bind(deferred, Some(session.clone()), None)
+            .await?;
+        Ok(BindAttempt::Bound { session })
+    }
+
+    /// Bind a deferred resumed session without a session id after one final
+    /// poll for a hook registration (used only when hooks are not installed).
+    pub(crate) async fn bind_sessionless(&self, note: &str) -> Result<Option<Identity>> {
+        let Some(deferred) = &self.deferred else {
+            return Ok(None);
+        };
+        let _guard = deferred.gate.lock().await;
+        if deferred
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let session = match hooks_session_once(
+            &self.backend,
+            &deferred.args.runtime,
+            deferred.host_pid,
+            deferred.born,
+            HOOKS_POLL_TIMEOUT,
+        )
+        .await
+        {
+            SessionLookup::One(session) => Some(session),
+            SessionLookup::None | SessionLookup::Ambiguous => None,
+        };
+        let note = session.is_none().then_some(note);
+        let identity = self.finish_bind(deferred, session, note).await?;
+        Ok(Some(identity))
+    }
+
+    async fn wait_and_bind_for_tool(&self) -> Result<Identity, (i64, String)> {
+        let Some(deferred) = &self.deferred else {
+            return Ok(self.identity());
+        };
+        if let Some(resolved) = deferred
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(resolved);
+        }
+        let _guard = deferred.gate.lock().await;
+        if let Some(resolved) = deferred
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(resolved);
+        }
+        let deadline = tokio::time::Instant::now() + deferred.tool_wait;
+        if let Some(session) = hooks_session(
+            &self.backend,
+            &deferred.args.runtime,
+            deferred.host_pid,
+            deferred.born,
+            deadline,
+        )
+        .await
+        {
+            return self
+                .finish_bind(deferred, Some(session), None)
+                .await
+                .map_err(|err| (INTERNAL_ERROR, format!("{err:#}")));
+        }
+        if deferred.hooks_installed {
+            return Err((
+                RESUME_BINDING_PENDING,
+                format!(
+                    "agentdocker is waiting for {}'s SessionStart hook to register this resumed session so it does not split into a separate record (hooks are installed). Retry this tool call once startup finishes, or run `agentdocker setup --health` if hooks did not run.",
+                    deferred.args.runtime
+                ),
+            ));
+        }
+        let note = format!(
+            "agentdocker mcp: no hooks named the resumed session within {}ms and no hooks are installed; registering without a session id",
+            deferred.tool_wait.as_millis()
+        );
+        self.finish_bind(deferred, None, Some(&note))
+            .await
+            .map_err(|err| (INTERNAL_ERROR, format!("{err:#}")))
     }
 
     /// Offer each agent only the tools its roles name, as the person set
@@ -832,11 +1257,12 @@ impl<B: Backend> McpServer<B> {
     /// without us. So this only cleans up the case nothing else covers:
     /// a record we created for a host that is already gone.
     pub async fn shutdown(&self) {
-        if !self.identity.registered_here {
+        let identity = self.identity();
+        if !identity.registered_here || identity.id.is_empty() {
             return;
         }
-        if let Some(pid) = self.identity.host_pid {
-            let Some(expected) = self.identity.host_started_at else {
+        if let Some(pid) = identity.host_pid {
+            let Some(expected) = identity.host_started_at else {
                 // Without a verified birth, only the daemon can decide cleanup.
                 return;
             };
@@ -855,9 +1281,7 @@ impl<B: Backend> McpServer<B> {
         }
         let _ = self
             .backend
-            .call(Request::Deregister {
-                agent: self.identity.id.clone(),
-            })
+            .call(Request::Deregister { agent: identity.id })
             .await;
     }
 
@@ -871,8 +1295,8 @@ impl<B: Backend> McpServer<B> {
     }
 
     fn output_agent(&self) -> Option<String> {
-        (self.mode.native_host().is_none() && !self.identity.id.is_empty())
-            .then(|| self.identity.id.clone())
+        let id = self.identity().id;
+        (self.mode.native_host().is_none() && !id.is_empty()).then_some(id)
     }
 
     async fn incoming_output(&self, incoming: Value) -> Option<output::Reply> {
@@ -920,7 +1344,9 @@ impl<B: Backend> McpServer<B> {
 
         // A request from this MCP host is contact evidence, regardless of
         // whether its tools report working/idle. Never infer this from config.
+        let identity = self.identity();
         if self.mode.native_host().is_none()
+            && !identity.id.is_empty()
             && matches!(method, "initialize" | "ping" | "tools/list" | "tools/call")
         {
             let report = {
@@ -935,8 +1361,8 @@ impl<B: Backend> McpServer<B> {
             if report {
                 crate::input_status::adapter_contact(
                     &self.backend,
-                    &self.identity.id,
-                    self.identity.host_started_at,
+                    &identity.id,
+                    identity.host_started_at,
                     agentdocker_core::AdapterKind::Mcp,
                 )
                 .await;
@@ -959,7 +1385,7 @@ impl<B: Backend> McpServer<B> {
                         .is_some_and(|name| self.mode.lists(name))
                 });
                 // What the agent's roles offer it, on top of the rest.
-                if let Some(limit) = self.role_limit(&self.identity.id).await {
+                if let Some(limit) = self.role_limit(&identity.id).await {
                     tools.retain(|tool| {
                         tool["name"]
                             .as_str()
@@ -992,13 +1418,14 @@ impl<B: Backend> McpServer<B> {
         let version = requested
             .filter(|v| SUPPORTED_PROTOCOLS.contains(v))
             .unwrap_or(LATEST_PROTOCOL);
+        let identity = self.identity();
         let mut result = json!({
             "protocolVersion": version,
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "agentdocker", "version": env!("CARGO_PKG_VERSION") },
             "instructions": self.mode.instructions(
-                &self.identity.name,
-                &self.identity.id,
+                &identity.name,
+                &identity.id,
                 &self.project_name(),
             ),
         });
@@ -1078,6 +1505,10 @@ impl<B: Backend> McpServer<B> {
             bound.project_root = agent.project.map(|project| project.root);
             return bound.tool(name, arguments).await;
         }
+        if self.is_unbound_resume() {
+            let identity = self.wait_and_bind_for_tool().await?;
+            *output_agent = Some(identity.id);
+        }
         self.tool(name, arguments).await
     }
 
@@ -1087,10 +1518,11 @@ impl<B: Backend> McpServer<B> {
         if let Some(refusal) = self.mode.refusal(name) {
             return Err((INVALID_PARAMS, refusal));
         }
+        let identity = self.identity();
         // The tools every agent keeps need no reading; the rest are its
         // roles' to offer, refused here before anything reaches the daemon.
         if !agentdocker_core::role::ALWAYS_TOOLS.contains(&name)
-            && let Some(limit) = self.role_limit(&self.identity.id).await
+            && let Some(limit) = self.role_limit(&identity.id).await
             && !limit.tools.contains(name)
         {
             return Err((
@@ -1128,7 +1560,7 @@ impl<B: Backend> McpServer<B> {
         } else {
             arguments
         };
-        let me = self.identity.id.clone();
+        let me = identity.id.clone();
         // Listings answer with what an agent reads unless it asks for the
         // whole record.
         let verbose = arguments
@@ -1142,7 +1574,7 @@ impl<B: Backend> McpServer<B> {
                 crate::provider_status::report_bound(
                     &self.backend,
                     &me,
-                    self.identity.host_started_at,
+                    identity.host_started_at,
                     report,
                 )
                 .await
@@ -1688,7 +2120,7 @@ impl<B: Backend> McpServer<B> {
                     crate::input_status::report(
                         &self.backend,
                         &me,
-                        self.identity.host_started_at,
+                        identity.host_started_at,
                         agentdocker_core::InputReport::Received {
                             input: agentdocker_core::ReceivedInput {
                                 messages: messages.clone(),
@@ -1964,7 +2396,7 @@ impl<B: Backend> McpServer<B> {
         match self
             .backend
             .call(Request::Inspect {
-                agent: self.identity.id.clone(),
+                agent: self.identity().id,
             })
             .await
             .map_err(transport)?
@@ -2067,7 +2499,7 @@ impl<B: Backend> McpServer<B> {
         let Response::Questions { questions } = self
             .backend
             .call(Request::Questions {
-                agent: args.mine.then(|| self.identity.id.clone()),
+                agent: args.mine.then(|| self.identity().id),
             })
             .await
             .map_err(transport)?
@@ -2154,7 +2586,7 @@ impl<B: Backend> McpServer<B> {
             let response = self
                 .backend
                 .call(Request::DeliveryQueue {
-                    agent: self.identity.id.clone(),
+                    agent: self.identity().id,
                 })
                 .await
                 .map_err(transport)?;
@@ -6638,5 +7070,254 @@ mod tests {
             )])),
             "the hooks adapter got here first; not ours to remove"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_resume_respects_hook_install_state_and_serves_handshake_immediately() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct FakeState {
+            agents: Vec<agentdocker_core::AgentRecord>,
+            registers: Vec<Option<String>>,
+            contacts: Vec<String>,
+        }
+        struct FakeBackend(Arc<Mutex<FakeState>>);
+        impl Backend for FakeBackend {
+            async fn call(&self, request: Request) -> Result<Response> {
+                let mut state = self.0.lock().unwrap();
+                match request {
+                    Request::List { .. } => Ok(Response::Agents {
+                        agents: state.agents.clone(),
+                        aliases: Default::default(),
+                    }),
+                    Request::Register { spec, pid, .. } => {
+                        let session = spec.labels.get("session_id").cloned();
+                        state.registers.push(session.clone());
+                        if let Some(existing) = state.agents.iter().find(|a| {
+                            a.pid == pid && a.spec.labels.get("session_id") == session.as_ref()
+                        }) {
+                            return Ok(Response::Agent {
+                                agent: existing.clone(),
+                            });
+                        }
+                        let mut record =
+                            agentdocker_core::AgentRecord::new(spec, false, chrono::Utc::now());
+                        record.id = AgentId::from("sessionless-1");
+                        record.pid = pid;
+                        record.status = agentdocker_core::AgentStatus::Running;
+                        state.agents.push(record.clone());
+                        Ok(Response::Agent { agent: record })
+                    }
+                    Request::Inspect { agent } => {
+                        let found = state
+                            .agents
+                            .iter()
+                            .find(|a| a.id.as_str() == agent)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                let mut r = agentdocker_core::AgentRecord::new(
+                                    Default::default(),
+                                    false,
+                                    chrono::Utc::now(),
+                                );
+                                r.id = AgentId::from(agent);
+                                r
+                            });
+                        Ok(Response::Agent { agent: found })
+                    }
+                    Request::ReportAdapter { agent, .. } => {
+                        state.contacts.push(agent);
+                        Ok(Response::Ok)
+                    }
+                    Request::RecordEmission { .. } => Ok(Response::Ok),
+                    _ => Ok(Response::Ok),
+                }
+            }
+        }
+
+        let born = chrono::Utc::now();
+        let make_server =
+            |state: Arc<Mutex<FakeState>>, hooks_installed: bool, tool_wait: Duration| {
+                let mut server = McpServer::new(
+                    FakeBackend(state),
+                    Identity {
+                        id: String::new(),
+                        name: String::new(),
+                        registered_here: false,
+                        host_pid: Some(4242),
+                        host_started_at: Some(born),
+                    },
+                );
+                server.deferred = Some(Arc::new(super::DeferredResume {
+                    args: McpArgs {
+                        name: None,
+                        runtime: "antigravity".into(),
+                        provider: None,
+                        model: None,
+                        pid: Some(4242),
+                        claude_channel: false,
+                    },
+                    host_pid: 4242,
+                    born,
+                    workdir: None,
+                    requested: Some("conv-9".into()),
+                    hooks_installed,
+                    tool_wait,
+                    resolved: Mutex::new(None),
+                    gate: tokio::sync::Mutex::new(()),
+                }));
+                server
+            };
+
+        // 1. Hooks installed: handshake/ping/tools/list answer immediately while unbound;
+        //    tools/call waits and returns -32000 without registering sessionless;
+        //    once hooks register, tools/call binds to the canonical record and succeeds.
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let server = make_server(state.clone(), true, Duration::from_millis(120));
+        let init = server
+            .handle(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+            .await
+            .unwrap();
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("resuming"), "{instructions}");
+        assert!(!instructions.contains("``"), "{instructions}");
+        let ping = server
+            .handle(json!({"jsonrpc":"2.0","id":2,"method":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(ping["result"], json!({}));
+        let list = server
+            .handle(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+            .await
+            .unwrap();
+        assert!(list["result"]["tools"].is_array());
+        assert!(state.lock().unwrap().registers.is_empty());
+        assert!(state.lock().unwrap().contacts.is_empty());
+
+        let pending_err = server
+            .handle(json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"whoami","arguments":{}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            pending_err["error"]["code"],
+            json!(super::RESUME_BINDING_PENDING)
+        );
+        assert!(server.is_unbound_resume());
+        assert!(
+            state.lock().unwrap().registers.is_empty(),
+            "hooks installed must never create a sessionless record on timeout"
+        );
+
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut spec = AgentSpec {
+                name: "agy-keep".into(),
+                runtime: "antigravity".into(),
+                ..Default::default()
+            };
+            spec.labels.insert("session_id".into(), "conv-9".into());
+            let mut record = agentdocker_core::AgentRecord::new(spec, false, born);
+            record.id = AgentId::from("canon-9");
+            record.pid = Some(4242);
+            record.process_started_at = Some(born);
+            record.status = agentdocker_core::AgentStatus::Running;
+            state_bg.lock().unwrap().agents.push(record);
+        });
+        let who = server
+            .handle(json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"whoami","arguments":{}}
+            }))
+            .await
+            .unwrap();
+        assert!(who.get("error").is_none(), "{who}");
+        assert!(!server.is_unbound_resume());
+        assert_eq!(server.identity().id, "canon-9");
+        assert_eq!(state.lock().unwrap().registers, vec![Some("conv-9".into())]);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .contacts
+                .contains(&"canon-9".to_owned())
+        );
+
+        // 2. Hooks NOT installed: tools/call falls back to sessionless after grace.
+        let hookless_state = Arc::new(Mutex::new(FakeState::default()));
+        let hookless = make_server(hookless_state.clone(), false, Duration::from_millis(80));
+        let fallback = hookless
+            .handle(json!({
+                "jsonrpc":"2.0","id":6,"method":"tools/call",
+                "params":{"name":"whoami","arguments":{}}
+            }))
+            .await
+            .unwrap();
+        assert!(fallback.get("error").is_none(), "{fallback}");
+        assert!(!hookless.is_unbound_resume());
+        assert_eq!(hookless.identity().id, "sessionless-1");
+        assert_eq!(hookless_state.lock().unwrap().registers, vec![None]);
+
+        // 3. Setup-state detection across user scope, project scope, and OpenCode plugin.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let mut roots = agentdocker_host::runtimes::Roots::from_env();
+        roots.home = home.clone();
+        roots.claude_config_dir = None;
+        roots.codex_home = None;
+        assert!(!super::hooks_installed_with_roots(
+            "antigravity",
+            &roots,
+            Some(&work)
+        ));
+        assert!(!super::hooks_installed_with_roots(
+            "claude-code",
+            &roots,
+            Some(&work)
+        ));
+        assert!(!super::hooks_installed_with_roots(
+            "opencode",
+            &roots,
+            Some(&work)
+        ));
+        assert!(!super::hooks_installed_with_roots(
+            "gemini-cli",
+            &roots,
+            Some(&work)
+        ));
+
+        let proj_hooks = work.join(".agents/hooks.json");
+        std::fs::create_dir_all(proj_hooks.parent().unwrap()).unwrap();
+        let agy_doc = json!({
+            "agentdocker": {
+                "SessionStart": [{
+                    "type": "command",
+                    "command": "agentdocker hook antigravity"
+                }]
+            }
+        });
+        std::fs::write(&proj_hooks, serde_json::to_vec(&agy_doc).unwrap()).unwrap();
+        assert!(!super::hooks_installed_with_roots(
+            "antigravity",
+            &roots,
+            None
+        ));
+        assert!(super::hooks_installed_with_roots(
+            "antigravity",
+            &roots,
+            Some(&work)
+        ));
+
+        let user_oc = crate::opencode_plugin::path(&roots);
+        std::fs::create_dir_all(user_oc.parent().unwrap()).unwrap();
+        std::fs::write(&user_oc, "// plugin").unwrap();
+        assert!(super::hooks_installed_with_roots("opencode", &roots, None));
     }
 }

@@ -8212,12 +8212,21 @@ impl State {
             return fresh;
         };
         // Ended on a record is not enough: the process it named must be
-        // gone, or this is two lives of one session at once.
+        // gone, or this is two lives of one session at once. Likewise, any
+        // transient PTY controller binding on an ended record must belong to
+        // a dead controller before it is cleared on fold.
+        let mut unbound_ids = Vec::new();
         for record in earlier.iter().chain(std::iter::once(prior)) {
             if record.pid.is_some_and(|old| {
                 procinfo::alive(old) && same_process(old, record.process_started_at)
             }) {
                 return fresh;
+            }
+            if let Some(binding) = &record.input_binding {
+                if binding::is_running(&binding.controller) {
+                    return fresh;
+                }
+                unbound_ids.push(record.id.clone());
             }
         }
         // Nothing any folded record did is lost: one that holds leases,
@@ -8276,8 +8285,24 @@ impl State {
         canonical.adapter_contacts = fresh.adapter_contacts.clone();
         canonical.queue_read = fresh.queue_read.clone();
         canonical.provider_availability = None;
+        canonical.standby = fresh.standby.clone();
+        canonical.pty_channel = fresh.pty_channel.clone();
+        canonical.input_binding = fresh.input_binding.clone();
+        canonical.conversation = fresh.conversation.clone().or_else(|| {
+            (prior.conversation.as_deref() == Some(session.as_str())).then(|| session.clone())
+        });
+        let prior_roles = prior.roles();
+        let fresh_roles: Vec<String> = fresh
+            .roles()
+            .into_iter()
+            .filter(|role| !prior_roles.contains(role))
+            .map(str::to_owned)
+            .collect();
         for record in &folded {
             for (key, value) in &record.spec.labels {
+                if key == agentdocker_core::agent::ROLE_LABEL {
+                    continue;
+                }
                 canonical
                     .spec
                     .labels
@@ -8292,19 +8317,47 @@ impl State {
             }
         }
         let retired: Vec<AgentId> = folded.iter().map(|record| record.id.clone()).collect();
+        let extra_events: Vec<EventKind> = unbound_ids
+            .iter()
+            .map(|agent| EventKind::InputUnbound {
+                agent: agent.clone(),
+                reason: "cleared dead PTY controller binding on session resume".into(),
+            })
+            .collect();
         let kind = EventKind::SessionResumed {
             agent: prior.id.clone(),
             retired: retired.clone(),
             session,
             pid,
         };
-        match self.commit_fold(canonical, &retired, kind, now) {
+        let canonical = match self.commit_fold_events(
+            canonical,
+            &retired,
+            extra_events,
+            kind,
+            now,
+            &unbound_ids,
+        ) {
             Ok(canonical) => canonical,
             Err(error) => {
                 info!(agent = %prior.id, %error, "a session's return was not folded");
-                fresh
+                return fresh;
+            }
+        };
+        if !fresh_roles.is_empty() {
+            match self.apply_role_assignment(&canonical.id, &fresh_roles, &[], &[]) {
+                Ok(updated) => return updated,
+                Err(response) => {
+                    info!(
+                        agent = %canonical.id,
+                        roles = ?fresh_roles,
+                        ?response,
+                        "could not apply fresh record's roles after session resume"
+                    );
+                }
             }
         }
+        canonical
     }
 
     /// Retire `retired` into `canonical`, which already carries what it
@@ -8314,12 +8367,25 @@ impl State {
     /// name it, their cursors go, and questions and channel memberships in
     /// memory follow the store. Nothing changes on a refusal, which is
     /// returned.
+    #[cfg(test)]
     fn commit_fold(
         &mut self,
         canonical: AgentRecord,
         retired: &[AgentId],
         kind: EventKind,
         now: chrono::DateTime<Utc>,
+    ) -> Result<AgentRecord, String> {
+        self.commit_fold_events(canonical, retired, Vec::new(), kind, now, &[])
+    }
+
+    fn commit_fold_events(
+        &mut self,
+        canonical: AgentRecord,
+        retired: &[AgentId],
+        extra_events: Vec<EventKind>,
+        kind: EventKind,
+        now: chrono::DateTime<Utc>,
+        clear_controller_pins: &[AgentId],
     ) -> Result<AgentRecord, String> {
         let kept = canonical.id.clone();
         let plan = self
@@ -8330,14 +8396,19 @@ impl State {
         // (the same broadcast reached more than one life), so a reopen
         // delivers exactly what memory does now.
         let merged = plan.queue.clone();
+        let mut events: Vec<Event> = extra_events
+            .into_iter()
+            .map(|extra| Event::new(extra, now))
+            .collect();
+        events.push(Event::new(kind, now));
         // Memory moves only on a committed write: a fenced daemon skips
         // the write and leaves the records as they were, and they stand
         // until a later attempt after the transfer folds them.
-        let committed = self.transition(
+        let committed = self.commit(
             "record fold",
-            Event::new(kind, now),
-            |store, event| store.write_resume(&plan, event),
-            |state| {
+            events,
+            |store, events| store.write_resume_events(&plan, events),
+            |state, _, ()| {
                 match state.registry.fold_into(retired, &kept) {
                     Ok(_) => {}
                     Err(error) => {
@@ -8345,6 +8416,9 @@ impl State {
                         // must follow them.
                         error!(%error, "folding records into one");
                     }
+                }
+                for id in clear_controller_pins {
+                    state.controller_pins.remove(id);
                 }
                 *state.registry.get_mut(&kept).expect("canonical record") = canonical.clone();
                 let project = canonical.project.as_ref().map(ProjectRef::id);

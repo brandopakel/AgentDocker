@@ -842,6 +842,7 @@ mod unix_suite {
             ("row_08_idle_wake", row_08_idle_wake),
             ("row_09_managed_launch", row_09_managed_launch),
             ("row_10_truthful_status", row_10_truthful_status),
+            ("row_11_resume_own_record", row_11_resume_own_record),
             (
                 "antigravity_chained_standby_falls_short_of_idle_wake_and_reads_partial",
                 antigravity_chained_standby_falls_short_of_idle_wake_and_reads_partial,
@@ -1264,6 +1265,27 @@ mod unix_suite {
                 capability: Capability::TruthfulStatus,
                 run: truthful_status_mcp_only::<DockerAgent>,
             },
+            // Row 11: ResumeOwnRecord
+            ConformanceCase {
+                runtime: "claude-code",
+                capability: Capability::ResumeOwnRecord,
+                run: resume_own_record_claude_code,
+            },
+            ConformanceCase {
+                runtime: "codex",
+                capability: Capability::ResumeOwnRecord,
+                run: resume_own_record_codex,
+            },
+            ConformanceCase {
+                runtime: "antigravity",
+                capability: Capability::ResumeOwnRecord,
+                run: resume_own_record_antigravity,
+            },
+            ConformanceCase {
+                runtime: "opencode",
+                capability: Capability::ResumeOwnRecord,
+                run: resume_own_record_opencode,
+            },
         ];
 
         if cfg!(target_os = "macos") {
@@ -1443,6 +1465,9 @@ mod unix_suite {
     }
     fn row_10_truthful_status() {
         run_row(Capability::TruthfulStatus);
+    }
+    fn row_11_resume_own_record() {
+        run_row(Capability::ResumeOwnRecord);
     }
 
     // --- Runtime traits for typed per-runtime cases ---
@@ -4270,6 +4295,187 @@ mod unix_suite {
         );
     }
 
+    // --- Row 11: ResumeOwnRecord ---
+
+    fn resume_own_record_hook(
+        env: &Env,
+        bin: &str,
+        runtime: &str,
+        resume_args: &[&str],
+        session_id: &str,
+        make_event: impl Fn(&Path) -> Value,
+    ) {
+        let proj = env.fresh_git_project(&format!("resume-{runtime}"));
+        let event = make_event(&proj);
+        let mut drv1 = env.spawn_driver(bin, &[], &proj);
+        let first = drv1.ask(&json!({
+            "kind": "hook",
+            "runtime": runtime,
+            "cwd": proj,
+            "event": event,
+        }));
+        assert_eq!(first["status"], 0, "{first}");
+        let id = find_live_agent(env, runtime, session_id)["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let name = env.next_id(&format!("keep-{runtime}"));
+        assert_eq!(
+            env.rpc(json!({"op": "rename", "agent": id, "name": name}))["type"],
+            "agent"
+        );
+        assert_eq!(
+            env.rpc(json!({
+                "op": "role_save",
+                "from": "user",
+                "project": proj,
+                "role": "reviewer",
+                "name": "Reviewer",
+                "tools": [],
+            }))["type"],
+            "role_def"
+        );
+        assert_eq!(
+            env.rpc(json!({
+                "op": "role_assign",
+                "from": "user",
+                "agent": id,
+                "add": ["reviewer"],
+                "remove": [],
+            }))["type"],
+            "agent"
+        );
+        assert_eq!(
+            env.rpc(json!({
+                "op": "send",
+                "from": "user",
+                "to": id,
+                "kind": "chat",
+                "payload": "welcome back",
+            }))["type"],
+            "sent"
+        );
+        assert_eq!(
+            env.rpc(json!({"op": "deregister", "agent": id}))["type"],
+            "agent"
+        );
+        drop(drv1);
+
+        let mut drv2 = env.spawn_driver(bin, resume_args, &proj);
+        let second = drv2.ask(&json!({
+            "kind": "hook",
+            "runtime": runtime,
+            "cwd": proj,
+            "event": event,
+        }));
+        assert_eq!(second["status"], 0, "{second}");
+        let resumed = find_live_agent(env, runtime, session_id);
+        assert_eq!(
+            resumed["id"], id,
+            "{runtime} must resume its own record: {resumed}"
+        );
+        assert_eq!(resumed["spec"]["name"], name, "{resumed}");
+        assert_eq!(resumed["spec"]["labels"]["role"], "reviewer", "{resumed}");
+        assert_eq!(
+            resumed["pid"].as_u64().unwrap() as u32,
+            drv2.pid,
+            "{resumed}"
+        );
+    }
+
+    fn resume_own_record_claude_code(env: &Env) {
+        let sid = env.next_id("claude-res");
+        resume_own_record_hook(
+            env,
+            "claude",
+            "claude-code",
+            &["--resume", &sid],
+            &sid,
+            |proj| {
+                json!({
+                    "hook_event_name": "SessionStart",
+                    "session_id": sid,
+                    "cwd": proj,
+                })
+            },
+        );
+    }
+
+    fn resume_own_record_codex(env: &Env) {
+        let sid = env.next_id("codex-res");
+        resume_own_record_hook(env, "codex", "codex", &["resume", &sid], &sid, |proj| {
+            json!({
+                "hook_event_name": "SessionStart",
+                "session_id": sid,
+                "cwd": proj,
+            })
+        });
+    }
+
+    fn resume_own_record_antigravity(env: &Env) {
+        let cid = env.next_id("agy-res");
+        let eq_flag = format!("--conversation={cid}");
+        resume_own_record_hook(env, "agy", "antigravity", &[&eq_flag], &cid, |proj| {
+            json!({
+                "hookEventName": "SessionStart",
+                "conversationId": cid,
+                "cwd": proj,
+            })
+        });
+    }
+
+    fn resume_own_record_opencode(env: &Env) {
+        let proj = env.fresh_git_project("resume-opencode");
+        let sid = env.next_id("oc-res");
+        let name = env.next_id("keep-oc");
+        let script1 = format!(
+            r#"
+            const hooks = await AgentDocker({{
+              directory: {dir},
+              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
+            }});
+            const out = {{ system: [] }};
+            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, out);
+            const listed = await rpc({{ op: "list", all: false }});
+            const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
+            await rpc({{ op: "rename", agent: me.id, name: {name} }});
+            await rpc({{ op: "role_save", from: "user", project: {dir}, role: "reviewer", name: "Reviewer", tools: [] }});
+            await rpc({{ op: "role_assign", from: "user", agent: me.id, add: ["reviewer"], remove: [] }});
+            await rpc({{ op: "deregister", agent: me.id }});
+            console.log(JSON.stringify({{ id: me.id }}));
+            "#,
+            dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
+            sid = serde_json::to_string(&sid).unwrap(),
+            name = serde_json::to_string(&name).unwrap(),
+        );
+        let first = run_opencode_js(env, &proj, &script1);
+        let id = first["id"].as_str().unwrap().to_owned();
+
+        let script2 = format!(
+            r#"
+            const hooks = await AgentDocker({{
+              directory: {dir},
+              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
+            }});
+            const out = {{ system: [] }};
+            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, out);
+            const listed = await rpc({{ op: "list", all: false }});
+            const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
+            await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
+            console.log(JSON.stringify({{ me }}));
+            "#,
+            dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
+            sid = serde_json::to_string(&sid).unwrap(),
+        );
+        let second = run_opencode_js(env, &proj, &script2);
+        assert_eq!(second["me"]["id"], id, "{second}");
+        assert_eq!(second["me"]["spec"]["name"], name, "{second}");
+        assert_eq!(
+            second["me"]["spec"]["labels"]["role"], "reviewer",
+            "{second}"
+        );
+    }
+
     fn runtimes_cli_and_json_report_support_tier_and_missing_capabilities() {
         let env = Env::start();
         let proj = env.fresh_git_project("runtimes-cli");
@@ -4302,6 +4508,14 @@ mod unix_suite {
             by_name("opencode").missing_capabilities,
             vec![Capability::ModelReport, Capability::ManagedLaunch]
         );
+        for mcp_only in ["gemini-cli", "cursor", "windsurf", "docker-agent"] {
+            assert!(
+                by_name(mcp_only)
+                    .missing_capabilities
+                    .contains(&Capability::ResumeOwnRecord),
+                "{mcp_only} should list resume own record as missing"
+            );
+        }
         assert_eq!(by_name("aider").support_tier, SupportTier::InventoryOnly);
     }
 }
