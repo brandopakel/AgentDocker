@@ -198,6 +198,20 @@ pub fn readable_failure(text: &str) -> std::borrow::Cow<'_, str> {
     ))
 }
 
+/// Quote stored controls identically in a journal line and in a column
+/// showing one of its parts.
+pub fn escape_line(text: &str) -> String {
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
 impl JournalEntry {
     /// One line without a timestamp: `codex-1 [feat/x] released src/a.rs,
     /// src/b.rs (+3 more): "rewrote the tokenizer"`.
@@ -206,7 +220,22 @@ impl JournalEntry {
             Some(branch) => format!("{} [{branch}]", self.agent_name),
             None => self.agent_name.clone(),
         };
-        let line = match self.kind {
+        escape_line(&format!("{who} {}", self.body("released")))
+    }
+
+    /// The part following the author and branch, for History's separate
+    /// columns. Use the person's wording for giving a lease back.
+    pub fn history_body(&self) -> String {
+        let release = if self.paths.is_empty() {
+            "finished"
+        } else {
+            "finished with"
+        };
+        escape_line(&self.body(release))
+    }
+
+    fn body(&self, release: &str) -> String {
+        match self.kind {
             JournalKind::Release => {
                 let named: Vec<String> = self
                     .paths
@@ -215,37 +244,28 @@ impl JournalEntry {
                     .map(|p| p.display().to_string())
                     .collect();
                 let more = self.paths_total.saturating_sub(named.len());
-                let mut text = format!("{who} released {}", named.join(", "));
+                let mut text = format!("{release} {}", named.join(", "));
                 if more > 0 {
                     text.push_str(&format!(" (+{more} more)"));
                 }
                 if named.is_empty() {
-                    text = format!("{who} released");
+                    text = release.to_owned();
                 }
                 match self.summary_source {
                     SummarySource::Synthesised => text,
                     _ => format!("{text}: \"{}\"", self.summary),
                 }
             }
-            JournalKind::Note => format!("{who} noted: \"{}\"", self.summary),
+            JournalKind::Note => format!("noted: \"{}\"", self.summary),
             // A leave written before failures were put in words may carry
             // an exit report's fields; the line says it in words, the
             // stored summary stays as it was.
-            JournalKind::Leave => format!("{who} {}", readable_failure(&self.summary)),
+            JournalKind::Leave => readable_failure(&self.summary).into_owned(),
             JournalKind::Commit
             | JournalKind::Join
             | JournalKind::Handoff
-            | JournalKind::Review => format!("{who} {}", self.summary),
-        };
-        let mut escaped = String::new();
-        for ch in line.chars() {
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                escaped.extend(ch.escape_default());
-            } else {
-                escaped.push(ch);
-            }
+            | JournalKind::Review => self.summary.clone(),
         }
-        escaped
     }
 
     /// `line()` with a relative time in front: `- 4m ago   codex-1 …`.
@@ -825,6 +845,28 @@ mod tests {
             head_after: None,
             changes: None,
         }
+    }
+
+    #[test]
+    fn history_separates_the_actor_without_editing_their_name_or_summary() {
+        use JournalKind::*;
+        for kind in [Commit, Note, Release, Handoff, Join, Leave, Review] {
+            let mut e = entry(kind, "name released [old]\n\x1b", SummarySource::Explicit);
+            e.agent_name = "name released [old]".into();
+            let body = e.history_body();
+            let prefix = "name released [old] [feat/x] ";
+            let journal_body = if kind == Release {
+                assert!(body.starts_with("finished with src/a.rs, src/b.rs, src/c.rs (+2 more)"));
+                body.replacen("finished with", "released", 1)
+            } else {
+                body.clone()
+            };
+            assert_eq!(e.line(), format!("{prefix}{journal_body}"));
+            assert!(!body.chars().any(char::is_control));
+        }
+        let mut bare = entry(Release, "paths", SummarySource::Synthesised);
+        bare.paths.clear();
+        assert_eq!(bare.history_body(), "finished");
     }
 
     #[test]

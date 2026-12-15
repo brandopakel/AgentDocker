@@ -153,9 +153,12 @@ closes and the train disappears. *Not delivered* stays visible. When only
 some deliveries fail, the train stays at sent and the chip gives the count.
 
 **Agents** opens the
-session list and **Board** the project's cards. **More** opens a menu of History,
-Files in use, Usage, AgentDocker commands and the project's Pin and Forget; the tab takes the name of the screen on view and is underlined only
-while one of those screens is open. **Pause…**, the project terminal and
+session list and **Board** the project's cards. **More** opens a bordered menu
+under the tab with Plans, History, Files in use, Usage, AgentDocker commands,
+Pin or Unpin project, and Forget project. The current screen is highlighted
+in the menu and announced as selected. The tab takes its name and is
+underlined while one of those screens is open. Enter opens the menu from
+the keyboard with focus on History. Escape returns focus to the tab. **Pause…**, the project terminal and
 **Open in…** (when an editor is installed), as icons named in their tooltips,
 and **Launch agent…**, the one labelled action, stay in the header on every
 project screen; the chevron
@@ -842,7 +845,17 @@ Project tabs provide:
 - **Chat:** the shared project conversation with current agents and terminal actions.
 - **Agents:** current sessions, connection details and reconnect actions.
 - **Board:** the project's cards, lane by lane.
-- **More → History:** the recent durable journal.
+- **More → History** shows the recent journal, newest first. Each station on
+  the line is one event. Local days divide the list. Point at the time for
+  the full moment and age. The row gives the author, kind, card when known
+  and what happened, including the branch, short commit and worktree when
+  recorded. Long entries wrap. A coloured station and matching card label
+  mean the event names that card. A task reference takes precedence over
+  the summary. With no task reference, a single distinct card key in the
+  summary can identify it. Only cards already loaded for this project
+  count. An unknown or ambiguous reference leaves the station in plain ink.
+  The line draws once when History opens. Reduced motion shows it at once,
+  as does a refresh.
 - **More → Files in use:** current leases, one row each: the holder's mark
   (who holds it, in what mode and why, on its tooltip), the path from the
   project's root, and a thin meter of the time left (*4m left* on its
@@ -850,7 +863,7 @@ Project tabs provide:
 - **More → AgentDocker commands:** the real bundled `agentdocker` CLI in the selected project folder:
   a **Command** field and **Run command** (with *Running* beside it while a
   command runs), and the output under them once a command has said
-  something; no heading, since the More tab names the screen. It keeps
+  something. It keeps
   command history and output with a bounded execution deadline.
 - **More → Usage:** the tokens the providers reported for this project's
   sessions over the last 24 hours, 7 or 30 days, one row per agent, model,

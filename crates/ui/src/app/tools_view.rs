@@ -1910,10 +1910,9 @@ impl App {
         let quiet = mix(ink, ground, 0.25);
         let prompt = prompt_ink(palette);
         let size = self.settings.terminal_size;
-        // No heading: the More tab names the screen. A command running is
-        // said beside the button that runs another.
+        // A running command is named beside the button that runs another.
         let mut line = row![
-            text("$").size(15).font(style::MONO).color(c.amber),
+            text("$").size(15).font(style::MONO_BOLD).color(c.text),
             input(
                 "console-command",
                 "Command",

@@ -82,8 +82,6 @@ pub enum Icon {
     Copy,
     /// An arrow into a tray: an update.
     Download,
-    /// A hash: a channel.
-    Hash,
     /// A circle half filled: light or dark appearance.
     Contrast,
     // board, history, files in use, usage
@@ -399,19 +397,6 @@ impl Glyph {
                     b.line_to(p(13.5, 11.0));
                 });
                 frame.stroke(&arrow, stroke);
-            }
-            Icon::Hash => {
-                let hash = Path::new(|b| {
-                    b.move_to(p(6.5, 2.5));
-                    b.line_to(p(5.0, 13.5));
-                    b.move_to(p(11.0, 2.5));
-                    b.line_to(p(9.5, 13.5));
-                    b.move_to(p(3.0, 6.0));
-                    b.line_to(p(13.5, 6.0));
-                    b.move_to(p(2.5, 10.0));
-                    b.line_to(p(13.0, 10.0));
-                });
-                frame.stroke(&hash, stroke);
             }
             Icon::Contrast => {
                 frame.stroke(&Path::circle(p(8.0, 8.0), 5.5), stroke);

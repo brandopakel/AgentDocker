@@ -603,6 +603,8 @@ pub enum Kind {
     /// A word in a line — a name to hand to, an archive link: the quiet
     /// look at its own width, so several sit side by side.
     Inline,
+    /// A destination in More. The current screen reverses the ink.
+    More,
     /// A project switch in the black header.
     Tab,
     /// An action with a cost that has already been armed once: solid red.
@@ -645,6 +647,8 @@ fn button_style(
         (Kind::Primary, _) => (c.primary, c.on_primary, clear),
         (Kind::Danger, _) => (c.danger, iced::Color::WHITE, clear),
         (Kind::Destructive, _) => (clear, c.red, clear),
+        (Kind::More, true) => (c.text, c.overlay, clear),
+        (Kind::More, false) => (clear, c.text, clear),
         (Kind::Tab, _) => {
             let (fill, ink) = c.tab(selected);
             (fill, ink, clear)
@@ -671,7 +675,7 @@ fn button_style(
             (Kind::Danger, _) => mix(c.danger, iced::Color::BLACK, amount * 1.6),
             (Kind::Destructive, _) => alpha(c.red, amount * 2.0),
             (Kind::Tab, _) => mix(background, text, amount * 2.0),
-            (Kind::Segment, true) => background,
+            (Kind::More | Kind::Segment, true) => background,
             (Kind::Nav, true) => mix(c.raised, c.text, amount * 0.5),
             (Kind::Secondary | Kind::Quiet | Kind::Inline | Kind::Ghost, true) => {
                 mix(c.raised, c.text, amount)
@@ -699,7 +703,7 @@ fn button_style(
         border: Border {
             color: border,
             width: if border.a > 0.0 { 1.0 } else { 0.0 },
-            radius: if kind == Kind::Tab {
+            radius: if matches!(kind, Kind::Tab | Kind::More) {
                 0.0
             } else if kind == Kind::Nav {
                 RADIUS_MD
@@ -858,7 +862,10 @@ pub fn custom<'a>(
     padding: [u16; 2],
 ) -> Element<'a, Message> {
     // Rows take the row's whole width; everything else its own.
-    let width = if matches!(kind, Kind::Quiet | Kind::Nav | Kind::Destructive) {
+    let width = if matches!(
+        kind,
+        Kind::Quiet | Kind::Nav | Kind::Destructive | Kind::More
+    ) {
         Length::Fill
     } else {
         Length::Shrink
@@ -992,7 +999,10 @@ fn build<'a>(spec: Spec<'a>) -> Element<'a, Message> {
         });
     Control {
         content: content.into(),
-        semantic: Semantic::button(id, label, message),
+        semantic: Semantic {
+            selected: (kind == Kind::More).then_some(selected),
+            ..Semantic::button(id, label, message)
+        },
         button: true,
     }
     .into()

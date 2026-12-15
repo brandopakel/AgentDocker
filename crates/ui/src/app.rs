@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 mod activity_meter;
 mod alerts;
 mod board;
+mod card_keys;
 mod chip;
 mod forms;
 mod icons;
@@ -1581,6 +1582,7 @@ impl App {
                         );
                         self.journal = merged.into_values().rev().take(JOURNAL_WINDOW).collect();
                         self.journal.reverse();
+                        self.shell.motion.journal_refreshed();
                     }
                 }
                 // The session whose log was asked for last, and the
@@ -2708,6 +2710,7 @@ impl App {
                     && self.journal.last().is_none_or(|last| last.seq < entry.seq) =>
             {
                 self.journal.push(entry.clone());
+                self.shell.motion.journal_refreshed();
                 let excess = self.journal.len().saturating_sub(JOURNAL_WINDOW);
                 self.journal.drain(..excess);
             }
@@ -2893,30 +2896,15 @@ impl App {
     /// Journal lines name agents as they registered; show them as people
     /// read them. The author is found by id, never by name: two records can
     /// share a name and only one of them wrote the line.
-    fn journal_line(&self, entry: &agentdocker_core::JournalEntry) -> String {
-        // The journal's own line is what agents read ("released" is their
-        // word for handing a lease back); a person reads what happened.
-        let mut line = entry.line();
-        if entry.kind == agentdocker_core::JournalKind::Release {
-            line = if entry.paths.is_empty() {
-                line.replacen(" released", " finished", 1)
-            } else {
-                line.replacen(" released ", " finished with ", 1)
-            };
-        }
-        let Some(id) = entry.agent.as_ref() else {
-            return line;
-        };
-        let id = self.canonical_agent(id.as_str());
-        let Some(agent) = self.agents.iter().find(|a| a.id.as_str() == id) else {
-            return line;
-        };
-        let shown = self.display_name(agent);
-        if shown == entry.agent_name {
-            line
-        } else {
-            line.replacen(&entry.agent_name, &shown, 1)
-        }
+    fn journal_author(&self, entry: &JournalEntry) -> String {
+        let agent = entry.agent.as_ref().and_then(|id| {
+            let id = self.canonical_agent(id.as_str());
+            self.agents.iter().find(|a| a.id.as_str() == id)
+        });
+        let name = agent
+            .map(|a| self.display_name(a))
+            .unwrap_or_else(|| entry.agent_name.clone());
+        agentdocker_core::journal::escape_line(&name)
     }
 
     // ----- screens -------------------------------------------------------
@@ -9888,7 +9876,7 @@ pub(crate) mod tests {
             "kind": "note", "summary": "done", "summary_source": "explicit"
         }))
         .unwrap();
-        let line = app.journal_line(&entry);
+        let line = app.journal_author(&entry);
         assert!(
             line.contains(&format!("Codex · {}", naming::word_for("newer-id"))),
             "{line}"
@@ -9900,7 +9888,7 @@ pub(crate) mod tests {
             "kind": "note", "summary": "done", "summary_source": "explicit"
         }))
         .unwrap();
-        assert!(app.journal_line(&unknown).contains("codex-2"));
+        assert!(app.journal_author(&unknown).contains("codex-2"));
         assert_eq!(app.name_of("nobody"), "an unknown session");
     }
 }

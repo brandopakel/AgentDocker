@@ -1609,7 +1609,11 @@ impl App {
                         .with_timezone(&chrono::Local)
                         .date_naive();
                     if last_day != Some(day) {
-                        list = list.push(day_divider(Self::day_label(message.envelope.sent_at), c));
+                        list = list.push(day_divider(
+                            Self::day_label(message.envelope.sent_at),
+                            c,
+                            None,
+                        ));
                         last_day = Some(day);
                         previous = None;
                     }
@@ -1678,7 +1682,7 @@ impl App {
         if let Some(header) = header {
             top = top.push(header).push(rule(c));
         } else if log.is_some() {
-            top = top.push(log::top_rule(c));
+            top = top.push(super::view::top_rule(c));
         }
         column![
             top,

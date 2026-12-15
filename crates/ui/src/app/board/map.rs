@@ -70,7 +70,7 @@ impl Grid {
 
 /// FNV-1a over the stable id. A title, lane or holder change never
 /// changes the route, and neither does reopening a card.
-fn route(id: &TaskId) -> usize {
+pub(in crate::app) fn route(id: &TaskId) -> usize {
     let hash = id.as_str().bytes().fold(0x811c_9dc5_u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
     });

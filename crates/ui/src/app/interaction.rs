@@ -7,6 +7,7 @@ use super::*;
 use agentdocker_core::{AgentSpec, AgentStatus, ProjectRef};
 
 mod chat;
+mod history;
 
 fn app() -> App {
     let (commands, _requests) = queue::channel();
@@ -1082,5 +1083,102 @@ fn agent_signal_flap_and_fix_fit_with_zoom_and_the_inspector() {
                 assert!(app.shell.review_delivery);
             }
         }
+    }
+}
+
+/// Compare arrival and delivery on identical renderer, buffer and clock settings.
+fn measure_frames(mut app: App, what: &str, mut prepare: impl FnMut(&mut App, u64)) {
+    use super::style::Colors;
+    use iced::{Rectangle, Size, mouse::Cursor};
+    use iced_tiny_skia::{
+        Layer,
+        graphics::{Viewport, damage, text::font_system},
+    };
+    for font in style::FACES {
+        font_system()
+            .write()
+            .unwrap()
+            .load_font(std::borrow::Cow::Borrowed(font));
+    }
+    let size = Size::new(2800, 1800);
+    let viewport = Viewport::with_physical_size(size, 2.);
+    let bounds = Rectangle::with_size(viewport.logical_size());
+    let mut pixels = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+    let mut mask = tiny_skia::Mask::new(size.width, size.height).unwrap();
+    let c = Colors::new(false);
+    let mut renderer = iced::Renderer::new(style::UI, 14.0.into());
+    for fresh in [false, true] {
+        let mut previous: Vec<Layer> = Vec::new();
+        let mut times = Vec::new();
+        let mut cache = Default::default();
+        let mut opening = Instant::now();
+        for frame in 0..128 {
+            let phase = frame % 8;
+            prepare(&mut app, phase);
+            let start = Instant::now();
+            let mut ui =
+                iced_runtime::UserInterface::build(app.view(), bounds.size(), cache, &mut renderer);
+            // Feed exactly one map step per frame. A cold font cache can
+            // take a whole journey to draw. Do not also advance by that
+            // wall time when synthesising the next redraw.
+            if phase == 0 {
+                opening = start;
+            }
+            let now = opening + Duration::from_millis(200 * phase);
+            let (state, _) = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    now,
+                ))],
+                Cursor::Unavailable,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Vec::new(),
+            );
+            if phase == 3 {
+                assert!(matches!(
+                    state,
+                    iced_runtime::user_interface::State::Updated {
+                        redraw_request: iced::window::RedrawRequest::At(_),
+                        ..
+                    }
+                ));
+            }
+            ui.draw(
+                &mut renderer,
+                &c.theme(),
+                &Default::default(),
+                Cursor::Unavailable,
+            );
+            let dirty = if fresh {
+                pixels = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+                vec![bounds]
+            } else {
+                damage::diff(
+                    &previous,
+                    renderer.layers(),
+                    |l| vec![l.bounds],
+                    Layer::damage,
+                )
+            };
+            previous = renderer.layers().to_vec();
+            renderer.draw(
+                &mut pixels.as_mut(),
+                &mut mask,
+                &viewport,
+                &damage::group(dirty, bounds),
+                c.ground,
+            );
+            cache = ui.into_cache();
+            if frame >= 8 && phase != 0 {
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "200 {what}, 2x, fresh={fresh}, n={} median {:.3} ms p95 {:.3} ms",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
     }
 }

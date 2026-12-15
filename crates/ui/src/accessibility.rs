@@ -16,6 +16,7 @@ pub struct Semantic {
     pub id: String,
     pub label: String,
     pub role: Role,
+    pub selected: Option<bool>,
     pub value: Option<String>,
     pub action: Option<Message>,
     pub change: Option<Arc<dyn Fn(String) -> Message + Send + Sync>>,
@@ -34,6 +35,7 @@ impl Semantic {
         Self {
             id,
             label,
+            selected: None,
             role: Role::Button,
             value: None,
             action,
@@ -49,6 +51,7 @@ impl Semantic {
         Self {
             id,
             label,
+            selected: None,
             role: Role::TextInput,
             value: Some(value),
             action: None,
@@ -63,6 +66,7 @@ impl Semantic {
         Self {
             id,
             label,
+            selected: None,
             role: Role::PasswordInput,
             value: None,
             action: None,
@@ -73,6 +77,7 @@ impl Semantic {
         Self {
             id: "terminal".into(),
             label: "Agent terminal. F6 moves focus out; Control right bracket detaches.".into(),
+            selected: None,
             role: Role::Terminal,
             value: Some(value),
             action: None,
@@ -165,6 +170,9 @@ impl Operation<Snapshot> for Collect {
             let id = node_id(&semantic.id);
             let mut node = Node::new(semantic.role);
             node.set_label(semantic.label.clone());
+            if let Some(selected) = semantic.selected {
+                node.set_selected(selected);
+            }
             node.set_bounds(accesskit::Rect::new(
                 f64::from(bounds.x),
                 f64::from(bounds.y),
@@ -187,10 +195,11 @@ impl Operation<Snapshot> for Collect {
                 }
                 _ => true,
             };
-            if enabled {
-                node.add_action(Action::Focus);
-            } else {
+            if !enabled {
                 node.set_disabled();
+            } else if semantic.role != Role::Label {
+                // A named row, like ordinary text, has no keyboard stop.
+                node.add_action(Action::Focus);
             }
             self.snapshot.controls.insert(id, semantic.clone());
             self.snapshot.nodes.push((id, node));

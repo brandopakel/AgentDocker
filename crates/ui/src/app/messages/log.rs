@@ -5,15 +5,6 @@ use agentdocker_core::{TaskId, delivery::State};
 use iced::widget::column;
 use std::ops::Range;
 
-pub(in crate::app) fn top_rule(c: Colors) -> Element<'static, Message> {
-    container(Space::new().width(Fill).height(3))
-        .style(move |_| container::Style {
-            background: Some(c.text.into()),
-            ..Default::default()
-        })
-        .into()
-}
-
 pub(super) struct Log<'a> {
     keys: BTreeMap<&'a str, &'a TaskId>,
     fold: bool,
@@ -56,36 +47,10 @@ impl<'a> Log<'a> {
         if self.keys.is_empty() || !body.contains('-') {
             return Vec::new();
         }
-        let mut hits = Vec::new();
-        let mut offset = 0;
-        for token in body.split_inclusive(char::is_whitespace) {
-            let start = offset;
-            offset += token.len();
-            if !token.contains('-')
-                || token.contains(['/', '\\', '@', '=', '%'])
-                || token.starts_with("www.")
-            {
-                continue;
-            }
-            let mut at = start;
-            for part in token.split_inclusive(|ch: char| {
-                ch.is_whitespace() || ",;!?()[]{}<>\"'‘’“”".contains(ch)
-            }) {
-                let end = at + part.len();
-                let key = part.trim_end_matches(|ch: char| {
-                    ch.is_whitespace() || ".,:;!?()[]{}<>\"'‘’“”".contains(ch)
-                });
-                if let Some((prefix, number)) = key.split_once('-')
-                    && prefix.bytes().all(|b| b.is_ascii_uppercase())
-                    && number.bytes().all(|b| b.is_ascii_digit())
-                    && let Some(id) = self.keys.get(key)
-                {
-                    hits.push((at..at + key.len(), *id));
-                }
-                at = end;
-            }
-        }
-        hits
+        card_keys::candidates(body)
+            .into_iter()
+            .filter_map(|range| self.keys.get(&body[range.clone()]).map(|id| (range, *id)))
+            .collect()
     }
 
     pub(super) fn body(
