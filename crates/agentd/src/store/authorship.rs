@@ -80,42 +80,48 @@ impl Store {
     // Read only the identity fields needed for board cards. Older rows
     // use variable fractional precision. Include the boundary second and
     // let core compare exact instants against the holding intervals.
+    // Queries each identity ID separately so the (project, agent, at)
+    // index serves both the common single-ID case and folded aliases.
     pub(crate) fn card_receipts(
         &self,
         project: &ProjectId,
-        agent: &AgentId,
+        agents: &[AgentId],
         since: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<agentdocker_core::card_state::Receipt>> {
-        let mut statement=self.conn.prepare_cached(
-            "SELECT branch,commit_id,basis,at FROM authorship_history WHERE project=?1 AND agent=?2 AND at>=?3 ORDER BY at DESC LIMIT ?4")?;
-        let lower = since.format("%Y-%m-%dT%H:%M:%S").to_string();
-        let rows = statement.query_map(
-            params![
-                project.as_str(),
-                agent.as_str(),
-                lower,
-                i64::try_from(limit)?
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
+        let mut statement = self.conn.prepare_cached(
+            "SELECT branch,commit_id,basis,at FROM authorship_history WHERE project=?1 AND agent=?2 AND at>=?3 ORDER BY at DESC LIMIT ?4",
         )?;
-        rows.map(|row| {
-            let (branch, commit, basis, at) = row?;
-            Ok(agentdocker_core::card_state::Receipt {
-                branch,
-                commit,
-                basis: Basis::parse(&basis),
-                at: at.parse()?,
-            })
-        })
-        .collect()
+        let lower = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let cap = i64::try_from(limit)?;
+        let mut receipts = Vec::new();
+        for agent in agents {
+            let rows = statement.query_map(
+                params![project.as_str(), agent.as_str(), &lower, cap],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (branch, commit, basis, at) = row?;
+                receipts.push(agentdocker_core::card_state::Receipt {
+                    branch,
+                    commit,
+                    basis: Basis::parse(&basis),
+                    at: at.parse()?,
+                });
+            }
+        }
+        if agents.len() > 1 {
+            receipts.sort_by_key(|a| std::cmp::Reverse(a.at));
+            receipts.truncate(limit);
+        }
+        Ok(receipts)
     }
 
     /// The receipts a project keeps.

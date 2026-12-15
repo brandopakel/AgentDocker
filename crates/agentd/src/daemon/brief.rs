@@ -236,7 +236,12 @@ impl Daemon {
                 .card_comments(&task.id)
                 .into_iter()
                 .rev()
-                .find(|c| c.deleted_at.is_none());
+                .find(|c| c.deleted_at.is_none())
+                .map(|mut c| {
+                    let id = AgentId::from(c.author.as_str());
+                    c.author = state.registry.canonical_id(&id).to_string();
+                    c
+                });
             cards.push(CardRecord { task, lane, newest });
         }
         let checkpoints = state.read_store("checkpoint", |store| {

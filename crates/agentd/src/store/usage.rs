@@ -250,12 +250,14 @@ impl Snapshot<'_> {
         by: &str,
     ) -> Result<Option<agentdocker_core::evidence::Predecessor>> {
         self.stage()?;
-        let mut statement = self.store.conn.prepare(
+        let by_filter = super::identity_filter("json_extract(json,'$.by')", 4);
+        let sql = format!(
             "SELECT json_extract(json,'$.id'), COALESCE(json_extract(json,'$.seq'), 0), \
              json_extract(json,'$.at'), json_extract(json,'$.evidence.observed.captured_at') \
              FROM documents WHERE kind=?1 AND json_extract(json,'$.project')=?2 \
-             AND json_extract(json,'$.branch')=?3 AND json_extract(json,'$.by')=?4",
-        )?;
+             AND json_extract(json,'$.branch')=?3{by_filter}"
+        );
+        let mut statement = self.store.conn.prepare(&sql)?;
         let mut rows = statement.query(rusqlite::params![kind, project, branch, by])?;
         let time = |text: &str| -> Result<DateTime<Utc>> {
             Ok(DateTime::parse_from_rfc3339(text)?.with_timezone(&Utc))

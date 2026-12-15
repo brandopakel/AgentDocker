@@ -25,7 +25,7 @@
 
 use std::fmt;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -376,12 +376,26 @@ impl CodeVerdict {
     }
 }
 
+fn canonical<'a>(aliases: &'a BTreeMap<AgentId, AgentId>, id: &'a AgentId) -> &'a AgentId {
+    aliases.get(id).unwrap_or(id)
+}
+
 /// Each reviewer's standing word on each branch, for every role a gate may
 /// be asked about: the latest approval or request for changes among the
 /// verdicts that count for that role (a comment is never one). A word one
 /// role's gate still reads stands, whatever a later word in another role
 /// says.
 pub fn standing(verdicts: &[CodeVerdict]) -> std::collections::BTreeSet<&str> {
+    standing_with_aliases(verdicts, &BTreeMap::new())
+}
+
+/// Like [`standing`], resolving former reviewer IDs through `aliases` so a
+/// later verdict under a canonical ID replaces an earlier word recorded under
+/// a retired ID of the same session.
+pub fn standing_with_aliases<'a>(
+    verdicts: &'a [CodeVerdict],
+    aliases: &BTreeMap<AgentId, AgentId>,
+) -> std::collections::BTreeSet<&'a str> {
     let mut roles: std::collections::BTreeSet<&str> = verdicts
         .iter()
         .flat_map(|v| v.roles.iter().map(String::as_str))
@@ -389,11 +403,12 @@ pub fn standing(verdicts: &[CodeVerdict]) -> std::collections::BTreeSet<&str> {
     roles.insert(GATE_ROLE);
     let mut kept = std::collections::BTreeSet::new();
     for role in roles {
-        let mut latest: std::collections::BTreeMap<(&str, &AgentId), &CodeVerdict> =
+        let mut latest: std::collections::BTreeMap<(&str, AgentId), &CodeVerdict> =
             Default::default();
         for verdict in verdicts.iter().filter(|v| v.speaks_for(role)) {
+            let who = canonical(aliases, &verdict.by).clone();
             let kept = latest
-                .entry((verdict.branch.as_str(), &verdict.by))
+                .entry((verdict.branch.as_str(), who))
                 .or_insert(verdict);
             if verdict.order() > kept.order() {
                 *kept = verdict;
@@ -410,13 +425,23 @@ pub fn standing(verdicts: &[CodeVerdict]) -> std::collections::BTreeSet<&str> {
 /// only standing words would be left to forget: the new one is refused
 /// rather than a reviewer's word lost.
 pub fn to_forget(existing: &[CodeVerdict], given: &CodeVerdict, cap: usize) -> Option<Vec<String>> {
+    to_forget_with_aliases(existing, given, cap, &BTreeMap::new())
+}
+
+/// Like [`to_forget`], resolving former reviewer IDs through `aliases`.
+pub fn to_forget_with_aliases(
+    existing: &[CodeVerdict],
+    given: &CodeVerdict,
+    cap: usize,
+    aliases: &BTreeMap<AgentId, AgentId>,
+) -> Option<Vec<String>> {
     let excess = (existing.len() + 1).saturating_sub(cap);
     if excess == 0 {
         return Some(Vec::new());
     }
     let mut all: Vec<CodeVerdict> = existing.to_vec();
     all.push(given.clone());
-    let standing = standing(&all);
+    let standing = standing_with_aliases(&all, aliases);
     let mut idle: Vec<&CodeVerdict> = existing
         .iter()
         .filter(|v| !standing.contains(v.id.as_str()))
@@ -745,18 +770,20 @@ impl Gate {
 }
 
 /// Each reviewer's latest word on `branch` at `role`'s gate, set aside or
-/// not.
+/// not, grouped by canonical identity after alias resolution.
 fn latest_given<'a>(
     verdicts: &'a [CodeVerdict],
     branch: &str,
     role: &str,
-) -> std::collections::BTreeMap<&'a AgentId, &'a CodeVerdict> {
-    let mut latest: std::collections::BTreeMap<&AgentId, &CodeVerdict> = Default::default();
+    aliases: &BTreeMap<AgentId, AgentId>,
+) -> std::collections::BTreeMap<AgentId, &'a CodeVerdict> {
+    let mut latest: std::collections::BTreeMap<AgentId, &CodeVerdict> = Default::default();
     for verdict in verdicts
         .iter()
         .filter(|v| v.branch == branch && v.speaks_for(role))
     {
-        let kept = latest.entry(&verdict.by).or_insert(verdict);
+        let who = canonical(aliases, &verdict.by).clone();
+        let kept = latest.entry(who).or_insert(verdict);
         if verdict.order() > kept.order() {
             *kept = verdict;
         }
@@ -771,8 +798,9 @@ fn latest_words<'a>(
     verdicts: &'a [CodeVerdict],
     branch: &str,
     role: &str,
-) -> std::collections::BTreeMap<&'a AgentId, &'a CodeVerdict> {
-    let mut latest = latest_given(verdicts, branch, role);
+    aliases: &BTreeMap<AgentId, AgentId>,
+) -> std::collections::BTreeMap<AgentId, &'a CodeVerdict> {
+    let mut latest = latest_given(verdicts, branch, role, aliases);
     latest.retain(|_, verdict| verdict.superseded_at(role).is_none());
     latest
 }
@@ -784,7 +812,18 @@ fn latest_words<'a>(
 /// otherwise a pass of `head` passes it, and a pass of anything else is
 /// stale.
 pub fn gate(verdicts: &[CodeVerdict], branch: &str, head: &str, role: &str) -> Gate {
-    let latest = latest_words(verdicts, branch, role);
+    gate_with_aliases(verdicts, branch, head, role, &BTreeMap::new())
+}
+
+/// Like [`gate`], resolving former reviewer IDs through `aliases`.
+pub fn gate_with_aliases(
+    verdicts: &[CodeVerdict],
+    branch: &str,
+    head: &str,
+    role: &str,
+    aliases: &BTreeMap<AgentId, AgentId>,
+) -> Gate {
+    let latest = latest_words(verdicts, branch, role, aliases);
     let newest = |word: Word| {
         latest
             .values()
@@ -824,6 +863,10 @@ pub struct Succession {
     /// or to come after it. A pair not here is not known to be in that
     /// order; a commit always is at or after itself.
     pub descends: BTreeSet<(String, String)>,
+    /// Former agent IDs mapped to their canonical IDs so verdicts across
+    /// folded lives belong to the same reviewer without mutating stored
+    /// history.
+    pub aliases: BTreeMap<AgentId, AgentId>,
 }
 
 impl Succession {
@@ -839,22 +882,24 @@ impl Succession {
 /// that could take its place: each the latest word of somebody else who
 /// holds the role now, or of the person, given after it.
 fn candidates<'a>(
-    latest: &std::collections::BTreeMap<&'a AgentId, &'a CodeVerdict>,
+    latest: &std::collections::BTreeMap<AgentId, &'a CodeVerdict>,
     succession: &Succession,
 ) -> Vec<(&'a CodeVerdict, Vec<&'a CodeVerdict>)> {
     latest
-        .values()
-        .filter(|v| v.verdict == Word::Changes && !v.human && succession.ended.contains(&v.by))
-        .map(|changes| {
+        .iter()
+        .filter(|(who, v)| {
+            v.verdict == Word::Changes && !v.human && succession.ended.contains(*who)
+        })
+        .map(|(changes_who, changes)| {
             let passes = latest
-                .values()
-                .filter(|v| {
+                .iter()
+                .filter(|(pass_who, v)| {
                     v.verdict == Word::Pass
-                        && v.by != changes.by
+                        && *pass_who != changes_who
                         && v.order() > changes.order()
-                        && (v.human || succession.holders.contains(&v.by))
+                        && (v.human || succession.holders.contains(*pass_who))
                 })
-                .copied()
+                .map(|(_, v)| *v)
                 .collect();
             (*changes, passes)
         })
@@ -872,7 +917,7 @@ pub fn ancestry_questions(
     role: &str,
     succession: &Succession,
 ) -> BTreeSet<(String, String)> {
-    let latest = latest_words(verdicts, branch, role);
+    let latest = latest_words(verdicts, branch, role, &succession.aliases);
     candidates(&latest, succession)
         .into_iter()
         .flat_map(|(changes, passes)| {
@@ -908,7 +953,7 @@ pub fn supersessions(
     succession: &Succession,
     at: DateTime<Utc>,
 ) -> Vec<Lifted> {
-    let latest = latest_words(verdicts, branch, role);
+    let latest = latest_words(verdicts, branch, role, &succession.aliases);
     let mut lifted: Vec<Lifted> = candidates(&latest, succession)
         .into_iter()
         .filter_map(|(changes, passes)| {
@@ -966,8 +1011,8 @@ pub fn gated(
             verdict.superseded.push(lift.mark.clone());
         }
     }
-    let gate = gate(&all, branch, head, role);
-    let mut superseded: Vec<CodeVerdict> = latest_given(&all, branch, role)
+    let gate = gate_with_aliases(&all, branch, head, role, &succession.aliases);
+    let mut superseded: Vec<CodeVerdict> = latest_given(&all, branch, role, &succession.aliases)
         .into_values()
         .filter(|v| v.superseded_at(role).is_some())
         .cloned()
@@ -1081,6 +1126,7 @@ mod tests {
                 .iter()
                 .map(|(e, l)| ((*e).to_owned(), (*l).to_owned()))
                 .collect(),
+            aliases: BTreeMap::new(),
         }
     }
 
@@ -1826,5 +1872,85 @@ mod tests {
         let late = verdict_id(DateTime::from_timestamp(1_700_000_001, 0).unwrap());
         assert!(early < late);
         assert_eq!(early.len(), 24);
+    }
+
+    /// A reviewer who asked for changes under a retired ID and later passes
+    /// under its canonical ID after a fold replaces its own earlier changes;
+    /// while live, another reviewer cannot lift it, and once the canonical
+    /// record ends a successor can lift the retired ID's changes.
+    #[test]
+    fn a_folded_reviewers_pass_under_canonical_id_supersedes_changes_under_retired_id() {
+        let aliases: BTreeMap<AgentId, AgentId> =
+            [(AgentId::from("r-retired"), AgentId::from("r-canonical"))]
+                .into_iter()
+                .collect();
+        let changes = verdict("r-retired", &["reviewer"], A, Word::Changes, 0);
+        let other_pass = verdict("s", &["reviewer"], B, Word::Pass, 1);
+
+        // While r-canonical is live, r-retired's CHANGES stands even if s passes B.
+        let live = Succession {
+            ended: BTreeSet::new(),
+            holders: [AgentId::from("r-canonical"), AgentId::from("s")]
+                .into_iter()
+                .collect(),
+            descends: [(A.to_owned(), B.to_owned())].into_iter().collect(),
+            aliases: aliases.clone(),
+        };
+        let blocked = gated(
+            &[changes.clone(), other_pass.clone()],
+            "feature/x",
+            B,
+            GATE_ROLE,
+            &live,
+            now(),
+        );
+        assert!(
+            matches!(&blocked.gate, Gate::Changes { verdict } if verdict.by.as_str() == "r-retired"),
+            "{blocked:?}"
+        );
+        assert!(blocked.lifted.is_empty());
+
+        // Same reviewer's later PASS under r-canonical replaces r-retired's CHANGES.
+        let own_pass = verdict("r-canonical", &["reviewer"], B, Word::Pass, 2);
+        let passed = gated(
+            &[changes.clone(), own_pass.clone()],
+            "feature/x",
+            B,
+            GATE_ROLE,
+            &live,
+            now(),
+        );
+        assert!(passed.gate.approved(), "{passed:?}");
+        assert_eq!(passed.gate.verdict().unwrap().by.as_str(), "r-canonical");
+
+        // Standing/forgetting sees r-retired's CHANGES as replaced by r-canonical's PASS.
+        let both = [changes.clone(), own_pass.clone()];
+        let standing_ids = standing_with_aliases(&both, &aliases);
+        assert!(!standing_ids.contains(changes.id.as_str()));
+        assert!(standing_ids.contains(own_pass.id.as_str()));
+        assert_eq!(
+            to_forget_with_aliases(std::slice::from_ref(&changes), &own_pass, 1, &aliases),
+            Some(vec![changes.id.clone()])
+        );
+
+        // Once r-canonical ends, successor s lifts r-retired's CHANGES while
+        // preserving r-retired's original `by` on the superseded verdict.
+        let ended = Succession {
+            ended: [AgentId::from("r-canonical")].into_iter().collect(),
+            holders: [AgentId::from("s")].into_iter().collect(),
+            descends: [(A.to_owned(), B.to_owned())].into_iter().collect(),
+            aliases,
+        };
+        let lifted = gated(
+            &[changes.clone(), other_pass.clone()],
+            "feature/x",
+            B,
+            GATE_ROLE,
+            &ended,
+            now(),
+        );
+        assert!(lifted.gate.approved(), "{lifted:?}");
+        assert_eq!(lifted.lifted.len(), 1);
+        assert_eq!(lifted.lifted[0].verdict.by.as_str(), "r-retired");
     }
 }

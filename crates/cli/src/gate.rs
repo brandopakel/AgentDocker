@@ -2304,7 +2304,7 @@ mod tests {
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .args(["-c", "user.email=t@example.invalid", "-c", "user.name=T"])
-                .args(["-c", "commit.gpgsign=false"])
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
                 .args(args)
                 .current_dir(tmp.path())
                 .output()

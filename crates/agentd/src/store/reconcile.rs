@@ -1,7 +1,9 @@
 //! A bounded maintenance transaction. Routing state moves; history tables do not.
 use super::*;
 use agentdocker_core::identity::{AgentAlias, repair_pair};
-use agentdocker_core::{Channel, Checkpoint, Contest, HandoffBundle, ReadMark, Validation};
+use agentdocker_core::{
+    Channel, Checkpoint, Contest, HandoffBundle, HeldMessage, ReadMark, ReleaseRequest, Validation,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -484,10 +486,14 @@ impl Store {
     /// become one queue in durable `seq` order with each message once (the same
     /// broadcast reached more than one life; a duplicate that differs in
     /// content refuses the fold),
-    /// every document that names a retired id is rewritten to the
-    /// canonical one under the same refusals (an access grant, a restore
-    /// point, a review or question that would become its own), an alias
-    /// that pointed at a retired record is pointed at the canonical one,
+    /// every active routing document that names a retired id is rewritten
+    /// to the canonical one under the same refusals (an access grant, a
+    /// restore point, a review, question, handoff, release request or held
+    /// message that would become its own), while immutable history, catalog,
+    /// content and operational documents stay byte-for-byte unchanged and
+    /// resolve former ids through `identity_alias` (unknown kinds still fail
+    /// closed), an alias that pointed at a retired record is pointed at the
+    /// canonical one,
     /// and the retired records' cursors go. A retired record that holds a
     /// lease is refused here too. Observations join by physical path,
     /// retaining the latest capture; conflicting captures at the same
@@ -998,6 +1004,47 @@ fn rewrite_document(doc: &Document, kept: &AgentId, old: &AgentId) -> Result<Val
             }
             optional(&mut c.winner, kept, old);
             serde_json::to_value(c)?
+        }
+        "release_request" => {
+            let mut r: ReleaseRequest = serde_json::from_value(doc.value.clone())?;
+            let distinct = r.requester != r.holder;
+            replace(&mut r.requester, kept, old);
+            replace(&mut r.holder, kept, old);
+            anyhow::ensure!(
+                !distinct || r.requester != r.holder,
+                "repair would turn a release request into a self-request"
+            );
+            serde_json::to_value(r)?
+        }
+        "held_message" => {
+            let mut h: HeldMessage = serde_json::from_value(doc.value.clone())?;
+            let was_self = matches!(
+                &h.envelope.to,
+                agentdocker_core::Destination::Agent(to) if to.as_str() == h.envelope.from
+            );
+            if h.envelope.from == old.as_str() {
+                h.envelope.from = kept.to_string();
+            }
+            if let agentdocker_core::Destination::Agent(to) = &mut h.envelope.to {
+                replace(to, kept, old);
+            }
+            let is_self = matches!(
+                &h.envelope.to,
+                agentdocker_core::Destination::Agent(to) if to.as_str() == h.envelope.from
+            );
+            anyhow::ensure!(
+                was_self || !is_self,
+                "repair would turn a held message into a self-message"
+            );
+            serde_json::to_value(h)?
+        }
+        // Immutable history, catalog, content and operational documents stay
+        // byte-for-byte as originally written; `identity_alias` is
+        // authoritative when readers compare or look up former agent IDs.
+        "task_comment" | "task_entry" | "plan" | "project_file" | "file_body" | "file_link"
+        | "memory" | "memory_retirement" | "memory_mirror" | "code_verdict" | "gate_run"
+        | "board" | "tag" | "crew" | "role" | "board_rule" | "pause" | "image_build" | "usage" => {
+            doc.value.clone()
         }
         "reads" => doc.value.clone(),
         _ => anyhow::bail!(

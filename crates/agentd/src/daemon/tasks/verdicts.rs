@@ -94,15 +94,18 @@ impl State {
         role: &str,
         project: &ProjectId,
     ) -> gate::Succession {
-        let mut succession = gate::Succession::default();
+        let mut succession = gate::Succession {
+            aliases: self.registry.aliases().clone(),
+            ..Default::default()
+        };
         let by: BTreeSet<AgentId> = verdicts
             .iter()
             .filter(|v| v.branch == branch && !v.human)
-            .map(|v| v.by.clone())
+            .map(|v| self.registry.canonical_id(&v.by).clone())
             .collect();
         let mut live = Vec::new();
         for id in by {
-            match self.registry.get(self.registry.canonical_id(&id)) {
+            match self.registry.get(&id) {
                 Some(record) if record.status.is_live() => live.push((id, record.clone())),
                 _ => {
                     succession.ended.insert(id);
@@ -701,7 +704,12 @@ impl Daemon {
         }
         // The oldest that stand for nobody go; a reviewer's standing word
         // never does, and a project full of standing words refuses more.
-        let Some(forget) = gate::to_forget(&existing, &given, VERDICTS_PER_PROJECT) else {
+        let Some(forget) = gate::to_forget_with_aliases(
+            &existing,
+            &given,
+            VERDICTS_PER_PROJECT,
+            state.registry.aliases(),
+        ) else {
             return Response::error(
                 ErrorCode::Backpressure,
                 "the project holds as many standing verdicts as it keeps; a reviewer's later word on a branch frees its earlier one",
@@ -1231,6 +1239,10 @@ mod tests {
                     "user.email=test@example.invalid",
                     "-c",
                     "user.name=Test",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
                 ])
                 .args(args)
                 .current_dir(tmp.path())

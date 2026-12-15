@@ -2193,9 +2193,10 @@ impl Daemon {
             return Response::error(ErrorCode::NotFound, format!("no comment {comment}"));
         };
         let now = Utc::now();
+        let same_author = state.same_identity(&comment.author, &actor.id);
         let outcome = match body {
-            Some(body) => comment.edit(&actor.id, body, now),
-            None => comment.delete(&actor.id, actor.human, now),
+            Some(body) => comment.edit_as(same_author, body, now),
+            None => comment.delete_as(same_author, actor.human, now),
         };
         if let Err(error) = outcome {
             return refused(error);

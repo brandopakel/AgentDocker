@@ -490,14 +490,15 @@ impl Daemon {
         // whether it names the memory by its full id or a prefix. A
         // retirement is also undone by whoever kept the memory it retired.
         let own_project = actor.project.as_ref() == Some(&memory.project);
+        let same_author = state.same_identity(&memory.author, &actor.id);
         let retired_own = memory.retirement
             && memory.supersedes.as_deref().is_some_and(|retired| {
                 state
                     .store_read("memory", |store| store.document::<Memory>(MEMORY, retired))
                     .flatten()
-                    .is_some_and(|retired| retired.author == actor.id)
+                    .is_some_and(|retired| state.same_identity(&retired.author, &actor.id))
             });
-        if !actor.human && !(own_project && (memory.author == actor.id || retired_own)) {
+        if !actor.human && !(own_project && (same_author || retired_own)) {
             return Response::error(
                 ErrorCode::Forbidden,
                 "a memory is forgotten by whoever kept it, in its own project, or by the person",

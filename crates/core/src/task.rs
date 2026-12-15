@@ -1005,7 +1005,18 @@ impl Comment {
 
     /// Its author edits it.
     pub fn edit(&mut self, by: &str, body: &str, now: DateTime<Utc>) -> Result<(), TaskError> {
-        if self.author != by {
+        self.edit_as(self.author == by, body, now)
+    }
+
+    /// Edit this comment when the caller has already checked author identity
+    /// (for example after resolving former agent aliases).
+    pub fn edit_as(
+        &mut self,
+        same_author: bool,
+        body: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), TaskError> {
+        if !same_author {
             return Err(TaskError::NotYours);
         }
         if self.deleted_at.is_some() {
@@ -1024,7 +1035,18 @@ impl Comment {
         by_is_human: bool,
         now: DateTime<Utc>,
     ) -> Result<(), TaskError> {
-        if self.author != by && !by_is_human {
+        self.delete_as(self.author == by, by_is_human, now)
+    }
+
+    /// Delete this comment when the caller has already checked author identity
+    /// (for example after resolving former agent aliases).
+    pub fn delete_as(
+        &mut self,
+        same_author: bool,
+        by_is_human: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), TaskError> {
+        if !same_author && !by_is_human {
             return Err(TaskError::NotYours);
         }
         if self.deleted_at.is_none() {

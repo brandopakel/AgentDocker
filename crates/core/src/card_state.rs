@@ -1,11 +1,12 @@
 //! The evidence behind a card's word. A task id in a branch name and a
 //! session's own standing say nothing about what is happening to the card.
 use crate::{
-    Board, CardTimes, Column, LinkKind, Task, TaskId,
+    AgentId, Board, CardTimes, Column, LinkKind, Task, TaskId,
     gate::{self, Basis, CodeVerdict, GATE_ROLE, Gate, Word},
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
@@ -135,6 +136,15 @@ pub fn bind<'a>(
 
 impl Work {
     pub fn review(&mut self, work: Binding, records: &[CodeVerdict]) {
+        self.review_with_aliases(work, records, &BTreeMap::new());
+    }
+
+    pub fn review_with_aliases(
+        &mut self,
+        work: Binding,
+        records: &[CodeVerdict],
+        aliases: &BTreeMap<AgentId, AgentId>,
+    ) {
         let relevant: Vec<_> = records
             .iter()
             .filter(|v| v.branch == work.branch && v.at >= work.since && v.counts_for(GATE_ROLE))
@@ -147,7 +157,7 @@ impl Work {
                 .count() as u32,
         );
         self.changes = matches!(
-            gate::gate(&relevant, &work.branch, &work.head, GATE_ROLE),
+            gate::gate_with_aliases(&relevant, &work.branch, &work.head, GATE_ROLE, aliases),
             Gate::Changes { .. }
         );
     }
@@ -485,5 +495,54 @@ mod tests {
                 .work
                 .is_none()
         );
+    }
+
+    #[test]
+    fn review_with_aliases_clears_changes_when_canonical_reviewer_passes_retired_request() {
+        let binding = || Binding {
+            branch: "work".into(),
+            head: "a".repeat(40),
+            since: at(2),
+        };
+        let verdict = |by: &str, verdict, n| CodeVerdict {
+            id: gate::verdict_id(at(n)),
+            seq: n as u64,
+            project: ProjectId::from("p"),
+            branch: "work".into(),
+            head: "a".repeat(40),
+            from: None,
+            by: AgentId::from(by),
+            by_name: by.into(),
+            human: false,
+            roles: vec![GATE_ROLE.into()],
+            runtime: "claude-code".into(),
+            verdict,
+            findings: Default::default(),
+            findings_presence: Default::default(),
+            evidence: None,
+            note: String::new(),
+            at: at(n),
+            superseded: vec![],
+        };
+        let aliases: BTreeMap<AgentId, AgentId> = [(
+            AgentId::from("reviewer-retired"),
+            AgentId::from("reviewer-canonical"),
+        )]
+        .into_iter()
+        .collect();
+        let records = vec![
+            verdict("reviewer-retired", Word::Changes, 3),
+            verdict("reviewer-canonical", Word::Pass, 5),
+        ];
+
+        let mut without = Work::default();
+        without.review(binding(), &records);
+        assert_eq!(without.requests, Some(1));
+        assert!(without.changes);
+
+        let mut with = Work::default();
+        with.review_with_aliases(binding(), &records, &aliases);
+        assert_eq!(with.requests, Some(1));
+        assert!(!with.changes);
     }
 }
