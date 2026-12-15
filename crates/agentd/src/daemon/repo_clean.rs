@@ -506,7 +506,13 @@ mod tests {
         git_ok(dir, &["config", "user.name", "Tester"]).await;
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
         git_ok(dir, &["add", "README.md"]).await;
-        git_ok(dir, &["commit", "-qm", "initial"]).await;
+        // Detached maintenance can remove objects/maintenance.lock while
+        // the first snapshot walks .git, even after the commit has returned.
+        git_ok(
+            dir,
+            &["-c", "maintenance.auto=false", "commit", "-qm", "initial"],
+        )
+        .await;
     }
 
     /// Snapshot of a tree: relative path -> (kind, mode, bytes or symlink target).
