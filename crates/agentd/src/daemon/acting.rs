@@ -3635,13 +3635,17 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let bound = register(
-            "agent-e".into(),
-            e_shell.id(),
-            [("session_id".to_owned(), "session-e".to_owned())].into(),
-        )
-        .await;
+        let bound = register("agent-e".into(), e_shell.id(), BTreeMap::new()).await;
         let e = ended("session-e").await;
+        {
+            let mut state = lock(&daemon.state);
+            let rec = state.registry.get_mut(&bound.id).unwrap();
+            rec.spec
+                .labels
+                .insert("session_id".to_owned(), "session-e".to_owned());
+            let updated = rec.clone();
+            state.store.upsert_agent(&updated).unwrap();
+        }
         writeln!(e_shell.stdin.take().unwrap(), "go").unwrap();
         let output = tokio::task::spawn_blocking(move || e_shell.wait_with_output())
             .await

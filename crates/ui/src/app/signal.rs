@@ -24,6 +24,7 @@ pub(super) fn lamp(readiness: Readiness, pending: bool) -> Lamp {
         | Readiness::Decided(
             State::AwaitsCheckIn
             | State::AwaitsFirstPrompt
+            | State::AwaitsChannelConsent
             | State::WaitsForPrompt
             | State::HeldForTyping
             | State::HeldForDraft,

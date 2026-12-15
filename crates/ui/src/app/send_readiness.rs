@@ -50,7 +50,9 @@ impl Readiness {
             // Armed, and no longer listening, or an Antigravity session
             // sitting at an empty first prompt before its hooks register:
             // the person's action in its terminal is what starts it.
-            Self::Decided(State::StandbyEnded | State::AwaitsFirstPrompt) => Tone::Attention,
+            Self::Decided(
+                State::StandbyEnded | State::AwaitsFirstPrompt | State::AwaitsChannelConsent,
+            ) => Tone::Attention,
             Self::Sending
             | Self::Decided(State::HeldForTyping | State::WaitsForPrompt | State::AwaitsCheckIn) => {
                 Tone::Info
@@ -79,7 +81,11 @@ impl Readiness {
             Self::Decided(State::ProviderBlocked(_)) => Some(Icon::Hourglass),
             Self::Decided(State::Paused) => Some(Icon::Pause),
             Self::Decided(
-                State::Silent | State::Unreachable | State::StandbyEnded | State::AwaitsFirstPrompt,
+                State::Silent
+                | State::Unreachable
+                | State::StandbyEnded
+                | State::AwaitsFirstPrompt
+                | State::AwaitsChannelConsent,
             ) => Some(Icon::Alert),
             Self::Decided(State::Ended) | Self::Unavailable => None,
         }
@@ -256,6 +262,25 @@ impl App {
                     .then(|| Message::Reconnect(agent.id.to_string())),
                 false,
             ));
+        }
+        if let Fix::Attach { command } = &decision.fix {
+            let notice = agentdocker_core::readiness::claude_prompt_notice(command);
+            return Some(
+                row![
+                    small(notice, c).width(Fill),
+                    action(
+                        format!("attach-{key}-{}", agent.id),
+                        "Attach",
+                        self.link
+                            .is_up()
+                            .then(|| Message::Attach(agent.id.to_string())),
+                        false,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(iced::Center)
+                .into(),
+            );
         }
         let hint = small(decision.hint(), c);
         if let Some(command) = decision.command(&agent.spec.runtime) {
@@ -676,5 +701,44 @@ mod tests {
         );
         assert!(view.reads("3 more sessions need attention"));
         assert!(!view.reads("Connection details in Tools"));
+    }
+
+    #[test]
+    fn awaits_channel_consent_renders_attach_button_and_shared_notice() {
+        let mut agent = session("claude-code");
+        agent.spec.name = "claude-lead".into();
+        agent.managed = true;
+        agent.spec.tty = true;
+        agent.spec.env.insert(
+            agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV.into(),
+            "1".into(),
+        );
+        agent.spec.command = vec![
+            "claude".into(),
+            "--dangerously-load-development-channels".into(),
+            "server:agentdocker".into(),
+        ];
+        agent.input_delivery = None;
+        let app = app(vec![agent.clone()]);
+        let c = Colors::new(false);
+        let decision = app.readiness_decision(&agent);
+        assert_eq!(decision.state, State::AwaitsChannelConsent);
+        assert_eq!(app.input_readiness(&agent).tone(), Tone::Attention);
+        assert_eq!(app.input_readiness(&agent).glyph(), Some(Icon::Alert));
+        assert_eq!(
+            super::super::signal::lamp(app.input_readiness(&agent), false),
+            super::super::signal::Lamp::Amber
+        );
+        let row = seen(app.session_rows(&[&agent], c));
+        assert!(row.reads("Waiting for you to accept Claude's prompt"));
+        assert!(row.reads("Attach"));
+        assert!(!row.reads("Copy command"));
+        let view = seen(app.fix_view(&agent, "details", c).unwrap());
+        assert!(view.reads("Attach"));
+        assert!(
+            view.reads(&agentdocker_core::readiness::claude_prompt_notice(
+                "agentdocker attach claude-lead"
+            ))
+        );
     }
 }

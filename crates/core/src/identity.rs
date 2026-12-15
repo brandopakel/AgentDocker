@@ -113,7 +113,7 @@ fn session_id(record: &AgentRecord) -> Option<&str> {
 /// The active provider session or conversation id a record represents:
 /// the runtime's reported `conversation` when it switched after registration,
 /// otherwise the `session_id` label recorded at registration.
-fn resumed_session_id(record: &AgentRecord) -> Option<&str> {
+pub fn resumed_session_id(record: &AgentRecord) -> Option<&str> {
     record
         .conversation
         .as_deref()

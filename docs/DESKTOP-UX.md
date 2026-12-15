@@ -75,8 +75,15 @@ AgentDocker channel, under its name — so what was queued for it, its aliases,
 questions and cards stay its own; the daemon checks the launch against the
 record and refuses when the process is back, a checkout differs or somebody is
 attached, and the reason appears as the page's alert line. When the list shows the
-session running, its pane opens in this window and Claude's own consent prompt
-appears there for you to accept; a session that ends at once stays in the list
+session running, its pane opens in this window and Claude's own prompt appears
+there for you to accept. While any managed channel-enabled Claude Code session
+waits for you to accept Claude's prompt (including one relaunched from a
+terminal with `agentdocker reconnect`), its row reads **Waiting for you to
+accept Claude's prompt** (amber lamp, alert tone) with an **Attach** button on
+the row and in **Details** whose tooltip and detail line give the shared
+`agentdocker attach <name>` and `Ctrl-]` notice; **Attach** only opens the
+terminal in front of the prompt and never types or accepts anything for you. A
+session that ends at once stays in the list
 with its exit. A live session gets the command instead, because resuming a
 conversation a live process still holds would start a second one, and the app
 does not exit a session it does not own; where Claude Code is not installed
@@ -522,7 +529,10 @@ unknown); the row's spoken name adds what it is doing. Sessions needing
 input appear first within each project. An ended Claude Code session that can
 come back carries **Reconnect here** on its row itself (the same action as in
 Details, which says why a session cannot be reconnected yet); while its
-resume is on its way the row says **Reconnecting…**. One session is started at
+resume is on its way the row says **Reconnecting…**, and once running while
+waiting for you to accept Claude's prompt it shows **Waiting for you to accept
+Claude's prompt** with an **Attach** button (putting you in front of the prompt
+without typing anything). One session is started at
 a time: while a reconnect or a launch is on its way the other **Reconnect
 here** buttons and the Launch form wait for it, and only the Launch form's own
 launch makes its button read **Launching…**. Select a row for terminal access, reply, or stop. On a narrow

@@ -125,6 +125,14 @@ fn reconnect_cli_preserves_recorded_options_and_environment_with_explicit_execut
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), id);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.trim(),
+            agentdocker_core::readiness::claude_prompt_notice(
+                "agentdocker attach restricted-claude"
+            ),
+            "channel reconnect must print the single shared attach notice on stderr: {stderr}"
+        );
         assert_eq!(requests[0]["op"], "inspect");
         assert_eq!(requests[1]["op"], "resume_session");
         assert_eq!(requests[1]["agent"], id);

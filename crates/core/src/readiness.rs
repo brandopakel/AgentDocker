@@ -33,6 +33,11 @@ pub enum State {
     /// terminal its hooks have not registered and any armed standby is not
     /// listening.
     AwaitsFirstPrompt,
+    /// A managed Claude Code session launched on an owned PTY with the
+    /// AgentDocker channel flag that has not yet reported input delivery for
+    /// its current process generation (it is sitting at Claude's startup
+    /// channel-consent prompt until the person attaches and accepts).
+    AwaitsChannelConsent,
     /// In touch, but nothing wakes it while it is idle: it takes messages
     /// at its next prompt or turn, or its own read.
     WaitsForPrompt,
@@ -65,6 +70,7 @@ impl State {
             Self::Unreachable => "Can't receive messages",
             Self::AwaitsCheckIn => "Waits until it checks in",
             Self::AwaitsFirstPrompt => "Waiting for its first prompt · type \"ready\"",
+            Self::AwaitsChannelConsent => "Waiting for you to accept Claude's prompt",
             Self::WaitsForPrompt => "Messages may wait for its next prompt",
             Self::Ready { receiving: false } => "Ready for messages",
             Self::Ready { receiving: true } => "Receiving messages",
@@ -139,6 +145,9 @@ pub enum Fix {
     /// Type a first line in the Antigravity CLI's terminal so its first
     /// turn runs, its hooks register and its standby can listen.
     TypeFirstPrompt,
+    /// Attach to the session's managed terminal (puts the person in front of
+    /// Claude's prompt without typing or accepting anything for them).
+    Attach { command: String },
     /// Nothing to do, or nothing here can do it.
     None,
     /// A fix from a newer daemon.
@@ -173,6 +182,9 @@ impl<'de> Deserialize<'de> for Fix {
                 Some("read_inbox") => Self::ReadInbox,
                 Some("wait_for_check_in") => Self::WaitForCheckIn,
                 Some("type_first_prompt") => Self::TypeFirstPrompt,
+                Some("attach") => {
+                    field("command").map_or(Self::Other, |command| Self::Attach { command })
+                }
                 Some("none") => Self::None,
                 _ => Self::Other,
             },
@@ -222,6 +234,99 @@ pub fn provider_issue<'a>(
         .map(|issue| issue.kind)
 }
 
+/// Environment variable that opts a managed Claude Code launch into
+/// AgentDocker's channel input adapter.
+pub const CLAUDE_CHANNEL_INPUT_ENV: &str = "AGENTDOCKER_CLAUDE_CHANNEL_INPUT";
+
+/// `--dangerously-load-development-channels server:agentdocker`, as one
+/// argument or two, before any `--` that ends the flags. A prompt that
+/// mentions the words is after `--` or is not a flag position.
+pub fn claude_channel_flag_names_us(argv: &[String]) -> bool {
+    const FLAG: &str = "--dangerously-load-development-channels";
+    let mut arguments = argv.iter().skip(1).take_while(|a| a.as_str() != "--");
+    while let Some(argument) = arguments.next() {
+        let value = if argument.as_str() == FLAG {
+            arguments.next().map(String::as_str)
+        } else {
+            argument
+                .strip_prefix(FLAG)
+                .and_then(|rest| rest.strip_prefix('='))
+        };
+        if value.is_some_and(|value| value.split(',').any(|entry| entry == "server:agentdocker")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the person can open `agent`'s daemon-owned terminal with
+/// `agentdocker attach` (or the app's **Attach** button).
+pub fn can_attach(agent: &AgentRecord) -> bool {
+    agent.status.is_live() && agent.managed && agent.spec.tty && !agent.spec.in_pane
+}
+
+/// The `agentdocker attach` command targeting `agent` (by name when plain,
+/// otherwise by its id).
+pub fn attach_command(agent: &AgentRecord) -> String {
+    let target = if crate::identity::plain_session_id(&agent.spec.name) {
+        agent.spec.name.as_str()
+    } else {
+        agent.id.as_str()
+    };
+    format!("agentdocker attach {target}")
+}
+
+/// The single sentence explaining a Claude Code session waiting at Claude's
+/// startup prompt, shared by `reconnect`'s stderr line, a repeat
+/// `resume_session` refusal, `ps --input-details`, and the desktop app's tip.
+pub fn claude_prompt_notice(attach_command: &str) -> String {
+    format!(
+        "The session is waiting for you to accept Claude's prompt; {attach_command} takes you to it; Ctrl-] leaves it running."
+    )
+}
+
+/// The one-line message shown when another live process attempts to resume a
+/// conversation already live under `live`. Names the live session and points
+/// the person to it rather than asking them to stop it first.
+pub fn live_session_duplicate_message(live: &AgentRecord) -> String {
+    let name = live.spec.name.as_str();
+    if can_attach(live) {
+        format!(
+            "this conversation is already live as {name}; {} to use it.",
+            attach_command(live)
+        )
+    } else {
+        format!("this conversation is already live as {name}; return to that session to use it.")
+    }
+}
+
+/// Whether `agent` is a live managed Claude Code session on a daemon-owned PTY
+/// launched with the AgentDocker channel flag that has not yet reported
+/// `input_delivery` for its current `process_started_at`.
+///
+/// Covers `Unverified`, `Unreachable`, and prior-run `Stale` (since
+/// `begin_run` does not clear `input_delivery`), while never masking a
+/// current-run `Stale`, `Paused`, `Ready`, `ProviderBlocked`, or `Ended`
+/// decision.
+pub fn claude_awaits_channel_consent(agent: &AgentRecord) -> bool {
+    agent.status.is_live()
+        && agent.spec.runtime == "claude-code"
+        && agent.managed
+        && agent.spec.tty
+        && !agent.spec.in_pane
+        && agent
+            .spec
+            .env
+            .get(CLAUDE_CHANNEL_INPUT_ENV)
+            .map(String::as_str)
+            == Some("1")
+        && claude_channel_flag_names_us(&agent.spec.command)
+        && !agent
+            .input_delivery
+            .as_ref()
+            .is_some_and(|delivery| Some(delivery.process_started_at) == agent.process_started_at)
+}
+
 /// Whether `agent` is a live Antigravity CLI process that has had no turn
 /// yet: none of its turn-only observations (hook contact, reported model or
 /// a standby wait/end) has happened for its current `process_started_at`.
@@ -266,7 +371,13 @@ fn state(
     match InputReadiness::for_agent(agent, now) {
         InputReadiness::SessionEnded => State::Ended,
         InputReadiness::Paused => State::Paused,
+        InputReadiness::Stale if claude_awaits_channel_consent(agent) => {
+            State::AwaitsChannelConsent
+        }
         InputReadiness::Stale => State::Silent,
+        InputReadiness::Unreachable if claude_awaits_channel_consent(agent) => {
+            State::AwaitsChannelConsent
+        }
         InputReadiness::Unreachable => State::Unreachable,
         // No process here whose receiver could be waited for: it reads
         // when it is next used, not at a prompt of ours.
@@ -285,6 +396,9 @@ fn state(
         }
         InputReadiness::Unverified if antigravity_awaits_first_prompt(agent) => {
             State::AwaitsFirstPrompt
+        }
+        InputReadiness::Unverified if claude_awaits_channel_consent(agent) => {
+            State::AwaitsChannelConsent
         }
         InputReadiness::Unverified => State::WaitsForPrompt,
         // A ready receiver that is holding its input for the person's
@@ -366,6 +480,9 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
         State::AwaitsFirstPrompt => Fix::TypeFirstPrompt,
+        State::AwaitsChannelConsent => Fix::Attach {
+            command: attach_command(agent),
+        },
         // Back under its own record with its queue, or nothing here can.
         State::Ended => match runtime {
             "claude-code" => reconnect(),
@@ -427,6 +544,9 @@ impl Decision {
             (Fix::ReadInbox, _) => "It takes messages when it reads its inbox.",
             (Fix::WaitForCheckIn, _) => "It takes messages when it checks in.",
             (Fix::TypeFirstPrompt, _) => "Type \"ready\" in its terminal to start its first turn.",
+            (Fix::Attach { .. }, _) => {
+                "Attach to accept Claude's prompt; Ctrl-] leaves it running."
+            }
             (Fix::None, State::Ended) => "Its messages wait until it is resumed.",
             (Fix::None, State::Ready { .. }) => "It takes messages now.",
             (Fix::None, State::HeldForTyping) => "It takes them once the person stops typing.",
@@ -452,6 +572,11 @@ impl Decision {
 
     /// Why it cannot take messages now and the one fix, in full.
     pub fn guidance(&self, runtime: &str, agent: &AgentId) -> String {
+        if let Fix::Attach { command } = &self.fix
+            && self.state == State::AwaitsChannelConsent
+        {
+            return format!("{} Its messages are kept.", claude_prompt_notice(command));
+        }
         let why = why(self.state, runtime);
         let id = agent.short();
         let fix = match &self.fix {
@@ -483,6 +608,7 @@ impl Decision {
             ),
             Fix::WaitForCheckIn => "It takes them the next time it is used.".into(),
             Fix::TypeFirstPrompt => "Type \"ready\" in its terminal to run its first turn so its hooks register and its standby can listen.".into(),
+            Fix::Attach { command } => claude_prompt_notice(command),
             Fix::None => String::new(),
             Fix::Other => "This client does not know the fix the daemon named; agentdocker ps --input-details shows it.".into(),
         };
@@ -512,6 +638,10 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
         State::AwaitsFirstPrompt => format!(
             "This {name} session has had no turn yet, so its hooks have not registered and it is not listening; its messages are kept."
         ),
+        State::AwaitsChannelConsent => {
+            "The session is waiting for you to accept Claude's prompt; its messages are kept."
+                .into()
+        }
         State::WaitsForPrompt => match runtime {
             "claude-code" | "codex" => format!(
                 "This {name} session takes messages at its next prompt; nothing wakes it while it is idle."
@@ -1047,5 +1177,165 @@ mod tests {
             },
         );
         assert_eq!(decide(&agent, now, None).state, State::WaitsForPrompt);
+    }
+
+    #[test]
+    fn claude_awaits_channel_consent_without_masking_current_run_states() {
+        let birth = born();
+        let now = birth + chrono::Duration::minutes(5);
+        let mut agent = AgentRecord::new(
+            AgentSpec {
+                name: "claude-lead".into(),
+                runtime: "claude-code".into(),
+                command: vec![
+                    "claude".into(),
+                    "--dangerously-load-development-channels".into(),
+                    "server:agentdocker".into(),
+                    "--resume".into(),
+                    "conv-1".into(),
+                ],
+                env: std::collections::BTreeMap::from([(
+                    CLAUDE_CHANNEL_INPUT_ENV.into(),
+                    "1".into(),
+                )]),
+                tty: true,
+                ..Default::default()
+            },
+            true,
+            birth,
+        );
+        agent.status = AgentStatus::Running;
+        agent.started_at = Some(birth);
+        agent.process_started_at = Some(birth);
+
+        let expected_cmd = "agentdocker attach claude-lead".to_owned();
+        let expected_notice = "The session is waiting for you to accept Claude's prompt; agentdocker attach claude-lead takes you to it; Ctrl-] leaves it running.";
+        assert_eq!(attach_command(&agent), expected_cmd);
+        assert_eq!(claude_prompt_notice(&expected_cmd), expected_notice);
+        assert_eq!(
+            live_session_duplicate_message(&agent),
+            "this conversation is already live as claude-lead; agentdocker attach claude-lead to use it."
+        );
+
+        // Unreachable (past grace, no input_delivery) -> AwaitsChannelConsent.
+        let decision = decide(&agent, now, None);
+        assert_eq!(
+            decision,
+            Decision {
+                state: State::AwaitsChannelConsent,
+                fix: Fix::Attach {
+                    command: expected_cmd.clone(),
+                },
+            }
+        );
+        assert_eq!(
+            decision.state.label(),
+            "Waiting for you to accept Claude's prompt"
+        );
+        assert_eq!(decision.command("claude-code"), None);
+        assert!(
+            decision
+                .guidance("claude-code", &agent.id)
+                .starts_with(expected_notice)
+        );
+        assert_eq!(
+            crate::delivery::State::of(
+                Some(&agent),
+                &crate::delivery::Recipient {
+                    agent: agent.id.clone(),
+                    name: None,
+                    runtime: None,
+                    queued_at: birth,
+                    offered_at: None,
+                    received_at: None,
+                    taken_at: None,
+                    reply: None,
+                    state: crate::delivery::State::Unknown,
+                },
+                None,
+                now,
+            ),
+            crate::delivery::State::WaitingForConsent
+        );
+
+        // Wire round-trip uses `no_receiver` + `attach`; control chars decode as Other.
+        let wire: RecipientReadiness = serde_json::from_value(
+            serde_json::to_value(RecipientReadiness::for_agent(&agent, now, None).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wire.issue, SendIssue::NoReceiver);
+        assert_eq!(wire.decision(), Some(decision));
+        let bad: Fix =
+            serde_json::from_value(serde_json::json!({"kind": "attach", "command": "a\nb"}))
+                .unwrap();
+        assert_eq!(bad, Fix::Other);
+
+        // Unverified (within grace) -> AwaitsChannelConsent.
+        assert_eq!(
+            decide(&agent, birth + chrono::Duration::seconds(10), None).state,
+            State::AwaitsChannelConsent
+        );
+
+        // Leftover prior-run input_delivery (Stale from previous process_started_at) -> AwaitsChannelConsent.
+        agent.input_delivery = Some(InputDelivery {
+            retained: None,
+            process_started_at: birth - chrono::Duration::minutes(10),
+            paused: false,
+            pause_reason: None,
+            reported_at: birth - chrono::Duration::minutes(9),
+            received: None,
+            received_at: None,
+            typing_until: None,
+        });
+        assert_eq!(decide(&agent, now, None).state, State::AwaitsChannelConsent);
+
+        // Created (process_started_at = None) with leftover prior-run input_delivery -> AwaitsChannelConsent.
+        let mut created = agent.clone();
+        created.status = AgentStatus::Created;
+        created.process_started_at = None;
+        assert!(claude_awaits_channel_consent(&created));
+
+        // Current-run Stale, Paused, Ready, ProviderBlocked, and Ended are never masked.
+        agent.input_delivery = Some(InputDelivery {
+            retained: None,
+            process_started_at: birth,
+            paused: false,
+            pause_reason: None,
+            reported_at: birth,
+            received: None,
+            received_at: None,
+            typing_until: None,
+        });
+        assert_eq!(decide(&agent, now, None).state, State::Silent);
+        agent.input_delivery.as_mut().unwrap().paused = true;
+        assert_eq!(decide(&agent, now, None).state, State::Paused);
+        agent.input_delivery.as_mut().unwrap().paused = false;
+        agent.input_delivery.as_mut().unwrap().reported_at = now;
+        assert_eq!(
+            decide(&agent, now, None).state,
+            State::Ready { receiving: false }
+        );
+        assert_eq!(
+            decide(&agent, now, Some(ProviderIssueKind::Usage)).state,
+            State::ProviderBlocked(ProviderIssueKind::Usage)
+        );
+        agent.status = AgentStatus::Exited { code: Some(0) };
+        agent.input_delivery = None;
+        assert_eq!(decide(&agent, now, None).state, State::Ended);
+
+        // Non-plain name falls back to id; unmanaged duplicate does not claim attach.
+        let mut weird = created;
+        weird.status = AgentStatus::Running;
+        weird.spec.name = "not plain!".into();
+        assert_eq!(
+            attach_command(&weird),
+            format!("agentdocker attach {}", weird.id)
+        );
+        weird.managed = false;
+        assert!(!claude_awaits_channel_consent(&weird));
+        assert!(
+            live_session_duplicate_message(&weird).contains("return to that session to use it.")
+        );
     }
 }

@@ -586,6 +586,13 @@ pub struct RuntimeSpec {
     /// Its hooks or plugin adapter supplies a trusted provider `session_id`
     /// that can vouch for session identity on resume and offline repair.
     pub vouches_session_identity: bool,
+    /// Whether this runtime runs one conversation per live OS process so
+    /// resuming a conversation already live on another process must be refused
+    /// (`live_session` conflict) rather than creating a second agent record.
+    /// Enabled for `claude-code` and `antigravity`; `codex` (shared app-server
+    /// hosting many threads) and `opencode` (multi-session server/plugin) stay
+    /// disabled until their per-conversation live guards are designed.
+    pub refuses_live_duplicate_session: bool,
     /// Command-line syntax this runtime uses to resume an earlier session.
     pub resume: Option<ResumeSyntax>,
     /// Its turn-end hook can stand by for messages (with an idle-wake standby
@@ -618,6 +625,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: true,
         vouches_session_identity: true,
+        refuses_live_duplicate_session: true,
         resume: Some(CLAUDE_CODE_RESUME),
         standby: false,
         launch_binding: Some(LaunchBinding::ExecPid),
@@ -643,6 +651,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -665,6 +674,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -686,6 +696,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: true,
         vouches_session_identity: true,
+        refuses_live_duplicate_session: false,
         resume: Some(CODEX_RESUME),
         standby: false,
         launch_binding: Some(LaunchBinding::OwnedLauncher),
@@ -705,6 +716,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -724,6 +736,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -746,6 +759,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -767,6 +781,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -792,6 +807,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: true,
         vouches_session_identity: true,
+        refuses_live_duplicate_session: true,
         resume: Some(ANTIGRAVITY_RESUME),
         standby: true,
         launch_binding: Some(LaunchBinding::ExecPid),
@@ -813,6 +829,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -834,6 +851,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -853,6 +871,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -877,6 +896,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -896,6 +916,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -915,6 +936,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -934,6 +956,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::None,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -955,6 +978,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         },
         hooks: false,
         vouches_session_identity: true,
+        refuses_live_duplicate_session: false,
         resume: Some(OPENCODE_RESUME),
         standby: false,
         launch_binding: None,
@@ -979,6 +1003,7 @@ pub const RUNTIMES: &[RuntimeSpec] = &[
         mcp: McpWiring::AgentConfig,
         hooks: false,
         vouches_session_identity: false,
+        refuses_live_duplicate_session: false,
         resume: None,
         standby: false,
         launch_binding: None,
@@ -1001,6 +1026,12 @@ pub fn spec(name: &str) -> Option<&'static RuntimeSpec> {
 /// for the provider session on resume and offline identity repair.
 pub fn vouches_session_identity(runtime: &str) -> bool {
     spec(runtime).is_some_and(|spec| spec.vouches_session_identity)
+}
+
+/// Whether `runtime` refuses registering a second live process for a provider
+/// conversation already held by another live process in the same project.
+pub fn refuses_live_duplicate_session(runtime: &str) -> bool {
+    spec(runtime).is_some_and(|spec| spec.refuses_live_duplicate_session)
 }
 
 /// Whether AgentDocker is wired into one of a runtime's channels.

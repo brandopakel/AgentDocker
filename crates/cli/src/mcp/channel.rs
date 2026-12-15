@@ -411,6 +411,7 @@ enum VouchLook {
     Bound(String),
     AlreadyBound,
     StillUnbound,
+    Refused,
     Vouched(Option<String>),
 }
 
@@ -498,7 +499,10 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                 if value["method"] == "notifications/initialized" && value.get("id").is_none() {
                     if !initialized {
                         ensure_owner(server, owner, manage_owner).await?;
-                        if server.is_unbound_resume() {
+                        if server.deferred_refusal().is_some() {
+                            // Refused as a duplicate of another live session;
+                            // never report readiness or acquire ownership.
+                        } else if server.is_unbound_resume() {
                             if !server.deferred_hooks_installed()
                                 && let Some(vouch) = &server.resume_vouch
                             {
@@ -530,7 +534,7 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                             ensure_owner(server, owner, manage_owner).await?;
                             if was_unbound && !server.is_unbound_resume() {
                                 was_unbound = false;
-                                if !ready {
+                                if !ready && server.deferred_refusal().is_none() {
                                     vouch_sleep.as_mut().reset(tokio::time::Instant::now());
                                 }
                             }
@@ -567,7 +571,7 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                 ensure_owner(server, owner, manage_owner).await?;
                 if was_unbound && !server.is_unbound_resume() {
                     was_unbound = false;
-                    if !ready {
+                    if !ready && server.deferred_refusal().is_none() {
                         vouch_sleep.as_mut().reset(tokio::time::Instant::now());
                     }
                 }
@@ -585,7 +589,7 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
             // are not installed, past the deadline input is bound unvouched
             // and the daemon's own guard keeps an earlier record separate —
             // said so, not hidden.
-            () = &mut vouch_sleep, if (server.is_unbound_resume() || (initialized && !ready)) && look.is_none() => {
+            () = &mut vouch_sleep, if server.deferred_refusal().is_none() && (server.is_unbound_resume() || (initialized && !ready)) && look.is_none() => {
                 ensure_owner(server, owner, manage_owner).await?;
                 // A look never outlives the wait: the last one is cut at the
                 // deadline, so the bound is the ten seconds, not ten plus
@@ -601,6 +605,7 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                             Ok(super::BindAttempt::Bound { session }) => VouchLook::Bound(session),
                             Ok(super::BindAttempt::AlreadyBound) => VouchLook::AlreadyBound,
                             Ok(super::BindAttempt::Pending) => VouchLook::StillUnbound,
+                            Ok(super::BindAttempt::Refused) => VouchLook::Refused,
                             Err(error) => {
                                 eprintln!("agentdocker channel: could not register resumed session yet: {error:#}");
                                 VouchLook::StillUnbound
@@ -657,13 +662,20 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                         ensure_owner(server, owner, manage_owner).await?;
                         keep_waiting = true;
                     }
+                    VouchLook::Refused => {
+                        continue;
+                    }
                     VouchLook::StillUnbound => {
                         if initialized && !ready && !server.deferred_hooks_installed() && expired {
                             let wait_secs = server.resume_vouch.as_ref().map_or(0, |v| v.wait.as_secs());
                             let note = format!(
                                 "agentdocker channel: no hooks vouched for the resumed session within {wait_secs}s and no hooks are installed; binding input unverified — an earlier record of this session stays separate"
                             );
-                            server.bind_sessionless(&note).await?;
+                            if server.bind_sessionless(&note).await?.is_none()
+                                && server.deferred_refusal().is_some()
+                            {
+                                continue;
+                            }
                             ensure_owner(server, owner, manage_owner).await?;
                         } else {
                             keep_waiting = true;
@@ -910,6 +922,153 @@ mod priority_tests {
             next_vouch_at(now, Duration::from_secs(10), true, Some(soon)),
             soon
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_channel_stops_polling_and_never_reports_ready_on_live_duplicate() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let live_pid = std::process::id();
+        let live_born = agentdocker_host::procinfo::start_time(live_pid).unwrap();
+        let other_pid = live_pid.wrapping_add(1).max(1);
+        let root = std::path::PathBuf::from("/work/orchard");
+        let mut holder = agentdocker_core::AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "claude-lead".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(root.clone()),
+                tty: true,
+                ..Default::default()
+            },
+            true,
+            live_born,
+        );
+        holder.status = agentdocker_core::AgentStatus::Running;
+        holder.pid = Some(live_pid);
+        holder.process_started_at = Some(live_born);
+        holder.project = Some(agentdocker_core::ProjectRef::directory(&root));
+        holder
+            .spec
+            .labels
+            .insert("session_id".into(), "conv-live".into());
+
+        #[derive(Default)]
+        struct State {
+            holder: Vec<agentdocker_core::AgentRecord>,
+            lists: usize,
+            registers: usize,
+            reports: usize,
+        }
+        struct Mock(Arc<Mutex<State>>);
+        impl Backend for Mock {
+            async fn call(&self, request: Request) -> Result<Response> {
+                let mut s = self.0.lock().unwrap();
+                match request {
+                    Request::List { .. } => {
+                        s.lists += 1;
+                        Ok(Response::Agents {
+                            agents: s.holder.clone(),
+                            aliases: Default::default(),
+                        })
+                    }
+                    Request::Register { .. } => {
+                        s.registers += 1;
+                        panic!("channel must not register sessionless after live_session refusal");
+                    }
+                    Request::ReportInput { .. } => {
+                        s.reports += 1;
+                        panic!(
+                            "channel must not report input readiness after live_session refusal"
+                        );
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        }
+
+        let state = Arc::new(Mutex::new(State {
+            holder: vec![holder],
+            ..Default::default()
+        }));
+        let mut server = McpServer::new(
+            Mock(state.clone()),
+            Identity {
+                id: String::new(),
+                name: String::new(),
+                registered_here: false,
+                host_pid: Some(other_pid),
+                host_started_at: Some(live_born),
+            },
+        );
+        server.mode = crate::mcp::Mode::ClaudeChannel;
+        server.resume_vouch = Some(crate::mcp::ResumeVouch {
+            requested: Some("conv-live".into()),
+            wait: Duration::from_millis(200),
+        });
+        server.set_deferred_for_test(
+            "claude-code",
+            other_pid,
+            live_born,
+            Some(root),
+            Some("conv-live".into()),
+            false,
+            Duration::from_millis(50),
+        );
+
+        let (transport, client) = tokio::io::duplex(8192);
+        let (input, output) = tokio::io::split(transport);
+        let drive = async {
+            let (reader, mut writer) = tokio::io::split(client);
+            let mut reader = tokio::io::BufReader::new(reader);
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let lists_after_refusal = state.lock().unwrap().lists;
+            assert!(lists_after_refusal >= 1);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                state.lock().unwrap().lists,
+                lists_after_refusal,
+                "channel polling must stop after refusal"
+            );
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{}}}\n",
+                )
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already live as claude-lead"),
+                "{reply}"
+            );
+            writer.shutdown().await.unwrap();
+            drop(writer);
+            drop(reader);
+        };
+        let (pumped, ()) = tokio::join!(
+            pump(
+                &server,
+                tokio::io::BufReader::new(input),
+                stdio::AsyncOutput(output),
+                "tok",
+            ),
+            drive
+        );
+        pumped.unwrap();
+        assert_eq!(state.lock().unwrap().registers, 0);
+        assert_eq!(state.lock().unwrap().reports, 0);
     }
 }
 

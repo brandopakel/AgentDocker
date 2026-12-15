@@ -300,6 +300,18 @@ impl App {
         if !self.link.is_up() && agent.status.is_live() {
             return None;
         }
+        if let Fix::Attach { command } = &decision.fix {
+            return Some(tip(
+                action(
+                    format!("row-attach-{id}"),
+                    "Attach",
+                    self.link.is_up().then_some(Message::Attach(id)),
+                    false,
+                ),
+                agentdocker_core::readiness::claude_prompt_notice(command),
+                c,
+            ));
+        }
         if let Some(command) = decision.command(&agent.spec.runtime) {
             return Some(tip(
                 action(
