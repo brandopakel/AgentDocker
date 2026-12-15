@@ -126,7 +126,9 @@ process (same pid and process birth, both known) naming one session. If found,
 it registers naming that session and acquires channel ownership immediately.
 Otherwise it stays unbound without calling `register` or acquiring the channel
 owner lock, answers `initialize`, `ping` and `tools/list` immediately, and
-polls for the hook record beside the transport. Once hooks register, it joins
+polls for the hook record beside the transport (every 100 ms in pull mode, or
+every 250 ms in the channel, for the first 10 s, then every 3 s while it
+remains unbound). Once hooks register, it joins
 that record, acquires channel ownership lazily (still held through any final
 paused-status write), and reports `Ready` once `notifications/initialized` has
 arrived. The wait policy is derived from setup state (user- and project-scope

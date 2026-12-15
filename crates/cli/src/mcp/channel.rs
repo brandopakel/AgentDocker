@@ -456,11 +456,17 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
     // once its hooks have said which session runs (or the wait expired when no
     // hooks are installed).
     let mut ready = false;
+    let mut was_unbound = server.is_unbound_resume();
     let mut vouched_early = false;
     let mut first_offer_at = None;
     let mut vouch_deadline: Option<tokio::time::Instant> = None;
-    let mut vouch_tick = tokio::time::interval(POLL_EVERY);
-    vouch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let vouch_since = tokio::time::Instant::now();
+    let vouch_sleep = tokio::time::sleep(if server.is_unbound_resume() {
+        POLL_EVERY
+    } else {
+        Duration::ZERO
+    });
+    tokio::pin!(vouch_sleep);
     // One look at the daemon's record at a time, polled beside the
     // transport so a slow daemon never holds up control or receipts.
     let mut look: Option<Pin<Box<dyn Future<Output = VouchLook> + '_>>> = None;
@@ -522,6 +528,12 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                     match tokio::time::timeout(IO_TIMEOUT, server.handle_incoming(value)).await {
                         Ok(Some(response)) => {
                             ensure_owner(server, owner, manage_owner).await?;
+                            if was_unbound && !server.is_unbound_resume() {
+                                was_unbound = false;
+                                if !ready {
+                                    vouch_sleep.as_mut().reset(tokio::time::Instant::now());
+                                }
+                            }
                             // A receipt the daemon accepted proves the
                             // handler is there, whichever offer it names:
                             // from here on no offer is repeated.
@@ -553,6 +565,12 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
             }), if !pending.is_empty() => {
                 drop(pending.swap_remove(index));
                 ensure_owner(server, owner, manage_owner).await?;
+                if was_unbound && !server.is_unbound_resume() {
+                    was_unbound = false;
+                    if !ready {
+                        vouch_sleep.as_mut().reset(tokio::time::Instant::now());
+                    }
+                }
                 if let Some(response) = response { write(server, &mut output, &response).await?; }
             }
             // Waiting for the hooks adapter to vouch for a resumed session:
@@ -562,11 +580,12 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
             // from what the command line asked for; a record for some
             // other or unknown process generation vouches for nothing.
             // When hooks are installed, a deferred session stays unbound and
-            // keeps polling with no deadline so it cannot split into a
-            // separate record; when hooks are not installed, past the
-            // deadline input is bound unvouched and the daemon's own guard
-            // keeps an earlier record separate — said so, not hidden.
-            _ = vouch_tick.tick(), if (server.is_unbound_resume() || (initialized && !ready)) && look.is_none() => {
+            // keeps polling (backing off after the startup window) with no
+            // deadline so it cannot split into a separate record; when hooks
+            // are not installed, past the deadline input is bound unvouched
+            // and the daemon's own guard keeps an earlier record separate —
+            // said so, not hidden.
+            () = &mut vouch_sleep, if (server.is_unbound_resume() || (initialized && !ready)) && look.is_none() => {
                 ensure_owner(server, owner, manage_owner).await?;
                 // A look never outlives the wait: the last one is cut at the
                 // deadline, so the bound is the ten seconds, not ten plus
@@ -614,7 +633,11 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                 None => Poll::Pending,
             }), if look.is_some() => {
                 look = None;
+                if was_unbound && !server.is_unbound_resume() {
+                    was_unbound = false;
+                }
                 let expired = vouch_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                let mut keep_waiting = false;
                 match outcome {
                     VouchLook::Bound(session) => {
                         ensure_owner(server, owner, manage_owner).await?;
@@ -627,12 +650,12 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                         }
                         if !initialized {
                             vouched_early = true;
-                            continue;
+                            keep_waiting = true;
                         }
                     }
                     VouchLook::AlreadyBound => {
                         ensure_owner(server, owner, manage_owner).await?;
-                        continue;
+                        keep_waiting = true;
                     }
                     VouchLook::StillUnbound => {
                         if initialized && !ready && !server.deferred_hooks_installed() && expired {
@@ -643,7 +666,7 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                             server.bind_sessionless(&note).await?;
                             ensure_owner(server, owner, manage_owner).await?;
                         } else {
-                            continue;
+                            keep_waiting = true;
                         }
                     }
                     VouchLook::Vouched(vouched) => {
@@ -661,9 +684,19 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                                 vouch.wait.as_secs()
                             );
                         } else {
-                            continue;
+                            keep_waiting = true;
                         }
                     }
+                }
+                if keep_waiting {
+                    let now = tokio::time::Instant::now();
+                    vouch_sleep.as_mut().reset(next_vouch_at(
+                        now,
+                        now.saturating_duration_since(vouch_since),
+                        server.is_unbound_resume(),
+                        vouch_deadline,
+                    ));
+                    continue;
                 }
                 let identity = server.identity();
                 crate::input_status::report(&server.backend, &identity.id, identity.host_started_at,
@@ -760,6 +793,21 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
     }
 }
 
+fn next_vouch_at(
+    now: tokio::time::Instant,
+    elapsed: Duration,
+    unbound: bool,
+    deadline: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let delay = if unbound {
+        super::unbound_poll_interval(elapsed).max(POLL_EVERY)
+    } else {
+        POLL_EVERY
+    };
+    let next = now + delay;
+    deadline.map_or(next, |limit| next.min(limit))
+}
+
 fn priority(value: &Value) -> bool {
     match value {
         Value::Array(requests) => !requests.is_empty() && requests.iter().all(priority_request),
@@ -836,6 +884,32 @@ mod priority_tests {
         assert!(!receipt_accepted(&pong), "a pong is not a receipt");
         assert!(receipt_accepted(&json!([pong.clone(), accepted])));
         assert!(!receipt_accepted(&json!([pong, refused, error])));
+    }
+
+    #[test]
+    fn unbound_vouch_poll_backs_off_without_overshooting_deadline() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            next_vouch_at(now, Duration::ZERO, true, None) - now,
+            POLL_EVERY
+        );
+        assert_eq!(
+            next_vouch_at(now, Duration::from_secs(9), true, None) - now,
+            POLL_EVERY
+        );
+        assert_eq!(
+            next_vouch_at(now, Duration::from_secs(10), true, None) - now,
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            next_vouch_at(now, Duration::from_secs(10), false, None) - now,
+            POLL_EVERY
+        );
+        let soon = now + Duration::from_millis(700);
+        assert_eq!(
+            next_vouch_at(now, Duration::from_secs(10), true, Some(soon)),
+            soon
+        );
     }
 }
 

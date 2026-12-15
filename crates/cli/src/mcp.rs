@@ -272,8 +272,26 @@ fn parent_resume_request(start: u32) -> Option<agentdocker_host::procinfo::Resum
     None
 }
 
-/// How often a resumed session's MCP server looks for its hooks' record.
+/// How often a resumed session's MCP server polls for its hooks' record during
+/// the initial startup window.
 const HOOKS_POLL: Duration = Duration::from_millis(100);
+/// How long an unbound resumed MCP server polls at [`HOOKS_POLL`] before
+/// backing off while an interactive session waits to register.
+const HOOKS_POLL_FAST_FOR: Duration = Duration::from_secs(10);
+/// How often an unbound resumed MCP server polls once [`HOOKS_POLL_FAST_FOR`]
+/// has elapsed without a hook registration.
+const HOOKS_POLL_SLOW: Duration = Duration::from_secs(3);
+
+/// Poll delay for a deferred resumed session after waiting `elapsed`: fast
+/// during the initial startup window, then once every few seconds so sessions
+/// left open before their first prompt do not hammer the daemon.
+pub(super) fn unbound_poll_interval(elapsed: Duration) -> Duration {
+    if elapsed < HOOKS_POLL_FAST_FOR {
+        HOOKS_POLL
+    } else {
+        HOOKS_POLL_SLOW
+    }
+}
 /// Short timeout for a single non-blocking poll of the daemon's live agents.
 const HOOKS_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Grace period a `tools/call` waits on a resumed session when no hooks or
@@ -621,17 +639,24 @@ async fn settle_start<B: Backend>(
 async fn pump<B: Backend>(server: &McpServer<B>) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
-    let mut poll = tokio::time::interval(HOOKS_POLL);
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let unbound_since = tokio::time::Instant::now();
+    let poll = tokio::time::sleep(unbound_poll_interval(Duration::ZERO));
+    tokio::pin!(poll);
     loop {
         let line = tokio::select! {
             line = lines.next_line() => match line? {
                 Some(line) => line,
                 None => return Ok(()),
             },
-            _ = poll.tick(), if server.is_unbound_resume() => {
+            () = &mut poll, if server.is_unbound_resume() => {
                 if let Err(error) = server.try_bind_from_hooks_within(HOOKS_POLL_TIMEOUT).await {
                     eprintln!("agentdocker mcp: could not register resumed session yet: {error:#}");
+                }
+                if server.is_unbound_resume() {
+                    let now = tokio::time::Instant::now();
+                    let delay =
+                        unbound_poll_interval(now.saturating_duration_since(unbound_since));
+                    poll.as_mut().reset(now + delay);
                 }
                 continue;
             }
@@ -7319,5 +7344,25 @@ mod tests {
         std::fs::create_dir_all(user_oc.parent().unwrap()).unwrap();
         std::fs::write(&user_oc, "// plugin").unwrap();
         assert!(super::hooks_installed_with_roots("opencode", &roots, None));
+    }
+
+    #[test]
+    fn unbound_poll_interval_backs_off_after_startup_window() {
+        assert_eq!(
+            super::unbound_poll_interval(Duration::ZERO),
+            super::HOOKS_POLL
+        );
+        assert_eq!(
+            super::unbound_poll_interval(Duration::from_millis(9_999)),
+            super::HOOKS_POLL
+        );
+        assert_eq!(
+            super::unbound_poll_interval(Duration::from_secs(10)),
+            super::HOOKS_POLL_SLOW
+        );
+        assert_eq!(
+            super::unbound_poll_interval(Duration::from_secs(3_600)),
+            super::HOOKS_POLL_SLOW
+        );
     }
 }
