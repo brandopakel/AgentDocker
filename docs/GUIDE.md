@@ -1252,6 +1252,20 @@ next prompt unless armed to stand by. Sessions already open load the hook when
 they start again.
 `agentdocker setup --remove antigravity` takes the entry out.
 
+While a turn redraws the terminal, the wrapper or supervisor keeps reporting
+every 30 seconds. Once the channel has recognised the composer, a busy screen
+alone leaves *Ready for messages* or *Receiving messages* in place. Messages
+can reach the session between tools. AgentDocker still waits for a settled,
+empty composer before typing a wake.
+
+If reports stop for 90 seconds, the session reads *Not heard from recently*.
+If AgentDocker sees the wrapper exit, it says *Not receiving messages · the
+bound controller ended* immediately. A later screen report cannot lift that
+pause. An older daemon accepts the new heartbeat as an unknown screen. An
+older wrapper can still go quiet during a long redraw even with an updated
+daemon. Restart the session under the updated `agentdocker agy` wrapper to
+get the new heartbeat.
+
 Turn-end standby (`agentdocker standby <agent> 8h`, `off` ends it, at most 24h)
 is both the wake path for a plain `agy` session you arm by hand and the automatic
 fallback armed at launch for `agentdocker agy` (`8h` unless you pass
