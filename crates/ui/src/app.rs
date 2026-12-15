@@ -9423,6 +9423,7 @@ pub(crate) mod tests {
             vec![(
                 Key::new(root, "claude/row-status").unwrap(),
                 Ok(Some(PullRequest {
+                    target_hold: None,
                     number: 340,
                     url: "https://github.com/o/n/pull/340".into(),
                     status: Status::Passed,

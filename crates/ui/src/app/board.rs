@@ -1855,15 +1855,7 @@ impl App {
         {
             return None;
         }
-        Some(crate::controls::custom(
-            id,
-            pr.spoken(),
-            super::view::pull_request_look(pr).look(c),
-            Some(Message::OpenPullRequest(pr.url.clone())),
-            false,
-            Kind::Inline,
-            [0, 0],
-        ))
+        Some(super::view::pull_request_button(id, pr, c))
     }
 
     /// Every card of the project, each a row — key, title, its lane's

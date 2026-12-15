@@ -3,8 +3,10 @@
 //! to — this reads no token and stores nothing — on a background thread,
 //! each lookup bounded by a timeout. A project whose remote is not GitHub,
 //! a default branch, a missing or signed-out `gh`: no chip.
+use agentdocker_core::target::Target;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How often a branch's pull request is asked about again.
@@ -38,6 +40,8 @@ pub struct PullRequest {
     pub number: u64,
     pub url: String,
     pub status: Status,
+    /// Advisory, independent of the PR checks and card movement.
+    pub target_hold: Option<String>,
     /// The pull request's head commit, not the current branch ref. Missing
     /// identity cannot establish that the checkout's current work was merged.
     pub head: Option<String>,
@@ -62,7 +66,11 @@ impl PullRequest {
             Status::Failed => "checks failed",
             Status::Merged => "merged",
         };
-        format!("Pull request #{}, {state}", self.number)
+        let mut words = format!("Pull request #{}, {state}", self.number);
+        if let Some(reason) = &self.target_hold {
+            words.push_str(&format!(". Held. {reason}"));
+        }
+        words
     }
 }
 
@@ -99,10 +107,49 @@ struct Entry {
     asked: Option<Instant>,
 }
 
+type TargetSlot = (Instant, Arc<OnceLock<Target>>);
+
+/// Rounds, worktrees and simultaneous lookups for the same repository
+/// share even a failed read. Never keep the map locked across a gh call.
+#[derive(Clone, Default)]
+pub struct TargetCache(Arc<Mutex<BTreeMap<String, TargetSlot>>>);
+
+impl TargetCache {
+    fn hold(
+        &self,
+        repo: &str,
+        base: &str,
+        now: Instant,
+        read: impl FnOnce() -> Target,
+    ) -> Option<String> {
+        if base.is_empty() {
+            return Some("Target unknown · missing PR base".into());
+        }
+        let cell = {
+            let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            slots.retain(|_, (start, _)| now.saturating_duration_since(*start) < REFRESH);
+            slots
+                .entry(repo.to_ascii_lowercase())
+                .or_insert_with(|| (now, Arc::default()))
+                .1
+                .clone()
+        };
+        let target = cell.get_or_init(read);
+        // The PR's recorded base commit can predate the live tip.
+        // read_default checks that tip twice. Only match the branch here.
+        if !target.branch.is_empty() && base != target.branch {
+            return None;
+        }
+        target.hold()
+    }
+}
+
 /// What is known per branch, and whether a round of lookups is out.
 #[derive(Default)]
 pub struct Cache {
     entries: BTreeMap<Key, Entry>,
+    pub targets: TargetCache,
+    pub round: u64,
     /// When the round now out was started.
     in_flight: Option<Instant>,
 }
@@ -138,6 +185,9 @@ impl Cache {
             .take(ROUND)
             .map(|(_, key)| key.clone())
             .collect();
+        if !due.is_empty() {
+            self.round += 1;
+        }
         self.in_flight = (!due.is_empty()).then_some(now);
         due
     }
@@ -154,17 +204,28 @@ impl Cache {
         for (key, answer) in answers {
             let entry = self.entries.entry(key).or_default();
             entry.asked = Some(now);
-            if let Ok(pull) = answer {
-                entry.pull = pull;
+            match answer {
+                Ok(pull) => entry.pull = pull,
+                Err(_) => {
+                    if let Some(pull) = entry.pull.as_mut().filter(|p| p.status != Status::Merged) {
+                        pull.target_hold = Some("Target unknown · PR refresh failed".into());
+                    }
+                }
             }
         }
     }
 }
 
 /// Ask about every branch of a round at once, each on its own thread.
-pub fn lookup_all(keys: Vec<Key>) -> Vec<(Key, Result<Option<PullRequest>, String>)> {
+pub fn lookup_all(
+    keys: Vec<Key>,
+    targets: TargetCache,
+) -> Vec<(Key, Result<Option<PullRequest>, String>)> {
     std::thread::scope(|scope| {
-        let handles: Vec<_> = keys.iter().map(|key| scope.spawn(|| lookup(key))).collect();
+        let handles: Vec<_> = keys
+            .iter()
+            .map(|key| scope.spawn(|| lookup(key, &targets)))
+            .collect();
         keys.iter()
             .cloned()
             .zip(handles)
@@ -180,7 +241,7 @@ pub fn lookup_all(keys: Vec<Key>) -> Vec<(Key, Result<Option<PullRequest>, Strin
 
 /// The pull request of one branch: `Ok(None)` when the project is not on
 /// GitHub or the branch has none; `Err` when `gh` could not say.
-pub fn lookup(key: &Key) -> Result<Option<PullRequest>, String> {
+fn lookup(key: &Key, targets: &TargetCache) -> Result<Option<PullRequest>, String> {
     let Some(repo) = github_repository(&key.root) else {
         return Ok(None);
     };
@@ -190,14 +251,14 @@ pub fn lookup(key: &Key) -> Result<Option<PullRequest>, String> {
         "pr".into(),
         "list".into(),
         "--repo".into(),
-        repo,
+        repo.clone(),
         format!("--head={}", key.branch),
         "--state".into(),
         "all".into(),
         "--limit".into(),
         "5".into(),
         "--json".into(),
-        "number,state,url,headRefOid,statusCheckRollup".into(),
+        "number,state,url,headRefOid,baseRefName,statusCheckRollup".into(),
     ];
     let quiet = Some(std::ffi::OsStr::new("1"));
     let output = agentdocker_host::command::run_with_env(
@@ -215,7 +276,18 @@ pub fn lookup(key: &Key) -> Result<Option<PullRequest>, String> {
     if !output.success {
         return Err(output.text.trim().chars().take(200).collect());
     }
-    parse(&output.stdout)
+    parse_with_target(&output.stdout, |base| {
+        targets.hold(&repo, base, Instant::now(), || {
+            agentdocker_host::target::Reader::new(
+                &argv[0],
+                &key.root,
+                &repo,
+                TIMEOUT,
+                Duration::from_secs(40),
+            )
+            .read_default()
+        })
+    })
 }
 
 /// `gh` where a shell would find it, or where Homebrew puts it: an app
@@ -243,6 +315,8 @@ struct RawPull {
     url: String,
     #[serde(default, rename = "headRefOid")]
     head: Option<String>,
+    #[serde(default, rename = "baseRefName")]
+    base: Option<String>,
     #[serde(default, rename = "statusCheckRollup")]
     checks: Option<Vec<RawCheck>>,
 }
@@ -287,11 +361,14 @@ impl RawCheck {
     }
 }
 
-/// `gh pr list --json number,state,url,headRefOid,statusCheckRollup` read as the chip:
+/// `gh pr list --json number,state,url,headRefOid,baseRefName,statusCheckRollup` read as the chip:
 /// the open pull request if there is one, else the newest if it merged,
 /// else none — a closed one says nothing. Any failed check is a failure,
 /// then any unfinished one is running; skipped and neutral ones pass.
-pub fn parse(json: &str) -> Result<Option<PullRequest>, String> {
+fn parse_with_target(
+    json: &str,
+    hold: impl FnOnce(&str) -> Option<String>,
+) -> Result<Option<PullRequest>, String> {
     let mut pulls: Vec<RawPull> =
         serde_json::from_str(json).map_err(|e| format!("unreadable answer from gh: {e}"))?;
     pulls.sort_by_key(|p| std::cmp::Reverse(p.number));
@@ -321,12 +398,23 @@ pub fn parse(json: &str) -> Result<Option<PullRequest>, String> {
             Some(Outcome::Failed) => Status::Failed,
         }
     };
+    let target_hold = if status == Status::Merged {
+        None
+    } else {
+        hold(chosen.base.as_deref().unwrap_or_default())
+    };
     Ok(Some(PullRequest {
+        target_hold,
         number: chosen.number,
         url: chosen.url,
         status,
         head: chosen.head,
     }))
+}
+
+#[cfg(test)]
+fn parse(json: &str) -> Result<Option<PullRequest>, String> {
+    parse_with_target(json, |_| None)
 }
 
 /// Only a GitHub page is opened from a chip.
@@ -468,6 +556,10 @@ pub fn open(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn list(items: &[String]) -> String {
+        format!("[{}]", items.join(","))
+    }
+
     fn pull(number: u64, state: &str, checks: &str) -> String {
         format!(
             r#"{{"number":{number},"state":"{state}","url":"https://github.com/o/n/pull/{number}","statusCheckRollup":[{checks}]}}"#
@@ -488,7 +580,6 @@ mod tests {
 
     #[test]
     fn checks_read_as_passed_running_failed_or_merged() {
-        let list = |items: &[String]| format!("[{}]", items.join(","));
         assert_eq!(
             status(&list(&[pull(
                 340,
@@ -687,6 +778,7 @@ mod tests {
         );
         assert_eq!(lost.due(&wanted, start + ROUND_LOST, false).len(), 2);
         let open = PullRequest {
+            target_hold: None,
             number: 1,
             url: "https://github.com/o/n/pull/1".into(),
             status: Status::Passed,
@@ -715,12 +807,14 @@ mod tests {
         // Focus regained asks again sooner than the sweep would.
         let focus = cache.due(&wanted, start + FOCUS_REFRESH, true);
         assert_eq!(focus.len(), 2);
-        // A failed lookup keeps the last answer.
+        // Keep the PR on failure but never imply a healthy target.
         cache.answered(
             vec![(alpha.clone(), Err("timed out".into()))],
             start + FOCUS_REFRESH,
         );
-        assert_eq!(cache.get(&alpha), Some(&open));
+        let stale = cache.get(&alpha).unwrap();
+        assert_eq!(stale.status, open.status);
+        assert!(stale.spoken().contains("Target unknown"));
         // The sweep asks again once two minutes have passed, oldest first.
         let later = start + FOCUS_REFRESH + REFRESH;
         assert_eq!(
@@ -742,5 +836,115 @@ mod tests {
             .map(|i| Key::new(Path::new("/a"), &format!("b{i}")).unwrap())
             .collect();
         assert_eq!(cache.due(&wanted, Instant::now(), false).len(), ROUND);
+    }
+
+    #[test]
+    fn target_reads_are_shared_across_prs_and_focus_for_two_minutes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = TargetCache::default();
+        let start = Instant::now();
+        let sha = "a".repeat(40);
+        let count = AtomicUsize::new(0);
+        let read = || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Target::unknown("main", &sha, "rate limited")
+        };
+        std::thread::scope(|s| {
+            for _ in 0..ROUND {
+                s.spawn(|| {
+                    assert!(
+                        cache
+                            .hold("Org/App", "main", start, read)
+                            .unwrap()
+                            .contains("rate limited")
+                    )
+                });
+            }
+        });
+        for seconds in [15, 30, 60, 119] {
+            assert!(
+                cache
+                    .hold(
+                        "org/app",
+                        "main",
+                        start + Duration::from_secs(seconds),
+                        read
+                    )
+                    .is_some()
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(cache.hold("org/app", "stack", start, read).is_none());
+        assert!(
+            cache
+                .hold("org/app", "", start, read)
+                .unwrap()
+                .contains("missing PR base")
+        );
+        assert!(
+            cache
+                .hold("org/app", "main", start + REFRESH, || {
+                    Target::unconfigured("main", &sha, "no gate.toml")
+                })
+                .is_none()
+        );
+        assert!(
+            cache
+                .hold("org/second", "main", start + REFRESH, read)
+                .is_some()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_older_recorded_pr_base_gets_the_live_target_answer() {
+        let mut pr: serde_json::Value = serde_json::from_str(&pull(7, "OPEN", PASSED)).unwrap();
+        pr["baseRefName"] = "main".into();
+        pr["baseRefOid"] = "a".repeat(40).into();
+        let json = serde_json::json!([pr]).to_string();
+        let cache = TargetCache::default();
+        let start = Instant::now();
+        let tip = "b".repeat(40);
+        let lookup = |now, target| {
+            parse_with_target(&json, |base| cache.hold("org/app", base, now, || target))
+                .unwrap()
+                .unwrap()
+        };
+
+        let green = Target {
+            branch: "main".into(),
+            sha: tip.clone(),
+            state: agentdocker_core::target::CiState::Green,
+            items: Vec::new(),
+        };
+        let healthy = lookup(start, green);
+        assert_eq!(healthy.status, Status::Passed);
+        assert_eq!(healthy.target_hold, None);
+
+        let unknown = Target::unknown("main", &tip, "rate limited");
+        let expected = unknown.hold();
+        let held = lookup(start + REFRESH, unknown);
+        assert_eq!(held.status, Status::Passed);
+        assert_eq!(held.target_hold, expected);
+    }
+
+    #[test]
+    fn target_hold_is_spoken_separately_and_a_merge_drops_it() {
+        let open = parse_with_target(&list(&[pull(7, "OPEN", PASSED)]), |_| {
+            Some("Target main pending".into())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(open.status, Status::Passed);
+        assert!(
+            open.spoken()
+                .contains("checks passed. Held. Target main pending")
+        );
+        let merged = parse_with_target(&list(&[pull(7, "MERGED", PASSED)]), |_| {
+            panic!("merged PR queried its target")
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(merged.target_hold, None);
     }
 }

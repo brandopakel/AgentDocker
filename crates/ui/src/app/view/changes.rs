@@ -144,6 +144,16 @@ impl App {
         ]
         .spacing(8)
         .width(Fill);
+        if let Some(reason) = self
+            .pull_request_of(agent)
+            .and_then(|pull| pull.target_hold.as_ref())
+        {
+            section = section.push(super::said(
+                format!("target-hold-{id}"),
+                reason.clone(),
+                text(reason.clone()).size(13).color(c.amber),
+            ));
+        }
         // What the last merge said stays under the section, also once
         // there is nothing left to merge.
         let outcome = self
@@ -520,10 +530,29 @@ mod tests {
         assert!(before.control("merge-branch").is_some(), "not merged yet");
         assert!(before.control("remove-worktree").is_none());
 
+        let reason = "Target main failed · build.yml run 41";
         app.shell.pull_requests.answered(
             vec![(
                 Key::new(root, "claude/feature").unwrap(),
                 Ok(Some(PullRequest {
+                    target_hold: Some(reason.into()),
+                    number: 340,
+                    url: "https://github.com/o/n/pull/340".into(),
+                    status: Status::Passed,
+                    head: Some(merged_head.into()),
+                })),
+            )],
+            std::time::Instant::now(),
+        );
+        let held = seen(app.changes_section(&agent, c).unwrap());
+        assert!(held.reads(reason));
+        assert!(held.control("ask-fix-checks").is_none());
+
+        app.shell.pull_requests.answered(
+            vec![(
+                Key::new(root, "claude/feature").unwrap(),
+                Ok(Some(PullRequest {
+                    target_hold: None,
                     number: 340,
                     url: "https://github.com/o/n/pull/340".into(),
                     status: Status::Merged,
@@ -535,6 +564,7 @@ mod tests {
         let after = seen(app.changes_section(&agent, c).expect("changes"));
         assert!(after.control("merge-branch").is_none());
         assert!(after.reads("Merged #340"));
+        assert!(!after.reads(reason));
         // A squash and an empty commit list cannot predict branch -d: an
         // upstream can make Git delete either branch when it runs. What
         // runs is the button's tooltip, not a line under it.

@@ -151,6 +151,7 @@ pub mod handoff;
 pub use handoff::{HandoffBundle, HandoffDiff};
 
 pub mod runtime;
+pub mod target;
 pub mod usage;
 pub use runtime::{Capability, RuntimeInfo, SupportTier, Wiring};
 pub mod webhook;

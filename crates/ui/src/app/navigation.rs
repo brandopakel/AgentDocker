@@ -162,7 +162,7 @@ pub(super) fn moved(message: &Message) -> Moved {
         | Message::DraftsSaved(..)
         | Message::CatalogSaved(..)
         | Message::ExclusionsSynced(..)
-        | Message::PullRequests(_)
+        | Message::PullRequests(..)
         | Message::Recovery(
             super::recovery::Update::Loaded(..) | super::recovery::Update::Finished(..),
         )
