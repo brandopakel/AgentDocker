@@ -731,46 +731,136 @@ pub fn session_runtime_of(argv: &[String]) -> Option<&'static str> {
     })
 }
 
-/// What a Claude Code command line asks for by way of an earlier session:
-/// `--resume <id>` / `-r <id>` / `--resume=<id>` name one, `--resume` alone
-/// opens a picker and `--continue` / `-c` takes the latest, so those name
-/// none. A request is a claim about what the process *asked* for; which
-/// session actually runs is only known once its hooks say so — this is
-/// never an identity.
+/// What a resumable runtime's command line asks for by way of an earlier
+/// session (declared per runtime in [`agentdocker_core::runtime::ResumeSyntax`]).
+/// A request is a claim about what the process *asked* for; which session
+/// actually runs is only known once its hooks or plugin say so — this is never
+/// an identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRequest {
     /// The session id the command line named, when it named one.
     pub session: Option<String>,
 }
 
-/// The resume request on a Claude Code command line, or `None` for a fresh
-/// session or a command line that is not a Claude Code session at all.
+/// The resume request on a known runtime session's command line, or `None` for
+/// a fresh session, a helper process, or a runtime with no resume syntax.
 pub fn resume_request(argv: &[String]) -> Option<ResumeRequest> {
-    if runtime_of(argv) != Some("claude-code") {
-        return None;
+    let runtime = runtime_of(argv)?;
+    let syntax = agentdocker_core::runtime::spec(runtime)?.resume?;
+    let script = executable(argv).as_deref().is_some_and(interpreter);
+    let args = argv.get(if script { 2 } else { 1 }..)?;
+    parse_resume_request(args, syntax)
+}
+
+fn parse_resume_request(
+    args: &[String],
+    syntax: agentdocker_core::runtime::ResumeSyntax,
+) -> Option<ResumeRequest> {
+    use agentdocker_core::runtime::ResumeSyntax;
+    match syntax {
+        ResumeSyntax::Flags {
+            session_flags,
+            continue_flags,
+            value_flags,
+        } => parse_resume_flags(args, session_flags, continue_flags, value_flags),
+        ResumeSyntax::Subcommand {
+            name,
+            last_flags,
+            value_flags,
+            bool_flags,
+            strict,
+        } => parse_resume_subcommand(args, name, last_flags, value_flags, bool_flags, strict),
     }
-    let mut arguments = argv.iter().skip(1).peekable();
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--" => return None,
-            "--continue" | "-c" => return Some(ResumeRequest { session: None }),
-            "--resume" | "-r" => {
-                let session = arguments
-                    .peek()
-                    .filter(|next| !next.starts_with('-') && !next.is_empty())
-                    .map(|next| next.to_string());
-                return Some(ResumeRequest { session });
+}
+
+fn parse_resume_flags(
+    args: &[String],
+    session_flags: &[&str],
+    continue_flags: &[&str],
+    value_flags: &[&str],
+) -> Option<ResumeRequest> {
+    let mut words = args.iter().map(String::as_str).peekable();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            return None;
+        }
+        if continue_flags.contains(&word) {
+            return Some(ResumeRequest { session: None });
+        }
+        if session_flags.contains(&word) {
+            let session = words
+                .peek()
+                .filter(|next| !next.starts_with('-') && !next.is_empty())
+                .map(|next| (*next).to_owned());
+            return Some(ResumeRequest { session });
+        }
+        if let Some((flag, value)) = word.split_once('=') {
+            if continue_flags.contains(&flag) {
+                return Some(ResumeRequest { session: None });
             }
-            other => {
-                if let Some(session) = other.strip_prefix("--resume=") {
-                    return Some(ResumeRequest {
-                        session: Some(session.to_owned()).filter(|s| !s.is_empty()),
-                    });
-                }
+            if session_flags.contains(&flag) {
+                return Some(ResumeRequest {
+                    session: (!value.is_empty()).then(|| value.to_owned()),
+                });
             }
+            continue;
+        }
+        if value_flags.contains(&word) {
+            words.next();
         }
     }
     None
+}
+
+fn parse_resume_subcommand(
+    args: &[String],
+    name: &str,
+    last_flags: &[&str],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+    strict: bool,
+) -> Option<ResumeRequest> {
+    let mut words = args.iter().map(String::as_str);
+    let mut resumed = false;
+    while let Some(word) = words.next() {
+        if word == "--" {
+            return resumed.then_some(ResumeRequest { session: None });
+        }
+        if word.starts_with('-') && word.len() > 1 {
+            let (flag, inline) = match word.split_once('=') {
+                Some((flag, _)) => (flag, true),
+                None => (word, false),
+            };
+            if resumed && last_flags.contains(&flag) && !inline {
+                return Some(ResumeRequest { session: None });
+            }
+            if value_flags.contains(&flag) {
+                if !inline && words.next().is_none() {
+                    return resumed.then_some(ResumeRequest { session: None });
+                }
+                continue;
+            }
+            if bool_flags.contains(&flag) && !inline {
+                continue;
+            }
+            if strict {
+                return None;
+            }
+            continue;
+        }
+        if !resumed {
+            if word != name {
+                return None;
+            }
+            resumed = true;
+            continue;
+        }
+        // The first word after the subcommand that is not an option is its session.
+        return Some(ResumeRequest {
+            session: (!word.is_empty()).then(|| word.to_owned()),
+        });
+    }
+    resumed.then_some(ResumeRequest { session: None })
 }
 
 /// Whether a Codex command line resumed exactly `thread`:
@@ -779,84 +869,25 @@ pub fn resume_request(argv: &[String]) -> Option<ResumeRequest> {
 /// app-server, not under the terminal, so this is how a hook that names its
 /// thread finds the terminal it belongs to. Like [`resume_request`], a claim
 /// about what the process asked for, which the hook carrying that thread
-/// confirms; read it from [`arguments`], whose words are whole. Only Codex
-/// 0.163's options are known: any other shape (`--last`, an `--image` list,
-/// an option it does not have) is not taken for a resume.
+/// confirms; read it from [`arguments`], whose words are whole. Only the
+/// options declared on Codex's [`agentdocker_core::runtime::ResumeSyntax`] are
+/// accepted: any other shape (`--last`, an `--image` list, an option it does
+/// not have) is not taken for a named resume.
 pub fn codex_resumes(argv: &[String], thread: &str) -> bool {
-    // Options that take a value, the next word unless it follows `=`.
-    const VALUES: [&str; 18] = [
-        "-c",
-        "--config",
-        "--enable",
-        "--disable",
-        "--remote",
-        "--remote-auth-token-env",
-        "-m",
-        "--model",
-        "--local-provider",
-        "-p",
-        "--profile",
-        "-s",
-        "--sandbox",
-        "-C",
-        "--cd",
-        "--add-dir",
-        "-a",
-        "--ask-for-approval",
-    ];
-    // `--yolo` is the bypass flag's hidden spelling.
-    const FLAGS: [&str; 13] = [
-        "--strict-config",
-        "--oss",
-        "--approve-for-me",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--yolo",
-        "--full-auto",
-        "--dangerously-bypass-hook-trust",
-        "--worktree",
-        "--search",
-        "--no-alt-screen",
-        "--no-daemon",
-        "--all",
-        "--include-non-interactive",
-    ];
     if thread.is_empty() || !is_codex_binary(argv) {
         return false;
     }
+    let Some(syntax) = agentdocker_core::runtime::spec("codex").and_then(|spec| spec.resume) else {
+        return false;
+    };
     let script = executable(argv).as_deref().is_some_and(interpreter);
-    let mut words = argv.iter().skip(if script { 2 } else { 1 });
-    let mut resumed = false;
-    while let Some(word) = words.next() {
-        if word == "--" {
-            return false;
-        }
-        if word.starts_with('-') && word.len() > 1 {
-            let (name, inline) = match word.split_once('=') {
-                Some((name, _)) => (name, true),
-                None => (word.as_str(), false),
-            };
-            if VALUES.contains(&name) {
-                if !inline && words.next().is_none() {
-                    return false;
-                }
-                continue;
-            }
-            if FLAGS.contains(&name) && !inline {
-                continue;
-            }
-            return false;
-        }
-        if !resumed {
-            if word != "resume" {
-                return false;
-            }
-            resumed = true;
-            continue;
-        }
-        // The first word after `resume` that is not an option is its session.
-        return word == thread;
-    }
-    false
+    let Some(args) = argv.get(if script { 2 } else { 1 }..) else {
+        return false;
+    };
+    parse_resume_request(args, syntax)
+        .and_then(|request| request.session)
+        .as_deref()
+        == Some(thread)
 }
 
 /// Codex's interpreter launcher starts a native child and then waits for it. Only
@@ -1202,53 +1233,78 @@ mod windows_identity_tests {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
-    /// A resume is read from the command line the way Claude reads it,
-    /// and only from a Claude Code session: the named id, a picker or the
-    /// latest with no id, and nothing for a fresh session or another tool.
+    /// A resume request is read from each runtime's declared `ResumeSyntax`:
+    /// the named id, a picker or continue with no id, valued flags skipped so
+    /// their values are never mistaken for resume flags, and nothing for a
+    /// fresh session, a helper, or a runtime without resume syntax.
     #[test]
-    fn a_resume_request_is_read_from_claude_arguments_only() {
+    fn a_resume_request_is_read_from_each_resumable_runtime() {
         let argv = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         let named = Some("0042a5aa-1111-2222-3333-444444444444".to_owned());
-        assert_eq!(
-            resume_request(&argv(&["claude", "--resume", named.as_ref().unwrap()])),
-            Some(ResumeRequest {
-                session: named.clone()
-            })
-        );
-        assert_eq!(
-            resume_request(&argv(&[
-                "claude",
-                "-r",
-                named.as_ref().unwrap(),
-                "--verbose"
-            ])),
-            Some(ResumeRequest {
-                session: named.clone()
-            })
-        );
-        assert_eq!(
-            resume_request(&argv(&[
-                "claude",
-                &format!("--resume={}", named.as_ref().unwrap())
-            ])),
-            Some(ResumeRequest {
-                session: named.clone()
-            })
-        );
-        assert_eq!(
-            resume_request(&argv(&["claude", "--resume"])),
-            Some(ResumeRequest { session: None }),
-            "a picker names nothing"
-        );
-        assert_eq!(
-            resume_request(&argv(&["claude", "--resume", "--verbose"])),
-            Some(ResumeRequest { session: None })
-        );
-        assert_eq!(
-            resume_request(&argv(&["claude", "-c"])),
-            Some(ResumeRequest { session: None }),
-            "continue names nothing"
-        );
+        let id = named.as_deref().unwrap();
+        for case in [
+            vec!["claude", "--resume", id],
+            vec!["claude", "-r", id, "--verbose"],
+            vec!["claude", &format!("--resume={id}")],
+            vec!["claude", &format!("-r={id}")],
+            vec![
+                "node",
+                "/x/@anthropic-ai/claude-code/cli.js",
+                "--resume",
+                id,
+            ],
+            vec!["agy", "--conversation", id],
+            vec!["agy", &format!("--conversation={id}")],
+            vec!["agy", "--resume", id],
+            vec!["agy", &format!("--resume={id}")],
+            vec!["agy", "-r", id],
+            vec!["agy", &format!("-r={id}")],
+            vec!["opencode", "--session", id],
+            vec!["opencode", &format!("--session={id}")],
+            vec!["opencode", "-s", id],
+            vec!["opencode", &format!("-s={id}")],
+            vec!["codex", "resume", id],
+            vec!["codex", "-m", "gpt-x", "resume", "--yolo", id, "fix"],
+            vec!["node", "/x/@openai/codex/bin/codex.js", "resume", id],
+        ] {
+            let owned: Vec<String> = case.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                resume_request(&owned),
+                Some(ResumeRequest {
+                    session: named.clone()
+                }),
+                "{owned:?}"
+            );
+        }
+        for unnamed in [
+            vec!["claude", "--resume"],
+            vec!["claude", "--resume="],
+            vec!["claude", "--resume", "--verbose"],
+            vec!["claude", "-c"],
+            vec!["claude", "--continue"],
+            vec!["claude", "--from-pr", "123"],
+            vec!["claude", "--from-pr=123"],
+            vec!["claude", "--from-pr"],
+            vec!["claude", "--continue", "--", "--resume"],
+            vec!["agy", "--conversation"],
+            vec!["agy", "--conversation="],
+            vec!["agy", "--resume"],
+            vec!["agy", "--continue"],
+            vec!["agy", "-c"],
+            vec!["opencode", "--continue"],
+            vec!["opencode", "-c"],
+            vec!["opencode", "--session"],
+            vec!["codex", "resume"],
+            vec!["codex", "resume", "--last"],
+            vec!["codex", "resume", "--last", "fix"],
+            vec!["codex", "resume", "--yolo"],
+        ] {
+            assert_eq!(
+                resume_request(&argv(&unnamed)),
+                Some(ResumeRequest { session: None }),
+                "{unnamed:?}"
+            );
+        }
         for prompt in ["--resume", "--resume=session", "-r", "--continue", "-c"] {
             assert_eq!(
                 resume_request(&argv(&["claude", "--", prompt, "session"])),
@@ -1257,22 +1313,38 @@ mod tests {
             );
         }
         assert_eq!(
-            resume_request(&argv(&["claude", "--continue", "--", "--resume"])),
-            Some(ResumeRequest { session: None }),
-            "a resume option before the separator still selects the wait"
+            resume_request(&argv(&["agy", "--", "--conversation=abc"])),
+            None
         );
-        assert_eq!(resume_request(&argv(&["claude"])), None);
-        assert_eq!(resume_request(&argv(&["claude", "--verbose"])), None);
-        assert_eq!(
-            resume_request(&argv(&["codex", "resume", "abc"])),
-            None,
-            "not a Claude session"
-        );
-        assert_eq!(
-            resume_request(&argv(&["claude", "daemon", "--resume", "x"])),
-            None,
-            "not a session either"
-        );
+        for fresh_or_other in [
+            vec!["claude"],
+            vec!["claude", "--verbose"],
+            vec!["claude", "--model", "--resume"],
+            vec!["claude", "--model=--resume"],
+            vec!["claude", "daemon", "--resume", "x"],
+            vec!["agy"],
+            vec!["agy", "--model", "m"],
+            vec!["agy", "-p", "--resume"],
+            vec!["agy", "--model", "--conversation"],
+            vec!["agy", "--model=--conversation"],
+            vec!["agy", "acp", "--conversation=x"],
+            vec!["opencode"],
+            vec!["opencode", "--model", "--session"],
+            vec!["codex"],
+            vec!["codex", "--profile", "resume", "abc"],
+            vec!["codex", "exec", "resume", "abc"],
+            vec!["codex", "--", "resume", "abc"],
+            vec!["codex", "app-server", "--stdio"],
+            vec!["gemini", "--resume", "abc"],
+            vec!["cursor-agent", "--resume", "abc"],
+            vec!["docker-agent", "run", "--resume", "abc"],
+        ] {
+            assert_eq!(
+                resume_request(&argv(&fresh_or_other)),
+                None,
+                "{fresh_or_other:?}"
+            );
+        }
     }
 
     #[test]

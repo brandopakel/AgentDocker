@@ -739,9 +739,19 @@ impl Store {
 
     /// The plan, written whole: one transaction with the event, so a
     /// failure anywhere leaves the session as it was.
+    #[cfg(test)]
     pub(crate) fn write_resume(&self, plan: &ResumePlan, event: &Event) -> Result<()> {
+        self.write_resume_events(plan, std::slice::from_ref(event))
+    }
+
+    /// The plan, written whole in one transaction with every event in `events`
+    /// (for example dead-binding `InputUnbound` events ahead of `SessionResumed`).
+    pub(crate) fn write_resume_events(&self, plan: &ResumePlan, events: &[Event]) -> Result<()> {
         let kept = &plan.canonical.id;
-        let now = event.at;
+        let now = events
+            .last()
+            .context("resume commit requires at least one event")?
+            .at;
         let tx = write_transaction(&self.conn)?;
         for seq in &plan.duplicate_inbox_rows {
             self.conn.execute("DELETE FROM inbox WHERE seq=?1", [seq])?;
@@ -777,7 +787,9 @@ impl Store {
             };
             self.put_document("identity_alias", old.as_str(), &alias)?;
         }
-        self.append_event(event)?;
+        for event in events {
+            self.append_event(event)?;
+        }
         tx.commit()?;
         Ok(())
     }

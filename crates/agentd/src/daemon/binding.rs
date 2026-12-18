@@ -41,7 +41,7 @@ fn token_valid(token: &str) -> bool {
 
 /// Whether the process is the one named: alive, and born when the identity
 /// says. A recycled pid with another birth is somebody else.
-fn is_running(process: &ProcessIdentity) -> bool {
+pub(super) fn is_running(process: &ProcessIdentity) -> bool {
     agentdocker_host::procinfo::alive(process.pid)
         && agentdocker_host::procinfo::start_time(process.pid) == Some(process.started_at)
 }

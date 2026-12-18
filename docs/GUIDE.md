@@ -1144,13 +1144,13 @@ Pass `verbose: true` for the whole record.
 
 ## Runtime conformance
 
-A runtime is listed as `supported` in `agentdocker runtimes` and on the desktop app's Tools page only when it passes every capability in the conformance list: discovery, setup and exact removal, self-registration, model report, roles, edit leases, mid-turn messages, idle wake (woken while idle with no typed line and no time or wake-count limit to mind), managed launch with an initial prompt, and truthful status in `ps` and the app. A tool with a partial integration is listed as `partial` together with the exact capabilities it lacks; tools AgentDocker only inventories on the machine read `none`.
+A runtime is listed as `supported` in `agentdocker runtimes` and on the desktop app's Tools page only when it passes every capability in the conformance list: discovery, setup and exact removal, self-registration, model report, roles, edit leases, mid-turn messages, idle wake (woken while idle with no typed line and no time or wake-count limit to mind), managed launch with an initial prompt, truthful status in `ps` and the app, and resume own record (resuming an ended conversation returns to the same agent record). A tool with a partial integration is listed as `partial` together with the exact capabilities it lacks; tools AgentDocker only inventories on the machine read `none`.
 
 | Runtime | Support tier | Missing capabilities |
 |---|---|---|
-| `claude-code`, `codex`, `antigravity` (`agy`, macOS and Linux) | `supported` | none (`antigravity` on Windows has no hooks or Unix PTY channel, so on Windows it reads `partial` lacking `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch`) |
-| `opencode` | `partial` | `model report`, `managed launch` (its plugin provides edit leases, mid-turn messages, and unbounded `watch` + `promptAsync` idle wake) |
-| `gemini-cli`, `cursor`, `windsurf`, `claude-desktop` (macOS), `docker-agent` | `partial` | `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch` |
+| `claude-code`, `codex`, `antigravity` (`agy`, macOS and Linux) | `supported` | none (`antigravity` on Windows has no hooks or Unix PTY channel, so on Windows it reads `partial` lacking `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch`, `resume own record`) |
+| `opencode` | `partial` | `model report`, `managed launch` (its plugin provides edit leases, mid-turn messages, unbounded `watch` + `promptAsync` idle wake, and resume own record) |
+| `gemini-cli`, `cursor`, `windsurf`, `claude-desktop` (macOS), `docker-agent` | `partial` | `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch`, `resume own record` |
 | `copilot`, `vscode`, `aider`, `goose`, `amp`, `codex-desktop`, `chatgpt`, `claude-browser`, `chatgpt-browser` | `none` | inventory only (`claude-browser` and `chatgpt-browser` join project messaging when paired through `agentdocker connector`) |
 
 ## Hooks
@@ -2227,6 +2227,15 @@ Current behaviour that the sections above do not already state, by area.
   merge commit, or says why not with nothing changed. `agentdocker
   review-branch` and `merge-branch` do the same from the CLI. Nothing is
   pushed.
+
+- **Resuming a team member.** Once a session's process has exited, start it again in the same checkout with its runtime's resume syntax so it comes back on its existing record (keeping its agent id, name, roles, queued messages, cards and leases) with no manual `register`, `role`, or card take-over:
+  - **Claude Code:** `claude --resume <session-id>` (or `-r <id>`, `--resume=<id>`, bare `--resume` picker, `--continue` / `-c`, or `--from-pr`), or **Reconnect here** in the desktop app.
+  - **Antigravity CLI (`agy`, macOS and Linux):** `agentdocker agy -- --conversation=<conversation-id>` or `agentdocker agy -- --conversation <conversation-id>` (also plain `agy --conversation=<id>`, `--resume <id>`, `-r <id>`, `--continue` / `-c`). A stale transient PTY binding left by an ended `agentdocker agy` wrapper is verified dead and cleared automatically on resume, and if the session switched conversations before ending, pass the conversation it finished on. Because Antigravity only runs hooks during a turn, a resumed interactive session (started without `-p`) stays unbound until you send a first prompt — type `ready` (or any prompt) to have it take back its record. Until that first prompt, the ended record continues to read `Session ended` in `ps --all` and the desktop app rather than `Waiting for its first prompt · type "ready"`, and the live process appears as `unadopted` (`Not connected`) in `ps` (do not run `agentdocker adopt` on it, or it will register without its session id and leave the earlier record separate).
+  - **Codex:** `codex resume <thread-id>` (or `codex resume --last`, bare `codex resume`, or `agentdocker codex --resume <thread-id>`).
+  - **OpenCode:** `opencode --session <session-id>` (or `-s <id>`, `--continue` / `-c`) with AgentDocker's OpenCode plugin installed.
+  - **MCP-only runtimes (`gemini-cli`, `cursor`, `windsurf`, `claude-desktop`, `docker-agent`) and `antigravity` on Windows:** they lack a hooks or plugin adapter that vouches for provider session identity, so a restarted session always joins as a fresh record (`missing_capabilities` includes `resume own record`).
+  - **Fresh launches:** starting without a resume flag registers immediately with no wait. On a resumed launch whose MCP server wins the race against `SessionStart`, the MCP server stays unbound (still answering `initialize`, `ping`, and `tools/list`) until the hook registers. When hooks are installed, a `tools/call` before the hook finishes waits for the runtime's `SessionStart` budget and then returns a retryable error instead of splitting the record; when hooks are not installed, it registers sessionless after a short grace period (or after the channel vouch window).
+  - **If a session still came back sessionless (as a new record):** check `agentdocker setup --health` and install hooks with `agentdocker setup <runtime>` so future resumes fold automatically. To keep working in the new session right away, assign its role from your own terminal (`agentdocker role --as <new-agent> <role>`) and take over any open cards (`agentdocker task pull <card> --as <new-agent> --take-over-from <old-agent>`). To repair an older duplicate record left offline for the same process and session, stop the daemon and sessions and run `agentdocker identity-repair`.
 
 - **Changes hands repairs to the agent.** **Ask <agent> to commit**, **Ask
   <agent> to resolve** (naming the conflicting files) and **Ask <agent> to fix

@@ -17323,7 +17323,7 @@ async fn register_reaps_exited_namesake_and_session_before_liveness_sweep() {
 
     let registered = daemon
         .handle(Request::Register {
-            spec,
+            spec: spec.clone(),
             pid: Some(second_proc.id()),
             session: None,
         })
@@ -17331,10 +17331,45 @@ async fn register_reaps_exited_namesake_and_session_before_liveness_sweep() {
     let Response::Agent { agent: resumed } = registered else {
         panic!("expected exited namesake to be reaped on register, got {registered:?}");
     };
-    assert_ne!(resumed.id, first.id);
+    // OpenCode vouches for `session_id` (`Capability::ResumeOwnRecord`), so
+    // restarting with the same `session_id` reaps the exited process (releasing
+    // its automatic lease) and folds back into `first.id`.
+    assert_eq!(resumed.id, first.id);
     assert_eq!(resumed.spec.name, "opencode-oc-lease");
     assert_eq!(resumed.pid, Some(second_proc.id()));
     assert_eq!(resumed.status, AgentStatus::Running);
+    assert!(
+        list_leases(&daemon).await.is_empty(),
+        "reaping the exited run must release its automatic lease"
+    );
+
+    second_proc.kill().unwrap();
+    second_proc.wait().unwrap();
+
+    // A different `session_id` reusing the same name reaps the exited namesake
+    // and starts a distinct replacement record.
+    let mut other_proc = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mut other_spec = spec;
+    other_spec
+        .labels
+        .insert("session_id".to_owned(), "oc-lease-2".to_owned());
+    let Response::Agent { agent: replaced } = daemon
+        .handle(Request::Register {
+            spec: other_spec,
+            pid: Some(other_proc.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("expected exited namesake to be replaced by new session_id");
+    };
+    assert_ne!(replaced.id, first.id);
+    assert_eq!(replaced.spec.name, "opencode-oc-lease");
+    assert_eq!(replaced.pid, Some(other_proc.id()));
+    assert_eq!(replaced.status, AgentStatus::Running);
     assert!(
         !lock(&daemon.state)
             .registry
@@ -17344,13 +17379,8 @@ async fn register_reaps_exited_namesake_and_session_before_liveness_sweep() {
             .is_live(),
         "exited namesake must be marked ended before inserting the replacement"
     );
-    assert!(
-        list_leases(&daemon).await.is_empty(),
-        "reaping the exited run must release its automatic lease"
-    );
-
-    let _ = second_proc.kill();
-    let _ = second_proc.wait();
+    let _ = other_proc.kill();
+    let _ = other_proc.wait();
 
     // A renamed resumable session whose process exited within the second also
     // folds back into its canonical record when its restarted hook registers
@@ -17956,4 +17986,478 @@ async fn folded_session_resolves_aliases_across_verdicts_memory_comments_files_g
         panic!("idempotent gate_run replay under canonical must succeed");
     };
     assert_eq!(replayed.id, first_run.id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_resume_clears_dead_pty_binding_preserves_role_path_and_switched_conversation()
+{
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "init",
+            "-q",
+            "-b",
+            "main",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let daemon = open(&tmp);
+    let mut child1 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut spec1 = AgentSpec {
+        name: "agy-keep".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec1.labels.insert("session_id".into(), "conv-1".into());
+    let Response::Agent { agent: prior } = daemon
+        .handle(Request::Register {
+            spec: spec1,
+            pid: Some(child1.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register prior");
+    };
+    let project = prior.project.as_ref().unwrap().id();
+    for (slug, label) in [
+        ("lead", "Lead"),
+        ("implementer", "Implementer"),
+        ("reviewer", "Reviewer"),
+    ] {
+        let _ = daemon
+            .handle(Request::RoleSave {
+                from: "user".into(),
+                project: Some(project.as_str().to_owned()),
+                role: Some(slug.into()),
+                name: label.into(),
+                color: None,
+                description: None,
+                tools: None,
+            })
+            .await;
+    }
+    assert!(matches!(
+        daemon
+            .handle(Request::RoleAssign {
+                from: "user".into(),
+                agent: prior.id.to_string(),
+                add: vec!["lead".into()],
+                remove: vec![],
+                replace: vec![],
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    assert!(matches!(
+        daemon
+            .handle(Request::ReportConversation {
+                agent: prior.id.to_string(),
+                conversation: "conv-2".into(),
+            })
+            .await,
+        Response::Ok
+    ));
+
+    // Register an active agent holding `implementer` to be displaced by PrepareLaunch.
+    let mut displaced_proc = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let Response::Agent { agent: displaced } = daemon
+        .handle(Request::Register {
+            spec: AgentSpec {
+                name: "old-impl".into(),
+                runtime: "custom".into(),
+                workdir: Some(repo.clone()),
+                ..AgentSpec::default()
+            },
+            pid: Some(displaced_proc.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register displaced");
+    };
+    assert!(matches!(
+        daemon
+            .handle(Request::RoleAssign {
+                from: "user".into(),
+                agent: displaced.id.to_string(),
+                add: vec!["implementer".into()],
+                remove: vec![],
+                replace: vec![],
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+
+    // End prior with an old launched standby and a transient PTY binding whose
+    // controller is STILL running (our own test process).
+    lock(&daemon.state).mark_exited(&prior.id, AgentStatus::Exited { code: Some(0) });
+    let _ = child1.kill();
+    let _ = child1.wait();
+    let self_pid = std::process::id();
+    let self_born = procinfo::start_time(self_pid).unwrap();
+    let make_binding =
+        |ctrl_pid: u32, ctrl_born: chrono::DateTime<Utc>| agentdocker_core::InputBinding {
+            provider: agentdocker_core::ProviderGeneration {
+                process: agentdocker_core::ProcessIdentity {
+                    pid: child1.id(),
+                    started_at: prior.created_at,
+                },
+                session: "conv-2".into(),
+                profile: String::new(),
+            },
+            controller: agentdocker_core::ProcessIdentity {
+                pid: ctrl_pid,
+                started_at: ctrl_born,
+            },
+            controller_since: ctrl_born,
+            token_sha256: String::new(),
+            bound_at: ctrl_born,
+            controller_generations: 1,
+            uncertain: Vec::new(),
+            launch: None,
+            restart: Default::default(),
+        };
+    {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&prior.id).unwrap();
+        rec.input_binding = Some(make_binding(self_pid, self_born));
+        rec.standby = Some(agentdocker_core::agent::Standby {
+            bound_secs: 600,
+            set_by: "user".into(),
+            launched: true,
+            standing_by: None,
+            listening_until: None,
+            ended: None,
+        });
+        let updated = rec.clone();
+        state.store.upsert_agent(&updated).unwrap();
+    }
+
+    // 1. Live controller refuses fold and creates a separate record.
+    let mut child2 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut spec2 = AgentSpec {
+        name: "agy-blocked".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec2.labels.insert("session_id".into(), "conv-2".into());
+    let Response::Agent { agent: blocked } = daemon
+        .handle(Request::Register {
+            spec: spec2,
+            pid: Some(child2.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register blocked");
+    };
+    assert_ne!(
+        blocked.id, prior.id,
+        "live transient PTY controller must refuse fold"
+    );
+    lock(&daemon.state).mark_exited(&blocked.id, AgentStatus::Exited { code: Some(0) });
+    let _ = child2.kill();
+    let _ = child2.wait();
+    assert!(matches!(
+        daemon
+            .handle(Request::Remove {
+                agent: blocked.id.to_string(),
+            })
+            .await,
+        Response::Ok
+    ));
+
+    // 2. Also insert an earlier ended life carrying a stale `reviewer` role;
+    //    switch prior's transient binding to a dead controller.
+    let mut earlier_proc = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let earlier_born = procinfo::start_time(earlier_proc.id()).unwrap();
+    let mut earlier_spec = AgentSpec {
+        name: "agy-older".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    earlier_spec
+        .labels
+        .insert("session_id".into(), "conv-2".into());
+    let mut earlier_rec = AgentRecord::new(
+        earlier_spec,
+        false,
+        prior.created_at - chrono::Duration::minutes(5),
+    );
+    earlier_rec.project = prior.project.clone();
+    earlier_rec.pid = Some(earlier_proc.id());
+    earlier_rec.process_started_at = Some(earlier_born);
+    earlier_rec.status = AgentStatus::Exited { code: Some(0) };
+    earlier_rec.finished_at = Some(prior.created_at - chrono::Duration::minutes(2));
+    earlier_rec.spec.labels.insert(
+        agentdocker_core::agent::ROLE_LABEL.into(),
+        "reviewer".into(),
+    );
+    let _ = earlier_proc.kill();
+    let _ = earlier_proc.wait();
+    let seq_before = {
+        let mut state = lock(&daemon.state);
+        state.registry.insert(earlier_rec.clone()).unwrap();
+        state.store.upsert_agent(&earlier_rec).unwrap();
+        let rec = state.registry.get_mut(&prior.id).unwrap();
+        rec.input_binding = Some(make_binding(
+            earlier_proc.id(),
+            Utc::now() - chrono::Duration::hours(2),
+        ));
+        let updated = rec.clone();
+        state.store.upsert_agent(&updated).unwrap();
+        state.next_seq
+    };
+
+    // PrepareLaunch grants `implementer` (replacing `displaced`) + new standby bound 3600s.
+    let mut child3 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let born3 = procinfo::start_time(child3.id()).unwrap();
+    assert!(matches!(
+        daemon
+            .handle(Request::PrepareLaunch {
+                from: "user".into(),
+                project: Some(project.as_str().to_owned()),
+                pid: child3.id(),
+                born: born3,
+                role: Some(agentdocker_core::protocol::LaunchRole {
+                    role: "implementer".into(),
+                    replace: vec![displaced.id.clone()],
+                }),
+                standby_secs: Some(3600),
+            })
+            .await,
+        Response::Ok
+    ));
+    let mut spec3 = AgentSpec {
+        name: "agy-resumed".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec3.labels.insert("session_id".into(), "conv-2".into());
+    let Response::Agent { agent: resumed } = daemon
+        .handle(Request::Register {
+            spec: spec3,
+            pid: Some(child3.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register resumed");
+    };
+    assert_eq!(
+        resumed.id, prior.id,
+        "must resume prior on switched conversation"
+    );
+    assert_eq!(resumed.spec.name, "agy-keep");
+    assert!(resumed.input_binding.is_none());
+    assert_eq!(resumed.conversation.as_deref(), Some("conv-2"));
+    assert_eq!(
+        resumed.spec.labels.get("session_id").map(String::as_str),
+        Some("conv-1"),
+        "canonical session_id stays intact so hooks_session matches same_registration"
+    );
+    let roles = resumed.roles();
+    assert!(roles.contains(&"lead"), "kept prior role: {roles:?}");
+    assert!(
+        roles.contains(&"implementer"),
+        "applied PrepareLaunch role: {roles:?}"
+    );
+    assert!(
+        !roles.contains(&"reviewer"),
+        "earlier stale role must not leak: {roles:?}"
+    );
+    let standby = resumed.standby.as_ref().expect("new standby armed");
+    assert_eq!(standby.bound_secs, 3600);
+    assert!(standby.launched);
+    assert!(!lock(&daemon.state).controller_pins.contains_key(&prior.id));
+
+    let Response::Agent {
+        agent: displaced_after,
+    } = daemon
+        .handle(Request::Inspect {
+            agent: displaced.id.to_string(),
+        })
+        .await
+    else {
+        panic!("inspect displaced");
+    };
+    assert!(
+        !displaced_after.roles().contains(&"implementer"),
+        "displaced holder must lose replaced role"
+    );
+
+    let events: Vec<EventKind> = daemon
+        .recent_events(200)
+        .into_iter()
+        .filter(|e| e.seq >= seq_before)
+        .map(|e| e.kind)
+        .collect();
+    let unbound_pos = events
+        .iter()
+        .position(|k| matches!(k, EventKind::InputUnbound { agent, .. } if *agent == prior.id));
+    let resumed_pos = events
+        .iter()
+        .position(|k| matches!(k, EventKind::SessionResumed { agent, .. } if *agent == prior.id));
+    assert!(
+        matches!((unbound_pos, resumed_pos), (Some(u), Some(r)) if u < r),
+        "expected InputUnbound before SessionResumed: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|k| matches!(k, EventKind::RoleSet { agent, .. } if *agent == prior.id)),
+        "expected RoleSet on canonical record: {events:?}"
+    );
+
+    let _ = child3.kill();
+    let _ = child3.wait();
+    let _ = displaced_proc.kill();
+    let _ = displaced_proc.wait();
+
+    // 3. Direct `resume_session` when `fresh` already carries a role label and
+    //    `standby` routes the new role through `apply_role_assignment` (emitting
+    //    `RoleSet`) and preserves `fresh.standby` while `prior` had no role.
+    let mut p_proc = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut p_spec = AgentSpec {
+        name: "agy-roleless".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    p_spec
+        .labels
+        .insert("session_id".into(), "conv-fresh-role".into());
+    let Response::Agent { agent: roleless } = daemon
+        .handle(Request::Register {
+            spec: p_spec,
+            pid: Some(p_proc.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register roleless");
+    };
+    lock(&daemon.state).mark_exited(&roleless.id, AgentStatus::Exited { code: Some(0) });
+    let _ = p_proc.kill();
+    let _ = p_proc.wait();
+
+    let mut f_proc = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let f_spec = AgentSpec {
+        name: "agy-fresh".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    let Response::Agent { agent: fresh_seed } = daemon
+        .handle(Request::Register {
+            spec: f_spec,
+            pid: Some(f_proc.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register fresh_seed");
+    };
+    assert!(matches!(
+        daemon
+            .handle(Request::RoleAssign {
+                from: "user".into(),
+                agent: fresh_seed.id.to_string(),
+                add: vec!["reviewer".into()],
+                remove: vec![],
+                replace: vec![],
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    let fresh_standby = agentdocker_core::agent::Standby {
+        bound_secs: 1800,
+        set_by: "user".into(),
+        launched: false,
+        standing_by: None,
+        listening_until: None,
+        ended: None,
+    };
+    let seq_fresh = {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&fresh_seed.id).unwrap();
+        rec.spec
+            .labels
+            .insert("session_id".into(), "conv-fresh-role".into());
+        rec.standby = Some(fresh_standby.clone());
+        let updated = rec.clone();
+        state.store.upsert_agent(&updated).unwrap();
+        let seq = state.next_seq;
+        let folded = state.resume_session(updated);
+        assert_eq!(folded.id, roleless.id);
+        assert!(folded.roles().contains(&"reviewer"), "{:?}", folded.roles());
+        assert_eq!(folded.standby, Some(fresh_standby));
+        seq
+    };
+    assert!(
+        daemon
+            .recent_events(100)
+            .into_iter()
+            .filter(|e| e.seq >= seq_fresh)
+            .any(|e| matches!(e.kind, EventKind::RoleSet { agent, .. } if agent == roleless.id)),
+        "fresh role must be applied via apply_role_assignment and emit RoleSet"
+    );
+    let _ = f_proc.kill();
+    let _ = f_proc.wait();
 }
