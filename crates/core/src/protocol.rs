@@ -2328,6 +2328,9 @@ pub enum Response {
         verdict: crate::gate::CodeVerdict,
     },
     Verdicts {
+        /// The project that answered, including an empty history. Older peers omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<crate::ProjectId>,
         verdicts: Vec<crate::gate::CodeVerdict>,
         /// How many verdicts a project keeps.
         retained: usize,
@@ -2351,6 +2354,9 @@ pub enum Response {
         retained: usize,
     },
     ReviewGate {
+        /// The project that answered, even when no verdict stands. Older peers omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<crate::ProjectId>,
         gate: crate::gate::Gate,
         /// The branch's verdicts that would count at this gate but are
         /// superseded there, each with its marks: who set it aside, why
