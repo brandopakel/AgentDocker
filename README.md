@@ -159,7 +159,7 @@ and keep decisions for future sessions in [project memory](docs/ARCHITECTURE.md#
 
 ## Other installation options
 
-Packages target macOS and Linux on ARM64 and x86-64. Download a prerelease
+Stable packages target macOS and Linux on ARM64 and x86-64. Download a prerelease
 explicitly from the [releases page](https://github.com/brandopakel/AgentDocker/releases).
 Mac apps from a prerelease are ad-hoc signed.
 A prerelease refuses to roll back to an older one whose state schema differs, and

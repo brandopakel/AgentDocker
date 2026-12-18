@@ -89,7 +89,20 @@ update` and rollback work from the first install; on Linux, or with
 release that has no desktop archive falls back to the commands and says so.
 An app not signed with a Developer ID is quarantined by macOS when downloaded:
 right-click it and choose **Open** once, or
-`xattr -dr com.apple.quarantine ~/Applications/AgentDocker.app`. From a checkout:
+`xattr -dr com.apple.quarantine ~/Applications/AgentDocker.app`.
+
+For source installs, the CLI and daemon declare Rust 1.87 as their minimum
+and the desktop app declares Rust 1.95. The checkout pins its build toolchain
+in `rust-toolchain.toml`. To install the commands from a release, replace
+`<release-tag>` with its Git tag. Use `--rev <reviewed-commit>` in place of
+`--tag <release-tag>` to select a specific commit. The `--locked` flag keeps
+dependency versions fixed.
+
+```sh
+cargo install --git https://github.com/brandopakel/AgentDocker --tag <release-tag> agentdocker --locked
+```
+
+To install from a local checkout, run the following at its root.
 
 ```sh
 cargo install --path crates/cli --locked   # agentdocker, which is also the daemon
@@ -110,7 +123,7 @@ distribution packages. Before launching an extracted archive, run `ldd` on its
 distribution. The CLI-only installer does not install the desktop or those
 libraries.
 
-The published packages target macOS and Linux. For a local build of the
+Stable packages target macOS and Linux. For a local build of the
 [Windows port](WINDOWS-PORT.md), the following commands apply to an extracted
 package. From PowerShell in its `AgentDocker` folder:
 
