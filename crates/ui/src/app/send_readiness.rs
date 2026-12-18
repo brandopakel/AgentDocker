@@ -586,9 +586,12 @@ mod tests {
                 app.input_readiness(agent),
                 Readiness::Decided(decision.state)
             );
-            let readiness =
-                agentdocker_core::RecipientReadiness::for_agent(agent, chrono::Utc::now(), None)
-                    .unwrap();
+            let readiness = agentdocker_core::RecipientReadiness::for_agent_among(
+                agent,
+                &agents,
+                chrono::Utc::now(),
+            )
+            .unwrap();
             assert_eq!(readiness.label(), decision.state.label());
             assert_eq!(readiness.fix.as_ref(), Some(&decision.fix));
             let row = seen(app.session_rows(&[agent], c));
@@ -975,7 +978,9 @@ mod tests {
                 .reconnect_spec(agy.id.as_str(), Ok(cli.path().to_path_buf()))
                 .unwrap();
             assert!(agy_spec.command.contains(&"conv-after-clear".to_owned()));
-            assert!(agy_spec.allow_agentdocker_tools);
+            // The request leaves `allow_agentdocker_tools` false so the daemon
+            // carries the ended record's opt-in only when traced to the person.
+            assert!(!agy_spec.allow_agentdocker_tools);
         }
 
         // Unsupported runtime stays plain `Session ended` with no Reconnect here button.

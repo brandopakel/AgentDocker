@@ -7094,8 +7094,7 @@ fn readiness_details(
     agents
         .iter()
         .filter_map(|agent| {
-            let blocked = agentdocker_core::readiness::provider_issue(agent, input_sources);
-            agentdocker_core::RecipientReadiness::for_agent(agent, now, blocked)
+            agentdocker_core::RecipientReadiness::for_agent_among(agent, input_sources, now)
         })
         .collect()
 }
@@ -9233,6 +9232,24 @@ mod ps_table_tests {
             },
         );
 
+        let mut carbon_a = make(
+            "2222aaaa3333bbbb4444cccc5555dddd",
+            "carbon",
+            "codex",
+            Some("33333333-3333-4333-8333-333333333333"),
+            Some(now - 70),
+        );
+        carbon_a.project = Some(project.clone());
+        let mut carbon_b = make(
+            "3333aaaa4444bbbb5555cccc6666eeee",
+            "carbon",
+            "codex",
+            Some("44444444-4444-4444-8444-444444444444"),
+            Some(now - 30),
+        );
+        carbon_b.project = Some(ProjectRef::directory("/work/other"));
+        carbon_b.spec.workdir = Some(PathBuf::from("/work/other"));
+
         let agents = vec![
             older_neon,
             newer_neon,
@@ -9241,6 +9258,8 @@ mod ps_table_tests {
             unsupported_opencode,
             sessionless_agy,
             live_plain_claude,
+            carbon_a,
+            carbon_b,
         ];
         let restarts = BTreeMap::new();
         let made = agent_table(
@@ -9273,6 +9292,37 @@ mod ps_table_tests {
             cell(&made, 6, "INPUT"),
             "Messages may wait for its next prompt",
             "live plain Claude must keep its status words without inline reconnect command"
+        );
+        assert_eq!(
+            cell(&made, 7, "INPUT"),
+            "Session ended · agentdocker reconnect 2222aaaa3333",
+            "cross-project namesake in project A must emit short id"
+        );
+        assert_eq!(
+            cell(&made, 8, "INPUT"),
+            "Session ended · agentdocker reconnect 3333aaaa4444",
+            "cross-project namesake in project B must emit short id"
+        );
+        let details = readiness_details(&agents, &agents, ts(now));
+        let carbon_a_fix = details
+            .iter()
+            .find(|r| r.agent.as_str() == "2222aaaa3333bbbb4444cccc5555dddd")
+            .and_then(|r| r.fix.as_ref());
+        let carbon_b_fix = details
+            .iter()
+            .find(|r| r.agent.as_str() == "3333aaaa4444bbbb5555cccc6666eeee")
+            .and_then(|r| r.fix.as_ref());
+        assert_eq!(
+            carbon_a_fix,
+            Some(&agentdocker_core::readiness::Fix::Reconnect {
+                command: "agentdocker reconnect 2222aaaa3333".to_owned()
+            })
+        );
+        assert_eq!(
+            carbon_b_fix,
+            Some(&agentdocker_core::readiness::Fix::Reconnect {
+                command: "agentdocker reconnect 3333aaaa4444".to_owned()
+            })
         );
     }
 }

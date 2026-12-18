@@ -241,7 +241,7 @@ pub fn decide(
 ) -> Decision {
     let state = state(agent, now, provider_block);
     Decision {
-        fix: fix_among(agent, state, &[]),
+        fix: fix_among(agent, state, std::iter::empty::<&AgentRecord>()),
         state,
     }
 }
@@ -254,12 +254,11 @@ pub fn decide_among<'a>(
     agents: impl IntoIterator<Item = &'a AgentRecord>,
     now: DateTime<Utc>,
 ) -> Decision {
-    let all: Vec<&AgentRecord> = agents.into_iter().collect();
-    let owned: Vec<AgentRecord> = all.iter().map(|a| (*a).clone()).collect();
+    let all: Vec<&'a AgentRecord> = agents.into_iter().collect();
     let provider_block = provider_issue(agent, all.iter().copied());
     let state = state(agent, now, provider_block);
     Decision {
-        fix: fix_among(agent, state, &owned),
+        fix: fix_among(agent, state, all.iter().copied()),
         state,
     }
 }
@@ -324,7 +323,10 @@ pub fn attach_command(agent: &AgentRecord) -> String {
 /// its name when unambiguous within `agents`, otherwise its short id. Returns
 /// `None` if either the record's id or resolved reference contains non-plain
 /// shell characters.
-pub fn reconnect_command(agent: &AgentRecord, agents: &[AgentRecord]) -> Option<String> {
+pub fn reconnect_command<'a>(
+    agent: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
+) -> Option<String> {
     if !crate::identity::plain_session_id(agent.id.as_str()) {
         return None;
     }
@@ -663,7 +665,11 @@ fn state(
     }
 }
 
-fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
+fn fix_among<'a>(
+    agent: &AgentRecord,
+    state: State,
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
+) -> Fix {
     use crate::identity::{can_bring_back_on, relaunches_here, resumes_from_a_terminal};
     // A resume command for a LIVE record whose terminal was started without
     // its live channel: plain resume with channel for an unmanaged Claude,
@@ -673,7 +679,7 @@ fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
             crate::send_readiness::claude_resume_command(agent, cfg!(windows))
                 .map(|command| Fix::Reconnect { command })
         } else if relaunches_here(agent) {
-            reconnect_command(agent, agents).map(|command| Fix::Reconnect { command })
+            reconnect_command(agent, agents.clone()).map(|command| Fix::Reconnect { command })
         } else {
             None
         }
@@ -682,8 +688,8 @@ fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
     // Antigravity CLI on Unix, with a known conversation and no live duplicate),
     // the one command on every surface is `agentdocker reconnect <ref>`.
     let ended_reconnect = || {
-        if can_bring_back_on(agent, agents.iter(), cfg!(windows)) {
-            reconnect_command(agent, agents).map(|command| Fix::Reconnect { command })
+        if can_bring_back_on(agent, agents.clone(), cfg!(windows)) {
+            reconnect_command(agent, agents.clone()).map(|command| Fix::Reconnect { command })
         } else {
             None
         }
@@ -1095,8 +1101,11 @@ mod tests {
         let resume = || Fix::CodexResume {
             session: "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
         };
+        // `decide` has no record list to verify name uniqueness, so it falls
+        // back safely to the short id (while `decide_among` with the record
+        // list emits the bare name when unique in its project).
         let reconnect_by_name = |agent: &AgentRecord| Fix::Reconnect {
-            command: format!("agentdocker reconnect {}", agent.spec.name),
+            command: format!("agentdocker reconnect {}", agent.id.short()),
         };
         for known in [true, false] {
             for runtime in RUNTIMES {
@@ -1262,16 +1271,30 @@ mod tests {
                 assert_eq!(
                     decide(&plain, now, None).fix,
                     Fix::Reconnect {
+                        command: format!("agentdocker reconnect {}", plain.id.short())
+                    },
+                    "ended unmanaged codex without record list falls back safely to short id"
+                );
+                assert_eq!(
+                    decide_among(&plain, std::slice::from_ref(&plain), now).fix,
+                    Fix::Reconnect {
                         command: "agentdocker reconnect codex-1".into()
                     },
-                    "ended unmanaged codex reconnects by name"
+                    "ended unmanaged codex reconnects by name when unique in record list"
                 );
                 assert_eq!(
                     decide(&managed, now, None).fix,
                     Fix::Reconnect {
+                        command: format!("agentdocker reconnect {}", managed.id.short())
+                    },
+                    "ended managed codex without record list falls back safely to short id"
+                );
+                assert_eq!(
+                    decide_among(&managed, std::slice::from_ref(&managed), now).fix,
+                    Fix::Reconnect {
                         command: "agentdocker reconnect codex-1".into()
                     },
-                    "ended managed codex reconnects by name"
+                    "ended managed codex reconnects by name when unique in record list"
                 );
                 // Unconfirmed delivery keeps an ended bound Codex from offering reconnect.
                 assert_eq!(
@@ -1304,9 +1327,16 @@ mod tests {
         assert_eq!(
             decide(&managed, now, None).fix,
             Fix::Reconnect {
+                command: format!("agentdocker reconnect {}", managed.id.short())
+            },
+            "back under its own record through the daemon (short id without record list)"
+        );
+        assert_eq!(
+            decide_among(&managed, std::slice::from_ref(&managed), now).fix,
+            Fix::Reconnect {
                 command: "agentdocker reconnect claude-code-1".into()
             },
-            "back under its own record through the daemon"
+            "back under its own record by name when unique in record list"
         );
         let mut bound = plain.clone();
         bound.input_binding = Some(binding(&plain));

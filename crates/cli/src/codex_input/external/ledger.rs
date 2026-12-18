@@ -2167,4 +2167,65 @@ mod tests {
             }
         }
     }
+
+    /// Pin the JSON field names read by `agentd`'s `codex_ledger_pending_refusal`
+    /// (`crates/agentd/src/daemon/launch.rs`) before clearing a dead Codex input
+    /// binding on `Request::ResumeSession`: `"attempt"` non-null when pending,
+    /// and `"manual_reads"[i]["acknowledged"]` boolean when a manual readback is
+    /// recorded. Any rename in `Record` or `ManualRead` must break this test
+    /// rather than silently bypassing the daemon's fail-closed check.
+    #[test]
+    fn serialized_pending_record_matches_daemon_resume_session_ledger_contract() {
+        let (_home, empty_ledger, _) = taken_to(Phase::Empty);
+        let empty_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(empty_ledger.file.path()).unwrap()).unwrap();
+        let empty_obj = empty_json.as_object().expect("ledger root is JSON object");
+        assert!(
+            empty_obj
+                .get("attempt")
+                .is_none_or(serde_json::Value::is_null),
+            "empty ledger must have null/absent attempt: {empty_json}"
+        );
+        assert!(
+            empty_obj.get("manual_reads").is_none(),
+            "empty ledger omits manual_reads: {empty_json}"
+        );
+
+        for phase in [
+            Phase::Prepared,
+            Phase::Queued,
+            Phase::HookOffered,
+            Phase::StartPrepared,
+            Phase::StartTransmitted { replied: false },
+            Phase::SteerOffered,
+            Phase::Received,
+        ] {
+            let (_home, ledger, _) = taken_to(phase);
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(ledger.file.path()).unwrap()).unwrap();
+            assert!(
+                json.as_object()
+                    .and_then(|o| o.get("attempt"))
+                    .is_some_and(|v| !v.is_null()),
+                "pending phase {phase:?} must serialize non-null top-level \"attempt\": {json}"
+            );
+        }
+
+        let (_home, manual_ledger, _) = taken_to(Phase::ManualRead { journaled: false });
+        let manual_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(manual_ledger.file.path()).unwrap()).unwrap();
+        let reads = manual_json
+            .as_object()
+            .and_then(|o| o.get("manual_reads"))
+            .and_then(serde_json::Value::as_array)
+            .expect("manual readback phase must serialize top-level \"manual_reads\" array");
+        assert!(!reads.is_empty());
+        assert_eq!(
+            reads[0]
+                .get("acknowledged")
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "unacknowledged manual readback must serialize acknowledged=false: {manual_json}"
+        );
+    }
 }

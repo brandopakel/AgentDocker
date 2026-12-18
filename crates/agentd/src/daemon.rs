@@ -7610,11 +7610,19 @@ impl State {
             let issue = self.registry.get(id).map_or_else(
                 || Some(agentdocker_core::RecipientReadiness::unknown(id.clone())),
                 |agent| {
-                    let blocked = agentdocker_core::readiness::provider_issue(
-                        agent,
-                        blocked_sources.iter().copied(),
-                    );
-                    agentdocker_core::RecipientReadiness::for_agent(agent, now, blocked)
+                    if !agent.status.is_live() {
+                        agentdocker_core::RecipientReadiness::for_agent_among(
+                            agent,
+                            self.registry.all(),
+                            now,
+                        )
+                    } else {
+                        let blocked = agentdocker_core::readiness::provider_issue(
+                            agent,
+                            blocked_sources.iter().copied(),
+                        );
+                        agentdocker_core::RecipientReadiness::for_agent(agent, now, blocked)
+                    }
                 },
             );
             readiness.observe(issue);

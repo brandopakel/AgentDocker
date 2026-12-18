@@ -16,16 +16,18 @@ use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use agentdocker_core::identity::{
-    ReconnectLookup, ReconnectMode, ReconnectSupport, live_conversation_holder, reconnect_mode,
-    reconnect_support, resolve_reconnect_target, resumed_session_id,
+    ReconnectLookup, ReconnectMode, ReconnectSupport, RelaunchBlocker, can_bring_back,
+    live_conversation_holder, reconnect_mode, reconnect_support, relaunch_record_blocker,
+    resolve_reconnect_target, resumed_session_id,
 };
-use agentdocker_core::{AgentRecord, Request, Response};
+use agentdocker_core::{AgentRecord, ProjectId, ProjectRef, ProjectSource, Request, Response};
 use agentdocker_host::provider_input::{
     antigravity_recorded_program, codex_recorded_program, plan_antigravity_reconnect,
     plan_codex_reconnect, reconnect_claude,
 };
 use agentdocker_host::runtimes::{self, Roots};
 use anyhow::{Context, Result, anyhow, bail};
+use std::future::Future;
 
 use crate::client::Client;
 
@@ -35,6 +37,78 @@ pub(crate) struct Options {
     pub claude: Option<PathBuf>,
     pub codex: Option<PathBuf>,
     pub agy: Option<PathBuf>,
+}
+
+/// Resolve the current working directory's [`ProjectId`] in the same id space
+/// as the daemon's `all_agents` (preserving git fingerprints recorded by the
+/// daemon without spawning git when a record already names this checkout root).
+pub(crate) fn current_project_id(all_agents: &[AgentRecord]) -> Option<ProjectId> {
+    let cwd = std::env::current_dir().ok()?;
+    let mut discovered = agentdocker_host::project::discover(&cwd);
+    if let Some(proj) = all_agents
+        .iter()
+        .filter_map(|a| a.project.as_ref())
+        .find(|p| {
+            p.root == discovered.root
+                || agentdocker_host::project::canonical(&p.root) == discovered.root
+        })
+    {
+        return Some(proj.id());
+    }
+    if matches!(discovered.source, ProjectSource::Git)
+        && let Some(fp) = agentdocker_host::project::fingerprint(
+            &discovered.root,
+            std::time::Duration::from_secs(2),
+        )
+    {
+        discovered.fingerprint = Some(fp);
+    }
+    Some(discovered.id())
+}
+
+fn ended_recency_key(
+    record: &AgentRecord,
+) -> (
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::Utc>,
+    &str,
+) {
+    (
+        record.finished_at.unwrap_or(record.created_at),
+        record.created_at,
+        record.id.as_str(),
+    )
+}
+
+fn ended_namesake_reconnect_command(
+    live: &AgentRecord,
+    all_agents: &[AgentRecord],
+) -> Option<String> {
+    let live_project = live.project.as_ref().map(ProjectRef::id);
+    let mut candidates: Vec<&AgentRecord> = all_agents
+        .iter()
+        .filter(|other| {
+            other.id != live.id
+                && other.spec.name == live.spec.name
+                && !other.status.is_live()
+                && can_bring_back(other, all_agents)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let same_project: Vec<&AgentRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|other| other.project.as_ref().map(ProjectRef::id) == live_project)
+        .collect();
+    if !same_project.is_empty() {
+        candidates = same_project;
+    }
+    candidates.sort_by(|a, b| ended_recency_key(b).cmp(&ended_recency_key(a)));
+    candidates
+        .first()
+        .and_then(|ended| agentdocker_core::readiness::reconnect_command(ended, all_agents))
 }
 
 /// Resolve `reference` against all records (preferring the current checkout's
@@ -53,9 +127,7 @@ pub(crate) async fn run(client: &Client, reference: &str, options: Options) -> R
         other => bail!("unexpected reply listing agents: {other:?}"),
     };
 
-    let current_project = std::env::current_dir()
-        .ok()
-        .map(|cwd| agentdocker_host::project::discover(&cwd).id());
+    let current_project = current_project_id(&all_agents);
     let empty_aliases = BTreeMap::new();
     let record = match resolve_reconnect_target(
         &all_agents,
@@ -84,12 +156,34 @@ pub(crate) async fn run(client: &Client, reference: &str, options: Options) -> R
         }
     };
     if record.status.is_live() {
+        let ended_namesake_cmd = (reference == record.spec.name)
+            .then(|| ended_namesake_reconnect_command(&record, &all_agents))
+            .flatten();
         if agentdocker_core::readiness::claude_awaits_channel_consent(&record) {
-            bail!(
-                "{}",
-                agentdocker_core::readiness::claude_prompt_notice(
-                    &agentdocker_core::readiness::attach_command(&record),
+            let notice = agentdocker_core::readiness::claude_prompt_notice(
+                &agentdocker_core::readiness::attach_command(&record),
+            );
+            if let Some(cmd) = ended_namesake_cmd {
+                bail!(
+                    "{notice}\nTo bring back the ended {} session instead, run: {cmd}",
+                    record.spec.name
+                );
+            }
+            bail!("{notice}");
+        }
+        if let Some(cmd) = ended_namesake_cmd {
+            let live_hint = if agentdocker_core::readiness::can_attach(&record) {
+                format!(
+                    "{} takes you to it",
+                    agentdocker_core::readiness::attach_command(&record)
                 )
+            } else {
+                "return to that session to use it".to_owned()
+            };
+            bail!(
+                "{} is already live ({live_hint}). To bring back the ended {} session instead, run: {cmd}",
+                record.spec.name,
+                record.spec.name
             );
         }
         bail!(
@@ -97,7 +191,14 @@ pub(crate) async fn run(client: &Client, reference: &str, options: Options) -> R
             agentdocker_core::readiness::live_session_duplicate_message(&record)
         );
     }
-    reconnect_record(client, record, &all_agents, options).await
+    reconnect_record(
+        client,
+        record,
+        &all_agents,
+        current_project.as_ref(),
+        options,
+    )
+    .await
 }
 
 /// Bring back a specific resolved ended record through the shared reconnect
@@ -107,19 +208,79 @@ pub(crate) async fn reconnect_record(
     client: &Client,
     record: AgentRecord,
     all_agents: &[AgentRecord],
+    current_project: Option<&ProjectId>,
     options: Options,
 ) -> Result<()> {
-    if let ReconnectSupport::Unsupported(reason) = reconnect_support(&record.spec.runtime) {
-        bail!("{reason}");
-    }
-    if record.host != "local" || record.container.is_some() {
-        bail!("only a session on this host, outside a container, can be reconnected here");
+    let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    reconnect_record_with_attach(
+        client,
+        record,
+        all_agents,
+        current_project,
+        options,
+        interactive_tty,
+        |id| async move { crate::attach::run(client, &id).await },
+    )
+    .await
+}
+
+async fn reconnect_record_with_attach<F, Fut>(
+    client: &Client,
+    record: AgentRecord,
+    all_agents: &[AgentRecord],
+    current_project: Option<&ProjectId>,
+    options: Options,
+    interactive_tty: bool,
+    attach: F,
+) -> Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let blocker = relaunch_record_blocker(&record);
+    match &blocker {
+        Some(RelaunchBlocker::UnsupportedRuntime(reason)) => bail!("{reason}"),
+        Some(RelaunchBlocker::NotLocal) => {
+            bail!("only a session on this host, outside a container, can be reconnected here");
+        }
+        _ => {}
     }
     if let Some(holder) = live_conversation_holder(&record, all_agents) {
         bail!(
             "{}",
             agentdocker_core::readiness::live_session_duplicate_message(holder)
         );
+    }
+    if let Some(blocker) = blocker {
+        match blocker {
+            RelaunchBlocker::UnsupportedRuntime(reason) => bail!("{reason}"),
+            RelaunchBlocker::NotLocal => {
+                bail!("only a session on this host, outside a container, can be reconnected here");
+            }
+            RelaunchBlocker::InputBindingPresent => {
+                bail!("this session still has an input binding; release it first");
+            }
+            RelaunchBlocker::UncertainDelivery => {
+                bail!(
+                    "this session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it"
+                );
+            }
+            RelaunchBlocker::MissingConversation => {
+                bail!("this session has no conversation id to resume");
+            }
+            RelaunchBlocker::NonPlainConversation => {
+                if record.spec.runtime == "claude-code" {
+                    bail!("Claude reconnect needs its recorded conversation");
+                }
+                bail!("this session's conversation id is not a plain identifier");
+            }
+            RelaunchBlocker::InvalidCodexConversation => {
+                bail!("this Codex session's conversation id is not a valid UUID");
+            }
+            RelaunchBlocker::MissingWorkdir => {
+                bail!("this session has no checkout to resume in");
+            }
+        }
     }
     let session = resumed_session_id(&record)
         .filter(|id| !id.is_empty())
@@ -131,17 +292,28 @@ pub(crate) async fn reconnect_record(
         .clone()
         .ok_or_else(|| anyhow!("this session has no checkout to resume in"))?;
 
-    let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mode = reconnect_mode(&record, interactive_tty, options.detach);
     let now = chrono::Utc::now();
     let ended_when =
         agentdocker_core::journal::ago(now, record.finished_at.unwrap_or(record.last_seen));
-    let announce = || {
-        eprintln!(
+    let outside_project = record.project.as_ref().and_then(|proj| {
+        let differs = match current_project {
+            Some(here) => proj.id() != *here,
+            None => true,
+        };
+        differs.then(|| proj.root.display().to_string())
+    });
+    let announce = || match &outside_project {
+        Some(dir) => eprintln!(
+            "Bringing back {} ({}, in {dir}, ended {ended_when})",
+            record.spec.name,
+            record.id.short()
+        ),
+        None => eprintln!(
             "Bringing back {} ({}, ended {ended_when})",
             record.spec.name,
             record.id.short()
-        );
+        ),
     };
 
     let me = std::env::current_exe().context("cannot find this executable")?;
@@ -157,7 +329,7 @@ pub(crate) async fn reconnect_record(
                     "Note: no launch options were recorded for this session; bringing it back with Claude Code's defaults."
                 );
             }
-            resume_supervised(client, &record, spec, mode, true).await
+            resume_supervised_with_attach(client, &record, spec, mode, true, attach).await
         }
         "codex" => {
             let native_required = mode == ReconnectMode::ForegroundNative;
@@ -192,7 +364,8 @@ pub(crate) async fn reconnect_record(
                     crate::codex_input::external::launch::run(client.clone(), args).await
                 }
                 ReconnectMode::SupervisedAttach | ReconnectMode::SupervisedDetached => {
-                    resume_supervised(client, &record, plan.spec, mode, false).await
+                    resume_supervised_with_attach(client, &record, plan.spec, mode, false, attach)
+                        .await
                 }
             }
         }
@@ -208,17 +381,34 @@ pub(crate) async fn reconnect_record(
             }
             match mode {
                 ReconnectMode::ForegroundNative => {
+                    let mut allow_tools = plan.allow_agentdocker_tools;
+                    if allow_tools {
+                        let in_agent = std::env::var_os("AGENTDOCKER_AGENT_ID")
+                            .is_some_and(|v| !v.is_empty())
+                            || crate::sender::resolve(client, None)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some();
+                        if in_agent {
+                            allow_tools = false;
+                            eprintln!(
+                                "Note: dropped --allow-agentdocker-tools; only the person's own launch keeps AgentDocker's tools pre-allowed."
+                            );
+                        }
+                    }
                     crate::agy::run_reconnect(
                         client.clone(),
                         program,
                         workdir,
                         plan.agy_arguments,
-                        plan.allow_agentdocker_tools,
+                        allow_tools,
                     )
                     .await
                 }
                 ReconnectMode::SupervisedAttach | ReconnectMode::SupervisedDetached => {
-                    resume_supervised(client, &record, plan.spec, mode, false).await
+                    resume_supervised_with_attach(client, &record, plan.spec, mode, false, attach)
+                        .await
                 }
             }
         }
@@ -231,13 +421,18 @@ pub(crate) async fn reconnect_record(
     }
 }
 
-async fn resume_supervised(
+async fn resume_supervised_with_attach<F, Fut>(
     client: &Client,
     record: &AgentRecord,
     spec: agentdocker_core::AgentSpec,
     mode: ReconnectMode,
     is_claude: bool,
-) -> Result<()> {
+    attach: F,
+) -> Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let channel_relaunch =
         is_claude && agentdocker_core::readiness::claude_channel_flag_names_us(&spec.command);
     match client
@@ -247,28 +442,36 @@ async fn resume_supervised(
         })
         .await?
     {
-        Response::Agent { agent } => match mode {
-            ReconnectMode::SupervisedAttach => {
-                crate::attach::run(client, &agent.id.to_string()).await
+        Response::Agent { agent } => {
+            if record.spec.runtime == "antigravity"
+                && record.spec.allow_agentdocker_tools
+                && !agent.spec.allow_agentdocker_tools
+            {
+                eprintln!(
+                    "Note: dropped --allow-agentdocker-tools; only the person's own launch keeps AgentDocker's tools pre-allowed."
+                );
             }
-            ReconnectMode::SupervisedDetached | ReconnectMode::ForegroundNative => {
-                println!("{}", agent.id);
-                if channel_relaunch {
-                    eprintln!(
-                        "{}",
-                        agentdocker_core::readiness::claude_prompt_notice(
-                            &agentdocker_core::readiness::attach_command(&agent),
-                        )
-                    );
-                } else {
-                    eprintln!(
-                        "{}",
-                        agentdocker_core::readiness::reconnected_attach_notice(&agent)
-                    );
+            match mode {
+                ReconnectMode::SupervisedAttach => attach(agent.id.to_string()).await,
+                ReconnectMode::SupervisedDetached | ReconnectMode::ForegroundNative => {
+                    println!("{}", agent.id);
+                    if channel_relaunch {
+                        eprintln!(
+                            "{}",
+                            agentdocker_core::readiness::claude_prompt_notice(
+                                &agentdocker_core::readiness::attach_command(&agent),
+                            )
+                        );
+                    } else {
+                        eprintln!(
+                            "{}",
+                            agentdocker_core::readiness::reconnected_attach_notice(&agent)
+                        );
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
-        },
+        }
         other => bail!("unexpected reply to reconnect: {other:?}"),
     }
 }
@@ -347,4 +550,128 @@ fn resolve_antigravity_program(
         .context("this build knows no Antigravity CLI")?;
     runtimes::find_cli(runtime, &Roots::from_env())
         .context("the Antigravity CLI (agy) is not on PATH; pass `--agy <path>`")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use agentdocker_core::{AgentSpec, AgentStatus};
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn claude_supervised_attach_sends_resume_session_then_attaches_returned_id() {
+        let root = tempfile::Builder::new()
+            .prefix("ad-recon-attach-")
+            .tempdir_in("/tmp")
+            .unwrap();
+
+        let mut spec = AgentSpec {
+            name: "claude-rev".into(),
+            runtime: "claude-code".into(),
+            command: vec![
+                "recorded-claude".into(),
+                "--permission-mode".into(),
+                "dontAsk".into(),
+                "--".into(),
+                "private initial prompt".into(),
+            ],
+            workdir: Some(root.path().to_path_buf()),
+            tty: true,
+            ..Default::default()
+        };
+        spec.labels
+            .insert("session_id".into(), "claude-conv-1".into());
+        let mut ended = AgentRecord::new(spec, true, chrono::Utc::now());
+        ended.status = AgentStatus::Exited { code: Some(0) };
+
+        let mut resumed = ended.clone();
+        resumed.status = AgentStatus::Running;
+
+        // Exercise both SupervisedAttach (interactive TTY, !detach) and SupervisedDetached (detach).
+        for detach in [false, true] {
+            let sock = root
+                .path()
+                .join(if detach { "detach.sock" } else { "attach.sock" });
+            let listener = UnixListener::bind(&sock).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let reply_record = resumed.clone();
+            let server = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "client did not connect");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("accept failed: {err}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"type": "agent", "agent": reply_record})
+                )
+                .unwrap();
+                req
+            });
+
+            let client = Client::new(Some(sock.clone())).with_start_timeout(None);
+            let attached: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let attached_hook = Arc::clone(&attached);
+            let result = reconnect_record_with_attach(
+                &client,
+                ended.clone(),
+                std::slice::from_ref(&ended),
+                None,
+                Options {
+                    detach,
+                    ..Default::default()
+                },
+                true,
+                move |id| async move {
+                    *attached_hook.lock().unwrap() = Some(id);
+                    Ok(())
+                },
+            )
+            .await;
+            result.unwrap();
+            let req = server.join().unwrap();
+            assert_eq!(req["op"], "resume_session");
+            assert_eq!(req["agent"], ended.id.as_str());
+            let cmd = req["spec"]["command"].as_array().unwrap();
+            assert!(
+                cmd.windows(2)
+                    .any(|w| w[0] == "--resume" && w[1] == "claude-conv-1")
+            );
+            assert!(!req.to_string().contains("private initial prompt"));
+            assert_eq!(
+                req["spec"]["env"][agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV],
+                "1"
+            );
+            let got_attach = attached.lock().unwrap().clone();
+            if detach {
+                assert_eq!(
+                    got_attach, None,
+                    "SupervisedDetached must not invoke attach"
+                );
+            } else {
+                assert_eq!(
+                    got_attach.as_deref(),
+                    Some(resumed.id.as_str()),
+                    "SupervisedAttach must immediately attach to the resumed agent id"
+                );
+            }
+        }
+    }
 }

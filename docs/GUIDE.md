@@ -889,8 +889,9 @@ stands and the one thing that would get it taking messages — the same fix
 `agentdocker ps --input-details`, the INPUT column's words and the desktop
 give: `agentdocker reconnect <ref>` for an ended Claude Code, Codex, or
 Antigravity CLI (macOS and Linux) session that can be brought back (`ps --all`
-reads `Session ended · agentdocker reconnect <ref>`, using `<short id>` when a
-newer or live record shares the name, and `Session ended` alone when a row
+reads `Session ended · agentdocker reconnect <ref>`, using `<short id>` when
+another project, a newer, or a live record shares the name, and `Session ended`
+alone when a row
 cannot be brought back), a live-channel reopen command for a live session
 started outside AgentDocker's channel, `agentdocker setup <runtime>`
 first for a session nothing of which ever reached AgentDocker, a live Codex from Launch agent, waiting out a provider
@@ -920,9 +921,10 @@ messages, cards, and leases — run `agentdocker reconnect <name>` (or press
 `Bring back <name>` in `agentdocker start`). Name lookup checks the current
 project first; when several ended sessions share a name, the newest
 reconnectable one wins and `reconnect` prints `Bringing back <name> (<short id>,
-ended <when>)` before starting (every older namesake's row in `ps --all` and the
-app shows `agentdocker reconnect <short id>` so each row's command targets that
-exact row). Pass `--claude <path>`, `--codex <path>`, or `--agy <path>` to
+ended <when>)` — adding `in <folder>` when the session belongs to another
+project — before starting (older namesakes, and any name shared across projects,
+show `agentdocker reconnect <short id>` in `ps --all` and the app so each row's
+command targets that exact row wherever it is run). Pass `--claude <path>`, `--codex <path>`, or `--agy <path>` to
 override the tool executable; pass `--detach` to keep a supervised session in
 the background and print its bare id on stdout with an `agentdocker attach`
 notice on stderr. On an interactive terminal, unmanaged Codex and Antigravity
@@ -2266,7 +2268,7 @@ Current behaviour that the sections above do not already state, by area.
 - **Starting or resuming by a tool's own name without idle wake.** When a session registers through its hooks outside AgentDocker's live channel — plain `claude` or `claude --resume` without the channel flag, plain `agy` or `agy --conversation` outside `agentdocker agy`, or plain `codex` / `codex resume` outside AgentDocker's launcher — its first-turn hook emits one notice inside that session (`systemMessage` rendered directly in the terminal for Claude Code and Codex; for Antigravity CLI, whose terminal UI does not render `systemMessage` or `user_markdown` directly, the hook asks the model to tell the person once in those exact words while attaching `metadata.user_markdown` for web/UI surfaces) using the same sentence and folder-prefixed command shown in `ps --input-details` and the desktop app: *"A message cannot wake this session while it is idle; it waits until you type here. To be woken by messages, quit it and run: `<command>`"* (`cd '<folder>' && claude --dangerously-load-development-channels server:agentdocker --resume <id>`, `cd '<folder>' && agentdocker agy -- --conversation <id>`, or `cd '<folder>' && agentdocker codex --resume <uuid>`). A plain `agy` resume that carried a standby bound from its previous run instead notes the bound once on its first turn: *"This session stands by for messages for `<duration>` after each turn. For wake with no limit, quit it and run: `<command>`"*. Sessions already started with their live channel (including Claude Code with the channel flag before MCP reports, `agentdocker agy` before its PTY channel binds, and managed launches) never emit this notice, and compaction does not repeat it. Every step is offered only: AgentDocker never answers a permission prompt or restarts a session for you.
 
 - **Resuming a team member.** Once a session's process has exited, bring it back on its existing record (keeping its agent id, name, roles, queued messages, cards, and leases) with no manual `register`, `role`, or card take-over:
-  - **By name (recommended for Claude Code, Codex, and Antigravity CLI on macOS and Linux):** run `agentdocker reconnect <name>` (or pick `Bring back <name>` in `agentdocker start`, or press **Reconnect here** in the desktop app). `ps --all` and the app's Earlier group show `Session ended · agentdocker reconnect <ref>` on every ended row that can be brought back (switching `<ref>` to `<short id>` when a newer or live record shares that name). On an interactive terminal, unmanaged Codex and Antigravity sessions open in their own full-screen terminal on AgentDocker's live channel (a foreground reconnect ends when that terminal closes); Claude Code and previously supervised records relaunch under the daemon and immediately attach (`--detach` keeps them running in the background). Recorded launch options carry over without replaying earlier prompts (Codex's `--yolo` and permission settings restore from its saved conversation rollout on foreground reconnect and pass directly on supervised reconnect; managed Antigravity reconnect sends AgentDocker's fixed resume-standby prompt, which appears in the transcript).
+  - **By name (recommended for Claude Code, Codex, and Antigravity CLI on macOS and Linux):** run `agentdocker reconnect <name>` (or pick `Bring back <name>` in `agentdocker start`, or press **Reconnect here** in the desktop app). `ps --all` and the app's Earlier group show `Session ended · agentdocker reconnect <ref>` on every ended row that can be brought back (switching `<ref>` to `<short id>` when another project, a newer, or a live record shares that name). On an interactive terminal, unmanaged Codex and Antigravity sessions open in their own full-screen terminal on AgentDocker's live channel (a foreground reconnect ends when that terminal closes); Claude Code and previously supervised records relaunch under the daemon and immediately attach (`--detach` keeps them running in the background). Recorded launch options carry over without replaying earlier prompts (Codex's `--yolo` and permission settings restore from its saved conversation rollout on foreground reconnect and pass directly on supervised reconnect; managed Antigravity reconnect sends AgentDocker's fixed resume-standby prompt, which appears in the transcript; a non-person reconnect drops `--allow-agentdocker-tools` and says so on stderr).
   - **Manual tool-specific resume fallback (same checkout):**
     - **Claude Code:** `claude --resume <session-id>` (or `-r <id>`, `--resume=<id>`, bare `--resume` picker, `--continue` / `-c`, or `--from-pr`).
     - **Codex:** `agentdocker codex --resume <thread-id>` (or plain `codex resume <thread-id>`, `codex resume --last`, bare `codex resume`).

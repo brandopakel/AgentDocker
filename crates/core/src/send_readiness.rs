@@ -140,6 +140,20 @@ impl RecipientReadiness {
         Self::from_decision(agent, &crate::readiness::decide(agent, now, blocked))
     }
 
+    /// [`Self::for_agent`], looking up provider blocks and reconnect-name
+    /// collisions among `agents` so ended rows name the exact unambiguous
+    /// `agentdocker reconnect <ref>` command.
+    pub fn for_agent_among<'a>(
+        agent: &AgentRecord,
+        agents: impl IntoIterator<Item = &'a AgentRecord>,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        if agent.spec.runtime == HUMAN_RUNTIME {
+            return None;
+        }
+        Self::from_decision(agent, &crate::readiness::decide_among(agent, agents, now))
+    }
+
     /// The wire form of a decision about `agent`: its state as the send
     /// issue it has always been, and its fix beside it.
     pub fn from_decision(agent: &AgentRecord, decision: &Decision) -> Option<Self> {
@@ -582,6 +596,18 @@ mod tests {
         ended.spec.workdir = Some(CHECKOUT.into());
         ended.project = Some(crate::ProjectRef::directory(CHECKOUT));
         let readiness = RecipientReadiness::for_agent(&ended, ended.created_at, None).unwrap();
+        assert_eq!(
+            readiness.fix,
+            Some(Fix::Reconnect {
+                command: format!("agentdocker reconnect {}", ended.id.short()),
+            })
+        );
+        let readiness = RecipientReadiness::for_agent_among(
+            &ended,
+            std::slice::from_ref(&ended),
+            ended.created_at,
+        )
+        .unwrap();
         assert_eq!(
             readiness.fix,
             Some(Fix::Reconnect {

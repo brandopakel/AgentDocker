@@ -280,11 +280,6 @@ pub fn plain_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Whether `id` is a valid plain Codex conversation UUID.
-pub fn is_valid_codex_conversation(id: &str) -> bool {
-    plain_session_id(id) && uuid::Uuid::parse_str(id).is_ok()
-}
-
 /// Whether a runtime supports `agentdocker reconnect` / **Reconnect here** on
 /// a platform, or the user-facing refusal explaining what does work instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,6 +437,77 @@ pub fn is_antigravity_relaunch_command(command: &[String], session: &str) -> boo
         .any(|pair| pair[0] == "--conversation" && pair[1] == session)
 }
 
+/// Why a record itself cannot be relaunched on this host, before checking the
+/// incoming launch command or whether the tool is installed. Shared by
+/// [`relaunch_check_on`], [`relaunches_here_on`], the CLI, and the desktop UI
+/// so their eligibility and binding rules cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelaunchBlocker {
+    UnsupportedRuntime(String),
+    NotLocal,
+    InputBindingPresent,
+    UncertainDelivery,
+    MissingConversation,
+    NonPlainConversation,
+    InvalidCodexConversation,
+    MissingWorkdir,
+}
+
+/// Check `record`'s own eligibility for relaunch on `windows` (runtime support,
+/// host/container locality, stale input binding safety, plain conversation id,
+/// Codex UUID format, and recorded checkout). Does not check `record.status`
+/// (live vs ended) or live-conversation duplicates.
+pub fn relaunch_record_blocker_on(record: &AgentRecord, windows: bool) -> Option<RelaunchBlocker> {
+    if let ReconnectSupport::Unsupported(reason) =
+        reconnect_support_on(&record.spec.runtime, windows)
+    {
+        return Some(RelaunchBlocker::UnsupportedRuntime(reason));
+    }
+    if record.host != "local" || record.container.is_some() {
+        return Some(RelaunchBlocker::NotLocal);
+    }
+    match record.spec.runtime.as_str() {
+        "claude-code" if record.input_binding.is_some() => {
+            return Some(RelaunchBlocker::InputBindingPresent);
+        }
+        "antigravity"
+            if record
+                .input_binding
+                .as_ref()
+                .is_some_and(|binding| binding.launch.is_some()) =>
+        {
+            return Some(RelaunchBlocker::InputBindingPresent);
+        }
+        "codex"
+            if record
+                .input_binding
+                .as_ref()
+                .is_some_and(|binding| !binding.uncertain.is_empty()) =>
+        {
+            return Some(RelaunchBlocker::UncertainDelivery);
+        }
+        _ => {}
+    }
+    let Some(session) = resumed_session_id(record).filter(|id| !id.is_empty()) else {
+        return Some(RelaunchBlocker::MissingConversation);
+    };
+    if !plain_session_id(session) {
+        return Some(RelaunchBlocker::NonPlainConversation);
+    }
+    if record.spec.runtime == "codex" && uuid::Uuid::parse_str(session).is_err() {
+        return Some(RelaunchBlocker::InvalidCodexConversation);
+    }
+    if record.spec.workdir.is_none() {
+        return Some(RelaunchBlocker::MissingWorkdir);
+    }
+    None
+}
+
+/// [`relaunch_record_blocker_on`] for the current platform.
+pub fn relaunch_record_blocker(record: &AgentRecord) -> Option<RelaunchBlocker> {
+    relaunch_record_blocker_on(record, cfg!(windows))
+}
+
 /// Why `launch` cannot bring `ended` back as this daemon's own process,
 /// or nothing when it can: the record must have ended on this host with a
 /// plain conversation id (a valid UUID for Codex), the runtime must support
@@ -459,49 +525,33 @@ pub fn relaunch_check_on(
     if ended.status.is_live() {
         return Err("the session is still live; a live session is not relaunched".to_owned());
     }
-    if ended.host != "local" || ended.container.is_some() {
-        return Err(
-            "only a session on this host, outside a container, is relaunched here".to_owned(),
-        );
+    if let Some(blocker) = relaunch_record_blocker_on(ended, windows) {
+        return Err(match blocker {
+            RelaunchBlocker::UnsupportedRuntime(reason) => reason,
+            RelaunchBlocker::NotLocal => {
+                "only a session on this host, outside a container, is relaunched here".to_owned()
+            }
+            RelaunchBlocker::InputBindingPresent => {
+                "the session still has an input binding; release it first".to_owned()
+            }
+            RelaunchBlocker::UncertainDelivery => {
+                "the session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it".to_owned()
+            }
+            RelaunchBlocker::MissingConversation => {
+                "the session has no conversation id to resume".to_owned()
+            }
+            RelaunchBlocker::NonPlainConversation => {
+                "the session's conversation id is not a plain identifier".to_owned()
+            }
+            RelaunchBlocker::InvalidCodexConversation => {
+                "the Codex session's conversation id is not a valid UUID".to_owned()
+            }
+            RelaunchBlocker::MissingWorkdir => {
+                "the session has no checkout to resume in".to_owned()
+            }
+        });
     }
-    if let ReconnectSupport::Unsupported(reason) =
-        reconnect_support_on(&ended.spec.runtime, windows)
-    {
-        return Err(reason);
-    }
-    match ended.spec.runtime.as_str() {
-        "claude-code" if ended.input_binding.is_some() => {
-            return Err("the session still has an input binding; release it first".to_owned());
-        }
-        "antigravity"
-            if ended
-                .input_binding
-                .as_ref()
-                .is_some_and(|binding| binding.launch.is_some()) =>
-        {
-            return Err("the session still has an input binding; release it first".to_owned());
-        }
-        "codex"
-            if ended
-                .input_binding
-                .as_ref()
-                .is_some_and(|binding| !binding.uncertain.is_empty()) =>
-        {
-            return Err(
-                "the session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it".to_owned(),
-            );
-        }
-        _ => {}
-    }
-    let Some(session) = resumed_session_id(ended) else {
-        return Err("the session has no conversation id to resume".to_owned());
-    };
-    if !plain_session_id(session) {
-        return Err("the session's conversation id is not a plain identifier".to_owned());
-    }
-    if ended.spec.runtime == "codex" && uuid::Uuid::parse_str(session).is_err() {
-        return Err("the Codex session's conversation id is not a valid UUID".to_owned());
-    }
+    let session = resumed_session_id(ended).expect("checked by relaunch_record_blocker_on");
     if launch.runtime != ended.spec.runtime {
         return Err("the launch is for another runtime than the session's".to_owned());
     }
@@ -512,7 +562,6 @@ pub fn relaunch_check_on(
     }
     match (&launch.workdir, &ended.spec.workdir) {
         (Some(new), Some(old)) if new == old => {}
-        (_, None) => return Err("the session has no checkout to resume in".to_owned()),
         _ => return Err("the launch must run in the session's own checkout".to_owned()),
     }
     match ended.spec.runtime.as_str() {
@@ -587,31 +636,7 @@ pub fn resumes_from_a_terminal(record: &AgentRecord) -> bool {
 /// on `windows`, plain conversation id (UUID for Codex), checkout present, and
 /// no blocking input binding.
 pub fn relaunches_here_on(record: &AgentRecord, windows: bool) -> bool {
-    if record.host != "local"
-        || record.container.is_some()
-        || record.spec.workdir.is_none()
-        || reconnect_support_on(&record.spec.runtime, windows) != ReconnectSupport::Supported
-    {
-        return false;
-    }
-    let Some(session) = resumed_session_id(record).filter(|id| plain_session_id(id)) else {
-        return false;
-    };
-    match record.spec.runtime.as_str() {
-        "claude-code" => record.input_binding.is_none(),
-        "codex" => {
-            uuid::Uuid::parse_str(session).is_ok()
-                && record
-                    .input_binding
-                    .as_ref()
-                    .is_none_or(|binding| binding.uncertain.is_empty())
-        }
-        "antigravity" => record
-            .input_binding
-            .as_ref()
-            .is_none_or(|binding| binding.launch.is_none()),
-        _ => false,
-    }
+    relaunch_record_blocker_on(record, windows).is_none()
 }
 
 /// [`relaunches_here_on`] for the current platform.
@@ -666,7 +691,7 @@ fn ended_recency_key(record: &AgentRecord) -> (DateTime<Utc>, DateTime<Utc>, &st
 ///   back, the newest ended record of that name (so the caller explains why).
 /// - Otherwise unique id prefix across `agents`.
 pub fn resolve_reconnect_target<'a>(
-    agents: &'a [AgentRecord],
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
     aliases: &BTreeMap<AgentId, AgentId>,
     reference: &str,
     project: Option<&ProjectId>,
@@ -677,16 +702,19 @@ pub fn resolve_reconnect_target<'a>(
     }
     let exact = AgentId::from(reference);
     let canonical = aliases.get(&exact).unwrap_or(&exact);
-    if let Some(found) = agents.iter().find(|a| a.id == *canonical) {
+    if let Some(found) = agents.clone().into_iter().find(|a| a.id == *canonical) {
         return ReconnectLookup::Found(found);
     }
 
-    let all_by_name: Vec<&AgentRecord> =
-        agents.iter().filter(|a| a.spec.name == reference).collect();
+    let all_by_name: Vec<&'a AgentRecord> = agents
+        .clone()
+        .into_iter()
+        .filter(|a| a.spec.name == reference)
+        .collect();
     if !all_by_name.is_empty() {
-        let scoped: Vec<&AgentRecord> = match project {
+        let scoped: Vec<&'a AgentRecord> = match project {
             Some(pid) => {
-                let in_project: Vec<&AgentRecord> = all_by_name
+                let in_project: Vec<&'a AgentRecord> = all_by_name
                     .iter()
                     .copied()
                     .filter(|a| a.project.as_ref().map(ProjectRef::id).as_ref() == Some(pid))
@@ -699,7 +727,7 @@ pub fn resolve_reconnect_target<'a>(
             }
             None => all_by_name,
         };
-        let live: Vec<&AgentRecord> = scoped
+        let live: Vec<&'a AgentRecord> = scoped
             .iter()
             .copied()
             .filter(|a| a.status.is_live())
@@ -709,10 +737,10 @@ pub fn resolve_reconnect_target<'a>(
             [] => {}
             _ => return ReconnectLookup::Ambiguous,
         }
-        let mut bringable: Vec<&AgentRecord> = scoped
+        let mut bringable: Vec<&'a AgentRecord> = scoped
             .iter()
             .copied()
-            .filter(|a| can_bring_back_on(a, agents.iter(), windows))
+            .filter(|a| can_bring_back_on(a, agents.clone(), windows))
             .collect();
         if !bringable.is_empty() {
             bringable.sort_by(|a, b| ended_recency_key(b).cmp(&ended_recency_key(a)));
@@ -723,8 +751,8 @@ pub fn resolve_reconnect_target<'a>(
         return ReconnectLookup::Found(ended[0]);
     }
 
-    let by_prefix: Vec<&AgentRecord> = agents
-        .iter()
+    let by_prefix: Vec<&'a AgentRecord> = agents
+        .into_iter()
         .filter(|a| a.id.as_str().starts_with(reference))
         .collect();
     match by_prefix.as_slice() {
@@ -735,32 +763,41 @@ pub fn resolve_reconnect_target<'a>(
 }
 
 /// The target word shown in `agentdocker reconnect <ref>` for `agent` within
-/// `agents`: its plain name when [`resolve_reconnect_target`] on that name
-/// resolves back to `agent`, otherwise its 12-character short id (or full id
-/// if two records share that short prefix). Guarantees every row's command
-/// brings back that exact row.
-pub fn reconnect_reference(agent: &AgentRecord, agents: &[AgentRecord], windows: bool) -> String {
-    if plain_session_id(&agent.spec.name) {
-        if agents.is_empty() {
-            return agent.spec.name.clone();
-        }
-        let project = agent.project.as_ref().map(ProjectRef::id);
-        if matches!(
-            resolve_reconnect_target(
-                agents,
-                &BTreeMap::new(),
-                &agent.spec.name,
-                project.as_ref(),
-                windows,
-            ),
-            ReconnectLookup::Found(found) if found.id == agent.id
-        ) {
+/// `agents`: its plain name only when `agents` is non-empty, every record of
+/// that name belongs to `agent`'s project, and [`resolve_reconnect_target`] on
+/// that name resolves back to `agent`; otherwise its 12-character short id (or
+/// full id if two records share that short prefix). Falling back to the short
+/// id when no record list is available guarantees no caller can emit an
+/// unchecked bare name that resolves to a newer, live, or other-project record.
+pub fn reconnect_reference<'a>(
+    agent: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
+    windows: bool,
+) -> String {
+    if plain_session_id(&agent.spec.name) && agents.clone().into_iter().next().is_some() {
+        let agent_project = agent.project.as_ref().map(ProjectRef::id);
+        let all_namesakes_in_same_project = agents.clone().into_iter().all(|other| {
+            other.spec.name != agent.spec.name
+                || other.project.as_ref().map(ProjectRef::id) == agent_project
+        });
+        if all_namesakes_in_same_project
+            && matches!(
+                resolve_reconnect_target(
+                    agents.clone(),
+                    &BTreeMap::new(),
+                    &agent.spec.name,
+                    None,
+                    windows,
+                ),
+                ReconnectLookup::Found(found) if found.id == agent.id
+            )
+        {
             return agent.spec.name.clone();
         }
     }
     let short = agent.id.short();
     let short_collides = agents
-        .iter()
+        .into_iter()
         .any(|other| other.id != agent.id && other.id.as_str().starts_with(short));
     if short_collides {
         agent.id.as_str().to_owned()
@@ -1550,28 +1587,87 @@ mod tests {
         newer.status = crate::AgentStatus::Exited { code: Some(0) };
         newer.finished_at = Some(older.created_at + chrono::Duration::minutes(15));
 
-        let mut other_project = record("cccccccccccccccc3333333333333333", Some("conv-other"));
-        other_project.spec.name = "reviewer".into();
-        other_project.status = crate::AgentStatus::Exited { code: Some(0) };
-        other_project.project = Some(ProjectRef::directory("/fixture/other"));
-        other_project.spec.workdir = Some("/fixture/other".into());
-        other_project.finished_at = Some(older.created_at + chrono::Duration::minutes(30));
+        let project_a = older.project.as_ref().map(ProjectRef::id);
+        let project_b = Some(ProjectRef::directory("/fixture/other").id());
+        let project_c = Some(ProjectRef::directory("/fixture/unrelated").id());
 
-        let agents = vec![older.clone(), newer.clone(), other_project.clone()];
-        // Within its own project, `newer` wins by name and `older` gets its short id.
-        let newer_ref = reconnect_reference(&newer, &agents, false);
-        let older_ref = reconnect_reference(&older, &agents, false);
+        // 0. Without a record list to verify uniqueness, fall back safely to the short id.
+        assert_eq!(
+            reconnect_reference(&newer, std::iter::empty::<&AgentRecord>(), false),
+            newer.id.short()
+        );
+
+        // 1. Same-project duplicate names (no namesake in another project):
+        // newest wins by bare name, older gets its short id, and both resolve
+        // back to their exact row from every caller project.
+        let single_project_agents = vec![older.clone(), newer.clone()];
+        let newer_ref = reconnect_reference(&newer, &single_project_agents, false);
+        let older_ref = reconnect_reference(&older, &single_project_agents, false);
         assert_eq!(newer_ref, "reviewer");
         assert_eq!(older_ref, older.id.short());
-        // Resolving each row's reference in its project brings back that exact row.
-        for (row, reference) in [(&newer, &newer_ref), (&older, &older_ref)] {
-            let pid = row.project.as_ref().map(ProjectRef::id);
-            assert_eq!(
-                resolve_reconnect_target(&agents, &BTreeMap::new(), reference, pid.as_ref(), false),
-                ReconnectLookup::Found(row),
-                "row reference `{reference}` must resolve back to {}",
-                row.id
-            );
+        for caller in [
+            project_a.as_ref(),
+            project_b.as_ref(),
+            project_c.as_ref(),
+            None,
+        ] {
+            for (row, reference) in [(&newer, &newer_ref), (&older, &older_ref)] {
+                assert_eq!(
+                    resolve_reconnect_target(
+                        &single_project_agents,
+                        &BTreeMap::new(),
+                        reference,
+                        caller,
+                        false,
+                    ),
+                    ReconnectLookup::Found(row),
+                    "row reference `{reference}` must resolve to {} from caller {caller:?}",
+                    row.id
+                );
+            }
+        }
+
+        // 2. Two projects sharing a name (`carbon` in project A and project B):
+        // neither row may print bare `carbon` because running it from the other
+        // project or an unrelated checkout would hit the wrong session. Both
+        // emit their short id, which brings back that exact row everywhere.
+        let mut carbon_a = record("cccccccccccccccc1111111111111111", Some("conv-a"));
+        carbon_a.spec.name = "carbon".into();
+        carbon_a.status = crate::AgentStatus::Exited { code: Some(0) };
+        carbon_a.finished_at = Some(older.created_at + chrono::Duration::minutes(10));
+
+        let mut carbon_b = record("dddddddddddddddd2222222222222222", Some("conv-b"));
+        carbon_b.spec.name = "carbon".into();
+        carbon_b.status = crate::AgentStatus::Exited { code: Some(0) };
+        carbon_b.project = Some(ProjectRef::directory("/fixture/other"));
+        carbon_b.spec.workdir = Some("/fixture/other".into());
+        carbon_b.finished_at = Some(older.created_at + chrono::Duration::minutes(30));
+
+        let two_project_agents = vec![carbon_a.clone(), carbon_b.clone()];
+        let ref_a = reconnect_reference(&carbon_a, &two_project_agents, false);
+        let ref_b = reconnect_reference(&carbon_b, &two_project_agents, false);
+        assert_eq!(ref_a, carbon_a.id.short());
+        assert_eq!(ref_b, carbon_b.id.short());
+        for caller in [
+            project_a.as_ref(),
+            project_b.as_ref(),
+            project_c.as_ref(),
+            None,
+        ] {
+            for (row, reference) in [(&carbon_a, &ref_a), (&carbon_b, &ref_b)] {
+                assert_eq!(
+                    resolve_reconnect_target(
+                        &two_project_agents,
+                        &BTreeMap::new(),
+                        reference,
+                        caller,
+                        false,
+                    ),
+                    ReconnectLookup::Found(row),
+                    "two-project reference `{reference}` must resolve to {} from caller {caller:?}",
+                    row.id
+                );
+            }
         }
     }
 }
