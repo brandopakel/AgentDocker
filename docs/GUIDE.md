@@ -38,8 +38,11 @@ for a build with guided start before continuing.
 
 ### Your first review
 
-Sign in to two supported tools from different vendors. Open three terminal
-tabs at the root of a Git repository with at least one commit. Check that
+For cross-vendor review, sign in to two supported tools from different vendors.
+With one tool, use two separate sessions for the same steps and both
+agents will be from the same vendor.
+Open three terminal tabs at the root of a Git repository with at least
+one commit. Check that
 `agentdocker` is on each tab’s `PATH`, the branch and folder below are new
 and `greeting.txt` does not exist. In the first tab create a worktree and a
 Ready card. Keep the printed card key.
@@ -58,13 +61,15 @@ Have it release only the file lease, run `agentdocker task move KEY review`
 and give you the full commit ID.
 
 In the third tab, stay on the original branch. Run `agentdocker start`,
-choose **Reviewer** and pick a tool from another vendor. Have the reviewer
+choose **Reviewer** and pick the second tool if available. Have the reviewer
 run `agentdocker task show KEY` and inspect `git show COMMIT`. Have it run
 `agentdocker verdict first-review --head COMMIT --pass` after a clean
 review, or use `--changes` with its findings. Replace `COMMIT` with the
 full ID it reviewed.
 
 Back in the first tab, check the board and the current local tip.
+If you installed the desktop app, `agentdocker ui` opens it with the same
+cards on the project’s **Board**.
 
 ```sh
 agentdocker ps --project .

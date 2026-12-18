@@ -85,8 +85,11 @@ review the commit and check it with `agentdocker gate`.
 You’ll make one local change in a separate Git worktree. No remote or pull
 request is needed.
 
-Sign in to two supported tools from different vendors. Open three terminal
-tabs at the root of a Git repository with at least one commit. Use a fresh
+For cross-vendor review, sign in to two supported tools from different vendors.
+With one tool, use two separate sessions for the same steps and both
+agents will be from the same vendor.
+Open three terminal tabs at the root of a Git repository with at least
+one commit. Use a fresh
 branch and worktree name, and make sure `greeting.txt` does not exist.
 If you added `~/.local/bin` to `PATH` above, do the same in each new tab.
 
@@ -117,7 +120,7 @@ Give the writer this prompt, replacing `KEY` with the card key.
 > Leave the branch local.
 
 **3. Start the reviewer in the third tab.** Stay in the original checkout.
-Run the same launcher, choose **Reviewer** and pick a different vendor.
+Run the same launcher, choose **Reviewer** and pick the second tool if available.
 The reviewer must stay off the writer’s branch.
 
 ```sh
@@ -136,6 +139,8 @@ can get its ID from the `whoami` tool and pass it with `--as`.
 
 **4. Check the result in the first tab.** The board shows who took the card.
 The gate checks the current local tip of the writer’s branch.
+If you installed the desktop app, `agentdocker ui` opens it with the same
+cards on the project’s **Board**.
 
 ```sh
 agentdocker ps --project .
