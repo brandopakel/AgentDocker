@@ -44,6 +44,9 @@ pub enum State {
     Shown,
     /// Queued for a session nothing of which has reached AgentDocker.
     Unreachable,
+    /// Queued for a Claude Code session waiting for the person to accept its
+    /// startup channel-consent prompt.
+    WaitingForConsent,
     /// Queued for a session nothing wakes: it takes it at its next prompt.
     WaitingForPrompt,
     /// Queued for a browser agent, or a session away for hours, which
@@ -104,6 +107,7 @@ impl State {
             Readiness::Silent => Self::Silent,
             Readiness::Unreachable => Self::Unreachable,
             Readiness::AwaitsCheckIn => Self::WaitsForCheckIn,
+            Readiness::AwaitsChannelConsent => Self::WaitingForConsent,
             Readiness::WaitsForPrompt | Readiness::AwaitsFirstPrompt | Readiness::StandbyEnded => {
                 Self::WaitingForPrompt
             }
@@ -121,6 +125,7 @@ impl State {
             Self::Received => "received by the model",
             Self::Shown => "shown to its session, not confirmed",
             Self::Unreachable => "nothing connects its session to AgentDocker",
+            Self::WaitingForConsent => "waiting for you to accept Claude's prompt",
             Self::WaitingForPrompt => "waiting for its next prompt",
             Self::WaitsForCheckIn => "waits until it checks in",
             Self::WaitingToTake => "waiting for it to take it",
@@ -146,7 +151,8 @@ impl State {
             Self::Received => "Received",
             Self::Shown => "Shown",
             Self::Unreachable => "Can't receive",
-            Self::WaitingForPrompt
+            Self::WaitingForConsent
+            | Self::WaitingForPrompt
             | Self::WaitsForCheckIn
             | Self::WaitingToTake
             | Self::HeldForTyping

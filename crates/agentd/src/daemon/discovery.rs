@@ -307,6 +307,22 @@ impl Daemon {
         let runtime = runtime
             .or_else(|| procinfo::runtime_of(&process.argv).map(str::to_owned))
             .unwrap_or_else(|| "custom".to_owned());
+        if agentdocker_core::runtime::refuses_live_duplicate_session(&runtime)
+            && let Some(session_id) =
+                procinfo::resume_request(&process.argv).and_then(|req| req.session)
+            && let Some(project) = self.project_for(cwd.clone(), false).await
+        {
+            let refusal = lock(&self.state).live_session_conflict(
+                &runtime,
+                &project.id(),
+                &session_id,
+                None,
+                Some(pid),
+            );
+            if let Some(refusal) = refusal {
+                return refusal;
+            }
+        }
         let spec = AgentSpec {
             name: name.clone().unwrap_or_else(|| format!("{runtime}-{pid}")),
             runtime: runtime.clone(),

@@ -279,7 +279,9 @@ pub(super) fn delivery_tone(state: agentdocker_core::delivery::State) -> Tone {
     match state {
         D::Answered => Tone::Info,
         D::Delivered | D::Received | D::Shown => Tone::Positive,
-        D::Paused | D::Blocked | D::Silent | D::Ended | D::HeldForDraft => Tone::Attention,
+        D::Paused | D::Blocked | D::Silent | D::Ended | D::HeldForDraft | D::WaitingForConsent => {
+            Tone::Attention
+        }
         D::Unreachable
         | D::WaitingForPrompt
         | D::WaitsForCheckIn
@@ -302,7 +304,7 @@ fn delivery_icon(state: agentdocker_core::delivery::State) -> Option<Icon> {
         | D::HeldForDraft => Some(Icon::Clock),
         D::Paused => Some(Icon::Pause),
         D::Blocked => Some(Icon::Hourglass),
-        D::Silent | D::Unreachable => Some(Icon::Alert),
+        D::Silent | D::Unreachable | D::WaitingForConsent => Some(Icon::Alert),
         D::Ended | D::Gone => Some(Icon::Close),
         D::Unknown => None,
     }

@@ -126,6 +126,11 @@ const EVENT_HISTORY: usize = 10_000;
 const CHANGE_HISTORY: usize = 20_000;
 /// The daemon's own log is trimmed past this many bytes.
 const DAEMON_LOG_CAP: u64 = 4 * 1024 * 1024;
+/// Longest a `managed && Created` launch is treated as actively running when
+/// checking for a live duplicate session, so even a stalled spawn cannot
+/// refuse hand resumes indefinitely.
+pub(super) const LAUNCH_GUARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Longest a claim may wait for a conflicting lease to clear.
 const MAX_WAIT_SECS: u64 = 600;
 
@@ -717,6 +722,10 @@ struct State {
     /// repeated key as new.
     keyed_sends: agentdocker_core::idempotency::IdempotencyLedger<Response>,
     supervised: HashMap<AgentId, Control>,
+    /// Managed agents whose `launch()` task is currently running (between
+    /// committing `Created` and transitioning to `Running` or exiting/failing),
+    /// paired with when the launch began. In memory only.
+    pub(super) launching: HashMap<AgentId, Instant>,
     /// The owners still to be let go, by the agent id their files are
     /// named by ([`Unacknowledged`]): written with the exit of the run
     /// they held, removed once they were acknowledged or are gone and
@@ -1241,6 +1250,18 @@ async fn physical(path: PathBuf) -> anyhow::Result<PathBuf> {
     tokio::task::spawn_blocking(move || project::try_canonical(&path))
         .await?
         .map_err(Into::into)
+}
+
+/// Whether `pid` is currently alive and strictly matches the known `recorded`
+/// process birth time. Unlike [`same_process`], a missing or unreadable birth
+/// time returns `false` so a live-session duplicate check never refuses on
+/// unverified process identity.
+pub(super) fn verified_live_process(pid: u32, recorded: Option<DateTime<Utc>>) -> bool {
+    procinfo::alive(pid)
+        && match (recorded, procinfo::start_time(pid)) {
+            (Some(recorded), Some(current)) => current == recorded,
+            _ => false,
+        }
 }
 
 /// Does the pid still belong to the process that registered it? Compared by
@@ -2245,6 +2266,7 @@ impl Daemon {
                     standbys: Default::default(),
                     keyed_sends: agentdocker_core::idempotency::IdempotencyLedger::default(),
                     supervised: HashMap::new(),
+                    launching: HashMap::new(),
                     unacknowledged,
                     pending_restarts: HashMap::new(),
                     restart_endings: HashMap::new(),
@@ -7647,6 +7669,64 @@ impl State {
         ))
     }
 
+    /// Refuse registering or teaching a provider `session_id` to a different
+    /// live process when `runtime` enforces one live process per conversation
+    /// (`RuntimeSpec::refuses_live_duplicate_session`) and another verified
+    /// live record already holds that `(runtime, project, session_id)`.
+    ///
+    /// A `managed && Created` record counts only while its launch is actively
+    /// in `self.launching` and within [`LAUNCH_GUARD_TIMEOUT`]. A live holder
+    /// verified by pid and birth that shares the caller's pid is the caller
+    /// itself and is never refused.
+    pub(super) fn live_session_conflict(
+        &self,
+        runtime: &str,
+        project_id: &ProjectId,
+        session_id: &str,
+        exclude_id: Option<&AgentId>,
+        caller_pid: Option<u32>,
+    ) -> Option<Response> {
+        if !agentdocker_core::runtime::refuses_live_duplicate_session(runtime)
+            || session_id.is_empty()
+            || caller_pid.is_none()
+        {
+            return None;
+        }
+        let mut holders: Vec<&AgentRecord> = self
+            .registry
+            .live()
+            .filter(|a| exclude_id != Some(&a.id))
+            .filter(|a| a.spec.runtime == runtime)
+            .filter(|a| a.project.as_ref().map(ProjectRef::id).as_ref() == Some(project_id))
+            .filter(|a| agentdocker_core::identity::resumed_session_id(a) == Some(session_id))
+            .filter(|a| a.pid != caller_pid)
+            .filter(|a| {
+                if a.managed && a.status == AgentStatus::Created {
+                    self.launching
+                        .get(&a.id)
+                        .is_some_and(|started| started.elapsed() < LAUNCH_GUARD_TIMEOUT)
+                } else {
+                    a.pid
+                        .is_some_and(|pid| verified_live_process(pid, a.process_started_at))
+                }
+            })
+            .collect();
+        holders.sort_by(|a, b| a.id.cmp(&b.id));
+        let holder = holders.first().copied()?;
+        Some(Response::Error {
+            code: ErrorCode::Conflict,
+            message: agentdocker_core::readiness::live_session_duplicate_message(holder),
+            details: Some(serde_json::json!({
+                "conflict": "live_session",
+                "session_id": session_id,
+                "agent": holder.id,
+                "name": holder.spec.name,
+                "attach": agentdocker_core::readiness::can_attach(holder)
+                    .then(|| agentdocker_core::readiness::attach_command(holder)),
+            })),
+        })
+    }
+
     fn insert_record(&mut self, record: AgentRecord) -> Response {
         self.insert_record_announcing(record, true, None)
     }
@@ -7817,6 +7897,28 @@ impl State {
             if adopted {
                 return Response::error(ErrorCode::Invalid, "pid is already registered");
             }
+            if let Some(session_id) = session
+                && let Some(joined) = self.registry.get(&id)
+                && joined
+                    .spec
+                    .labels
+                    .get("session_id")
+                    .is_none_or(|existing_session| existing_session.is_empty())
+                && let Some(project_id) = joined
+                    .project
+                    .as_ref()
+                    .or(record.project.as_ref())
+                    .map(ProjectRef::id)
+                && let Some(refusal) = self.live_session_conflict(
+                    &joined.spec.runtime,
+                    &project_id,
+                    session_id,
+                    Some(&id),
+                    record.pid,
+                )
+            {
+                return refusal;
+            }
             // Joined, it may resume an ended record of the session it is
             // shown: which the registration must be allowed, before anything
             // is written.
@@ -7954,6 +8056,20 @@ impl State {
                     agent
                 },
             };
+        }
+        // Refuse a different live process claiming a conversation already live
+        // under another record before checking ended folds or inserting.
+        if let Some(session_id) = session
+            && let Some(project_id) = record.project.as_ref().map(ProjectRef::id)
+            && let Some(refusal) = self.live_session_conflict(
+                &record.spec.runtime,
+                &project_id,
+                session_id,
+                None,
+                record.pid,
+            )
+        {
+            return refusal;
         }
         // A fresh record that would resume an ended one: the registration
         // must be allowed that, before the record is made.

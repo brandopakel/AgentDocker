@@ -175,6 +175,7 @@ fn station(states: &[State]) -> Option<usize> {
             | State::Ended
             | State::Gone
             | State::Unreachable
+            | State::WaitingForConsent
             | State::WaitingForPrompt
             | State::WaitsForCheckIn
             | State::WaitingToTake
