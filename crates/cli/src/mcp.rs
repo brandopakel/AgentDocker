@@ -339,7 +339,11 @@ enum SessionLookup {
     None,
     One(String),
     Ambiguous,
-    Refused(String),
+    /// Another verified live process currently holds the argv-requested
+    /// conversation while this process has no hooks record yet. Never latches
+    /// `deferred.refused` on its own (argv can lag or fork); only the daemon's
+    /// own `live_session` refusal on register latches.
+    LiveHolder(String),
 }
 
 /// Whether `runtime` has AgentDocker's hooks (or OpenCode plugin) installed in
@@ -446,7 +450,7 @@ async fn hooks_session_once<B: Backend>(
                 .collect();
             holders.sort_by(|a, b| a.id.cmp(&b.id));
             if let Some(holder) = holders.first().copied() {
-                return SessionLookup::Refused(
+                return SessionLookup::LiveHolder(
                     agentdocker_core::readiness::live_session_duplicate_message(holder),
                 );
             }
@@ -457,8 +461,9 @@ async fn hooks_session_once<B: Backend>(
 
 /// The session the hooks adapter registered `pid`, born `born`, under: the
 /// one session the live `runtime` records of that very process name, looked
-/// for until `deadline`. Returns [`SessionLookup::Refused`] immediately if
-/// another verified live process holds `requested` in `project_root`.
+/// for until `deadline`. Returns [`SessionLookup::LiveHolder`] immediately if
+/// another verified live process holds `requested` in `project_root` while
+/// this process has no hooks record yet.
 async fn hooks_session_for_resume<B: Backend>(
     backend: &B,
     runtime: &str,
@@ -483,7 +488,7 @@ async fn hooks_session_for_resume<B: Backend>(
         {
             found @ (SessionLookup::One(_)
             | SessionLookup::Ambiguous
-            | SessionLookup::Refused(_)) => return found,
+            | SessionLookup::LiveHolder(_)) => return found,
             SessionLookup::None => {}
         }
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -504,7 +509,7 @@ async fn hooks_session<B: Backend>(
 ) -> Option<String> {
     match hooks_session_for_resume(backend, runtime, pid, born, None, None, deadline).await {
         SessionLookup::One(session) => Some(session),
-        SessionLookup::None | SessionLookup::Ambiguous | SessionLookup::Refused(_) => None,
+        SessionLookup::None | SessionLookup::Ambiguous | SessionLookup::LiveHolder(_) => None,
     }
 }
 
@@ -838,7 +843,7 @@ async fn establish_identity_or_defer(client: &Client, args: &McpArgs) -> Result<
         let project_root = workdir
             .as_deref()
             .map(|dir| agentdocker_host::project::discover(dir).root);
-        let initial_refusal = match hooks_session_once(
+        let (initial_refusal, noted_live_holder) = match hooks_session_once(
             client,
             &args.runtime,
             host_pid,
@@ -860,13 +865,16 @@ async fn establish_identity_or_defer(client: &Client, args: &McpArgs) -> Result<
                         });
                     }
                     Err(err) => match err.downcast_ref::<LiveSessionConflict>() {
-                        Some(conflict) => Some(conflict.0.clone()),
+                        Some(conflict) => (Some(conflict.0.clone()), false),
                         None => return Err(err),
                     },
                 }
             }
-            SessionLookup::Refused(reason) => Some(reason),
-            SessionLookup::None | SessionLookup::Ambiguous => None,
+            SessionLookup::LiveHolder(reason) => {
+                eprintln!("agentdocker mcp: {reason}");
+                (None, true)
+            }
+            SessionLookup::None | SessionLookup::Ambiguous => (None, false),
         };
         let hooks_installed = hooks_installed_for_runtime(&args.runtime, workdir.as_deref());
         let tool_wait = if hooks_installed {
@@ -876,7 +884,7 @@ async fn establish_identity_or_defer(client: &Client, args: &McpArgs) -> Result<
         };
         if let Some(reason) = &initial_refusal {
             eprintln!("agentdocker mcp: {reason}");
-        } else {
+        } else if !noted_live_holder {
             let requested_label = request.session.as_deref().unwrap_or("an earlier session");
             if hooks_installed {
                 eprintln!(
@@ -1252,12 +1260,9 @@ impl<B: Backend> McpServer<B> {
         .await
         {
             SessionLookup::One(session) => session,
-            SessionLookup::Refused(reason) => {
-                *deferred.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
-                eprintln!("agentdocker mcp: {reason}");
-                return Ok(BindAttempt::Refused);
+            SessionLookup::LiveHolder(_) | SessionLookup::None | SessionLookup::Ambiguous => {
+                return Ok(BindAttempt::Pending);
             }
-            SessionLookup::None | SessionLookup::Ambiguous => return Ok(BindAttempt::Pending),
         };
         if let Some(requested) = &deferred.requested
             && requested != &session
@@ -1316,11 +1321,7 @@ impl<B: Backend> McpServer<B> {
         .await
         {
             SessionLookup::One(session) => Some(session),
-            SessionLookup::Refused(reason) => {
-                *deferred.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
-                eprintln!("agentdocker mcp: {reason}");
-                return Ok(None);
-            }
+            SessionLookup::LiveHolder(_) => return Ok(None),
             SessionLookup::None | SessionLookup::Ambiguous => None,
         };
         let note = session.is_none().then_some(note);
@@ -1384,8 +1385,7 @@ impl<B: Backend> McpServer<B> {
                         None => (INTERNAL_ERROR, format!("{err:#}")),
                     });
             }
-            SessionLookup::Refused(reason) => {
-                *deferred.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+            SessionLookup::LiveHolder(reason) => {
                 return Err((RESUME_BINDING_PENDING, format!("AgentDocker: {reason}")));
             }
             SessionLookup::None | SessionLookup::Ambiguous => {}
@@ -7602,7 +7602,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_resume_stops_polling_and_refuses_without_sessionless_register_on_live_duplicate()
+    async fn deferred_resume_argv_live_holder_binds_when_own_hooks_appear_and_daemon_conflict_latches()
      {
         use std::sync::{Arc, Mutex};
 
@@ -7632,9 +7632,10 @@ mod tests {
 
         #[derive(Default)]
         struct State {
-            holder: Vec<agentdocker_core::AgentRecord>,
+            agents: Vec<agentdocker_core::AgentRecord>,
             lists: usize,
-            registers: usize,
+            registers: Vec<Option<String>>,
+            conflict_on_register: Option<String>,
         }
         struct Mock(Arc<Mutex<State>>);
         impl Backend for Mock {
@@ -7644,22 +7645,59 @@ mod tests {
                     Request::List { .. } => {
                         s.lists += 1;
                         Ok(Response::Agents {
-                            agents: s.holder.clone(),
+                            agents: s.agents.clone(),
                             aliases: Default::default(),
                         })
                     }
-                    Request::Register { .. } => {
-                        s.registers += 1;
-                        panic!("must never register sessionless after live_session refusal");
+                    Request::Register { spec, pid, .. } => {
+                        let session = spec.labels.get("session_id").cloned();
+                        s.registers.push(session.clone());
+                        if let Some(msg) = &s.conflict_on_register {
+                            return Ok(Response::Error {
+                                code: agentdocker_core::ErrorCode::Conflict,
+                                message: msg.clone(),
+                                details: Some(json!({
+                                    "conflict": "live_session",
+                                    "session_id": session.unwrap_or_default(),
+                                    "name": "claude-lead",
+                                })),
+                            });
+                        }
+                        let born = chrono::Utc::now();
+                        let mut rec = agentdocker_core::AgentRecord::new(spec, false, born);
+                        rec.id = agentdocker_core::AgentId::from("fork-bound");
+                        rec.pid = pid;
+                        rec.process_started_at = Some(born);
+                        rec.status = agentdocker_core::AgentStatus::Running;
+                        Ok(Response::Agent { agent: rec })
+                    }
+                    Request::Inspect { agent } => {
+                        let mut rec = agentdocker_core::AgentRecord::new(
+                            AgentSpec {
+                                name: "claude-fork".into(),
+                                runtime: "claude-code".into(),
+                                ..Default::default()
+                            },
+                            false,
+                            chrono::Utc::now(),
+                        );
+                        rec.id = agentdocker_core::AgentId::from(agent);
+                        Ok(Response::Agent { agent: rec })
+                    }
+                    Request::ReportAdapter { .. } | Request::RecordEmission { .. } => {
+                        Ok(Response::Ok)
                     }
                     other => panic!("unexpected request: {other:?}"),
                 }
             }
         }
 
+        // 1. Argv-only live holder stays unbound, never registers sessionless,
+        //    answers tool calls with the live-holder message, and STILL binds
+        //    once this process's own hooks record appears (e.g. a forked session).
         for hooks_installed in [true, false] {
             let state = Arc::new(Mutex::new(State {
-                holder: vec![holder.clone()],
+                agents: vec![holder.clone()],
                 ..Default::default()
             }));
             let mut server = McpServer::new(
@@ -7685,19 +7723,19 @@ mod tests {
                 .try_bind_from_hooks_within(Duration::from_secs(1))
                 .await
                 .unwrap();
-            assert!(matches!(attempt, super::BindAttempt::Refused));
-            assert!(server.deferred_refusal().is_some_and(|msg| {
-                msg.contains("claude-lead") && msg.contains("agentdocker attach claude-lead")
-            }));
+            assert!(matches!(attempt, super::BindAttempt::Pending));
             assert!(
-                !server.is_unbound_resume(),
-                "polling must stop once refused"
+                server.deferred_refusal().is_none(),
+                "argv match must not latch refusal"
             );
-            assert!(server.deferred_refusal().is_some());
-            // bind_sessionless must not register sessionless even when hooks are absent.
+            assert!(
+                server.is_unbound_resume(),
+                "must keep watching for own hooks record"
+            );
+            // bind_sessionless must still refuse to create a sessionless record.
             assert!(server.bind_sessionless("fallback").await.unwrap().is_none());
-            // Subsequent tool call refuses plainly without polling or registering.
-            let lists_before = state.lock().unwrap().lists;
+            assert!(state.lock().unwrap().registers.is_empty());
+            // While unbound, tool calls answer with the live-holder line.
             let err = server
                 .handle(json!({
                     "jsonrpc":"2.0","id":7,"method":"tools/call",
@@ -7707,14 +7745,124 @@ mod tests {
                 .unwrap();
             assert_eq!(err["error"]["code"], json!(super::RESUME_BINDING_PENDING));
             assert!(
-                err["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("already live as claude-lead"),
+                err["error"]["message"].as_str().unwrap().contains(
+                    "already live as claude-lead; agentdocker attach claude-lead takes you to it."
+                ),
                 "{err}"
             );
-            assert_eq!(state.lock().unwrap().lists, lists_before);
-            assert_eq!(state.lock().unwrap().registers, 0);
+            assert!(server.deferred_refusal().is_none());
+            assert!(state.lock().unwrap().registers.is_empty());
+
+            // Now this process's own hooks register a forked conversation (`conv-fork`):
+            // the MCP server finds its own record first and binds cleanly.
+            let mut own = agentdocker_core::AgentRecord::new(
+                AgentSpec {
+                    name: "claude-fork".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(root.clone()),
+                    ..Default::default()
+                },
+                false,
+                live_born,
+            );
+            own.pid = Some(other_pid);
+            own.process_started_at = Some(live_born);
+            own.status = agentdocker_core::AgentStatus::Running;
+            own.spec
+                .labels
+                .insert("session_id".into(), "conv-fork".into());
+            state.lock().unwrap().agents.push(own);
+
+            let ok = server
+                .handle(json!({
+                    "jsonrpc":"2.0","id":8,"method":"tools/call",
+                    "params":{"name":"whoami","arguments":{}}
+                }))
+                .await
+                .unwrap();
+            assert!(ok.get("error").is_none(), "{ok}");
+            assert!(!server.is_unbound_resume());
+            assert_eq!(server.identity().id, "fork-bound");
+            assert_eq!(
+                state.lock().unwrap().registers,
+                vec![Some("conv-fork".into())]
+            );
         }
+
+        // 2. Daemon `live_session` Conflict on Register DOES latch `deferred.refused`,
+        //    stops polling (`is_unbound_resume() == false`), and short-circuits tools.
+        let mut own_dup = agentdocker_core::AgentRecord::new(
+            AgentSpec {
+                name: "claude-dup".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(root.clone()),
+                ..Default::default()
+            },
+            false,
+            live_born,
+        );
+        own_dup.pid = Some(other_pid);
+        own_dup.process_started_at = Some(live_born);
+        own_dup.status = agentdocker_core::AgentStatus::Running;
+        own_dup
+            .spec
+            .labels
+            .insert("session_id".into(), "conv-live".into());
+        let state = Arc::new(Mutex::new(State {
+            agents: vec![holder, own_dup],
+            conflict_on_register: Some(
+                "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it.".into(),
+            ),
+            ..Default::default()
+        }));
+        let mut server = McpServer::new(
+            Mock(state.clone()),
+            Identity {
+                id: String::new(),
+                name: String::new(),
+                registered_here: false,
+                host_pid: Some(other_pid),
+                host_started_at: Some(live_born),
+            },
+        );
+        server.set_deferred_for_test(
+            "claude-code",
+            other_pid,
+            live_born,
+            Some(root),
+            Some("conv-live".into()),
+            false,
+            Duration::from_millis(50),
+        );
+        let attempt = server
+            .try_bind_from_hooks_within(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(attempt, super::BindAttempt::Refused));
+        assert!(server.deferred_refusal().is_some_and(|msg| {
+            msg.contains("claude-lead")
+                && msg.contains("agentdocker attach claude-lead takes you to it.")
+        }));
+        assert!(!server.is_unbound_resume(), "daemon conflict stops polling");
+        assert!(server.bind_sessionless("fallback").await.unwrap().is_none());
+        let lists_before = state.lock().unwrap().lists;
+        let regs_before = state.lock().unwrap().registers.len();
+        let err = server
+            .handle(json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"whoami","arguments":{}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(err["error"]["code"], json!(super::RESUME_BINDING_PENDING));
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("already live as claude-lead"),
+            "{err}"
+        );
+        assert_eq!(state.lock().unwrap().lists, lists_before);
+        assert_eq!(state.lock().unwrap().registers.len(), regs_before);
     }
 }

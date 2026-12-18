@@ -8937,6 +8937,7 @@ mod ps_table_tests {
             discovered(9002, "antigravity", "agy --conversation=agy-cur"),
             discovered(9003, "claude-code", "claude --resume"),
             discovered(9004, "claude-code", "claude --continue"),
+            discovered(9005, "claude-code", "claude --resume conv-1 --fork-session"),
         ];
         let agents = vec![claude, agy];
         let restarts = BTreeMap::new();
@@ -8959,20 +8960,21 @@ mod ps_table_tests {
         assert_eq!(cell(&made, 2, "STATUS"), "duplicate");
         assert_eq!(
             cell(&made, 2, "INPUT"),
-            "this conversation is already live as claude-lead; agentdocker attach claude-lead to use it."
+            "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it."
         );
         assert_eq!(cell(&made, 3, "STATUS"), "duplicate");
         assert_eq!(
             cell(&made, 3, "INPUT"),
             "this conversation is already live as agy-worker; return to that session to use it."
         );
-        // Bare picker and --continue stay unadopted (told inside the session on refusal).
+        // Bare picker, --continue, and --fork-session stay unadopted.
         assert_eq!(cell(&made, 4, "STATUS"), "unadopted");
         assert_eq!(cell(&made, 5, "STATUS"), "unadopted");
+        assert_eq!(cell(&made, 6, "STATUS"), "unadopted");
         let adoptable = unadopted
             .iter()
             .filter(|p| duplicate_live_holder(p, &agents).is_none())
             .count();
-        assert_eq!(adoptable, 2);
+        assert_eq!(adoptable, 3);
     }
 }

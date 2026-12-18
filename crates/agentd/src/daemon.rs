@@ -7675,8 +7675,9 @@ impl State {
     /// live record already holds that `(runtime, project, session_id)`.
     ///
     /// A `managed && Created` record counts only while its launch is actively
-    /// in `self.launching` and within [`LAUNCH_GUARD_TIMEOUT`]. The same
-    /// process (matching `pid` and known `process_started_at`) is never refused.
+    /// in `self.launching` and within [`LAUNCH_GUARD_TIMEOUT`]. A live holder
+    /// verified by pid and birth that shares the caller's pid is the caller
+    /// itself and is never refused.
     pub(super) fn live_session_conflict(
         &self,
         runtime: &str,
@@ -7684,7 +7685,6 @@ impl State {
         session_id: &str,
         exclude_id: Option<&AgentId>,
         caller_pid: Option<u32>,
-        caller_born: Option<DateTime<Utc>>,
     ) -> Option<Response> {
         if !agentdocker_core::runtime::refuses_live_duplicate_session(runtime)
             || session_id.is_empty()
@@ -7699,11 +7699,7 @@ impl State {
             .filter(|a| a.spec.runtime == runtime)
             .filter(|a| a.project.as_ref().map(ProjectRef::id).as_ref() == Some(project_id))
             .filter(|a| agentdocker_core::identity::resumed_session_id(a) == Some(session_id))
-            .filter(|a| {
-                !(a.pid == caller_pid
-                    && caller_born.is_some()
-                    && a.process_started_at == caller_born)
-            })
+            .filter(|a| a.pid != caller_pid)
             .filter(|a| {
                 if a.managed && a.status == AgentStatus::Created {
                     self.launching
@@ -7919,7 +7915,6 @@ impl State {
                     session_id,
                     Some(&id),
                     record.pid,
-                    record.process_started_at,
                 )
             {
                 return refusal;
@@ -8072,7 +8067,6 @@ impl State {
                 session_id,
                 None,
                 record.pid,
-                record.process_started_at,
             )
         {
             return refusal;

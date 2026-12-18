@@ -761,8 +761,9 @@ fn parse_resume_request(
         ResumeSyntax::Flags {
             session_flags,
             continue_flags,
+            fork_flags,
             value_flags,
-        } => parse_resume_flags(args, session_flags, continue_flags, value_flags),
+        } => parse_resume_flags(args, session_flags, continue_flags, fork_flags, value_flags),
         ResumeSyntax::Subcommand {
             name,
             last_flags,
@@ -777,29 +778,40 @@ fn parse_resume_flags(
     args: &[String],
     session_flags: &[&str],
     continue_flags: &[&str],
+    fork_flags: &[&str],
     value_flags: &[&str],
 ) -> Option<ResumeRequest> {
     let mut words = args.iter().map(String::as_str).peekable();
+    let mut found: Option<ResumeRequest> = None;
+    let mut forked = false;
     while let Some(word) = words.next() {
         if word == "--" {
-            return None;
+            break;
+        }
+        if fork_flags.contains(&word) {
+            forked = true;
+            continue;
         }
         if continue_flags.contains(&word) {
-            return Some(ResumeRequest { session: None });
+            found.get_or_insert(ResumeRequest { session: None });
+            continue;
         }
         if session_flags.contains(&word) {
             let session = words
                 .peek()
                 .filter(|next| !next.starts_with('-') && !next.is_empty())
                 .map(|next| (*next).to_owned());
-            return Some(ResumeRequest { session });
+            if session.is_some() {
+                words.next();
+            }
+            found.get_or_insert(ResumeRequest { session });
+            continue;
         }
         if let Some((flag, value)) = word.split_once('=') {
             if continue_flags.contains(&flag) {
-                return Some(ResumeRequest { session: None });
-            }
-            if session_flags.contains(&flag) {
-                return Some(ResumeRequest {
+                found.get_or_insert(ResumeRequest { session: None });
+            } else if session_flags.contains(&flag) {
+                found.get_or_insert(ResumeRequest {
                     session: (!value.is_empty()).then(|| value.to_owned()),
                 });
             }
@@ -809,7 +821,7 @@ fn parse_resume_flags(
             words.next();
         }
     }
-    None
+    if forked { None } else { found }
 }
 
 fn parse_resume_subcommand(
@@ -1244,6 +1256,7 @@ mod tests {
         let id = named.as_deref().unwrap();
         for case in [
             vec!["claude", "--resume", id],
+            vec!["claude", "--resume", id, "--", "--fork-session"],
             vec!["claude", "-r", id, "--verbose"],
             vec!["claude", &format!("--resume={id}")],
             vec!["claude", &format!("-r={id}")],
@@ -1319,6 +1332,10 @@ mod tests {
         for fresh_or_other in [
             vec!["claude"],
             vec!["claude", "--verbose"],
+            vec!["claude", "--resume", id, "--fork-session"],
+            vec!["claude", "--fork-session", "--resume", id],
+            vec!["claude", "--resume=abc", "--fork-session"],
+            vec!["claude", "--continue", "--fork-session"],
             vec!["claude", "--model", "--resume"],
             vec!["claude", "--model=--resume"],
             vec!["claude", "daemon", "--resume", "x"],

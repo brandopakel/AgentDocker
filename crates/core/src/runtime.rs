@@ -395,6 +395,9 @@ pub enum ResumeSyntax {
         /// Flags that resume without naming a session id (for example
         /// `--continue`, `-c`, or `--from-pr`).
         continue_flags: &'static [&'static str],
+        /// Boolean flags that branch into a fresh conversation instead of
+        /// reopening the named session (for example Claude's `--fork-session`).
+        fork_flags: &'static [&'static str],
         /// Flags that unconditionally consume the next argument as their value,
         /// so a value matching a resume flag is skipped.
         value_flags: &'static [&'static str],
@@ -418,6 +421,7 @@ pub enum ResumeSyntax {
 const CLAUDE_CODE_RESUME: ResumeSyntax = ResumeSyntax::Flags {
     session_flags: &["--resume", "-r"],
     continue_flags: &["--continue", "-c", "--from-pr"],
+    fork_flags: &["--fork-session"],
     value_flags: &[
         "--add-dir",
         "--agent",
@@ -505,6 +509,7 @@ const CODEX_RESUME: ResumeSyntax = ResumeSyntax::Subcommand {
 const ANTIGRAVITY_RESUME: ResumeSyntax = ResumeSyntax::Flags {
     session_flags: &["--conversation", "--resume", "-r"],
     continue_flags: &["--continue", "-c"],
+    fork_flags: &[],
     value_flags: &[
         "--add-dir",
         "--agent",
@@ -530,6 +535,7 @@ const ANTIGRAVITY_RESUME: ResumeSyntax = ResumeSyntax::Flags {
 const OPENCODE_RESUME: ResumeSyntax = ResumeSyntax::Flags {
     session_flags: &["--session", "-s"],
     continue_flags: &["--continue", "-c"],
+    fork_flags: &[],
     value_flags: &[
         "--agent",
         "--attach",

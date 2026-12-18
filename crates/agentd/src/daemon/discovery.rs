@@ -312,14 +312,12 @@ impl Daemon {
                 procinfo::resume_request(&process.argv).and_then(|req| req.session)
             && let Some(project) = self.project_for(cwd.clone(), false).await
         {
-            let born = procinfo::start_time(pid);
             let refusal = lock(&self.state).live_session_conflict(
                 &runtime,
                 &project.id(),
                 &session_id,
                 None,
                 Some(pid),
-                born,
             );
             if let Some(refusal) = refusal {
                 return refusal;

@@ -671,12 +671,19 @@ async fn pump_inner<B: Backend, R: AsyncBufRead + Unpin, W: stdio::Output>(
                             let note = format!(
                                 "agentdocker channel: no hooks vouched for the resumed session within {wait_secs}s and no hooks are installed; binding input unverified — an earlier record of this session stays separate"
                             );
-                            if server.bind_sessionless(&note).await?.is_none()
-                                && server.deferred_refusal().is_some()
-                            {
-                                continue;
+                            if server.bind_sessionless(&note).await?.is_none() {
+                                if server.deferred_refusal().is_some() {
+                                    continue;
+                                }
+                                // Another live process currently holds the argv-requested
+                                // conversation: stay unbound without registering sessionless
+                                // or reporting Ready, and keep polling at the backed-off rate
+                                // in case this process registers its own session.
+                                vouch_deadline = None;
+                                keep_waiting = true;
+                            } else {
+                                ensure_owner(server, owner, manage_owner).await?;
                             }
-                            ensure_owner(server, owner, manage_owner).await?;
                         } else {
                             keep_waiting = true;
                         }
@@ -817,7 +824,9 @@ fn next_vouch_at(
         POLL_EVERY
     };
     let next = now + delay;
-    deadline.map_or(next, |limit| next.min(limit))
+    deadline
+        .filter(|limit| *limit > now)
+        .map_or(next, |limit| next.min(limit))
 }
 
 fn priority(value: &Value) -> bool {
@@ -955,10 +964,11 @@ mod priority_tests {
 
         #[derive(Default)]
         struct State {
-            holder: Vec<agentdocker_core::AgentRecord>,
+            agents: Vec<agentdocker_core::AgentRecord>,
             lists: usize,
-            registers: usize,
+            registers: Vec<Option<String>>,
             reports: usize,
+            conflict_on_register: Option<String>,
         }
         struct Mock(Arc<Mutex<State>>);
         impl Backend for Mock {
@@ -968,27 +978,52 @@ mod priority_tests {
                     Request::List { .. } => {
                         s.lists += 1;
                         Ok(Response::Agents {
-                            agents: s.holder.clone(),
+                            agents: s.agents.clone(),
                             aliases: Default::default(),
                         })
                     }
-                    Request::Register { .. } => {
-                        s.registers += 1;
-                        panic!("channel must not register sessionless after live_session refusal");
+                    Request::Register { spec, pid, .. } => {
+                        let session = spec.labels.get("session_id").cloned();
+                        s.registers.push(session.clone());
+                        if let Some(msg) = &s.conflict_on_register {
+                            return Ok(Response::Error {
+                                code: agentdocker_core::ErrorCode::Conflict,
+                                message: msg.clone(),
+                                details: Some(json!({
+                                    "conflict": "live_session",
+                                    "session_id": session.unwrap_or_default(),
+                                    "name": "claude-lead",
+                                })),
+                            });
+                        }
+                        let born = chrono::Utc::now();
+                        let mut rec = agentdocker_core::AgentRecord::new(spec, false, born);
+                        rec.id = agentdocker_core::AgentId::from("fork-chan");
+                        rec.pid = pid;
+                        rec.process_started_at = Some(born);
+                        rec.status = agentdocker_core::AgentStatus::Running;
+                        Ok(Response::Agent { agent: rec })
                     }
                     Request::ReportInput { .. } => {
                         s.reports += 1;
-                        panic!(
-                            "channel must not report input readiness after live_session refusal"
-                        );
+                        Ok(Response::Ok)
                     }
+                    Request::ReportAdapter { .. } | Request::RecordEmission { .. } => {
+                        Ok(Response::Ok)
+                    }
+                    Request::DeliveryQueue { .. } => Ok(Response::Messages {
+                        messages: Vec::new(),
+                    }),
                     other => panic!("unexpected request: {other:?}"),
                 }
             }
         }
 
+        // 1. Argv-only live holder past vouch_deadline never registers sessionless
+        //    or reports Ready, answers tools/call with the live-holder line, and
+        //    still binds + reports Ready once this process's own hooks record appears.
         let state = Arc::new(Mutex::new(State {
-            holder: vec![holder],
+            agents: vec![holder.clone()],
             ..Default::default()
         }));
         let mut server = McpServer::new(
@@ -1004,13 +1039,13 @@ mod priority_tests {
         server.mode = crate::mcp::Mode::ClaudeChannel;
         server.resume_vouch = Some(crate::mcp::ResumeVouch {
             requested: Some("conv-live".into()),
-            wait: Duration::from_millis(200),
+            wait: Duration::from_millis(120),
         });
         server.set_deferred_for_test(
             "claude-code",
             other_pid,
             live_born,
-            Some(root),
+            Some(root.clone()),
             Some("conv-live".into()),
             false,
             Duration::from_millis(50),
@@ -1025,18 +1060,137 @@ mod priority_tests {
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            let lists_after_refusal = state.lock().unwrap().lists;
-            assert!(lists_after_refusal >= 1);
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            assert_eq!(
-                state.lock().unwrap().lists,
-                lists_after_refusal,
-                "channel polling must stop after refusal"
-            );
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert!(state.lock().unwrap().registers.is_empty());
+            assert_eq!(state.lock().unwrap().reports, 0);
             writer
                 .write_all(
                     b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{}}}\n",
+                )
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                reply["error"]["message"].as_str().unwrap().contains(
+                    "already live as claude-lead; agentdocker attach claude-lead takes you to it."
+                ),
+                "{reply}"
+            );
+            // Own hooks record appears with forked conversation -> binds and reports Ready.
+            let mut own = agentdocker_core::AgentRecord::new(
+                agentdocker_core::AgentSpec {
+                    name: "claude-fork".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(root.clone()),
+                    ..Default::default()
+                },
+                false,
+                live_born,
+            );
+            own.pid = Some(other_pid);
+            own.process_started_at = Some(live_born);
+            own.status = agentdocker_core::AgentStatus::Running;
+            own.spec
+                .labels
+                .insert("session_id".into(), "conv-fork".into());
+            state.lock().unwrap().agents.push(own);
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            assert_eq!(
+                state.lock().unwrap().registers,
+                vec![Some("conv-fork".into())]
+            );
+            assert!(state.lock().unwrap().reports >= 1);
+            writer.shutdown().await.unwrap();
+            drop(writer);
+            drop(reader);
+        };
+        let (pumped, ()) = tokio::join!(
+            pump(
+                &server,
+                tokio::io::BufReader::new(input),
+                stdio::AsyncOutput(output),
+                "tok",
+            ),
+            drive
+        );
+        pumped.unwrap();
+
+        // 2. Daemon `live_session` Conflict on Register latches refusal, stops
+        //    polling permanently, and never reports Ready.
+        let mut own_dup = agentdocker_core::AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "claude-dup".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(root.clone()),
+                ..Default::default()
+            },
+            false,
+            live_born,
+        );
+        own_dup.pid = Some(other_pid);
+        own_dup.process_started_at = Some(live_born);
+        own_dup.status = agentdocker_core::AgentStatus::Running;
+        own_dup
+            .spec
+            .labels
+            .insert("session_id".into(), "conv-live".into());
+        let state2 = Arc::new(Mutex::new(State {
+            agents: vec![holder, own_dup],
+            conflict_on_register: Some(
+                "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it.".into(),
+            ),
+            ..Default::default()
+        }));
+        let mut server2 = McpServer::new(
+            Mock(state2.clone()),
+            Identity {
+                id: String::new(),
+                name: String::new(),
+                registered_here: false,
+                host_pid: Some(other_pid),
+                host_started_at: Some(live_born),
+            },
+        );
+        server2.mode = crate::mcp::Mode::ClaudeChannel;
+        server2.resume_vouch = Some(crate::mcp::ResumeVouch {
+            requested: Some("conv-live".into()),
+            wait: Duration::from_millis(200),
+        });
+        server2.set_deferred_for_test(
+            "claude-code",
+            other_pid,
+            live_born,
+            Some(root),
+            Some("conv-live".into()),
+            false,
+            Duration::from_millis(50),
+        );
+        let (transport2, client2) = tokio::io::duplex(8192);
+        let (input2, output2) = tokio::io::split(transport2);
+        let drive2 = async {
+            let (reader, mut writer) = tokio::io::split(client2);
+            let mut reader = tokio::io::BufReader::new(reader);
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let lists_after_refusal = state2.lock().unwrap().lists;
+            assert!(lists_after_refusal >= 1);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                state2.lock().unwrap().lists,
+                lists_after_refusal,
+                "channel polling must stop after daemon refusal"
+            );
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{}}}\n",
                 )
                 .await
                 .unwrap();
@@ -1057,18 +1211,17 @@ mod priority_tests {
             drop(writer);
             drop(reader);
         };
-        let (pumped, ()) = tokio::join!(
+        let (pumped2, ()) = tokio::join!(
             pump(
-                &server,
-                tokio::io::BufReader::new(input),
-                stdio::AsyncOutput(output),
+                &server2,
+                tokio::io::BufReader::new(input2),
+                stdio::AsyncOutput(output2),
                 "tok",
             ),
-            drive
+            drive2
         );
-        pumped.unwrap();
-        assert_eq!(state.lock().unwrap().registers, 0);
-        assert_eq!(state.lock().unwrap().reports, 0);
+        pumped2.unwrap();
+        assert_eq!(state2.lock().unwrap().reports, 0);
     }
 }
 

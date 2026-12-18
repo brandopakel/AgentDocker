@@ -292,7 +292,7 @@ pub fn live_session_duplicate_message(live: &AgentRecord) -> String {
     let name = live.spec.name.as_str();
     if can_attach(live) {
         format!(
-            "this conversation is already live as {name}; {} to use it.",
+            "this conversation is already live as {name}; {} takes you to it.",
             attach_command(live)
         )
     } else {
@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(claude_prompt_notice(&expected_cmd), expected_notice);
         assert_eq!(
             live_session_duplicate_message(&agent),
-            "this conversation is already live as claude-lead; agentdocker attach claude-lead to use it."
+            "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it."
         );
 
         // Unreachable (past grace, no input_delivery) -> AwaitsChannelConsent.

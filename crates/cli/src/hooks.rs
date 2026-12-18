@@ -10619,7 +10619,7 @@ mod tests {
                     }
                     Request::Register { .. } => Ok(Response::Error {
                         code: ErrorCode::Conflict,
-                        message: "this conversation is already live as claude-lead; agentdocker attach claude-lead to use it.".into(),
+                        message: "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it.".into(),
                         details: Some(json!({
                             "conflict": "live_session",
                             "session_id": "conv-live",
@@ -10638,7 +10638,7 @@ mod tests {
                 .expect("conflict must emit hook output");
             assert_eq!(
                 out["systemMessage"],
-                "AgentDocker: this conversation is already live as claude-lead; agentdocker attach claude-lead to use it."
+                "AgentDocker: this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it."
             );
             assert_eq!(out["hookSpecificOutput"]["hookEventName"], event_name);
             assert_eq!(

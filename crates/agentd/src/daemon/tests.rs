@@ -18636,7 +18636,7 @@ async fn repeat_resume_while_awaiting_claude_prompt_and_live_session_duplicate_g
             assert_eq!(details["name"], "claude-lead");
             assert_eq!(
                 message,
-                "this conversation is already live as claude-lead; agentdocker attach claude-lead to use it."
+                "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it."
             );
         }
         other => panic!("expected Conflict/live_session, got {other:?}"),
@@ -18684,15 +18684,21 @@ async fn repeat_resume_while_awaiting_claude_prompt_and_live_session_duplicate_g
         "refused learn must not attach session_id"
     );
 
-    // 5. Missing or mismatched birth on live_a does not count as verified live -> does not refuse.
+    // 5. Same pid is never refused even when caller birth is unknown; missing
+    //    or mismatched birth on live_a does not count as verified live -> does not refuse.
     let mut proc_c = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
         .unwrap();
     let project_id = live_a.project.as_ref().unwrap().id();
-    let proc_c_born = procinfo::start_time(proc_c.id());
     {
         let mut state = lock(&daemon.state);
+        assert!(
+            state
+                .live_session_conflict("claude-code", &project_id, "conv-1", None, live_a.pid,)
+                .is_none(),
+            "same live pid must not be refused"
+        );
         state
             .registry
             .get_mut(&live_a.id)
@@ -18706,7 +18712,6 @@ async fn repeat_resume_while_awaiting_claude_prompt_and_live_session_duplicate_g
                     "conv-1",
                     None,
                     Some(proc_c.id()),
-                    proc_c_born,
                 )
                 .is_none(),
             "missing birth must not refuse"
@@ -18724,7 +18729,6 @@ async fn repeat_resume_while_awaiting_claude_prompt_and_live_session_duplicate_g
                     "conv-1",
                     None,
                     Some(proc_c.id()),
-                    proc_c_born,
                 )
                 .is_none(),
             "mismatched birth must not refuse"
