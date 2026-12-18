@@ -1934,11 +1934,11 @@ impl<B: Backend> McpServer<B> {
                     let stated = object.contains_key("findings");
                     object.insert("findings_stated".into(), json!(stated));
                 }
-                self.forward(tagged_request(arguments, "code_verdict", &me)?)
+                self.forward_review(tagged_request(arguments, "code_verdict", &me)?, &me)
                     .await
             }
             "review_gate" => {
-                self.forward(tagged_request(arguments, "review_gate", &me)?)
+                self.forward_review(tagged_request(arguments, "review_gate", &me)?, &me)
                     .await
             }
             "open_channel" | "close_channel" | "request_review" | "review" => {
@@ -2632,6 +2632,47 @@ impl<B: Backend> McpServer<B> {
             }
             other => Err((INVALID_PARAMS, format!("unknown tool: {other}"))),
         }
+    }
+
+    async fn forward_review(
+        &self,
+        mut request: Request,
+        agent: &str,
+    ) -> Result<Value, (i64, String)> {
+        let selected = match crate::gate::review::for_tool(&self.backend, agent, &mut request).await
+        {
+            Ok(target) => target,
+            Err(error) => {
+                if let Some(remote) = error.downcast_ref::<crate::client::RemoteError>() {
+                    return Ok(text_result(
+                        &json!({"code":remote.code, "error":remote.message, "details":remote.details}),
+                        true,
+                    ));
+                }
+                return Err((INVALID_PARAMS, error.to_string()));
+            }
+        };
+        let mut response = self.backend.call(request).await.map_err(transport)?;
+        match &mut response {
+            Response::ReviewGate { project, .. } => {
+                *project = Some(
+                    selected
+                        .answered(project.take())
+                        .map_err(|e| (INTERNAL_ERROR, e.to_string()))?,
+                );
+            }
+            Response::CodeVerdict { verdict } => {
+                selected
+                    .answered(Some(verdict.project.clone()))
+                    .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
+                return Ok(text_result(
+                    &json!({"type":"code_verdict","project":verdict.project,"verdict": verdict}),
+                    false,
+                ));
+            }
+            _ => {}
+        }
+        Ok(render(response, false))
     }
 
     async fn forward(&self, request: Request) -> Result<Value, (i64, String)> {
@@ -3632,7 +3673,7 @@ fn bare_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "branch": { "type": "string" },
-                    "head": { "type": "string", "description": "Full id of the commit you read (40 or 64 hex digits)." },
+                    "head": { "type": "string", "description": "Full ID of a commit in the selected repository (40 or 64 lowercase hex digits)." },
                     "from": { "type": "string", "description": "Full id of the commit an earlier review read." },
                     "verdict": { "type": "string", "enum": ["pass", "changes", "none"] },
                     "findings": {
@@ -3646,7 +3687,7 @@ fn bare_tool_definitions() -> Vec<Value> {
                     },
                     "since": { "type": "string", "description": "When your review started, an RFC 3339 time." },
                     "note": { "type": "string" },
-                    "project": { "type": "string", "description": "Omit for your own project." }
+                    "project": { "type": "string", "description": "Project ID, unique prefix or path. Dot or omission uses this session’s checkout. A shell command changing directory does not move it." }
                 },
                 "required": ["branch", "head", "verdict"],
                 "additionalProperties": false
@@ -3659,9 +3700,9 @@ fn bare_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "branch": { "type": "string" },
-                    "head": { "type": "string", "description": "Full commit id." },
+                    "head": { "type": "string", "description": "Full commit ID in the selected repository." },
                     "role": { "type": "string" },
-                    "project": { "type": "string", "description": "Omit for your own project." }
+                    "project": { "type": "string", "description": "Project ID, unique prefix or path. Dot or omission uses this session’s checkout. A shell command changing directory does not move it." }
                 },
                 "required": ["branch", "head"],
                 "additionalProperties": false
@@ -4716,12 +4757,95 @@ mod tests {
         );
     }
 
+    /// The server runs in the source tree. The session it serves belongs
+    /// to a different repository with a commit only that repository has.
+    fn review_session() -> (tempfile::TempDir, agentdocker_core::AgentRecord, String) {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["commit", "--allow-empty", "-qm", "session project"],
+        ] {
+            let mut git = std::process::Command::new("git");
+            for key in agentdocker_host::project::REPOSITORY_ENV {
+                git.env_remove(key);
+            }
+            assert!(
+                git.current_dir(dir.path())
+                    .args([
+                        "-c",
+                        "user.name=T",
+                        "-c",
+                        "user.email=t@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null"
+                    ])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let head =
+            agentdocker_host::project::fingerprint(dir.path(), Duration::from_secs(10)).unwrap();
+        let mut project = agentdocker_host::project::discover(dir.path());
+        project.fingerprint = Some(head.clone());
+        let mut agent = agentdocker_core::AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "tester".into(),
+                runtime: "codex".into(),
+                ..Default::default()
+            },
+            false,
+            chrono::Utc::now(),
+        );
+        agent.id = "abc123".into();
+        agent.project = Some(project);
+        (dir, agent, head)
+    }
+
+    #[tokio::test]
+    async fn a_bound_review_gate_reads_the_session_checkout_even_on_an_older_daemon() {
+        let (_dir, agent, head) = review_session();
+        let mut server = server(vec![
+            Response::Agent {
+                agent: agent.clone(),
+            },
+            Response::ReviewGate {
+                project: None,
+                gate: agentdocker_core::gate::Gate::Missing,
+                superseded: vec![],
+            },
+            Response::Agent { agent },
+        ]);
+        server.mode = Mode::NativeBound;
+        let reply = server
+            .tool("review_gate", json!({"branch":"main", "head":head}))
+            .await
+            .unwrap();
+        let result: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["project"], head, "{reply}");
+        let (_, message) = server
+            .tool(
+                "review_gate",
+                json!({"branch":"main", "head":"0".repeat(40)}),
+            )
+            .await
+            .unwrap_err();
+        assert!(message.contains("No such commit"), "{message}");
+        assert!(matches!(&server.backend.requests()[..], [
+            Request::Inspect {..}, Request::ReviewGate {project: Some(id), ..}, Request::Inspect {..}
+        ] if id == &head));
+    }
+
     /// A verdict through MCP says whether its counts were given: a call
     /// with `findings` states them, one without states none, and neither is
     /// left for the daemon to read as an older client's.
     #[tokio::test]
     async fn a_verdict_through_mcp_says_whether_its_counts_were_given() {
-        let head = "a".repeat(40);
+        let (_dir, agent, head) = review_session();
         for (arguments, stated) in [
             (
                 json!({"branch": "feature/x", "head": head, "verdict": "pass",
@@ -4733,7 +4857,17 @@ mod tests {
                 false,
             ),
         ] {
-            let server = server(vec![Response::Ok]);
+            let server = server(vec![
+                Response::Agent {
+                    agent: agent.clone(),
+                },
+                serde_json::from_value(json!({"type":"code_verdict","verdict":{
+                    "id":"v1","project":head,"branch":"feature/x","head":head,
+                    "by":"abc123","by_name":"tester","verdict":arguments["verdict"],
+                    "note":"","at":chrono::Utc::now()
+                }}))
+                .unwrap(),
+            ]);
             let reply = server
                 .handle(rpc(
                     1,
@@ -4743,11 +4877,16 @@ mod tests {
                 .await
                 .unwrap();
             assert!(reply["error"].is_null(), "{reply}");
+            let result: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(result["project"], head, "{reply}");
+            assert_eq!(result["verdict"]["project"], head, "{reply}");
             let requests = server.backend.requests();
             assert!(
                 requests.iter().any(|request| matches!(
                     request,
-                    Request::CodeVerdict { findings_stated: Some(given), .. } if *given == stated
+                    Request::CodeVerdict { project: Some(id), findings_stated: Some(given), .. } if *given == stated && id == &head
                 )),
                 "{requests:?}"
             );
@@ -5686,6 +5825,7 @@ mod tests {
     #[tokio::test]
     async fn read_only_hints_agree_with_the_requests_the_tools_send() {
         let mut findings = Vec::new();
+        let (_dir, reviewer, head) = review_session();
         for tool in tool_definitions() {
             let name = tool["name"].as_str().unwrap();
             let base = match name {
@@ -5705,11 +5845,34 @@ mod tests {
             };
             let read_only = tool["annotations"]["readOnlyHint"] == true;
             let mut wrote = false;
-            for (index, arguments) in argument_variants(&tool["inputSchema"], &base)
+            for (index, mut arguments) in argument_variants(&tool["inputSchema"], &base)
                 .into_iter()
                 .enumerate()
             {
-                let mut s = server(vec![]);
+                // A review first inspects the session and verifies the
+                // commit locally. Exercise the actual gate or write on
+                // every variant, including explicit project and base.
+                let review = matches!(name, "review_gate" | "review_verdict");
+                let mut s = if review {
+                    arguments["head"] = json!(head);
+                    if arguments.get("from").is_some() {
+                        arguments["from"] = json!(head);
+                    }
+                    if arguments.get("project").is_some() {
+                        arguments["project"] = json!(".");
+                    }
+                    if arguments.get("since").is_some() {
+                        arguments["since"] = json!(chrono::Utc::now());
+                    }
+                    server(vec![
+                        Response::Ok, // adapter contact
+                        Response::Agent {
+                            agent: reviewer.clone(),
+                        },
+                    ])
+                } else {
+                    server(vec![])
+                };
                 // A provider report is bound to the process that made it.
                 s.identity.host_started_at = Some(chrono::Utc::now());
                 s.handle(rpc(
@@ -5728,6 +5891,15 @@ mod tests {
                     .into_iter()
                     .filter(|request| !matches!(request, Request::ReportAdapter { .. }))
                     .collect();
+                if review
+                    && !matches!(
+                        (name, requests.last()),
+                        ("review_gate", Some(Request::ReviewGate { .. }))
+                            | ("review_verdict", Some(Request::CodeVerdict { .. }))
+                    )
+                {
+                    findings.push(format!("{name} stopped before the review with {arguments}"));
+                }
                 if requests.is_empty() {
                     // The base arguments must reach the daemon; a variant
                     // the tool refuses before any request wrote nothing.
