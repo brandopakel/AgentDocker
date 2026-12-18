@@ -8401,7 +8401,12 @@ impl State {
         canonical.adapter_contacts = fresh.adapter_contacts.clone();
         canonical.queue_read = fresh.queue_read.clone();
         canonical.provider_availability = None;
-        canonical.standby = fresh.standby.clone();
+        canonical.standby = fresh.standby.clone().or_else(|| {
+            prior
+                .standby
+                .as_ref()
+                .and_then(agentdocker_core::agent::Standby::carried_across_resume)
+        });
         canonical.pty_channel = fresh.pty_channel.clone();
         canonical.input_binding = fresh.input_binding.clone();
         canonical.conversation = fresh.conversation.clone().or_else(|| {

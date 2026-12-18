@@ -1230,6 +1230,9 @@ struct CodexArgs {
     /// The agent's name; `codex-<pid>` when absent.
     #[arg(long)]
     name: Option<String>,
+    /// Reopen this persisted root conversation UUID on AgentDocker's live channel.
+    #[arg(long)]
+    resume: Option<uuid::Uuid>,
     /// Codex's own options, after `--`: `-- --model gpt-6-astra`.
     #[arg(last = true, allow_hyphen_values = true)]
     arguments: Vec<String>,
@@ -3225,6 +3228,17 @@ async fn run() -> Result<()> {
                 } else {
                     format!("{roleless} live sessions hold no role; `agentdocker role` assigns one")
                 };
+                let stderr = out::Caps::stderr(look);
+                if stderr.color {
+                    eprintln!("{}", out::paint(&note, out::FAINT, stderr));
+                } else {
+                    eprintln!("{note}");
+                }
+            }
+            if caps.human
+                && has_deaf_typed_launch(&agents, sources, now)
+                && let Some(note) = setup::guided::shell_status().ps_footer()
+            {
                 let stderr = out::Caps::stderr(look);
                 if stderr.color {
                     eprintln!("{}", out::paint(&note, out::FAINT, stderr));
@@ -6286,7 +6300,8 @@ async fn run() -> Result<()> {
             };
             codex_input::external::launch::run(
                 client,
-                codex_input::external::launch::Args::new(program, args.name, args.arguments),
+                codex_input::external::launch::Args::new(program, args.name, args.arguments)
+                    .with_resume(args.resume),
             )
             .await?
         }
@@ -7104,6 +7119,19 @@ fn readiness_details(
             agentdocker_core::RecipientReadiness::for_agent(agent, now, blocked)
         })
         .collect()
+}
+
+/// Whether at least one listed live session reads "Messages may wait for its
+/// next prompt" because it was started outside AgentDocker's live channel.
+fn has_deaf_typed_launch(
+    agents: &[AgentRecord],
+    input_sources: &[AgentRecord],
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    agents.iter().any(|agent| {
+        let decision = agentdocker_core::readiness::decide_among(agent, input_sources, now);
+        agentdocker_core::readiness::is_deaf_typed_launch(agent, &decision)
+    })
 }
 
 fn print_agents(
@@ -8966,5 +8994,120 @@ mod ps_table_tests {
             .filter(|p| duplicate_live_holder(p, &agents).is_none())
             .count();
         assert_eq!(adoptable, 3);
+    }
+
+    #[test]
+    fn codex_args_accepts_resume_uuid() {
+        #[derive(Parser)]
+        struct ParseCodex {
+            #[command(flatten)]
+            args: CodexArgs,
+        }
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let parsed = ParseCodex::try_parse_from([
+            "codex", "--name", "reviewer", "--resume", uuid, "--", "--model", "gpt-5",
+        ])
+        .expect("parse agentdocker codex --resume");
+        assert_eq!(parsed.args.name.as_deref(), Some("reviewer"));
+        assert_eq!(
+            parsed.args.resume,
+            Some(uuid::Uuid::parse_str(uuid).unwrap())
+        );
+        assert_eq!(parsed.args.arguments, vec!["--model", "gpt-5"]);
+    }
+
+    #[test]
+    fn has_deaf_typed_launch_matches_only_unwrapped_waiting_sessions() {
+        let now = at("2026-01-02T03:05:00Z");
+        let birth = at("2026-01-02T03:00:00Z");
+        let checkout = if cfg!(windows) {
+            r"C:\work\orchard"
+        } else {
+            "/work/orchard"
+        };
+        let make = |runtime: &str, name: &str, session_id: &str| {
+            let mut rec = record("id-1", name, "2026-01-02T03:00:00Z");
+            rec.spec.runtime = runtime.into();
+            rec.spec.workdir = Some(checkout.into());
+            rec.spec
+                .labels
+                .insert("session_id".into(), session_id.into());
+            rec.project = Some(ProjectRef::directory(checkout));
+            rec.process_started_at = Some(birth);
+            rec.adapter_contacts.insert(
+                agentdocker_core::AdapterKind::Hooks,
+                agentdocker_core::AdapterContact {
+                    process_started_at: birth,
+                    observed_at: now,
+                },
+            );
+            rec
+        };
+
+        let plain_claude = make("claude-code", "claude-plain", "conv-1");
+        assert!(has_deaf_typed_launch(
+            std::slice::from_ref(&plain_claude),
+            std::slice::from_ref(&plain_claude),
+            now
+        ));
+
+        let plain_codex = make(
+            "codex",
+            "codex-plain",
+            "11111111-2222-4333-8444-555555555555",
+        );
+        assert!(has_deaf_typed_launch(
+            std::slice::from_ref(&plain_codex),
+            std::slice::from_ref(&plain_codex),
+            now
+        ));
+
+        if !cfg!(windows) {
+            let mut agy = make("antigravity", "agy-plain", "conv-agy");
+            assert!(has_deaf_typed_launch(
+                std::slice::from_ref(&agy),
+                std::slice::from_ref(&agy),
+                now
+            ));
+            // Resumed agy with carried standby is NOT a deaf typed launch.
+            agy.standby = Some(agentdocker_core::agent::Standby {
+                bound_secs: 28_800,
+                set_by: "user".into(),
+                launched: false,
+                standing_by: None,
+                listening_until: None,
+                ended: None,
+            });
+            assert!(!has_deaf_typed_launch(
+                std::slice::from_ref(&agy),
+                std::slice::from_ref(&agy),
+                now
+            ));
+        }
+
+        // Managed, ready, or ended sessions do not trigger the ps shell-wrapper footer.
+        let mut ready = plain_claude.clone();
+        ready.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
+            process_started_at: birth,
+            paused: false,
+            pause_reason: None,
+            reported_at: now,
+            received: None,
+            received_at: None,
+            typing_until: None,
+        });
+        assert!(!has_deaf_typed_launch(
+            std::slice::from_ref(&ready),
+            std::slice::from_ref(&ready),
+            now
+        ));
+        let mut ended = plain_claude;
+        ended.status = AgentStatus::Exited { code: Some(0) };
+        assert!(!has_deaf_typed_launch(
+            std::slice::from_ref(&ended),
+            std::slice::from_ref(&ended),
+            now
+        ));
     }
 }

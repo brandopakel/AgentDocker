@@ -48,17 +48,20 @@ panel. These are the facts when the message was queued, not a receipt.
 
 A session's panel says how to get it taking messages in as few words as do it:
 the one fix AgentDocker decided for it, the same one `ps --input-details` and a
-send's warning name, and one action for it, never two. A live Claude Code
-session shows the one command to paste — into its own folder, its own
-conversation, with the AgentDocker channel — whole, on a step of tone with a
-copy button that copies exactly it, and one line (*Quit it, then run this in a
-terminal.*). A Claude Code session nothing of which has reached AgentDocker
-shows `agentdocker setup claude-code` instead (*Run this, then restart it.*):
-without setup the resume command would fail. A Codex session in a terminal
-takes messages at its next prompt and nothing can wake it there, so its panel
-says so and offers **Start a live Codex** (the launch form, for Codex in this
-project); one that never reached AgentDocker shows `codex resume` with its
-conversation when it is known. A `codex resume` terminal whose conversation runs
+send's warning name, and one action for it, never two. A live Claude Code,
+Antigravity CLI, or Codex session started outside AgentDocker's live channel
+shows the one folder-prefixed command to paste — reopening its own conversation
+through AgentDocker's live channel — whole, on a step of tone with a copy button
+that copies exactly it, and the same one-line notice printed in its terminal
+(*A message cannot wake this session while it is idle; it waits until you type
+here. To be woken by messages, quit it and run: `<command>`*, or for a resumed
+Antigravity session with a carried standby bound, the standby duration and
+unbounded-wake command). A Claude Code session nothing of which has reached
+AgentDocker shows `agentdocker setup claude-code` instead (*Run this, then
+restart it.*): without setup the resume command would fail. A Codex session in a
+terminal with no resumable conversation UUID falls back to **Start a live
+Codex** (the launch form, for Codex in this project); one that never reached
+AgentDocker shows `codex resume` with its conversation when it is known. A `codex resume` terminal whose conversation runs
 in Codex's shared app-server gets a receiver through that server's control socket
 and then reads as any bound Codex session; a terminal Codex stopped there for an
 approval or a question shows **waiting for you**. Any other session gets one line.
@@ -518,11 +521,17 @@ wrap as the list narrows. On a small screen they move within the same row.
 | Red | Usage limit · Rate limit · Session budget reached · Provider credit unavailable · Provider capacity reached · Conversation context full · Provider sign-in needed · Provider unavailable · Provider availability unknown |
 | All dark | Session ended |
 
-Standby includes its remaining or elapsed time. A paused terminal can add
-the reason to its words. **Review delivery** opens the session's review,
-including a message awaiting confirmation even during a provider limit.
-**Copy command** copies the exact command shown on hover and in Details.
-**Start a live Codex** opens the launch form in that session's project.
+Standby includes its remaining or elapsed time (and a resumed Antigravity
+session with a carried standby bound shows `stands by <duration> after turn`
+beside `Messages may wait for its next prompt` before its first turn ends). A
+paused terminal can add the reason to its words. **Review delivery** opens the
+session's review, including a message awaiting confirmation even during a
+provider limit. **Copy command** appears on rows whose fix is a live-channel
+reopen command (`Reconnect` for Claude Code or `StartLiveChannel` for
+Antigravity CLI and Codex) and copies the exact command; hovering it or opening
+Details shows the shared idle-wake or standby-limit notice. **Start a live
+Codex** opens the launch form in that session's project when no resumable
+conversation UUID is known.
 
 Beside the standing word, a chip shows time left to answer while the
 session waits on you, otherwise its pull request when known.

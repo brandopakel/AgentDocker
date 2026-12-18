@@ -8,6 +8,30 @@
 //! hold with zero `.await` gap between checking `stdin` readiness and writing
 //! to the PTY master (`D2`).
 
+/// Whether `host_pid` (the Antigravity CLI process) is a direct child of the
+/// live `agentdocker agy` PTY wrapper named in `AGENTDOCKER_PTY_CHANNEL_WRAPPER`.
+///
+/// Checking direct parentage (`host.ppid == wrapper_pid`) plus liveness in
+/// `table` ensures an inherited variable in a nested child or a reparented
+/// process whose wrapper exited is treated as unwrapped.
+pub(crate) fn wrapped_by_pty_channel(
+    host_pid: u32,
+    env_value: Option<&str>,
+    table: &[agentdocker_host::procinfo::Process],
+) -> bool {
+    let Some(wrapper_pid) = env_value
+        .map(str::trim)
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|&pid| pid > 0 && pid != host_pid)
+    else {
+        return false;
+    };
+    let Some(host) = table.iter().find(|proc| proc.pid == host_pid) else {
+        return false;
+    };
+    host.ppid == wrapper_pid && table.iter().any(|proc| proc.pid == wrapper_pid)
+}
+
 #[cfg(not(unix))]
 pub async fn run_owned(
     _client: crate::client::Client,
@@ -478,6 +502,10 @@ mod unix {
 
         let mut cmd = Command::new(program);
         cmd.args(arguments)
+            .env(
+                agentdocker_core::pty_channel::PTY_CHANNEL_WRAPPER_ENV,
+                std::process::id().to_string(),
+            )
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
@@ -2084,5 +2112,45 @@ mod unix {
             );
             assert!(*failing.calls.lock().unwrap() >= 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod wrapper_env_tests {
+    use super::wrapped_by_pty_channel;
+    use agentdocker_host::procinfo::Process;
+
+    fn proc(pid: u32, ppid: u32, cmd: &str) -> Process {
+        Process {
+            pid,
+            ppid,
+            argv: vec![cmd.into()],
+        }
+    }
+
+    #[test]
+    fn wrapped_by_pty_channel_requires_direct_live_parent() {
+        let table = vec![
+            proc(1, 0, "launchd"),
+            proc(100, 1, "agentdocker"),
+            proc(200, 100, "agy"),
+            proc(300, 200, "sh"),
+            proc(400, 300, "agy"),
+            proc(500, 1, "agy"),
+        ];
+        // Direct child of live wrapper PID 100.
+        assert!(wrapped_by_pty_channel(200, Some("100"), &table));
+        // Nested child inheriting AGENTDOCKER_PTY_CHANNEL_WRAPPER=100 is NOT wrapped.
+        assert!(!wrapped_by_pty_channel(400, Some("100"), &table));
+        // Reparented agy (wrapper 999 exited and is absent from process table) is NOT wrapped.
+        assert!(!wrapped_by_pty_channel(500, Some("999"), &table));
+        // Wrapper 100 exists, but reparented agy's ppid is 1, not 100.
+        assert!(!wrapped_by_pty_channel(500, Some("100"), &table));
+        // Missing, empty, zero, malformed, or self-referencing env values fail closed.
+        for bad in [None, Some(""), Some("0"), Some("abc"), Some("200")] {
+            assert!(!wrapped_by_pty_channel(200, bad, &table), "{bad:?}");
+        }
+        // Unknown host PID fails closed.
+        assert!(!wrapped_by_pty_channel(777, Some("100"), &table));
     }
 }

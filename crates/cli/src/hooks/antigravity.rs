@@ -795,6 +795,10 @@ impl Event {
             .and_then(|out| out.pointer("/hookSpecificOutput/additionalContext"))
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty());
+        let user_message = engine
+            .and_then(|out| out.get("systemMessage"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty());
         match self.hook_event_name.as_str() {
             "PreToolUse" => {
                 let denied = engine
@@ -820,12 +824,38 @@ impl Event {
                     None => json!({}),
                 },
             ),
-            "SessionStart" | "PreInvocation" => Some(match context {
-                Some(text) => json!({
-                    "injectSteps": [{ "systemMessage": { "systemMessage": text } }],
-                }),
-                None => json!({}),
-            }),
+            "SessionStart" | "PreInvocation" => {
+                let mut steps = Vec::new();
+                if let Some(text) = context {
+                    steps.push(json!({ "systemMessage": { "systemMessage": text } }));
+                }
+                if let Some(markdown) = user_message {
+                    // Antigravity's terminal UI does not render `systemMessage`
+                    // or `metadata.user_markdown` directly to the person (only
+                    // its web UI renders `user_markdown`, while `errorMessage`
+                    // marks turns errored in `-p` mode). Ask the model to tell
+                    // the person once in those exact words, and keep
+                    // `metadata.user_markdown` for UI surfaces that render it.
+                    let relay = if context == Some(markdown) {
+                        String::new()
+                    } else {
+                        format!(
+                            "AgentDocker: Tell the person once in your reply, in these exact words: {markdown}"
+                        )
+                    };
+                    steps.push(json!({
+                        "systemMessage": {
+                            "systemMessage": relay,
+                            "metadata": { "user_markdown": markdown },
+                        }
+                    }));
+                }
+                Some(if steps.is_empty() {
+                    json!({})
+                } else {
+                    json!({ "injectSteps": steps })
+                })
+            }
             // Its after-tool answer is an empty object, always.
             _ => Some(json!({})),
         }
@@ -1651,5 +1681,72 @@ mod standby_tests {
         );
         assert!(!said.contains("current task"), "{said}");
         assert!(said.ends_with("the messages"));
+    }
+
+    #[test]
+    fn answer_renders_system_message_as_user_markdown_step_after_context() {
+        for hook_name in ["SessionStart", "PreInvocation"] {
+            let ev = Event {
+                hook_event_name: hook_name.into(),
+                conversation_id: "conv-1".into(),
+                ..Default::default()
+            };
+            let both = ev
+                .answer(Some(&json!({
+                    "systemMessage": "A message cannot wake this session while it is idle.",
+                    "hookSpecificOutput": {
+                        "hookEventName": hook_name,
+                        "additionalContext": "AgentDocker orientation"
+                    }
+                })))
+                .unwrap();
+            let steps = both["injectSteps"].as_array().unwrap();
+            assert_eq!(steps.len(), 2, "{hook_name}");
+            assert_eq!(
+                steps[0],
+                json!({"systemMessage": {"systemMessage": "AgentDocker orientation"}})
+            );
+            assert_eq!(
+                steps[1],
+                json!({
+                    "systemMessage": {
+                        "systemMessage": "AgentDocker: Tell the person once in your reply, in these exact words: A message cannot wake this session while it is idle.",
+                        "metadata": {
+                            "user_markdown": "A message cannot wake this session while it is idle."
+                        }
+                    }
+                })
+            );
+
+            let notice_only = ev
+                .answer(Some(&json!({
+                    "systemMessage": "Only user notice"
+                })))
+                .unwrap();
+            assert_eq!(
+                notice_only["injectSteps"],
+                json!([{
+                    "systemMessage": {
+                        "systemMessage": "AgentDocker: Tell the person once in your reply, in these exact words: Only user notice",
+                        "metadata": { "user_markdown": "Only user notice" }
+                    }
+                }])
+            );
+
+            let context_only = ev
+                .answer(Some(&json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": hook_name,
+                        "additionalContext": "Only context"
+                    }
+                })))
+                .unwrap();
+            assert_eq!(
+                context_only["injectSteps"],
+                json!([{"systemMessage": {"systemMessage": "Only context"}}])
+            );
+
+            assert_eq!(ev.answer(Some(&json!({}))), Some(json!({})));
+        }
     }
 }

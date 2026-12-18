@@ -455,12 +455,12 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         let home = agentdocker_host::dirs::home();
         let start = tokio::time::timeout_at(deadline, async {
             if input.hook_event_name == "SessionStart" {
-                session_start(&client, &input, &agent).await
+                session_start_with_channel(&client, &input, &agent, true).await
             } else if input.is_root()
                 && input.hook_event_name == "UserPromptSubmit"
                 && needs_orientation(&home, &agent, &input.session_id)
             {
-                session_start_for_event(&client, &input, &agent, "UserPromptSubmit").await
+                session_start_for_event(&client, &input, &agent, "UserPromptSubmit", true).await
             } else {
                 Delivery::empty()
             }
@@ -578,7 +578,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
             .clone()
             .filter(|_| input.is_root() && input.hook_event_name == "UserPromptSubmit");
         reporting = prompting.clone();
-        let delivery = match agent {
+        let (delivery, has_unreported_channel) = match agent {
             // Hooks in the shared server: a terminal's conversation, or one
             // a binding already names. Its receiver reaches it at idle
             // through the control socket and becomes the queue's one
@@ -603,39 +603,52 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                     _ => false,
                 };
                 if bound {
-                    Ok(Delivery::empty())
+                    (Ok(Delivery::empty()), true)
                 } else {
-                    prepare(&client, &input, agent.id.to_string()).await
+                    (prepare(&client, &input, agent.id.to_string()).await, false)
                 }
             }
             Some(agent) => match crate::codex_input::external::ensure_started(&client, &agent).await
             {
                 Ok(true) => {
                     let context = crate::codex_input::external::hooks::context(&agent, &input.hook_event_name, &input.session_id, deadline).await?;
-                    Ok(Delivery { output: context.map_or_else(|| json!({}), |text| json!({"hookSpecificOutput": {
+                    (Ok(Delivery { output: context.map_or_else(|| json!({}), |text| json!({"hookSpecificOutput": {
                         "hookEventName": input.hook_event_name, "additionalContext": text
-                    }})), acknowledgement: None, continuation: None, told: None })
+                    }})), acknowledgement: None, continuation: None, told: None }), true)
                 },
-                Ok(false) => prepare(&client, &input, agent.id.to_string()).await,
+                Ok(false) => (prepare(&client, &input, agent.id.to_string()).await, false),
                 Err(error) => {
                     eprintln!("Native Codex input could not start: {error}");
-                    prepare(&client, &input, agent.id.to_string()).await
+                    (prepare(&client, &input, agent.id.to_string()).await, false)
                 }
             },
-            None => Ok(Delivery::empty()),
-        }?;
+            None => (Ok(Delivery::empty()), false),
+        };
+        let delivery = delivery?;
         let delivery = match &prompting {
             Some(agent) => {
                 let home = agentdocker_host::dirs::home();
-                prompt_delivery(&client, &input, agent, delivery, Some(&home)).await
+                prompt_delivery_with_channel(
+                    &client,
+                    &input,
+                    agent,
+                    delivery,
+                    Some(&home),
+                    has_unreported_channel,
+                )
+                .await
             }
             None => delivery,
         };
         match starting {
             // No path answers a session start with anything of its own.
-            Some(agent) if delivery.is_empty() => {
-                Ok(session_start(&client, &input, &agent).await)
-            }
+            Some(agent) if delivery.is_empty() => Ok(session_start_with_channel(
+                &client,
+                &input,
+                &agent,
+                has_unreported_channel,
+            )
+            .await),
             _ => Ok(delivery),
         }
     })
@@ -972,23 +985,59 @@ async fn prepare<B: Backend>(backend: &B, input: &Input, agent: String) -> Resul
 /// told again once it is written, as the conversation's context does, and
 /// so does a start with nothing to say. Empty for any other event, a
 /// subagent's, or an agent in no project.
+fn first_turn_system_message(
+    input: &Input,
+    agent: &AgentRecord,
+    has_unreported_channel: bool,
+) -> Option<String> {
+    if !input.is_root() || input.source.as_deref() == Some("compact") {
+        return None;
+    }
+    agentdocker_core::readiness::first_turn_notice(agent, Utc::now(), has_unreported_channel)
+        .map(|notice| notice.message())
+}
+
+#[cfg(test)]
 async fn session_start<B: Backend>(backend: &B, input: &Input, agent: &AgentRecord) -> Delivery {
+    session_start_with_channel(backend, input, agent, false).await
+}
+
+async fn session_start_with_channel<B: Backend>(
+    backend: &B,
+    input: &Input,
+    agent: &AgentRecord,
+    has_unreported_channel: bool,
+) -> Delivery {
     if !input.is_root() || input.hook_event_name != "SessionStart" {
         return Delivery::empty();
     }
-    session_start_for_event(backend, input, agent, "SessionStart").await
+    session_start_for_event(
+        backend,
+        input,
+        agent,
+        "SessionStart",
+        has_unreported_channel,
+    )
+    .await
 }
 
 /// Build Codex's `SessionStart` context (brief + memory profile + compact
 /// recall) under `event_name`, carrying a `start: true` [`super::Telling`]
-/// keyed by this session's incarnation and conversation.
+/// keyed by this session's incarnation and conversation, plus the one-line
+/// `systemMessage` when the session was started outside AgentDocker's live
+/// channel.
 async fn session_start_for_event<B: Backend>(
     backend: &B,
     input: &Input,
     agent: &AgentRecord,
     event_name: &str,
+    has_unreported_channel: bool,
 ) -> Delivery {
-    if !input.is_root() || agent.project.is_none() {
+    if !input.is_root() {
+        return Delivery::empty();
+    }
+    let notice = first_turn_system_message(input, agent, has_unreported_channel);
+    if agent.project.is_none() && notice.is_none() {
         return Delivery::empty();
     }
     let orientation = Some(super::told::orientation_key(agent, &input.session_id));
@@ -999,17 +1048,19 @@ async fn session_start_for_event<B: Backend>(
         orientation,
         memories: said,
     });
-    if memory.is_empty() {
-        return Delivery {
-            told,
-            ..Delivery::empty()
-        };
-    }
-    Delivery {
-        output: json!({"hookSpecificOutput": {
+    let mut output = if memory.is_empty() {
+        json!({})
+    } else {
+        json!({"hookSpecificOutput": {
             "hookEventName": event_name,
             "additionalContext": memory
-        }}),
+        }})
+    };
+    if let Some(message) = notice {
+        output["systemMessage"] = json!(message);
+    }
+    Delivery {
+        output,
         acknowledgement: None,
         continuation: None,
         told,
@@ -1063,12 +1114,24 @@ async fn session_start_parts<B: Backend>(
 /// `SessionStart` orientation has not been delivered for this incarnation yet,
 /// prepend the `SessionStart` brief + profile block and mark `start: true` so
 /// it is recorded once stdout is written.
+#[cfg(test)]
 async fn prompt_delivery<B: Backend>(
+    backend: &B,
+    input: &Input,
+    agent: &AgentRecord,
+    delivery: Delivery,
+    home: Option<&Path>,
+) -> Delivery {
+    prompt_delivery_with_channel(backend, input, agent, delivery, home, false).await
+}
+
+async fn prompt_delivery_with_channel<B: Backend>(
     backend: &B,
     input: &Input,
     agent: &AgentRecord,
     mut delivery: Delivery,
     home: Option<&Path>,
+    has_unreported_channel: bool,
 ) -> Delivery {
     let fallback = home.is_some_and(|h| needs_orientation(h, agent, &input.session_id));
     if fallback {
@@ -1090,11 +1153,18 @@ async fn prompt_delivery<B: Backend>(
             orientation: Some(super::told::orientation_key(agent, &input.session_id)),
             memories: said,
         };
-        if combined.is_empty() {
+        let mut delivery = if combined.is_empty() {
             delivery.told = Some(telling);
-            return delivery;
+            delivery
+        } else {
+            with_memory(delivery, combined, telling)
+        };
+        if let Some(message) = first_turn_system_message(input, agent, has_unreported_channel)
+            && let Some(obj) = delivery.output.as_object_mut()
+        {
+            obj.insert("systemMessage".into(), json!(message));
         }
-        return with_memory(delivery, combined, telling);
+        return delivery;
     }
     let Some(prompt) = input.prompt.as_deref() else {
         return delivery;
@@ -2784,5 +2854,134 @@ mod tests {
             None,
             "non-write PreToolUse stays open"
         );
+    }
+
+    #[tokio::test]
+    async fn first_turn_notice_emits_system_message_for_plain_codex_and_skips_live_or_compact() {
+        let now = Utc::now();
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let checkout = if cfg!(windows) {
+            r"C:\work\alpha"
+        } else {
+            "/work/alpha"
+        };
+        let mut record = AgentRecord::new(
+            AgentSpec {
+                name: "codex-42".into(),
+                runtime: "codex".into(),
+                workdir: Some(checkout.into()),
+                labels: [("session_id".into(), uuid.into())].into(),
+                ..AgentSpec::default()
+            },
+            false,
+            now,
+        );
+        record.status = agentdocker_core::AgentStatus::Running;
+        record.started_at = Some(now);
+        record.process_started_at = Some(now);
+        record.project = Some(agentdocker_core::ProjectRef::directory(checkout));
+        let expected_cmd =
+            agentdocker_core::send_readiness::codex_live_resume_command(&record, cfg!(windows))
+                .unwrap();
+        let expected_notice = agentdocker_core::readiness::no_idle_wake_notice(&expected_cmd);
+
+        let make_input = |event: &str, source: Option<&str>| Input {
+            hook_event_name: event.into(),
+            session_id: uuid.into(),
+            cwd: PathBuf::from(checkout),
+            stop_hook_active: false,
+            tool_name: None,
+            tool_input: None,
+            agent_id: None,
+            agent_type: None,
+            prompt: Some("ready".into()),
+            source: source.map(str::to_owned),
+            transcript_path: None,
+            model: None,
+            turn_id: None,
+        };
+
+        // 1. Plain Codex SessionStart with empty project memory still emits systemMessage.
+        let backend = MemoryOnly::new(Vec::new());
+        let plain =
+            session_start_with_channel(&backend, &make_input("SessionStart", None), &record, false)
+                .await;
+        assert_eq!(plain.output["systemMessage"], expected_notice);
+        assert!(plain.told.is_some());
+
+        // 2. Plain Codex SessionStart WITH memory keeps additionalContext AND emits systemMessage.
+        let kept = agentdocker_core::memory::Memory::new(
+            record.project.as_ref().unwrap().id(),
+            "user",
+            "Keep hooks bounded",
+            vec![],
+            None,
+            now,
+        )
+        .unwrap();
+        let backend = MemoryOnly::new(vec![kept.clone()]);
+        let with_mem =
+            session_start_with_channel(&backend, &make_input("SessionStart", None), &record, false)
+                .await;
+        assert_eq!(with_mem.output["systemMessage"], expected_notice);
+        assert!(
+            with_mem.output["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("Keep hooks bounded")
+        );
+
+        // 3. Codex with live/unreported channel or managed bridge never emits systemMessage.
+        let live =
+            session_start_with_channel(&backend, &make_input("SessionStart", None), &record, true)
+                .await;
+        assert!(live.output.get("systemMessage").is_none());
+        let mut managed = record.clone();
+        managed.managed = true;
+        let managed_out = session_start_with_channel(
+            &backend,
+            &make_input("SessionStart", None),
+            &managed,
+            false,
+        )
+        .await;
+        assert!(managed_out.output.get("systemMessage").is_none());
+
+        // 4. Compaction does not repeat the notice.
+        let compact = session_start_with_channel(
+            &backend,
+            &make_input("SessionStart", Some("compact")),
+            &record,
+            false,
+        )
+        .await;
+        assert!(compact.output.get("systemMessage").is_none());
+
+        // 5. Fallback UserPromptSubmit emits systemMessage once when SessionStart did not deliver,
+        //    and does not repeat on turn 2 after orientation is recorded.
+        let home = tempfile::tempdir().unwrap();
+        let fallback_backend = MemoryOnly::new(Vec::new());
+        let turn1 = prompt_delivery_with_channel(
+            &fallback_backend,
+            &make_input("UserPromptSubmit", None),
+            &record,
+            Delivery::empty(),
+            Some(home.path()),
+            false,
+        )
+        .await;
+        assert_eq!(turn1.output["systemMessage"], expected_notice);
+        turn1.told.as_ref().unwrap().delivered(home.path());
+
+        let turn2 = prompt_delivery_with_channel(
+            &fallback_backend,
+            &make_input("UserPromptSubmit", None),
+            &record,
+            Delivery::empty(),
+            Some(home.path()),
+            false,
+        )
+        .await;
+        assert!(turn2.output.get("systemMessage").is_none());
     }
 }

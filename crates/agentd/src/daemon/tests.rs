@@ -18893,3 +18893,327 @@ async fn repeat_resume_while_awaiting_claude_prompt_and_live_session_duplicate_g
     let _ = proc_e.kill();
     let _ = proc_e.wait();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_resume_carries_armed_standby_without_launch_authority() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "init",
+            "-q",
+        ])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(out.success());
+    let daemon = open(&tmp);
+
+    // 1. Prior Antigravity session armed via PrepareLaunch (8h, launched: true)
+    //    with active standby wait state, then exited.
+    let mut proc1 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let born1 = agentdocker_host::procinfo::start_time(proc1.id()).unwrap();
+    assert!(matches!(
+        daemon
+            .handle(Request::PrepareLaunch {
+                from: agentdocker_core::HUMAN.into(),
+                project: None,
+                pid: proc1.id(),
+                born: born1,
+                role: None,
+                standby_secs: Some(28_800),
+            })
+            .await,
+        Response::Ok
+    ));
+    let mut spec1 = AgentSpec {
+        name: "agy-keep".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec1
+        .labels
+        .insert("session_id".into(), "conv-carry".into());
+    let Response::Agent { agent: prior } = daemon
+        .handle(Request::Register {
+            spec: spec1,
+            pid: Some(proc1.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register prior");
+    };
+    assert_eq!(
+        prior
+            .standby
+            .as_ref()
+            .map(|s| (s.bound_secs, s.set_by.as_str(), s.launched)),
+        Some((28_800, agentdocker_core::HUMAN, true))
+    );
+    // Simulate active standby wait + listening_until + ended state on prior before exit.
+    {
+        let mut st = lock(&daemon.state);
+        let rec = st.registry.get_mut(&prior.id).unwrap();
+        let now = Utc::now();
+        let s = rec.standby.as_mut().unwrap();
+        s.standing_by = Some(agentdocker_core::agent::StandingBy {
+            since: now - chrono::Duration::minutes(1),
+            until: now + chrono::Duration::hours(1),
+            pid: proc1.id(),
+            born: born1,
+        });
+        s.listening_until = Some(now + chrono::Duration::hours(8));
+        s.ended = Some(agentdocker_core::agent::StandbyEnded {
+            at: now,
+            reason: agentdocker_core::agent::StandbyEnd::Closed,
+        });
+    }
+    let _ = proc1.kill();
+    let _ = proc1.wait();
+    assert!(matches!(
+        daemon
+            .handle(Request::Deregister {
+                agent: prior.id.to_string(),
+            })
+            .await,
+        Response::Agent { .. } | Response::Ok
+    ));
+
+    // 2. Plain `agy --conversation conv-carry` resumes (no PrepareLaunch):
+    //    carries bound_secs and set_by, resets launched: false, clears live wait state.
+    let mut proc2 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut spec2 = AgentSpec {
+        name: "agy-plain-resumed".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec2
+        .labels
+        .insert("session_id".into(), "conv-carry".into());
+    let Response::Agent { agent: resumed } = daemon
+        .handle(Request::Register {
+            spec: spec2,
+            pid: Some(proc2.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register plain resumed");
+    };
+    assert_eq!(resumed.id, prior.id);
+    let carried = resumed
+        .standby
+        .as_ref()
+        .expect("carried standby must survive resume");
+    assert_eq!(carried.bound_secs, 28_800);
+    assert_eq!(carried.set_by, agentdocker_core::HUMAN);
+    assert!(
+        !carried.launched,
+        "launched authority must NOT carry across plain resume"
+    );
+    assert!(carried.standing_by.is_none());
+    assert!(carried.listening_until.is_none());
+    assert!(carried.ended.is_none());
+    let now = Utc::now();
+    assert_eq!(
+        agentdocker_core::agent::standby_clock(&resumed, now),
+        None,
+        "nothing listens between process start and first turn end"
+    );
+
+    // After first-turn hook contact, ps and the app immediately show the carried bound.
+    assert!(matches!(
+        daemon
+            .handle(Request::ReportAdapter {
+                agent: resumed.id.to_string(),
+                adapter: agentdocker_core::AdapterKind::Hooks,
+                contact: agentdocker_core::AdapterContact {
+                    process_started_at: resumed.process_started_at.unwrap(),
+                    observed_at: now,
+                },
+            })
+            .await,
+        Response::Ok
+    ));
+    let Response::Agent { agent: after_hook } = daemon
+        .handle(Request::Inspect {
+            agent: resumed.id.to_string(),
+        })
+        .await
+    else {
+        panic!("inspect after hook");
+    };
+    let decision = agentdocker_core::readiness::decide(&after_hook, now, None);
+    assert_eq!(
+        decision.state,
+        agentdocker_core::readiness::State::WaitsForPrompt
+    );
+    assert_eq!(
+        decision.state.words(&after_hook, now),
+        "Messages may wait for its next prompt · stands by 8h after turn"
+    );
+
+    // Session cannot lengthen its carried bound or self-arm again (launched == false).
+    assert!(matches!(
+        daemon
+            .handle(Request::StandbySet {
+                agent: resumed.id.to_string(),
+                target: resumed.id.to_string(),
+                bound_secs: 36_000,
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    // Session CAN shorten/end its own standby, and once off cannot re-arm itself.
+    assert!(matches!(
+        daemon
+            .handle(Request::StandbySet {
+                agent: resumed.id.to_string(),
+                target: resumed.id.to_string(),
+                bound_secs: 0,
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    assert!(matches!(
+        daemon
+            .handle(Request::StandbySet {
+                agent: resumed.id.to_string(),
+                target: resumed.id.to_string(),
+                bound_secs: 3_600,
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    // 3. Explicit `off` (bound_secs == 0) stays None across a later resume.
+    let _ = proc2.kill();
+    let _ = proc2.wait();
+    assert!(matches!(
+        daemon
+            .handle(Request::Deregister {
+                agent: prior.id.to_string(),
+            })
+            .await,
+        Response::Agent { .. } | Response::Ok
+    ));
+    let mut proc3 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut spec3 = AgentSpec {
+        name: "agy-after-off".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec3
+        .labels
+        .insert("session_id".into(), "conv-carry".into());
+    let Response::Agent { agent: after_off } = daemon
+        .handle(Request::Register {
+            spec: spec3,
+            pid: Some(proc3.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register after off");
+    };
+    assert_eq!(after_off.id, prior.id);
+    assert!(after_off.standby.is_none(), "explicit off must stay None");
+
+    // 4. Re-arm as person, exit, then resume WITH `PrepareLaunch(1h)`:
+    //    explicit PrepareLaunch overrides carried bound cleanly (launched: true).
+    assert!(matches!(
+        daemon
+            .handle(Request::StandbySet {
+                agent: agentdocker_core::HUMAN.into(),
+                target: prior.id.to_string(),
+                bound_secs: 28_800,
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    let _ = proc3.kill();
+    let _ = proc3.wait();
+    assert!(matches!(
+        daemon
+            .handle(Request::Deregister {
+                agent: prior.id.to_string(),
+            })
+            .await,
+        Response::Agent { .. } | Response::Ok
+    ));
+    let mut proc4 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let born4 = agentdocker_host::procinfo::start_time(proc4.id()).unwrap();
+    assert!(matches!(
+        daemon
+            .handle(Request::PrepareLaunch {
+                from: agentdocker_core::HUMAN.into(),
+                project: None,
+                pid: proc4.id(),
+                born: born4,
+                role: None,
+                standby_secs: Some(3_600),
+            })
+            .await,
+        Response::Ok
+    ));
+    let mut spec4 = AgentSpec {
+        name: "agy-override".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec4
+        .labels
+        .insert("session_id".into(), "conv-carry".into());
+    let Response::Agent { agent: overridden } = daemon
+        .handle(Request::Register {
+            spec: spec4,
+            pid: Some(proc4.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register overridden");
+    };
+    assert_eq!(overridden.id, prior.id);
+    assert_eq!(
+        overridden
+            .standby
+            .as_ref()
+            .map(|s| (s.bound_secs, s.launched)),
+        Some((3_600, true))
+    );
+
+    let _ = proc4.kill();
+    let _ = proc4.wait();
+}

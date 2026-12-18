@@ -62,6 +62,28 @@ impl ShellStatus {
         self.report(&dir, &summaries)
     }
 
+    /// One-line footer for `agentdocker ps` when at least one listed live
+    /// session reads "Messages may wait for its next prompt" because it was
+    /// started outside AgentDocker's live channel. Reuses [`Self::reading`]
+    /// so `ps`, `runtimes`, and `setup --health` share one shell reading.
+    pub(crate) fn ps_footer(&self) -> Option<String> {
+        let dir = dirs::home().join(agentdocker_core::paths::SETUP_DIR);
+        let summaries = if matches!(self.state, ShellState::Missing | ShellState::Unverified) {
+            setup_receipts::read_summaries(&dir)
+        } else {
+            Vec::new()
+        };
+        self.ps_footer_at(&dir, &summaries)
+    }
+
+    pub(super) fn ps_footer_at(&self, dir: &Path, summaries: &[ReceiptSummary]) -> Option<String> {
+        let reading = match &self.selected {
+            None => Reading::Unsupported,
+            Some(selected) => self.reading(selected, dir, summaries),
+        };
+        reading.ps_footer()
+    }
+
     pub(super) fn report(&self, dir: &Path, summaries: &[ReceiptSummary]) -> Report {
         let reading = match &self.selected {
             None => Reading::Unsupported,
@@ -276,6 +298,85 @@ impl Reading<'_> {
             Self::Older(file) => format!("The AgentDocker block in {} is an older version. Run `agentdocker setup --shell` to preview an update.", file.display()),
             Self::Hint => "`agentdocker setup --shell` wires `claude`, `codex`, and `agy` in your shell for guided terminal start and idle wake (previewed first; `setup --undo` takes it back).".into(),
             Self::Unsupported => format!("Your shell is not one `setup --shell` knows (zsh, bash, fish). Use `agentdocker start` in a project folder, or start Claude Code as `claude {}`.", shell::CLAUDE_CHANNEL_FLAG),
+        }
+    }
+
+    fn ps_footer(&self) -> Option<String> {
+        const PREFIX: &str =
+            "Typed `claude`, `codex` and `agy` are not woken while idle on this machine.";
+        match self {
+            Self::Loaded(_) | Self::Installed(_) => None,
+            Self::Hint => Some(format!("{PREFIX} Run `agentdocker setup --shell`.")),
+            Self::Unsupported => Some(format!("{PREFIX} Start them with `agentdocker start`.")),
+            Self::Preview(_)
+            | Self::Prepared(_)
+            | Self::Stale
+            | Self::NotLoaded(_)
+            | Self::Elsewhere(..)
+            | Self::Older(_) => Some(format!("{PREFIX} {}", self.message())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps_footer_covers_every_shell_reading() {
+        let rc = PathBuf::from("/home/tester/.zshrc");
+        let other = PathBuf::from("/home/tester/zdot/.zshrc");
+        let zsh = Shell {
+            name: "zsh",
+            rc: rc.clone(),
+        };
+        assert_eq!(Reading::Loaded(&rc).ps_footer(), None);
+        assert_eq!(Reading::Installed(&rc).ps_footer(), None);
+        assert_eq!(
+            Reading::Hint.ps_footer().as_deref(),
+            Some(
+                "Typed `claude`, `codex` and `agy` are not woken while idle on this machine. Run `agentdocker setup --shell`."
+            )
+        );
+        assert_eq!(
+            Reading::Unsupported.ps_footer().as_deref(),
+            Some(
+                "Typed `claude`, `codex` and `agy` are not woken while idle on this machine. Start them with `agentdocker start`."
+            )
+        );
+        for (reading, expected_tail) in [
+            (
+                Reading::Prepared("plan-123"),
+                "Nothing is installed yet. Run `agentdocker setup --apply plan-123`.",
+            ),
+            (
+                Reading::Stale,
+                "The saved shell plan no longer matches. Run `agentdocker setup --shell` again.",
+            ),
+            (
+                Reading::NotLoaded(&zsh),
+                "The wrappers are in /home/tester/.zshrc; this shell has not loaded them. Open a new terminal.",
+            ),
+            (
+                Reading::Elsewhere(&rc, &other, true),
+                "The wrappers are in /home/tester/.zshrc, which this shell does not read (it reads /home/tester/zdot/.zshrc). Run `agentdocker setup --shell` again.",
+            ),
+            (
+                Reading::Elsewhere(&rc, &other, false),
+                "The wrappers are in /home/tester/.zshrc. The selected startup file is /home/tester/zdot/.zshrc. Run `agentdocker setup --shell` again.",
+            ),
+            (
+                Reading::Older(&rc),
+                "The AgentDocker block in /home/tester/.zshrc is an older version. Run `agentdocker setup --shell` to preview an update.",
+            ),
+        ] {
+            let line = reading.ps_footer().expect("footer expected");
+            assert_eq!(
+                line,
+                format!(
+                    "Typed `claude`, `codex` and `agy` are not woken while idle on this machine. {expected_tail}"
+                )
+            );
         }
     }
 }

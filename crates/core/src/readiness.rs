@@ -101,6 +101,14 @@ impl State {
             (Self::StandbyEnded, Some(clock @ StandbyClock::Ended { .. })) => {
                 format!("Standby {}: not listening", clock.words(now))
             }
+            (Self::WaitsForPrompt, None)
+                if let Some(standby) = agent.standby.as_ref().filter(|s| s.bound_secs > 0) =>
+            {
+                let span = crate::agent::clock_span(chrono::Duration::seconds(
+                    i64::try_from(standby.bound_secs).unwrap_or(i64::MAX),
+                ));
+                format!("{} · stands by {span} after turn", self.label())
+            }
             _ => self.label().to_owned(),
         }
     }
@@ -148,6 +156,17 @@ pub enum Fix {
     /// Attach to the session's managed terminal (puts the person in front of
     /// Claude's prompt without typing or accepting anything for them).
     Attach { command: String },
+    /// Quit the unwrapped session and reopen the same conversation through
+    /// AgentDocker's live channel (`agentdocker agy -- --conversation <id>` or
+    /// `agentdocker codex --resume <uuid>`). When `standby_bound_secs` is
+    /// `Some`, the session already stands by for that bound after each turn,
+    /// so every surface offers the command as an upgrade to unbounded wake
+    /// rather than saying it cannot be woken.
+    StartLiveChannel {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standby_bound_secs: Option<u64>,
+    },
     /// Nothing to do, or nothing here can do it.
     None,
     /// A fix from a newer daemon.
@@ -184,6 +203,19 @@ impl<'de> Deserialize<'de> for Fix {
                 Some("type_first_prompt") => Self::TypeFirstPrompt,
                 Some("attach") => {
                     field("command").map_or(Self::Other, |command| Self::Attach { command })
+                }
+                Some("start_live_channel") => {
+                    let standby_bound_secs = match value.get("standby_bound_secs") {
+                        None | Some(serde_json::Value::Null) => Some(None),
+                        Some(v) => v.as_u64().filter(|&secs| secs > 0).map(Some),
+                    };
+                    match (field("command"), standby_bound_secs) {
+                        (Some(command), Some(standby_bound_secs)) => Self::StartLiveChannel {
+                            command,
+                            standby_bound_secs,
+                        },
+                        _ => Self::Other,
+                    }
                 }
                 Some("none") => Self::None,
                 _ => Self::Other,
@@ -297,6 +329,173 @@ pub fn live_session_duplicate_message(live: &AgentRecord) -> String {
         )
     } else {
         format!("this conversation is already live as {name}; return to that session to use it.")
+    }
+}
+
+/// The single sentence for a session started or resumed without a receiver
+/// that can wake it while idle, shared verbatim across the session's own
+/// terminal (first-turn hook), `ps --input-details`, and the desktop app.
+pub fn no_idle_wake_notice(command: &str) -> String {
+    format!(
+        "A message cannot wake this session while it is idle; it waits until you type here. To be woken by messages, quit it and run: `{command}`"
+    )
+}
+
+/// The single first-turn line for an Antigravity session running outside
+/// `agentdocker agy` that kept an armed standby across resume: names the
+/// standby bound and the command for unbounded live wake.
+pub fn standby_limit_notice(bound_secs: u64, command: &str) -> String {
+    let span = crate::agent::clock_span(chrono::Duration::seconds(
+        i64::try_from(bound_secs).unwrap_or(i64::MAX),
+    ));
+    format!(
+        "This session stands by for messages for {span} after each turn. For wake with no limit, quit it and run: `{command}`"
+    )
+}
+
+/// What a session's first-turn hook prints in its own terminal, derived from
+/// [`decide`] on the registered record so the hook and `ps` share one rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirstTurnNotice {
+    /// Neither a live receiver nor an armed standby: messages wait until the
+    /// person types in the terminal.
+    NoIdleWake { command: String },
+    /// Running outside `agentdocker agy` with a carried standby bound: wakes
+    /// via standby for `bound_secs`, offered the command for wake with no limit.
+    StandbyLimit { bound_secs: u64, command: String },
+}
+
+impl FirstTurnNotice {
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoIdleWake { command } => no_idle_wake_notice(command),
+            Self::StandbyLimit {
+                bound_secs,
+                command,
+            } => standby_limit_notice(*bound_secs, command),
+        }
+    }
+}
+
+/// Whether `agent` (with its already-computed `decision`) is a live, unmanaged
+/// guided-start session that cannot be woken while idle because it was started
+/// outside AgentDocker's live channel (used by both `first_turn_notice` and
+/// the `agentdocker ps` shell-wrapper footer).
+pub fn is_deaf_typed_launch(agent: &AgentRecord, decision: &Decision) -> bool {
+    if !agent.status.is_live() || agent.managed || decision.state != State::WaitsForPrompt {
+        return false;
+    }
+    if agent
+        .standby
+        .as_ref()
+        .is_some_and(|standby| standby.bound_secs > 0)
+    {
+        return false;
+    }
+    match agent.spec.runtime.as_str() {
+        "claude-code" => matches!(
+            &decision.fix,
+            Fix::Reconnect { command } if !command.starts_with("agentdocker ")
+        ),
+        "antigravity" => matches!(
+            &decision.fix,
+            Fix::StartLiveChannel {
+                standby_bound_secs: None,
+                ..
+            }
+        ),
+        "codex" => matches!(
+            &decision.fix,
+            Fix::StartLiveChannel {
+                standby_bound_secs: None,
+                ..
+            } | Fix::LaunchLive
+        ),
+        _ => false,
+    }
+}
+
+/// The first-turn terminal notice for `agent`, derived from [`decide`] on
+/// `agent` with this turn's hook contact applied (so an Antigravity session on
+/// its first turn evaluates to the same `WaitsForPrompt` decision `ps` sees
+/// right after the hook returns).
+///
+/// `has_unreported_channel` is `true` when the current process is already
+/// launched with its live receiver (e.g. Claude's channel flag before MCP
+/// connects, `agy` under `agentdocker agy` before PTY bind, or Codex with a
+/// bound external receiver before its first report).
+pub fn first_turn_notice(
+    agent: &AgentRecord,
+    now: DateTime<Utc>,
+    has_unreported_channel: bool,
+) -> Option<FirstTurnNotice> {
+    if !agent.status.is_live() || agent.managed || has_unreported_channel {
+        return None;
+    }
+    let mut observed = agent.clone();
+    if let Some(born) = observed.process_started_at {
+        observed.adapter_contacts.insert(
+            crate::AdapterKind::Hooks,
+            crate::AdapterContact {
+                process_started_at: born,
+                observed_at: now,
+            },
+        );
+    }
+    let decision = decide(&observed, now, None);
+    if decision.state != State::WaitsForPrompt {
+        return None;
+    }
+    match &decision.fix {
+        Fix::StartLiveChannel {
+            command,
+            standby_bound_secs: Some(bound_secs),
+        } => Some(FirstTurnNotice::StandbyLimit {
+            bound_secs: *bound_secs,
+            command: command.clone(),
+        }),
+        Fix::StartLiveChannel {
+            command,
+            standby_bound_secs: None,
+        }
+        | Fix::Reconnect { command }
+            if is_deaf_typed_launch(&observed, &decision) =>
+        {
+            Some(FirstTurnNotice::NoIdleWake {
+                command: command.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Full one-line fix notice for the desktop app's row tooltip and inspector,
+/// from the same core sentences used by the CLI and session terminal hooks.
+pub fn fix_notice(decision: &Decision) -> Option<String> {
+    match (&decision.state, &decision.fix) {
+        (State::AwaitsChannelConsent, Fix::Attach { command }) => {
+            Some(claude_prompt_notice(command))
+        }
+        (
+            State::WaitsForPrompt,
+            Fix::StartLiveChannel {
+                command,
+                standby_bound_secs: Some(bound_secs),
+            },
+        ) => Some(standby_limit_notice(*bound_secs, command)),
+        (
+            State::WaitsForPrompt,
+            Fix::StartLiveChannel {
+                command,
+                standby_bound_secs: None,
+            },
+        ) => Some(no_idle_wake_notice(command)),
+        (State::WaitsForPrompt, Fix::Reconnect { command })
+            if !command.starts_with("agentdocker ") =>
+        {
+            Some(no_idle_wake_notice(command))
+        }
+        _ => None,
     }
 }
 
@@ -501,12 +700,28 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         // to write never reported its conversation: its hooks are missing.
         State::WaitsForPrompt | State::Silent => match runtime {
             "claude-code" => reconnect().unwrap_or(Fix::SetupThenReconnect),
-            "codex" => Fix::LaunchLive,
+            "codex" => resumes_from_a_terminal(agent)
+                .then(|| crate::send_readiness::codex_live_resume_command(agent, cfg!(windows)))
+                .flatten()
+                .map(|command| Fix::StartLiveChannel {
+                    command,
+                    standby_bound_secs: None,
+                })
+                .unwrap_or(Fix::LaunchLive),
             // Its plugin wakes it and reports no receiver to wait for.
             "opencode" => Fix::None,
-            // Its hooks hand it what waits at its next prompt, and it has
-            // no receiver that could be started for it meanwhile.
-            "antigravity" => Fix::None,
+            "antigravity" => resumes_from_a_terminal(agent)
+                .then(|| crate::send_readiness::antigravity_resume_command(agent, cfg!(windows)))
+                .flatten()
+                .map(|command| Fix::StartLiveChannel {
+                    command,
+                    standby_bound_secs: agent
+                        .standby
+                        .as_ref()
+                        .map(|standby| standby.bound_secs)
+                        .filter(|&secs| secs > 0),
+                })
+                .unwrap_or(Fix::None),
             _ => Fix::ReadInbox,
         },
     }
@@ -547,6 +762,14 @@ impl Decision {
             (Fix::Attach { .. }, _) => {
                 "Attach to accept Claude's prompt; Ctrl-] leaves it running."
             }
+            (
+                Fix::StartLiveChannel {
+                    standby_bound_secs: Some(_),
+                    ..
+                },
+                _,
+            ) => "Stands by after turn; quit and run this for unlimited wake.",
+            (Fix::StartLiveChannel { .. }, _) => "Quit it, then run this in a terminal.",
             (Fix::None, State::Ended) => "Its messages wait until it is resumed.",
             (Fix::None, State::Ready { .. }) => "It takes messages now.",
             (Fix::None, State::HeldForTyping) => "It takes them once the person stops typing.",
@@ -563,7 +786,9 @@ impl Decision {
     /// fix is one: the Claude resume, the setup, the Codex resume.
     pub fn command(&self, runtime: &str) -> Option<String> {
         match &self.fix {
-            Fix::Reconnect { command } => Some(command.clone()),
+            Fix::Reconnect { command } | Fix::StartLiveChannel { command, .. } => {
+                Some(command.clone())
+            }
             Fix::SetupThenReconnect => Some(format!("agentdocker setup {runtime}")),
             Fix::CodexResume { session } => Some(format!("codex resume {session}")),
             _ => None,
@@ -576,6 +801,22 @@ impl Decision {
             && self.state == State::AwaitsChannelConsent
         {
             return format!("{} Its messages are kept.", claude_prompt_notice(command));
+        }
+        if self.state == State::WaitsForPrompt {
+            match &self.fix {
+                Fix::StartLiveChannel {
+                    command,
+                    standby_bound_secs: Some(bound_secs),
+                } => return standby_limit_notice(*bound_secs, command),
+                Fix::StartLiveChannel {
+                    command,
+                    standby_bound_secs: None,
+                } => return no_idle_wake_notice(command),
+                Fix::Reconnect { command } if !command.starts_with("agentdocker ") => {
+                    return no_idle_wake_notice(command);
+                }
+                _ => {}
+            }
         }
         let why = why(self.state, runtime);
         let id = agent.short();
@@ -609,6 +850,9 @@ impl Decision {
             Fix::WaitForCheckIn => "It takes them the next time it is used.".into(),
             Fix::TypeFirstPrompt => "Type \"ready\" in its terminal to run its first turn so its hooks register and its standby can listen.".into(),
             Fix::Attach { command } => claude_prompt_notice(command),
+            Fix::StartLiveChannel { command, .. } => format!(
+                "After saving work and exiting it, run this in a terminal: {command}."
+            ),
             Fix::None => String::new(),
             Fix::Other => "This client does not know the fix the daemon named; agentdocker ps --input-details shows it.".into(),
         };
@@ -849,6 +1093,14 @@ mod tests {
                         (_, "claude-code", true) => command(&agent),
                         (_, "claude-code", false) => Fix::SetupThenReconnect,
                         (_, "codex", _) => Fix::LaunchLive,
+                        (_, "antigravity", true) if !cfg!(windows) => Fix::StartLiveChannel {
+                            command: crate::send_readiness::antigravity_resume_command(
+                                &agent,
+                                cfg!(windows),
+                            )
+                            .unwrap(),
+                            standby_bound_secs: None,
+                        },
                         (_, "opencode" | "antigravity", _) => Fix::None,
                         _ => Fix::ReadInbox,
                     };
@@ -1090,13 +1342,27 @@ mod tests {
     /// lasts up to 24h after a turn.
     #[test]
     fn antigravity_waits_for_prompt_names_the_standby_bound() {
-        let (agent, now, _) = session("antigravity", "waits_for_prompt", true);
-        let decision = decide(&agent, now, None);
+        // Without a known conversation id / folder, guidance falls back to the 24h standby bound.
+        let (unknown, now, _) = session("antigravity", "waits_for_prompt", false);
+        let decision = decide(&unknown, now, None);
         assert_eq!(decision.state, State::WaitsForPrompt);
-        let guidance = decision.guidance("antigravity", &agent.id);
+        let guidance = decision.guidance("antigravity", &unknown.id);
         assert!(guidance.contains("24h"), "{guidance}");
-        let readiness = RecipientReadiness::for_agent(&agent, now, None).unwrap();
+        let readiness = RecipientReadiness::for_agent(&unknown, now, None).unwrap();
         assert_eq!(readiness.guidance(), guidance);
+
+        // With a known conversation id and folder (Unix), guidance gives the shared live-wake notice.
+        if !cfg!(windows) {
+            let (known, now, _) = session("antigravity", "waits_for_prompt", true);
+            let decision = decide(&known, now, None);
+            assert_eq!(decision.state, State::WaitsForPrompt);
+            assert!(matches!(decision.fix, Fix::StartLiveChannel { .. }));
+            let cmd = decision.command("antigravity").unwrap();
+            assert_eq!(
+                decision.guidance("antigravity", &known.id),
+                no_idle_wake_notice(&cmd)
+            );
+        }
     }
 
     /// An Antigravity session whose process has had no turn yet (MCP
@@ -1337,5 +1603,257 @@ mod tests {
         assert!(
             live_session_duplicate_message(&weird).contains("return to that session to use it.")
         );
+    }
+
+    #[test]
+    fn start_live_channel_serde_and_validation() {
+        let bare = Fix::StartLiveChannel {
+            command: "cd '/work/app' && agentdocker agy -- --conversation conv-1".into(),
+            standby_bound_secs: None,
+        };
+        let encoded = serde_json::to_value(&bare).unwrap();
+        assert_eq!(encoded["kind"], "start_live_channel");
+        assert!(encoded.get("standby_bound_secs").is_none());
+        assert_eq!(serde_json::from_value::<Fix>(encoded).unwrap(), bare);
+
+        let with_standby = Fix::StartLiveChannel {
+            command: "cd '/work/app' && agentdocker agy -- --conversation conv-1".into(),
+            standby_bound_secs: Some(28_800),
+        };
+        let encoded = serde_json::to_value(&with_standby).unwrap();
+        assert_eq!(encoded["standby_bound_secs"], 28_800);
+        assert_eq!(
+            serde_json::from_value::<Fix>(encoded).unwrap(),
+            with_standby
+        );
+
+        for invalid in [
+            serde_json::json!({"kind": "start_live_channel"}),
+            serde_json::json!({"kind": "start_live_channel", "command": ""}),
+            serde_json::json!({"kind": "start_live_channel", "command": "cd /x\nrm -rf"}),
+            serde_json::json!({"kind": "start_live_channel", "command": "ok", "standby_bound_secs": 0}),
+            serde_json::json!({"kind": "start_live_channel", "command": "ok", "standby_bound_secs": "8h"}),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<Fix>(invalid.clone()).unwrap(),
+                Fix::Other,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_and_codex_resume_commands_use_folder_prefix_and_validate_ids() {
+        let mut agy = AgentRecord::new(
+            AgentSpec {
+                name: "agy-1".into(),
+                runtime: "antigravity".into(),
+                workdir: Some("/work/app".into()),
+                labels: [("session_id".into(), "conv-initial".into())].into(),
+                ..Default::default()
+            },
+            false,
+            born(),
+        );
+        assert_eq!(
+            crate::send_readiness::antigravity_resume_command(&agy, false).as_deref(),
+            Some("cd '/work/app' && agentdocker agy -- --conversation conv-initial")
+        );
+        assert_eq!(
+            crate::send_readiness::antigravity_resume_command(&agy, true),
+            None
+        );
+        agy.conversation = Some("conv-switched".into());
+        assert_eq!(
+            crate::send_readiness::antigravity_resume_command(&agy, false).as_deref(),
+            Some("cd '/work/app' && agentdocker agy -- --conversation conv-switched")
+        );
+        agy.conversation = Some("bad;id".into());
+        assert_eq!(
+            crate::send_readiness::antigravity_resume_command(&agy, false),
+            None
+        );
+
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let mut codex = AgentRecord::new(
+            AgentSpec {
+                name: "codex-1".into(),
+                runtime: "codex".into(),
+                workdir: Some("/work/app".into()),
+                labels: [("session_id".into(), uuid.into())].into(),
+                ..Default::default()
+            },
+            false,
+            born(),
+        );
+        assert_eq!(
+            crate::send_readiness::codex_live_resume_command(&codex, false).as_deref(),
+            Some(
+                "cd '/work/app' && agentdocker codex --resume 11111111-2222-4333-8444-555555555555"
+            )
+        );
+        codex
+            .spec
+            .labels
+            .insert("session_id".into(), "not-a-uuid".into());
+        assert_eq!(
+            crate::send_readiness::codex_live_resume_command(&codex, false),
+            None
+        );
+    }
+
+    #[test]
+    fn first_turn_notice_and_deaf_typed_launch_share_one_readiness_decision() {
+        let birth = born();
+        let now = birth + chrono::Duration::minutes(5);
+        let checkout = if cfg!(windows) {
+            r"C:\work\app"
+        } else {
+            "/work/app"
+        };
+        let make = |runtime: &str, session_id: &str, managed: bool| {
+            let mut agent = AgentRecord::new(
+                AgentSpec {
+                    name: format!("{runtime}-1"),
+                    runtime: runtime.into(),
+                    workdir: Some(checkout.into()),
+                    labels: [("session_id".into(), session_id.into())].into(),
+                    ..Default::default()
+                },
+                managed,
+                birth,
+            );
+            agent.status = AgentStatus::Running;
+            agent.started_at = Some(birth);
+            agent.process_started_at = Some(birth);
+            agent.project = Some(crate::ProjectRef::directory(checkout));
+            agent.adapter_contacts.insert(
+                AdapterKind::Hooks,
+                AdapterContact {
+                    process_started_at: birth,
+                    observed_at: now,
+                },
+            );
+            agent
+        };
+
+        // Plain Claude without channel flag -> NoIdleWake; with channel flag or managed -> None.
+        let plain_claude = make("claude-code", "conv-claude", false);
+        let claude_cmd =
+            crate::send_readiness::claude_resume_command(&plain_claude, cfg!(windows)).unwrap();
+        let claude_decision = decide(&plain_claude, now, None);
+        assert!(is_deaf_typed_launch(&plain_claude, &claude_decision));
+        assert_eq!(
+            first_turn_notice(&plain_claude, now, false),
+            Some(FirstTurnNotice::NoIdleWake {
+                command: claude_cmd.clone()
+            })
+        );
+        assert_eq!(
+            claude_decision.guidance("claude-code", &plain_claude.id),
+            no_idle_wake_notice(&claude_cmd)
+        );
+        assert_eq!(
+            fix_notice(&claude_decision),
+            Some(no_idle_wake_notice(&claude_cmd))
+        );
+        assert_eq!(first_turn_notice(&plain_claude, now, true), None);
+        let managed_claude = make("claude-code", "conv-claude", true);
+        assert_eq!(first_turn_notice(&managed_claude, now, false), None);
+        assert!(!is_deaf_typed_launch(
+            &managed_claude,
+            &decide(&managed_claude, now, None)
+        ));
+
+        // Plain Codex with UUID -> NoIdleWake; with unreported channel or ready delivery -> None.
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let plain_codex = make("codex", uuid, false);
+        let codex_cmd =
+            crate::send_readiness::codex_live_resume_command(&plain_codex, cfg!(windows)).unwrap();
+        let codex_decision = decide(&plain_codex, now, None);
+        assert!(is_deaf_typed_launch(&plain_codex, &codex_decision));
+        assert_eq!(
+            first_turn_notice(&plain_codex, now, false),
+            Some(FirstTurnNotice::NoIdleWake {
+                command: codex_cmd.clone()
+            })
+        );
+        assert_eq!(
+            codex_decision.guidance("codex", &plain_codex.id),
+            no_idle_wake_notice(&codex_cmd)
+        );
+        assert_eq!(first_turn_notice(&plain_codex, now, true), None);
+
+        // Plain Antigravity (Unix): unwrapped without standby -> NoIdleWake; wrapped -> None;
+        // plainly resumed with carried standby -> StandbyLimit (never NoIdleWake) and words show bound immediately.
+        if !cfg!(windows) {
+            let mut plain_agy = make("antigravity", "conv-agy", false);
+            // Even before Hooks contact is recorded on the daemon, first_turn_notice simulates it.
+            plain_agy.adapter_contacts.clear();
+            let agy_cmd =
+                crate::send_readiness::antigravity_resume_command(&plain_agy, false).unwrap();
+            assert_eq!(
+                first_turn_notice(&plain_agy, now, false),
+                Some(FirstTurnNotice::NoIdleWake {
+                    command: agy_cmd.clone()
+                })
+            );
+            assert_eq!(first_turn_notice(&plain_agy, now, true), None);
+
+            plain_agy.adapter_contacts.insert(
+                AdapterKind::Hooks,
+                AdapterContact {
+                    process_started_at: birth,
+                    observed_at: now,
+                },
+            );
+            assert!(is_deaf_typed_launch(
+                &plain_agy,
+                &decide(&plain_agy, now, None)
+            ));
+
+            let mut resumed_agy = plain_agy.clone();
+            resumed_agy.standby = Some(crate::agent::Standby {
+                bound_secs: 28_800,
+                set_by: "user".into(),
+                launched: false,
+                standing_by: None,
+                listening_until: None,
+                ended: None,
+            });
+            let carried_decision = decide(&resumed_agy, now, None);
+            assert_eq!(carried_decision.state, State::WaitsForPrompt);
+            assert_eq!(crate::agent::standby_clock(&resumed_agy, now), None);
+            assert_eq!(
+                carried_decision.state.words(&resumed_agy, now),
+                "Messages may wait for its next prompt · stands by 8h after turn"
+            );
+            assert!(!is_deaf_typed_launch(&resumed_agy, &carried_decision));
+            assert_eq!(
+                first_turn_notice(&resumed_agy, now, false),
+                Some(FirstTurnNotice::StandbyLimit {
+                    bound_secs: 28_800,
+                    command: agy_cmd.clone()
+                })
+            );
+            assert_eq!(
+                carried_decision.guidance("antigravity", &resumed_agy.id),
+                standby_limit_notice(28_800, &agy_cmd)
+            );
+            assert_eq!(
+                fix_notice(&carried_decision),
+                Some(standby_limit_notice(28_800, &agy_cmd))
+            );
+            assert_eq!(first_turn_notice(&resumed_agy, now, true), None);
+        }
+
+        // OpenCode and ended sessions never trigger first_turn_notice or deaf_typed_launch.
+        let oc = make("opencode", "conv-oc", false);
+        assert_eq!(first_turn_notice(&oc, now, false), None);
+        assert!(!is_deaf_typed_launch(&oc, &decide(&oc, now, None)));
+        let mut ended = plain_claude;
+        ended.status = AgentStatus::Exited { code: Some(0) };
+        assert_eq!(first_turn_notice(&ended, now, false), None);
+        assert!(!is_deaf_typed_launch(&ended, &decide(&ended, now, None)));
     }
 }

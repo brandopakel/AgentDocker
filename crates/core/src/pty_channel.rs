@@ -35,6 +35,12 @@ use crate::typing::{self, Hold};
 use crate::wait::{ReportedActivity, TurnEndKind};
 use crate::{AgentRecord, MessageId};
 
+/// Environment variable set on the `agy` child spawned by `agentdocker agy`'s
+/// owned-PTY wrapper, carrying the wrapper's own PID. Hooks treat the session
+/// as wrapped only when `agy`'s direct parent PID equals this value (never for
+/// a nested child or a reparented process after the wrapper exits).
+pub const PTY_CHANNEL_WRAPPER_ENV: &str = "AGENTDOCKER_PTY_CHANNEL_WRAPPER";
+
 /// The fixed, slash-free prompt line the PTY channel writes to wake an idle
 /// session so its `PreInvocation(0)` hook delivers queued messages.
 pub const PTY_WAKE_LINE: &str = "[AgentDocker wake] Read queued messages.";

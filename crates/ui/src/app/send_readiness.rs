@@ -282,7 +282,11 @@ impl App {
                 .into(),
             );
         }
-        let hint = small(decision.hint(), c);
+        let hint = small(
+            agentdocker_core::readiness::fix_notice(&decision)
+                .unwrap_or_else(|| decision.hint().to_owned()),
+            c,
+        );
         if let Some(command) = decision.command(&agent.spec.runtime) {
             return Some(
                 column![
@@ -447,7 +451,7 @@ mod tests {
             .control(&format!("reconnect-copy-inspector-{}", agent.id))
             .expect("copy");
         assert_eq!((copy.1.as_str(), copy.3), ("Copy command", true));
-        assert!(view.reads("Quit it, then run this in a terminal."));
+        assert!(view.reads(&agentdocker_core::readiness::no_idle_wake_notice(&command)));
         assert!(!view.reads("Copy instructions") && !view.reads("After saving work"));
         assert!(
             view.control(&format!("reconnect-{}", agent.id)).is_none(),
@@ -593,7 +597,9 @@ mod tests {
                 decision.fix == Fix::LaunchLive
             );
             let view = seen(app.fix_view(agent, "tools", c).unwrap());
-            assert!(view.reads(decision.hint()), "{}", agent.spec.name);
+            let expected_hint = agentdocker_core::readiness::fix_notice(&decision)
+                .unwrap_or_else(|| decision.hint().to_owned());
+            assert!(view.reads(&expected_hint), "{}", agent.spec.name);
             if let Some(command) = decision.command(&agent.spec.runtime) {
                 assert!(view.reads(&command), "{}", agent.spec.name);
             }
@@ -740,5 +746,98 @@ mod tests {
                 "agentdocker attach claude-lead"
             ))
         );
+    }
+
+    #[test]
+    fn unwrapped_antigravity_and_codex_show_copy_command_shared_notice_and_carried_standby() {
+        let birth = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let c = Colors::new(false);
+
+        // 1. Plain Codex with UUID -> Copy command + shared no_idle_wake_notice.
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let mut codex = session("codex");
+        codex.spec.labels.insert("session_id".into(), uuid.into());
+        codex.process_started_at = Some(birth);
+        codex.adapter_contacts.insert(
+            agentdocker_core::AdapterKind::Hooks,
+            agentdocker_core::AdapterContact {
+                process_started_at: birth,
+                observed_at: chrono::Utc::now(),
+            },
+        );
+        let codex_app = app(vec![codex.clone()]);
+        let codex_cmd =
+            agentdocker_core::send_readiness::codex_live_resume_command(&codex, cfg!(windows))
+                .unwrap();
+        let codex_row = seen(codex_app.session_rows(&[&codex], c));
+        assert!(codex_row.reads("Copy command"));
+        let codex_view = seen(codex_app.fix_view(&codex, "details", c).unwrap());
+        assert!(codex_view.reads(&codex_cmd));
+        assert!(
+            codex_view.reads(&agentdocker_core::readiness::no_idle_wake_notice(
+                &codex_cmd
+            ))
+        );
+
+        // Plain Codex without UUID falls back to "Start a live Codex".
+        let mut codex_no_uuid = session("codex");
+        codex_no_uuid
+            .spec
+            .labels
+            .insert("session_id".into(), "not-a-uuid".into());
+        let no_uuid_app = app(vec![codex_no_uuid.clone()]);
+        let no_uuid_view = seen(no_uuid_app.fix_view(&codex_no_uuid, "details", c).unwrap());
+        assert!(no_uuid_view.reads("Start a live Codex"));
+
+        // 2. Antigravity (Unix): unwrapped without standby vs resumed with carried standby.
+        if !cfg!(windows) {
+            let mut agy = session("antigravity");
+            agy.process_started_at = Some(birth);
+            agy.adapter_contacts.insert(
+                agentdocker_core::AdapterKind::Hooks,
+                agentdocker_core::AdapterContact {
+                    process_started_at: birth,
+                    observed_at: chrono::Utc::now(),
+                },
+            );
+            let agy_cmd =
+                agentdocker_core::send_readiness::antigravity_resume_command(&agy, false).unwrap();
+            let agy_app = app(vec![agy.clone()]);
+            let agy_row = seen(agy_app.session_rows(&[&agy], c));
+            assert!(agy_row.reads("Copy command"));
+            let agy_view = seen(agy_app.fix_view(&agy, "details", c).unwrap());
+            assert!(agy_view.reads(&agy_cmd));
+            assert!(agy_view.reads(&agentdocker_core::readiness::no_idle_wake_notice(&agy_cmd)));
+
+            // Carried standby shows the bound immediately on chip & row and uses standby_limit_notice.
+            agy.standby = Some(agentdocker_core::agent::Standby {
+                bound_secs: 28_800,
+                set_by: "user".into(),
+                launched: false,
+                standing_by: None,
+                listening_until: None,
+                ended: None,
+            });
+            let carried_app = app(vec![agy.clone()]);
+            let chip = carried_app.input_readiness(&agy).chip_for("chip", &agy);
+            assert_eq!(
+                chip.words,
+                "Messages may wait for its next prompt · stands by 8h after turn"
+            );
+            let carried_row = seen(carried_app.session_rows(&[&agy], c));
+            assert!(
+                carried_row
+                    .reads("Messages may wait for its next prompt · stands by 8h after turn")
+            );
+            assert!(carried_row.reads("Copy command"));
+            let carried_view = seen(carried_app.fix_view(&agy, "details", c).unwrap());
+            assert!(carried_view.reads(&agy_cmd));
+            assert!(
+                carried_view.reads(&agentdocker_core::readiness::standby_limit_notice(
+                    28_800, &agy_cmd
+                ))
+            );
+            assert!(!carried_view.reads("cannot wake"));
+        }
     }
 }

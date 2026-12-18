@@ -313,14 +313,16 @@ impl App {
             ));
         }
         if let Some(command) = decision.command(&agent.spec.runtime) {
+            let tooltip = agentdocker_core::readiness::fix_notice(decision)
+                .unwrap_or_else(|| format!("{}\n{command}", decision.hint()));
             return Some(tip(
                 action(
                     format!("reconnect-copy-row-{id}"),
                     "Copy command",
-                    Some(Message::CopyGuidance(command.clone())),
+                    Some(Message::CopyGuidance(command)),
                     false,
                 ),
-                format!("{}\n{command}", decision.hint()),
+                tooltip,
                 c,
             ));
         }

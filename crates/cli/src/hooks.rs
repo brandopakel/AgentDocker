@@ -240,6 +240,11 @@ pub struct ClaudeCodeArgs {
     /// session's start said).
     #[arg(skip)]
     pub memory_home: Option<PathBuf>,
+    /// Whether the current host process already carries its live-wake channel
+    /// even before the channel reports in (Claude's channel flag before MCP
+    /// connects, or `agy` directly under `agentdocker agy` before PTY binds).
+    #[arg(skip)]
+    pub has_unreported_channel: bool,
 }
 
 impl ClaudeCodeArgs {
@@ -882,6 +887,25 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 undecided: RefCell::new(None),
                 cached_agent: RefCell::new(record.clone().filter(|agent| agent.status.is_live())),
             };
+            opts.has_unreported_channel =
+                matches!(
+                    (
+                        event.hook_event_name.as_str(),
+                        event.invocation_num.unwrap_or(0)
+                    ),
+                    ("SessionStart", _) | ("PreInvocation", 0)
+                ) && std::env::var(agentdocker_core::pty_channel::PTY_CHANNEL_WRAPPER_ENV)
+                    .ok()
+                    .and_then(|env_val| {
+                        let pid = host_pid()?;
+                        let table = agentdocker_host::procinfo::processes().ok()?;
+                        Some(crate::pty_channel::wrapped_by_pty_channel(
+                            pid,
+                            Some(&env_val),
+                            &table,
+                        ))
+                    })
+                    .unwrap_or(false);
             let (ran, timed_out) = if found_timed_out {
                 let err = anyhow::anyhow!(
                     "coordination exceeded the {} hook budget: deadline has elapsed",
@@ -1079,6 +1103,10 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 undecided: RefCell::new(None),
                 cached_agent: RefCell::new(None),
             };
+            opts.has_unreported_channel = matches!(
+                input.hook_event_name.as_str(),
+                "SessionStart" | "UserPromptSubmit"
+            ) && crate::mcp::channel_opted_in(RUNTIME);
             let (ran, timed_out) =
                 run_bounded_claude_code(&delivery, &input, &opts, deadline, budget).await;
             let mut output = match ran {
@@ -3958,7 +3986,18 @@ async fn session_orientation<B: Backend>(
         orientation: Some(told::orientation_key(me, input.orientation_id())),
         memories: said,
     };
-    Ok(telling_with(context_output(event_name, text), telling))
+    let mut output = context_output(event_name, text);
+    if input.agent_id.is_none()
+        && input.source.as_deref() != Some("compact")
+        && let Some(notice) = agentdocker_core::readiness::first_turn_notice(
+            me,
+            chrono::Utc::now(),
+            opts.has_unreported_channel,
+        )
+    {
+        output["systemMessage"] = json!(notice.message());
+    }
+    Ok(telling_with(output, telling))
 }
 
 fn context_output(event: &str, text: String) -> Value {
@@ -4767,6 +4806,7 @@ mod tests {
             prompt_digest_entries: 5,
             prompt_digest_chars: 500,
             memory_home: None,
+            has_unreported_channel: false,
         }
     }
 
@@ -8423,6 +8463,7 @@ mod tests {
             prompt_digest_entries: 5,
             prompt_digest_chars: 500,
             memory_home: None,
+            has_unreported_channel: false,
         };
         let result = bounded_claude_code(&Never, &input, &opts).await;
         assert!(result.unwrap_err().to_string().contains("hook budget"));
@@ -10671,5 +10712,255 @@ mod tests {
                 .unwrap()
                 .contains("already live as agy-1")
         );
+    }
+
+    #[tokio::test]
+    async fn first_turn_notice_fires_for_unwrapped_claude_and_agy_and_skips_channel_managed_and_compact()
+     {
+        struct OrientationBackend(AgentRecord);
+        impl Backend for OrientationBackend {
+            async fn call(&self, request: Request) -> Result<Response> {
+                match request {
+                    Request::Inspect { .. } => Ok(Response::Agent {
+                        agent: self.0.clone(),
+                    }),
+                    Request::Register { .. } => Ok(Response::Agent {
+                        agent: self.0.clone(),
+                    }),
+                    Request::List { .. } => Ok(Response::Agents {
+                        agents: vec![self.0.clone()],
+                        aliases: Default::default(),
+                    }),
+                    Request::Inbox { .. } | Request::DeliveryQueue { .. } => {
+                        Ok(Response::Messages {
+                            messages: Vec::new(),
+                        })
+                    }
+                    Request::MemoryProfile { .. } => Ok(Response::Memories {
+                        memories: Vec::new(),
+                        left_out: Vec::new(),
+                    }),
+                    Request::Brief { .. }
+                    | Request::Journal { .. }
+                    | Request::Ping
+                    | Request::Report { .. }
+                    | Request::ReportActivity { .. }
+                    | Request::ReportAdapter { .. }
+                    | Request::RecordEmission { .. } => Ok(Response::Ok),
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        }
+
+        let birth = chrono::Utc::now() - chrono::Duration::seconds(5);
+        let checkout = std::env::temp_dir();
+        let make_record = |runtime: &str, name: &str, session_id: &str, managed: bool| {
+            let mut rec = AgentRecord::new(
+                AgentSpec {
+                    name: name.into(),
+                    runtime: runtime.into(),
+                    workdir: Some(checkout.clone()),
+                    labels: [("session_id".into(), session_id.into())].into(),
+                    ..AgentSpec::default()
+                },
+                managed,
+                birth,
+            );
+            rec.status = agentdocker_core::AgentStatus::Running;
+            rec.started_at = Some(birth);
+            rec.process_started_at = Some(birth);
+            rec.project = Some(agentdocker_core::ProjectRef::directory(&checkout));
+            rec
+        };
+
+        // 1. Plain Claude Code SessionStart -> emits shared no_idle_wake_notice.
+        let plain_claude = make_record("claude-code", "claude-plain", "conv-plain", false);
+        let expected_claude = agentdocker_core::readiness::no_idle_wake_notice(
+            &agentdocker_core::send_readiness::claude_resume_command(&plain_claude, cfg!(windows))
+                .unwrap(),
+        );
+        let mut start = input("SessionStart");
+        start.session_id = "conv-plain".into();
+        start.cwd = Some(checkout.clone());
+        let out = claude_code(&OrientationBackend(plain_claude.clone()), &start, &opts())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["systemMessage"], expected_claude);
+
+        // 2. Claude Code with channel flag before MCP reports -> never emits notice.
+        let with_flag = ClaudeCodeArgs {
+            has_unreported_channel: true,
+            ..opts()
+        };
+        let out = claude_code(
+            &OrientationBackend(plain_claude.clone()),
+            &start,
+            &with_flag,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(out.get("systemMessage").is_none());
+
+        // 3. Managed Claude Code -> never emits notice.
+        let managed_claude = make_record("claude-code", "claude-managed", "conv-plain", true);
+        let out = claude_code(&OrientationBackend(managed_claude), &start, &opts())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(out.get("systemMessage").is_none());
+
+        // 4. Compaction -> never repeats notice.
+        let mut compact = start.clone();
+        compact.source = Some("compact".into());
+        let out = claude_code(&OrientationBackend(plain_claude), &compact, &opts())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(out.get("systemMessage").is_none());
+
+        // 5. Antigravity (Unix): unwrapped plain agy emits NoIdleWake as user_markdown;
+        //    wrapped agy before PTY binds emits none; plainly resumed agy with carried standby
+        //    emits StandbyLimit once (never NoIdleWake) and enters standby on Stop at turn 1 end.
+        if !cfg!(windows) {
+            let plain_agy = make_record("antigravity", "agy-plain", "conv-agy", false);
+            let agy_cmd =
+                agentdocker_core::send_readiness::antigravity_resume_command(&plain_agy, false)
+                    .unwrap();
+            let agy_start_event = antigravity::Event {
+                conversation_id: "conv-agy".into(),
+                cwd: Some(checkout.clone()),
+                hook_event_name: "SessionStart".into(),
+                ..Default::default()
+            };
+            let antigravity::Step::Engine(agy_start_input) = agy_start_event.step().unwrap() else {
+                panic!("engine step");
+            };
+            let out = claude_code(
+                &OrientationBackend(plain_agy.clone()),
+                &agy_start_input,
+                &opts(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let expected_agy = agentdocker_core::readiness::no_idle_wake_notice(&agy_cmd);
+            assert_eq!(out["systemMessage"], expected_agy);
+            let rendered = agy_start_event.answer(Some(&out)).unwrap();
+            assert_eq!(
+                rendered["injectSteps"][1]["systemMessage"]["metadata"]["user_markdown"],
+                expected_agy
+            );
+            assert_eq!(
+                rendered["injectSteps"][1]["systemMessage"]["systemMessage"],
+                format!(
+                    "AgentDocker: Tell the person once in your reply, in these exact words: {expected_agy}"
+                )
+            );
+
+            // Wrapped agy before PTY channel binds -> no systemMessage / no user_markdown.
+            let out_wrapped = claude_code(
+                &OrientationBackend(plain_agy.clone()),
+                &agy_start_input,
+                &with_flag,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(out_wrapped.get("systemMessage").is_none());
+            let rendered_wrapped = agy_start_event.answer(Some(&out_wrapped)).unwrap();
+            assert_eq!(rendered_wrapped["injectSteps"].as_array().unwrap().len(), 1);
+
+            // Plainly resumed agy with carried standby -> StandbyLimit once on PreInvocation(0),
+            // never NoIdleWake, nothing on turn 2, and Stop enters standby with carried bound.
+            let mut resumed_agy = plain_agy;
+            resumed_agy.standby = Some(agentdocker_core::agent::Standby {
+                bound_secs: 28_800,
+                set_by: "user".into(),
+                launched: false,
+                standing_by: None,
+                listening_until: None,
+                ended: None,
+            });
+            let home = tempfile::tempdir().unwrap();
+            let home_opts = ClaudeCodeArgs {
+                memory_home: Some(home.path().to_path_buf()),
+                ..opts()
+            };
+            let pre_event = antigravity::Event {
+                conversation_id: "conv-agy".into(),
+                cwd: Some(checkout.clone()),
+                hook_event_name: "PreInvocation".into(),
+                invocation_num: Some(0),
+                last_user_input: Some("ready".into()),
+                ..Default::default()
+            };
+            let antigravity::Step::Engine(pre_input) = pre_event.step().unwrap() else {
+                panic!("engine step");
+            };
+            let mut turn1 = claude_code(
+                &OrientationBackend(resumed_agy.clone()),
+                &pre_input,
+                &home_opts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let expected_standby =
+                agentdocker_core::readiness::standby_limit_notice(28_800, &agy_cmd);
+            assert_eq!(turn1["systemMessage"], expected_standby);
+            assert!(
+                !turn1["systemMessage"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot wake")
+            );
+            take_telling(&mut turn1).unwrap().delivered(home.path());
+
+            // Turn 2 must not repeat the standby-limit notice.
+            let turn2 = claude_code(
+                &OrientationBackend(resumed_agy.clone()),
+                &pre_input,
+                &home_opts,
+            )
+            .await
+            .unwrap();
+            assert!(
+                turn2
+                    .as_ref()
+                    .and_then(|v| v.get("systemMessage"))
+                    .is_none()
+            );
+
+            // End of turn 1: Stop sees the carried bound and enters standby.
+            let stop_event = antigravity::Event {
+                conversation_id: "conv-agy".into(),
+                cwd: Some(checkout.clone()),
+                hook_event_name: "Stop".into(),
+                termination_reason: Some("NO_TOOL_CALL".into()),
+                fully_idle: Some(true),
+                ..Default::default()
+            };
+            let antigravity::Step::Engine(stop_input) = stop_event.step().unwrap() else {
+                panic!("engine step");
+            };
+            let mut stood_by_bound = None;
+            let (answer, _, _) = finish_antigravity_turn(
+                &OrientationBackend(resumed_agy.clone()),
+                &stop_event,
+                &stop_input,
+                None,
+                Some(&resumed_agy),
+                chrono::Utc::now(),
+                |rec| {
+                    stood_by_bound = rec.standby.as_ref().map(|s| s.bound_secs);
+                    async { Some(json!({"decision": "continue", "reason": "woke"})) }
+                },
+            )
+            .await;
+            assert_eq!(stood_by_bound, Some(28_800));
+            assert_eq!(answer.unwrap()["decision"], "continue");
+        }
     }
 }
