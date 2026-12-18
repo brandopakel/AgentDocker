@@ -800,6 +800,11 @@ pub mod tmux {
             if said.starts_with("no server running on") || said.starts_with("error connecting to") {
                 return Removal::NotReached { now: None };
             }
+            if said == "server exited unexpectedly" {
+                return unknown(
+                    "tmux lost the connection before confirming whether it removed the pane".into(),
+                );
+            }
             return unknown(format!("tmux refused the removal: {said}"));
         }
         let mut lines = out.stdout.lines();
@@ -1180,6 +1185,39 @@ pub mod tmux {
             );
         }
 
+        #[test]
+        fn a_lost_server_cannot_confirm_what_it_did() {
+            let lost = "server exited unexpectedly\n";
+            let unknown = Removal::Unknown {
+                why: "tmux lost the connection before confirming whether it removed the pane"
+                    .into(),
+            };
+            for stdout in ["", "server 987 1700000000\npane %12 4321\n"] {
+                assert_eq!(
+                    read_removal(&launched(), exited(false, stdout, lost)),
+                    unknown
+                );
+            }
+            for stdout in ["", "%12\t4321\t987"] {
+                assert!(matches!(
+                    classify(exited(false, stdout, lost)),
+                    Launch::Indeterminate { pane: None, .. }
+                ));
+            }
+            assert!(matches!(
+                classify(exited(false, LINE, lost)),
+                Launch::Indeterminate { pane: Some(pane), .. } if pane == launched()
+            ));
+            // Additional diagnostics still take the general failure path.
+            let other = "server exited unexpectedly\nanother error";
+            assert_eq!(
+                read_removal(&launched(), exited(false, "", other)),
+                Removal::Unknown {
+                    why: format!("tmux refused the removal: {other}")
+                }
+            );
+        }
+
         /// A removal's answer, read strictly from each form it can take.
         #[test]
         fn a_removal_is_read_from_the_whole_answer() {
@@ -1277,20 +1315,21 @@ pub mod tmux {
                     .output()
                     .unwrap()
             }
-            /// End `server` and wait until its process is gone: a client
-            /// started while it is still exiting can reach it and be told
-            /// "server exited unexpectedly" instead of finding none.
-            fn end(&self, server: Server) {
+            /// A newly forked pane can still hold the listener after the
+            /// server exits. The socket file itself can outlive both.
+            fn end(&self, launch: &Launched) {
                 let _ = self.tmux(&["kill-server"]);
                 let until = std::time::Instant::now() + Duration::from_secs(10);
-                while crate::procinfo::alive(server.pid) {
+                while crate::procinfo::alive(launch.server.pid) {
                     assert!(
                         std::time::Instant::now() < until,
                         "the tmux server ({}) did not end",
-                        server.pid
+                        launch.server.pid
                     );
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                #[cfg(unix)]
+                wait_for_listener_exit(&launch.socket, until);
             }
             fn launch(&self, session: &str) -> Launched {
                 let launch = launch_with(
@@ -1310,6 +1349,43 @@ pub mod tmux {
                         launched
                     }
                     other => panic!("{other:?}"),
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        fn wait_for_listener_exit(socket: &Path, until: std::time::Instant) {
+            use std::io::{ErrorKind, Read};
+            use std::os::unix::net::UnixStream;
+
+            loop {
+                let mut stream = match UnixStream::connect(socket) {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                        ) =>
+                    {
+                        return;
+                    }
+                    Err(e) => panic!("probing {socket:?} after kill-server: {e}"),
+                    Ok(stream) => stream,
+                };
+                // Wait for this connection to drop before trying another.
+                // No tmux command is sent, and probes cannot fill the backlog.
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "{socket:?} still accepts connections after kill-server"
+                );
+                stream.set_read_timeout(Some(left)).unwrap();
+                match stream.read(&mut [0]) {
+                    Ok(0) => {}
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+                    Err(e) => {
+                        panic!("{socket:?} still accepted a connection after kill-server: {e}")
+                    }
+                    Ok(_) => panic!("{socket:?} answered after kill-server"),
                 }
             }
         }
@@ -1350,7 +1426,7 @@ pub mod tmux {
             // The server ends; a successor at the same socket reuses `%0`
             // and the name.
             let first = server.launch("again");
-            server.end(first.server);
+            server.end(&first);
             let successor = server.launch("again");
             assert_eq!(successor.socket, first.socket);
             assert_ne!(successor.server, first.server);
@@ -1441,7 +1517,7 @@ pub mod tmux {
                 return;
             };
             let launched = server.launch("probe");
-            server.end(launched.server);
+            server.end(&launched);
             assert_eq!(
                 remove_launched(&launched),
                 Removal::NotReached { now: None }
