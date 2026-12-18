@@ -9,9 +9,9 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-fn cli(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agentdocker"))
-        .args(args)
+fn command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentdocker"));
+    command
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
@@ -21,9 +21,12 @@ fn cli(root: &Path, args: &[&str]) -> Output {
         .env("AGENTDOCKER_NO_AUTOSTART", "1")
         .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
         .env("SHELL", "/bin/zsh")
-        .env("PATH", root.join("empty-bin"))
-        .output()
-        .unwrap()
+        .env("PATH", root.join("empty-bin"));
+    command
+}
+
+fn cli(root: &Path, args: &[&str]) -> Output {
+    command(root).args(args).output().unwrap()
 }
 
 fn success(output: Output) -> Output {
@@ -526,4 +529,188 @@ fn blocked_apply_and_undo_under_config_lock_contention_leave_receipt_unchanged()
     let undone = value(root, &["setup", "--undo", &id, "--json"]);
     assert_eq!(undone["phase"], "undone");
     assert_eq!(fs::read_to_string(&config).unwrap(), before);
+}
+
+#[test]
+fn shell_last_line_distinguishes_preview_apply_no_change_and_refusal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let rc = root.join(".zshrc");
+    let before = "# private-example\n";
+    fs::write(&rc, before).unwrap();
+    let preview = success(cli(root, &["setup", "--shell"]));
+    let stdout = String::from_utf8(preview.stdout).unwrap();
+    let id = stdout.trim();
+    uuid::Uuid::parse_str(id).unwrap();
+    assert_eq!(stdout, format!("{id}\n"));
+    let report = String::from_utf8(preview.stderr).unwrap();
+    assert_eq!(
+        report.lines().last().unwrap(),
+        format!("Nothing changed. To install the wrappers, run `agentdocker setup --apply {id}`.")
+    );
+    assert_eq!(fs::read_to_string(&rc).unwrap(), before);
+    let health = || value(root, &["setup", "--health", "--json"])["shell_status"].clone();
+    assert_eq!(
+        health()["message"],
+        format!("Nothing is installed yet. Run `agentdocker setup --apply {id}`.")
+    );
+    let installed = format!(
+        "The wrappers are in {}. New terminals that read this file load them.",
+        rc.display()
+    );
+    for args in [&["setup", "--apply", id][..], &["setup", "--shell"]] {
+        let output = success(cli(root, args));
+        assert_eq!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+            installed
+        );
+    }
+    assert_eq!(health()["message"], installed);
+    // Even a matching PID cannot turn this test process into a shell.
+    let output = success(
+        command(root)
+            .args(["setup", "--health", "--json"])
+            .env(
+                "AGENTDOCKER_SHELL_WRAPPERS",
+                format!("v1:zsh:{}", std::process::id()),
+            )
+            .output()
+            .unwrap(),
+    );
+    let non_shell: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(non_shell["shell_status"]["message"], installed);
+    let undo = success(cli(root, &["setup", "--undo", id]));
+    assert!(!String::from_utf8_lossy(&undo.stderr).contains(&installed));
+    assert_eq!(fs::read_to_string(&rc).unwrap(), before);
+    let plan = value(root, &["setup", "--shell", "--json"]);
+    assert_eq!(plan["phase"], "prepared");
+    assert!(plan.get("shell_status").is_none());
+    fs::write(&rc, "# edited after preview\n").unwrap();
+    let stale = health();
+    assert_eq!(
+        stale["message"],
+        "The saved shell plan no longer matches. Run `agentdocker setup --shell` again."
+    );
+    assert!(!stale.to_string().contains("private-example"));
+    let refused = cli(root, &["setup", "--apply", plan["id"].as_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains(&installed));
+    assert_eq!(fs::read_to_string(&rc).unwrap(), "# edited after preview\n");
+}
+
+#[test]
+fn both_older_blocks_offer_an_upgrade_and_undo_restores_the_original() {
+    use agentdocker_host::runtimes::shell;
+    let previous = shell::block("zsh").replace("export AGENTDOCKER_SHELL_WRAPPERS=v1:zsh:$$\n", "");
+    for (old, all_three) in [
+        (previous, true),
+        (shell::legacy_blocks("zsh")[0].clone(), false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rc = root.join(".zshrc");
+        let original = format!("# before\n{old}# after\n");
+        fs::write(&rc, &original).unwrap();
+        let report = &value(root, &["setup", "--health", "--json"])["shell_status"];
+        assert_eq!(report["installed"], all_three);
+        assert_eq!(
+            report["message"],
+            format!(
+                "The AgentDocker block in {} is an older version. Run `agentdocker setup --shell` to preview an update.",
+                rc.display()
+            )
+        );
+        let plan = value(root, &["setup", "--shell", "--json"]);
+        assert_eq!(plan["phase"], "prepared");
+        assert_eq!(fs::read_to_string(&rc).unwrap(), original);
+        let id = plan["id"].as_str().unwrap();
+        success(cli(root, &["setup", "--apply", id]));
+        assert_eq!(
+            fs::read_to_string(&rc).unwrap(),
+            format!("# before\n{}# after\n", shell::block("zsh"))
+        );
+        success(cli(root, &["setup", "--undo", id]));
+        assert_eq!(fs::read_to_string(&rc).unwrap(), original);
+    }
+}
+
+#[test]
+fn shell_diagnostics_only_offer_the_latest_preview_for_the_selected_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let rc = root.join(".zshrc");
+    let older = value(root, &["setup", "--shell", "--json"]);
+    let receipt = root
+        .join("state/setup")
+        .join(format!("{}.json", older["id"].as_str().unwrap()));
+    // Give the first receipt a distinct earlier time even on a coarse filesystem.
+    fs::File::options()
+        .write(true)
+        .open(&receipt)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    let preview = |dot: &Path| {
+        let output = success(
+            command(root)
+                .env("ZDOTDIR", dot)
+                .args(["setup", "--shell", "--json"])
+                .output()
+                .unwrap(),
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let newest = preview(Path::new("relative"));
+    assert_eq!(newest["changes"][0]["path"], serde_json::json!(rc));
+    let dot = root.join("another directory");
+    let other = preview(&dot);
+    assert_eq!(
+        other["changes"][0]["path"],
+        serde_json::json!(dot.join(".zshrc"))
+    );
+    let health = value(root, &["setup", "--health", "--json"]);
+    assert_eq!(
+        health["shell_status"]["message"],
+        format!(
+            "Nothing is installed yet. Run `agentdocker setup --apply {}`.",
+            newest["id"].as_str().unwrap()
+        )
+    );
+    let id = other["id"].as_str().unwrap();
+    let applied = success(cli(root, &["setup", "--apply", id]));
+    assert_eq!(
+        String::from_utf8(applied.stderr)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+        format!(
+            "The wrappers are in {}. New terminals that read this file load them.",
+            dot.join(".zshrc").display()
+        )
+    );
+    assert!(dot.join(".zshrc").exists());
+    assert!(!rc.exists());
+    success(cli(root, &["setup", "--undo", id]));
+    assert!(!dot.join(".zshrc").exists());
+    let unknown = success(
+        command(root)
+            .env("SHELL", "/bin/tcsh")
+            .args(["setup", "--shell"])
+            .output()
+            .unwrap(),
+    );
+    let stderr = String::from_utf8(unknown.stderr).unwrap();
+    assert!(
+        stderr
+            .lines()
+            .last()
+            .unwrap()
+            .contains("not one `setup --shell` knows")
+    );
+    assert!(!stderr.contains("--apply"));
 }

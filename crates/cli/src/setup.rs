@@ -805,6 +805,7 @@ mod tests {
             app_dirs: vec![],
             browser_dirs: vec![],
             shell: None,
+            zdotdir: None,
             versions: false,
             hook_stamps: None,
         };

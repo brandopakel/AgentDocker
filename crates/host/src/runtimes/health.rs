@@ -453,6 +453,7 @@ mod tests {
             desktop_dirs: vec![],
             browser_dirs: vec![],
             shell: None,
+            zdotdir: None,
             versions: false,
             hook_stamps: None,
         };

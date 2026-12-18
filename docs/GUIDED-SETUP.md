@@ -52,6 +52,34 @@ documented loader; desktop inventory alone does not imply skill support.
 Provider trust, skill policy and tool permissions still apply. No AGENTS.md,
 CLAUDE.md or global approval settings are rewritten.
 
+## Terminal wrappers
+
+`agentdocker setup --shell` leaves the startup file unchanged. Its last line
+gives the exact `agentdocker setup --apply PLAN_ID` command. The ID stays
+alone on stdout for scripts. After applying, or if the current block is
+already there, setup names the file that new terminals must read. The plan
+and undo use the path selected at preview time, including an absolute
+`ZDOTDIR` exported for zsh. A relative or unset value selects `~/.zshrc`.
+
+`setup --health` and `runtimes` inspect the caller's startup file without
+executing it. A pending preview is actionable only if the recorded target,
+contents and executable still pass the apply checks. A stale preview needs
+a fresh `setup --shell`. The CLI opens the candidate receipt read-only for
+this comparison and keeps its contents private.
+
+The block exports `AGENTDOCKER_SHELL_WRAPPERS` with its version, shell name
+and process ID. Only a matching interactive parent counts as having loaded
+it. A child that inherits the value cannot claim its parent's load. Apps and
+scripts get the file result alone. This marker grants no permissions.
+Older blocks can be upgraded through the same preview, apply and undo steps.
+
+In JSON the CLI adds `shell_status` to the health report and to each
+guided-start tool in the `runtimes` array. Its `installed` flag means the
+selected file has all three wrappers. Its `message` describes the caller's
+result. When this shell has yet to load the block, `check` gives the
+in-shell command from the [guide](GUIDE.md). The daemon's `shell` field
+continues to describe the file it inspected.
+
 ## The git pre-commit backstop
 
 `agentdocker setup --git-hook`, run inside a repository, plans one change to

@@ -1,6 +1,6 @@
 //! The person's shell: guided terminal start and idle wake when typing
 //! `claude`, `codex`, or `agy` in an interactive terminal. `agentdocker setup
-//! --shell` writes one marked block in the shell's startup file and can take
+//! --shell` previews one marked block in the shell's startup file. Setup can take
 //! it back or upgrade earlier blocks in place.
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,8 @@ use super::Roots;
 
 pub const BEGIN: &str = "# >>> agentdocker >>>";
 pub const END: &str = "# <<< agentdocker <<<";
+pub const MARKER: &str = "AGENTDOCKER_SHELL_WRAPPERS";
+pub const MARKER_VERSION: &str = "v1";
 /// The flag Claude Code takes during the research preview, naming our
 /// MCP server entry.
 pub const CLAUDE_CHANNEL_FLAG: &str = "--dangerously-load-development-channels server:agentdocker";
@@ -21,7 +23,8 @@ pub const CLAUDE_CHANNEL_FLAG: &str = "--dangerously-load-development-channels s
 pub enum ShellState {
     Unsupported,
     Missing,
-    Legacy,
+    Legacy,       // Claude alone
+    BeforeMarker, // all three tools, without evidence of loading
     Current,
     Unverified,
 }
@@ -89,7 +92,10 @@ pub fn shell(roots: &Roots) -> Option<Shell> {
         .and_then(|n| n.to_str())
         .unwrap_or(name);
     let (name, rc) = match name {
-        "zsh" => ("zsh", roots.home.join(".zshrc")),
+        "zsh" => (
+            "zsh",
+            roots.zdotdir.as_ref().unwrap_or(&roots.home).join(".zshrc"),
+        ),
         "bash" => ("bash", roots.home.join(".bashrc")),
         "fish" => ("fish", roots.home.join(".config/fish/config.fish")),
         _ => return None,
@@ -119,6 +125,16 @@ pub fn legacy_blocks(shell: &str) -> Vec<String> {
 /// `agentdocker` is on `PATH` and falling straight back to `command <cli>`
 /// otherwise (never `|| command <cli>`, which would re-run after non-zero exit).
 pub fn block(shell: &str) -> String {
+    // Diagnostic evidence only. A nested shell may inherit this value,
+    // so the caller must also check the direct parent's PID and identity.
+    let marker = match shell {
+        "fish" => format!("set -gx {MARKER} {MARKER_VERSION}:fish:$fish_pid\n"),
+        _ => format!("export {MARKER}={MARKER_VERSION}:{shell}:$$\n"),
+    };
+    guided_block(shell, &marker)
+}
+
+fn guided_block(shell: &str, marker: &str) -> String {
     let wrapped: Vec<(&str, &str)> = RUNTIMES
         .iter()
         .filter(|spec| spec.launch_binding.is_some())
@@ -145,7 +161,7 @@ pub fn block(shell: &str) -> String {
             .join("\n"),
     };
     format!(
-        "{BEGIN} guided terminal start for claude, codex and agy (agentdocker setup --shell)\n{body}\n{END}\n"
+        "{BEGIN} guided terminal start for claude, codex and agy (agentdocker setup --shell)\n{body}\n{marker}{END}\n"
     )
 }
 
@@ -165,9 +181,14 @@ pub fn state(roots: &Roots) -> ShellState {
     let Some(shell) = shell(roots) else {
         return ShellState::Unsupported;
     };
-    match std::fs::read_to_string(&shell.rc) {
+    file_state(&shell)
+}
+
+pub fn file_state(shell: &Shell) -> ShellState {
+    match super::health::read_configuration(&shell.rc) {
         Ok(text) => match current_block(&text) {
             Some(found) if found == block(shell.name) => ShellState::Current,
+            Some(found) if found == guided_block(shell.name, "") => ShellState::BeforeMarker,
             Some(found) if legacy_blocks(shell.name).iter().any(|old| old == found) => {
                 ShellState::Legacy
             }
@@ -184,7 +205,7 @@ pub fn wiring(roots: &Roots) -> Wiring {
     match state(roots) {
         ShellState::Unsupported => Wiring::Unsupported,
         ShellState::Missing => Wiring::Missing,
-        ShellState::Legacy | ShellState::Current => Wiring::Wired,
+        ShellState::Legacy | ShellState::BeforeMarker | ShellState::Current => Wiring::Wired,
         ShellState::Unverified => Wiring::Unverified,
     }
 }
@@ -195,7 +216,7 @@ pub fn wiring_for(runtime: &str, roots: &Roots) -> Wiring {
     match state(roots) {
         ShellState::Unsupported => Wiring::Unsupported,
         ShellState::Missing => Wiring::Missing,
-        ShellState::Current => Wiring::Wired,
+        ShellState::BeforeMarker | ShellState::Current => Wiring::Wired,
         ShellState::Legacy => {
             if runtime == "claude-code" {
                 Wiring::Wired
@@ -261,8 +282,34 @@ mod tests {
             app_dirs: vec![],
             browser_dirs: vec![],
             shell: shell.map(str::to_owned),
+            zdotdir: None,
             versions: false,
             hook_stamps: None,
+        }
+    }
+
+    #[test]
+    fn each_shell_records_its_own_pid_and_keeps_the_previous_wrappers_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, marker) in [
+            ("zsh", "export AGENTDOCKER_SHELL_WRAPPERS=v1:zsh:$$"),
+            ("bash", "export AGENTDOCKER_SHELL_WRAPPERS=v1:bash:$$"),
+            (
+                "fish",
+                "set -gx AGENTDOCKER_SHELL_WRAPPERS v1:fish:$fish_pid",
+            ),
+        ] {
+            let roots = roots(Some(name), tmp.path());
+            let rc = shell(&roots).unwrap().rc;
+            std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
+            let current = block(name);
+            assert!(current.ends_with(&format!("{marker}\n{END}\n")));
+            let old = current.replace(&format!("{marker}\n"), "");
+            std::fs::write(&rc, &old).unwrap();
+            assert_eq!(state(&roots), ShellState::BeforeMarker);
+            assert_eq!(wiring_for("codex", &roots), Wiring::Wired);
+            assert_eq!(with_block(Some(&old), name), current);
+            assert_eq!(without_block(&old).as_deref(), Some(""));
         }
     }
 

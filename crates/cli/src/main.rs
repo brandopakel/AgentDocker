@@ -615,7 +615,7 @@ enum Command {
         /// Print a machine-readable plan or health report without configuration secrets.
         #[arg(long, conflicts_with = "dry_run")]
         json: bool,
-        /// Make every `claude` typed in a terminal carry the channel flag that lets AgentDocker wake it: a marked block in your shell's startup file, previewed like every other change.
+        /// Preview guided start and idle wake for `claude`, `codex` and `agy`. Run `agentdocker setup --apply <id>` to install the wrappers in your shell's startup file.
         #[arg(long, conflicts_with_all = ["dry_run", "runtimes", "health", "list", "show"])]
         shell: bool,
         /// Plan a marked block in this repository's git `pre-commit` hook that refuses a commit over a path another live agent holds; `--apply <id>` installs it, `--undo <id>` takes it back. A daemon that cannot be reached lets the commit through. With `--remove`, takes the block out at once.
@@ -4970,10 +4970,21 @@ async fn run() -> Result<()> {
                         &setup_dir,
                     );
                 }
+                // The daemon can inspect a file, but only this client can
+                // identify the invoking shell. Keep the wire type unchanged.
+                let shell = setup::guided::shell_status().inventory();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&runtimes)?);
+                    let mut rows = serde_json::to_value(&runtimes)?;
+                    for (row, runtime) in rows.as_array_mut().into_iter().flatten().zip(&runtimes) {
+                        if agentdocker_core::runtime::spec(&runtime.name)
+                            .is_some_and(|spec| spec.launch_binding.is_some())
+                        {
+                            row["shell_status"] = json!(shell);
+                        }
+                    }
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
                 } else {
-                    print_runtimes(&runtimes);
+                    print_runtimes(&runtimes, &shell.message);
                 }
             }
         }
@@ -7484,7 +7495,7 @@ fn unfinished_setup_lines(runtimes: &[agentdocker_core::RuntimeInfo]) -> Vec<Str
         .collect()
 }
 
-fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
+fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo], shell_message: &str) {
     let mut sorted: Vec<&agentdocker_core::RuntimeInfo> = runtimes.iter().collect();
     sorted.sort_by_key(|r| (!r.installed(), r.support_tier));
     let rows: Vec<Vec<String>> = sorted
@@ -7572,28 +7583,7 @@ fn print_runtimes(runtimes: &[agentdocker_core::RuntimeInfo]) {
             runtime.incomplete.join("\n  ")
         );
     }
-    // The shell is this process's to judge: the daemon may predate the
-    // field, and it was started with no shell of its own.
-    if runtimes.iter().any(|r| {
-        agentdocker_core::runtime::spec(&r.name).is_some_and(|s| s.launch_binding.is_some())
-            && r.installed()
-    }) {
-        let roots = agentdocker_host::runtimes::Roots::from_env();
-        match agentdocker_host::runtimes::shell::state(&roots) {
-            agentdocker_host::runtimes::shell::ShellState::Missing
-            | agentdocker_host::runtimes::shell::ShellState::Unverified => println!(
-                "\n`agentdocker setup --shell` wires `claude`, `codex`, and `agy` in your shell for guided terminal start and idle wake (previewed first; `setup --undo` takes it back)."
-            ),
-            agentdocker_host::runtimes::shell::ShellState::Legacy => println!(
-                "\nYour shell file holds an earlier `claude`-only AgentDocker block. `agentdocker setup --shell` upgrades it in place for `claude`, `codex`, and `agy` (`setup --undo` restores prior bytes)."
-            ),
-            agentdocker_host::runtimes::shell::ShellState::Unsupported => println!(
-                "\nYour shell is not one `setup --shell` knows (zsh, bash, fish); use `agentdocker` or `agentdocker start` in a project folder, or start Claude Code as `claude {}`.",
-                agentdocker_host::runtimes::shell::CLAUDE_CHANNEL_FLAG
-            ),
-            agentdocker_host::runtimes::shell::ShellState::Current => {}
-        }
-    }
+    println!("\n{shell_message}");
     let in_browser: Vec<&str> = runtimes
         .iter()
         .filter(|r| r.in_browser() && r.installed())

@@ -274,8 +274,13 @@ non-session commands like `claude -p`, `claude doctor`, `codex exec`, and
 `agy acp` passing straight through):
 
 ```sh
-agentdocker setup --shell   # previewed and undoable with `agentdocker setup --undo`
+agentdocker setup --shell          # preview only, leaves the startup file unchanged
+agentdocker setup --apply PLAN_ID  # use the ID printed above
 ```
+
+Open a new terminal and run `agentdocker runtimes`. It says whether this
+shell loaded the wrappers. To take them back, run `agentdocker setup --undo
+PLAN_ID` with the same ID.
 
 Or bring in agents already running on the machine:
 
@@ -419,11 +424,10 @@ A Claude Code session you start in a terminal sees messages only at its next
 prompt, unless it was started with the channel flag
 (`--dangerously-load-development-channels server:agentdocker`); during the
 channels research preview no setting replaces the flag. `agentdocker setup
---shell` adds a `claude` function to your shell's startup file (zsh, bash or
-fish) that passes the flag on every launch — planned, previewed and undoable
-like every other setup change — and the Claude Code card in Tools offers it as
-**Wake terminal sessions**. `runtimes` says when it is missing. The app's own
-launches already carry the flag.
+--shell` previews the terminal wrappers. `agentdocker setup --apply PLAN_ID`
+installs them. The `claude` function passes the flag on each launch through
+AgentDocker. The Claude Code card in Tools offers **Wake terminal sessions**.
+The app's own launches already carry the flag.
 
 ### Inbox and tools
 
@@ -2039,20 +2043,31 @@ Current behaviour that the sections above do not already state, by area.
   session's: the CLI finds its `bg-spare` ancestor and sends as its agent, not
   as you.
 
-- `agentdocker setup --shell` writes a marked block in your `zsh`, `bash`, or
-  `fish` startup file wrapping `claude`, `codex`, and `agy` so interactive
+- `agentdocker setup --shell` saves a preview. Only `agentdocker setup --apply
+  PLAN_ID` writes the marked block to `~/.zshrc`, `~/.bashrc`, or
+  `~/.config/fish/config.fish`. For zsh, an exported absolute `ZDOTDIR`
+  selects `$ZDOTDIR/.zshrc`. The block wraps `claude`, `codex`, and `agy` so interactive
   terminal launches inside a project open `agentdocker start --from-shell`
   (checking `command -v agentdocker` / `type -q agentdocker` first so removing
   `agentdocker` falls straight back to `command <tool>` without re-running on
   non-zero exit). Plain and pass-through `claude` launches keep
   `AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1` and `--dangerously-load-development-channels
-  server:agentdocker` so skipped or muted sessions still wake while idle. Earlier
-  `claude`-only shell blocks are recognised and upgraded in place, with
-  `setup --undo` restoring the exact bytes from before setup. Each guided-start
-  tool card in Tools (`Claude Code`, `Codex`, `Antigravity CLI`) offers it as
-  **Wake terminal sessions**, and the MCP server reads Claude's channel flag from
-  its parent `claude`, so `AGENTDOCKER_CLAUDE_CHANNEL_INPUT` is not required
-  from a terminal.
+  server:agentdocker` so skipped or muted sessions still wake while idle.
+
+  Open a new terminal after applying the plan. `agentdocker runtimes` and
+  `agentdocker setup --health` say whether this shell loaded the block. If
+  they name a different startup file or an older block, preview again and
+  apply the new plan. Both earlier three-tool and Claude-only blocks upgrade
+  in place. `agentdocker setup --undo PLAN_ID` restores the original bytes.
+
+  A later command in the startup file can replace a function. To check what
+  typing each name will run, use `whence -w claude codex agy` in zsh or
+  `type -t claude codex agy` in bash or fish. All three should say `function`.
+  A script or app gets only the file status.
+
+  The Claude Code, Codex and Antigravity CLI cards in Tools offer **Wake
+  terminal sessions**. The MCP server reads Claude's channel flag from its
+  parent `claude`, so a terminal launch can omit `AGENTDOCKER_CLAUDE_CHANNEL_INPUT`.
 
 - `agentdocker setup --git-hook`, run inside a repository, plans the
   pre-commit backstop for it (see [Hooks](#hooks)): one reviewable change to
