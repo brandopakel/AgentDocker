@@ -20,11 +20,64 @@ If you want the reasoning instead of the instructions, read
 
 ## Install and first run
 
+Start an **Implementer** and a **Reviewer** with `agentdocker start`, pull a card,
+review the commit and check it with `agentdocker gate`.
+The [quick start](../README.md#quick-start) walks through one local change
+with tools from different vendors.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/brandopakel/AgentDocker/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+agentdocker start --help
+agentdocker runtimes    # Claude Code, Codex and Antigravity CLI are the supported tools
 ```
 
-On a Mac that installs the desktop app — with the `agentdocker` command and
+The installer selects the latest stable release. If `start` is unknown,
+check the [release notes](https://github.com/brandopakel/AgentDocker/releases)
+for a build with guided start before continuing.
+
+### Your first review
+
+Sign in to two supported tools from different vendors. Open three terminal
+tabs at the root of a Git repository with at least one commit. Check that
+`agentdocker` is on each tab’s `PATH`, the branch and folder below are new
+and `greeting.txt` does not exist. In the first tab create a worktree and a
+Ready card. Keep the printed card key.
+
+```sh
+git worktree add -b first-review ../first-review HEAD
+agentdocker task create "Add a greeting" --column ready \
+  --acceptance "greeting.txt contains just the line Hello."
+```
+
+In the second tab, change to `../first-review` and run `agentdocker start`.
+Choose **Implementer** and a tool. Review any setup it offers. Ask the
+writer to run `agentdocker task pull KEY` with the printed key, claim the
+file, make and stage the change and run `agentdocker commit -m "Add a greeting"`.
+Have it release only the file lease, run `agentdocker task move KEY review`
+and give you the full commit ID.
+
+In the third tab, stay on the original branch. Run `agentdocker start`,
+choose **Reviewer** and pick a tool from another vendor. Have the reviewer
+run `agentdocker task show KEY` and inspect `git show COMMIT`. Have it run
+`agentdocker verdict first-review --head COMMIT --pass` after a clean
+review, or use `--changes` with its findings. Replace `COMMIT` with the
+full ID it reviewed.
+
+Back in the first tab, check the board and the current local tip.
+
+```sh
+agentdocker ps --project .
+agentdocker task list
+agentdocker gate first-review --head "$(git rev-parse first-review)"
+```
+
+A pass reads `gate=approved`. Another commit makes it stale. See
+[how the gate works](#board-plans-and-files) for pull requests and CI.
+
+### Installation details
+
+On a Mac the installer sets up the desktop app — with the `agentdocker` command and
 the daemon inside it — through the app's own installer, so `agentdocker desktop
 update` and rollback work from the first install; on Linux, or with
 `AGENTDOCKER_INSTALL=cli`, it puts the two commands under `~/.local/bin`. A
@@ -52,8 +105,9 @@ distribution packages. Before launching an extracted archive, run `ldd` on its
 distribution. The CLI-only installer does not install the desktop or those
 libraries.
 
-On Windows x64, the preview ZIP can run portably or install for your account.
-From PowerShell in its extracted `AgentDocker` folder:
+The published packages target macOS and Linux. For a local build of the
+[Windows port](WINDOWS-PORT.md), the following commands apply to an extracted
+package. From PowerShell in its `AgentDocker` folder:
 
 ```powershell
 .\agentdocker.exe desktop install --from . --local-preview
@@ -265,7 +319,7 @@ Then start agents from your terminal with arrow keys (macOS and Linux):
 
 ```sh
 cd <your-project>
-agentdocker                 # pick role -> tool -> inline setup if needed -> launch with idle wake
+agentdocker start           # pick role -> tool -> inline setup if needed -> launch with idle wake
 ```
 
 Optionally wire your shell so typing `claude`, `codex`, or `agy` in a project

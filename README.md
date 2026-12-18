@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="docs/GUIDE.md">Guide</a> ·
   <a href="#the-docker-analogy">The model</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
@@ -31,7 +32,7 @@ Coding agents are cheap to start and easy to lose track of. Run three of them ag
 
 ![AgentDocker Board showing three agents working on a sample map app. Offline tests are waiting for the map tile cache.](docs/images/board.png)
 
-It runs on the host: a native per-user daemon, CLI and desktop using local IPC — Unix sockets on macOS/Linux and named pipes on Windows. Docker and the browser connector are optional adapters.
+The CLI and desktop app talk to a local daemon over a Unix socket. Docker and the browser connector are optional.
 
 If you know [herdr](https://github.com/herdrdev/herdr), the two are complements rather than rivals: herdr owns the terminals agents live in, AgentDocker owns what they may touch, what they changed, and who else needs to know. See [Where AgentDocker sits](docs/ARCHITECTURE.md#where-agentdocker-sits). The same goes for [Dax](https://getdax.app/) (a macOS menu-bar companion whose Shepherd window embeds herdr) and [Paprika](https://paprika.ai/) (a hosted Kanban board where agents pull cards over MCP): they say what the work is and where it lives; AgentDocker helps agents coordinate their work, surfaces conflicts, and records what happened. A herdr, tmux, screen or zellij session is recognised and shown with the agent (an agent in a herdr pane with no hooks of its own shows herdr's working, waiting or idle), and a local board of cards with acceptance text, pulled once over a `task:<id>` lease, is in the app. There is no herdr prompt/focus bridge and no Paprika card-to-lease bridge.
 
@@ -60,13 +61,102 @@ Idle message delivery needs a provider input adapter as well. The Claude channel
 
 ## Install
 
-Releases are on the [releases page](https://github.com/brandopakel/AgentDocker/releases).
-The default installer and Homebrew commands below select the latest stable
-release; download a prerelease explicitly. To build from source, follow
-[the local build instructions](docs/LOCAL-BUILD.md).
+On macOS or Linux, install the latest stable [release](https://github.com/brandopakel/AgentDocker/releases)
+and check that it includes the guided launcher.
 
-Mac apps from a prerelease are ad-hoc signed. Packages target macOS and Linux on
-ARM64/x86-64, plus an unsigned Windows x64 ZIP with per-user installation and Task Scheduler startup.
+```sh
+curl -fsSL https://raw.githubusercontent.com/brandopakel/AgentDocker/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+agentdocker start --help
+agentdocker runtimes    # Claude Code, Codex and Antigravity CLI are the supported tools
+```
+
+The installer checks the archive’s SHA-256 checksum. On macOS it installs
+the desktop app and its commands when a desktop archive is available.
+On Linux it installs the commands by default. The daemon starts on demand.
+If `start` is unknown, check the release notes for a build with guided start
+before continuing. [Other installation options](#other-installation-options)
+include prereleases and building from source.
+
+## Quick start
+
+Start an **Implementer** and a **Reviewer** with `agentdocker start`, pull a card,
+review the commit and check it with `agentdocker gate`.
+You’ll make one local change in a separate Git worktree. No remote or pull
+request is needed.
+
+Sign in to two supported tools from different vendors. Open three terminal
+tabs at the root of a Git repository with at least one commit. Use a fresh
+branch and worktree name, and make sure `greeting.txt` does not exist.
+If you added `~/.local/bin` to `PATH` above, do the same in each new tab.
+
+**1. File a card in the first tab.** Keep this tab for your own commands.
+Copy the card key printed by the last command.
+
+```sh
+git worktree add -b first-review ../first-review HEAD
+agentdocker task create "Add a greeting" --column ready \
+  --acceptance "greeting.txt contains just the line Hello."
+```
+
+**2. Start the writer in the second tab.** Choose **Implementer**, then
+choose a tool. Review any proposed setup before applying it. Answer the
+tool’s own permission prompts in its terminal.
+
+```sh
+cd ../first-review
+agentdocker start
+```
+
+Give the writer this prompt, replacing `KEY` with the card key.
+
+> Pull card KEY with `agentdocker task pull KEY`. Read its acceptance text,
+> claim `greeting.txt`, create it and stage it with Git. On `first-review`, run
+> `agentdocker commit -m "Add a greeting"`. Release only the file lease,
+> run `agentdocker task move KEY review` and give me the full commit ID.
+> Leave the branch local.
+
+**3. Start the reviewer in the third tab.** Stay in the original checkout.
+Run the same launcher, choose **Reviewer** and pick a different vendor.
+The reviewer must stay off the writer’s branch.
+
+```sh
+agentdocker start
+```
+
+Replace `KEY` and `COMMIT` with the card key and the writer’s full commit ID.
+
+> Run `agentdocker task show KEY` and inspect `git show COMMIT`. Check the
+> change against the card. If it passes, record
+> `agentdocker verdict first-review --head COMMIT --pass`.
+> Otherwise use `--changes` and explain what needs fixing.
+
+Each agent runs its own commands. If the CLI asks for an identity, the agent
+can get its ID from the `whoami` tool and pass it with `--as`.
+
+**4. Check the result in the first tab.** The board shows who took the card.
+The gate checks the current local tip of the writer’s branch.
+
+```sh
+agentdocker ps --project .
+agentdocker task list
+agentdocker gate first-review --head "$(git rev-parse first-review)"
+```
+
+`gate=approved` means the reviewer passed that commit. If the reviewer
+requested changes, have the writer fix them and the reviewer check the new
+commit. A later commit makes an earlier pass stale. The gate reports the
+result and leaves merging to you.
+For a pull request, the [gate also checks review threads and CI](docs/GUIDE.md#board-plans-and-files).
+
+For a larger change, [group cards in a plan](docs/GUIDE.md#board-plans-and-files)
+and keep decisions for future sessions in [project memory](docs/ARCHITECTURE.md#project-memory).
+
+## Other installation options
+
+Packages target macOS and Linux on ARM64 and x86-64. Download a prerelease
+explicitly from the [releases page](https://github.com/brandopakel/AgentDocker/releases).
+Mac apps from a prerelease are ad-hoc signed.
 A prerelease refuses to roll back to an older one whose state schema differs, and
 preserves the installation when it refuses; never restore an older delivery
 ledger over already acknowledged input. Native Codex launch, managed secret
@@ -80,28 +170,24 @@ duplicate app copy in the CLI download. Packaging enforces a 100 MiB desktop
 payload and 40 MiB download ceiling per architecture; see
 [size and build-storage checks](docs/TESTING-AND-BENCHMARKS.md#download-size-gates).
 
-```sh
-cargo install --git https://github.com/brandopakel/AgentDocker --tag <release-tag> agentdocker --locked   # a released CLI + daemon (one executable), from source on macOS/Linux
-cargo install --path crates/cli --locked                                                       # checked-out source: CLI + daemon (one executable)
-curl -fsSL https://raw.githubusercontent.com/brandopakel/AgentDocker/main/install.sh | sh         # the desktop and its commands (macOS default); AGENTDOCKER_INSTALL=cli for the two commands only
-agentdocker daemon install    # optional: run agentd as a login service (launchd / systemd)
-```
-
 **macOS prereleases:** an unsigned prerelease is labeled as such and may need a
 per-app exception in **System Settings → Privacy & Security → Open Anyway**,
 following [Apple's instructions](https://support.apple.com/102445). Company
 policy may prevent that exception.
 
-The script downloads the verified desktop archive and runs the app's own installer from inside it, so rollback and `agentdocker desktop update` work from the first install; on Linux it installs the two commands unless `AGENTDOCKER_INSTALL=desktop`. A release without a desktop archive installs the commands and says so. The Homebrew routes are `brew install brandopakel/tap/agentdocker` (commands) and, for a release that publishes the desktop cask, `brew install --cask brandopakel/tap/agentdocker-app` (the app, with its commands linked); each route is one installation and is updated by its own tool. See [every route, one installation](docs/DISTRIBUTION-SETUP.md#every-route-one-installation).
+Set `AGENTDOCKER_INSTALL=cli` on the installer to get only the commands, or
+`AGENTDOCKER_INSTALL=desktop` for the desktop on Linux. Set
+`AGENTDOCKER_VERSION` to a release tag to select that release. See
+[distribution setup](docs/DISTRIBUTION-SETUP.md#every-route-one-installation)
+for Homebrew and updates, or [local build](docs/LOCAL-BUILD.md) for source
+installs. To start the daemon at login, run `agentdocker daemon install`.
 
-Pin the source: the default branch moves, and `--locked` pins dependencies, not the application. Use `--rev <reviewed-commit>` for newer source, or a release tag for a released version. Set `AGENTDOCKER_VERSION=<release-tag>` when invoking the installer to pin the downloaded release too. The installer verifies the published SHA-256 checksum, not a signature. The [Homebrew tap](https://github.com/brandopakel/homebrew-tap) carries the formula (`brew install brandopakel/tap/agentdocker`). The desktop cask and registry-based Cargo installation are not established distribution channels. See [distribution setup](docs/DISTRIBUTION-SETUP.md) and [local build](docs/LOCAL-BUILD.md).
+### Manual setup
 
-The daemon starts on demand the first time a client needs it, so the last step is only for surviving reboots. `agentdocker daemon status` shows what is running and where.
-
-Then wire in the agents you already have:
+The launcher offers setup for the selected tool. To inspect the configuration
+or connect tools separately, use these commands as needed.
 
 ```sh
-agentdocker runtimes          # what is installed: Claude Code, Codex, Gemini CLI, Cursor, Docker Agent, ... — CLI, version, app, and whether AgentDocker is wired in
 agentdocker setup --dry-run   # preview supported MCP, hooks and coordination skills
 agentdocker setup codex --preview  # save a reviewable plan for only the chosen integration
 agentdocker setup --apply PLAN_ID # apply that exact plan; --undo PLAN_ID can undo it
@@ -120,26 +206,25 @@ MCP onboarding, so agents can discover the workflow without a repeated reminder.
 `agentdocker skill` exports it for other skill-capable tools. See
 [skill setup and discovery limits](docs/GUIDED-SETUP.md#shared-coordination-skill).
 
-The daemon and the CLI build on Rust 1.87; the desktop app needs 1.95, which is what its graphics stack requires. Packaging separates commands-only archives from desktop archives containing the app and its two companion commands. From source, build the app with `cargo install --path crates/ui --locked`.
-
 The daemon keeps scanning for agent processes on its own and announces them as `agent_discovered` and `agent_vanished` events, so nothing has to be typed for a running Claude Code or Codex session to show up. A Claude Code agent team shows as its lead and its named teammates, and a teammate's edits are protected by the same leases as any other session's.
 
 ### Limitations
 
 - **One host.** Agents on two machines do not see each other; a hand-off bundle carries work across, a shared registry does not.
 - **Waking an idle Claude Code session.** A Claude session takes a message the moment it is next at a prompt, or live if it was launched with the AgentDocker channel (`agentdocker setup claude-code` writes the MCP entry; the session must start with `--dangerously-load-development-channels server:agentdocker` and accept the consent prompt, or be relaunched so — the app tells you when a recipient cannot be woken). **Reconnect here** resumes an eligible ended Claude session in the app with its conversation and queue; Claude displays its own consent. **Wake terminal sessions** in Tools (or `agentdocker setup --shell`) previews the shell configuration for future Claude launches. Existing plain sessions need a normal exit/reconnect. Codex uses its separate [input adapter](docs/CODEX-INPUT.md), which has explicit startup and version limits.
-- **Platforms:** macOS and Linux run the CLI, daemon and desktop. Windows uses native pipes, ConPTY, per-user installation/update and Task Scheduler services; see the [Windows port](docs/WINDOWS-PORT.md).
+- **Platforms.** The CLI, daemon and desktop app are released for macOS and Linux.
 
 ### Report what you find
 
 Open an [issue](https://github.com/brandopakel/AgentDocker/issues) with the output of `agentdocker daemon status` and `agentdocker desktop status`, the agent tool and version (`agentdocker runtimes`), and the step that went wrong.
 
-## Quick start
+## Tour of the primitives
+
+Try leases, messages and the journal in a separate scratch project. These
+shell loops give you two processes to control from your own terminal.
+The commands below are examples to try individually.
 
 ```sh
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
-
 # 1. There is no step 1: the first command that needs the daemon starts it
 #    (listening on ~/.agentdocker/agentd.sock, logging to ~/.agentdocker/agentd.log).
 
@@ -469,13 +554,13 @@ Use `make install` to build and install the desktop locally. The
 hand-copied launchers, rollback and switching after active sessions finish.
 
 ```sh
-bash scripts/verify.sh check     # before a pull request's first push: docs, fmt, clippy, nextest, doctests, installer tests
-bash scripts/verify.sh quick     # before each later push: the same, on the packages the change touches
+bash scripts/verify.sh quick     # before every push to a pull request, including the first
+bash scripts/verify.sh check     # full workspace checks, also run by CI on each push
 bash scripts/verify.sh package   # for a packaging or release change: crate packaging and the release build (CI runs it on every PR)
 cargo test --workspace           # the plain test run, apart from the gates
 ```
 
-Set `RUST_LOG=debug` for verbose daemon logging and `AGENTDOCKER_HOME` to point the daemon and CLI at an alternate directory (handy for running several isolated daemons; a home whose path is too long for a Unix socket name gets its sockets in a short private directory automatically — `agentdocker daemon status` shows where). Clients start `agentd` on demand; `AGENTDOCKER_NO_AUTOSTART=1` makes them fail instead, and `agentd` run by hand in the foreground still works. A pull request is reviewed by the project's reviewer agent and merges on that approval and the local gate; CI checks main afterwards. See the [testing and benchmarking standard](docs/TESTING-AND-BENCHMARKS.md).
+Set `RUST_LOG=debug` for verbose daemon logging and `AGENTDOCKER_HOME` to point the daemon and CLI at an alternate directory (handy for running several isolated daemons; a home whose path is too long for a Unix socket name gets its sockets in a short private directory automatically — `agentdocker daemon status` shows where). Clients start `agentd` on demand; `AGENTDOCKER_NO_AUTOSTART=1` makes them fail instead, and `agentd` run by hand in the foreground still works. Before merging, the project checks the reviewer’s verdict on the current commit, open review threads, required CI jobs and the health of the target branch. CI runs again on main after the merge. See the [testing and benchmarking standard](docs/TESTING-AND-BENCHMARKS.md).
 
 ## License
 
