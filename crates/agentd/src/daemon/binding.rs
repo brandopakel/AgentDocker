@@ -1533,9 +1533,18 @@ mod tests {
     /// Register an agent standing for this process, with the session id
     /// a hook would have reported.
     async fn provider(daemon: &Arc<Daemon>, name: &str, session: &str) -> AgentRecord {
+        runtime_provider(daemon, name, session, "custom").await
+    }
+
+    async fn runtime_provider(
+        daemon: &Arc<Daemon>,
+        name: &str,
+        session: &str,
+        runtime: &str,
+    ) -> AgentRecord {
         let mut spec = AgentSpec {
             name: name.into(),
-            runtime: "custom".into(),
+            runtime: runtime.into(),
             ..Default::default()
         };
         spec.labels.insert("session_id".into(), session.into());
@@ -1665,6 +1674,141 @@ mod tests {
             .collect();
         events.sort_by_key(|e| e.seq);
         events.into_iter().map(|e| e.kind).collect()
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_wrapper_exit_pauses_immediately_even_with_a_late_heartbeat() {
+        use agentdocker_core::{
+            PtyChannelReport, PtyChannelSurface, PtyScreenObservation, RecipientReadiness,
+            SendIssue,
+            readiness::{self, Fix, State},
+        };
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let receiver = runtime_provider(&daemon, "receiver", "conv-1", "antigravity").await;
+        let controller = Other::spawn();
+        let bound = daemon
+            .handle(bind(&receiver, "conv-1", controller.identity(), TOKEN))
+            .await;
+        assert!(matches!(bound, Response::InputBound { .. }), "{bound:?}");
+        let report = |screen| Request::ReportPtyChannel {
+            agent: receiver.id.to_string(),
+            process_started_at: receiver.process_started_at.unwrap(),
+            observed_at: Utc::now(),
+            report: PtyChannelReport::State {
+                surface: PtyChannelSurface::TerminalWrapper,
+                screen,
+                typing_until: None,
+                idle_since: None,
+            },
+            token: Some(TOKEN.into()),
+        };
+        let record = || {
+            lock(&daemon.state)
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .clone()
+        };
+        assert!(matches!(
+            daemon.handle(report(PtyScreenObservation::EmptyIdle)).await,
+            Response::Ok
+        ));
+        assert_eq!(
+            readiness::decide(&record(), Utc::now(), None).state,
+            State::Ready { receiving: false }
+        );
+        drop(controller);
+        daemon.tend_controllers();
+        let check_pause = || {
+            let agent = record();
+            let now = Utc::now();
+            let decision = readiness::decide(&agent, now, None);
+            assert_eq!(decision.state, State::Paused);
+            assert_eq!(
+                decision.state.words(&agent, now),
+                "Not receiving messages · the bound controller ended"
+            );
+            assert_eq!(decision.fix, Fix::ReviewDelivery);
+            assert_eq!(
+                RecipientReadiness::from_decision(&agent, &decision)
+                    .unwrap()
+                    .issue,
+                SendIssue::DeliveryPaused
+            );
+        };
+        check_pause();
+        assert!(matches!(
+            daemon.handle(report(PtyScreenObservation::Unsettled)).await,
+            Response::Ok
+        ));
+        check_pause();
+    }
+
+    #[tokio::test]
+    async fn mid_turn_receiver_reports_keep_claude_and_both_codex_controllers_current() {
+        use agentdocker_core::{
+            ActivityObservation, ReportedActivity,
+            readiness::{self, State},
+        };
+        for (runtime, external) in [("claude-code", false), ("codex", false), ("codex", true)] {
+            let dir = TempDir::new().unwrap();
+            let daemon = open(&dir);
+            let receiver = runtime_provider(&daemon, "worker", "conv-1", runtime).await;
+            if external {
+                let bound = daemon.handle(bind(&receiver, "conv-1", me(), TOKEN)).await;
+                assert!(matches!(bound, Response::InputBound { .. }), "{bound:?}");
+            }
+            let mut state = lock(&daemon.state);
+            if runtime == "codex" && !external {
+                let record = state.registry.get_mut(&receiver.id).unwrap();
+                record.managed = true;
+                record.spec.env.insert(
+                    agentdocker_host::provider_input::CODEX_INPUT_ENV.into(),
+                    "1".into(),
+                );
+            }
+            let start = Utc::now();
+            let working = |now| ActivityObservation {
+                activity: ReportedActivity::Working,
+                observed_at: now,
+                reason: None,
+                detail: None,
+                source: None,
+                evidence: None,
+                tool: None,
+                turn_end: None,
+            };
+            let id = receiver.id.as_str();
+            for beat in 0..=10 {
+                let now = start + chrono::Duration::seconds(beat * 30);
+                assert!(matches!(
+                    state.report_activity(id, working(now), now),
+                    Response::Ok
+                ));
+                let result = state.report_input(
+                    id,
+                    receiver.process_started_at.unwrap(),
+                    now,
+                    InputReport::Ready,
+                    external.then_some(TOKEN),
+                    now,
+                );
+                assert!(matches!(result, Response::Ok), "{result:?}");
+                let record = state.registry.get(&receiver.id).unwrap();
+                assert_eq!(
+                    readiness::decide(record, now + chrono::Duration::seconds(29), None).state,
+                    State::Ready { receiving: false }
+                );
+            }
+            let stale = start + chrono::Duration::seconds(390);
+            assert!(matches!(
+                state.report_activity(id, working(stale), stale),
+                Response::Ok
+            ));
+            let record = state.registry.get(&receiver.id).unwrap();
+            assert_eq!(readiness::decide(record, stale, None).state, State::Silent);
+        }
     }
 
     /// The controller ends; the daemon notes it, pauses delivery evidence,

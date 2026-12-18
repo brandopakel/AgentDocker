@@ -626,6 +626,7 @@ pub enum Request {
     },
     /// Owned-PTY live channel state or wake transition, bound to the exact
     /// live process generation and fenced by the bound controller's token.
+    /// A state with an unsettled screen reports liveness without a composer match.
     /// Answers `ok`.
     ReportPtyChannel {
         agent: String,

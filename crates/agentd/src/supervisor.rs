@@ -20,6 +20,7 @@ use std::sync::Arc;
 use crate::sync::lock;
 use std::time::Duration;
 
+use agentdocker_core::pty_channel::{PtyChannelReport, PtyChannelSurface, PtyReportClock};
 #[cfg(unix)]
 use agentdocker_core::session::socket_path;
 use agentdocker_core::session::{
@@ -1068,10 +1069,7 @@ enum Outcome {
 struct SupervisedPtyDriver {
     tracker: agentdocker_core::pty_channel::ComposerTracker,
     last_typed_at: Option<chrono::DateTime<Utc>>,
-    last_reported_screen: Option<agentdocker_core::PtyScreenObservation>,
-    last_reported_typing: Option<chrono::DateTime<Utc>>,
-    last_reported_idle_since: Option<chrono::DateTime<Utc>>,
-    last_report_at: Option<chrono::DateTime<Utc>>,
+    reports: PtyReportClock,
     wake_in_flight: Option<chrono::DateTime<Utc>>,
     ctrl_u_sent_at: Option<chrono::DateTime<Utc>>,
 }
@@ -1081,13 +1079,36 @@ impl SupervisedPtyDriver {
         Self {
             tracker: agentdocker_core::pty_channel::ComposerTracker::new(cols, rows),
             last_typed_at: None,
-            last_reported_screen: None,
-            last_reported_typing: None,
-            last_reported_idle_since: None,
-            last_report_at: None,
+            reports: PtyReportClock::default(),
             wake_in_flight: None,
             ctrl_u_sent_at: None,
         }
+    }
+
+    // The biased owner stream can win every tick. Each output frame is
+    // bounded, so check the deadline here too, without evaluating a wake.
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        session: Option<&Session>,
+        now: chrono::DateTime<Utc>,
+    ) -> Option<PtyChannelReport> {
+        self.tracker.feed(bytes, now);
+        self.sync_session_typing(session);
+        self.reports
+            .unsettled(PtyChannelSurface::Supervised, self.last_typed_at, now)
+    }
+
+    fn report(
+        &mut self,
+        daemon: &Daemon,
+        id: &AgentId,
+        born: chrono::DateTime<Utc>,
+        now: chrono::DateTime<Utc>,
+        report: PtyChannelReport,
+    ) {
+        self.reports.sent(&report, now);
+        daemon.report_supervised_pty_channel(id, born, now, report);
     }
 
     fn note_typed(&mut self, at: chrono::DateTime<Utc>) {
@@ -1112,8 +1133,8 @@ async fn relay_until_exit(
     resizes: &mut Option<mpsc::Receiver<(u16, u16)>>,
 ) -> Outcome {
     use agentdocker_core::pty_channel::{
-        PTY_CTRL_U, PTY_WAKE_BYTES, PtyChannelReport, PtyChannelSurface, PtyScreenObservation,
-        ScreenMatch, WAKE_IN_FLIGHT_TIMEOUT, decide_wake, should_clear_timed_out_wake,
+        PTY_CTRL_U, PTY_WAKE_BYTES, ScreenMatch, WAKE_IN_FLIGHT_TIMEOUT, decide_wake,
+        should_clear_timed_out_wake,
     };
     let mut pty_driver = if spawned.session.is_some()
         && daemon.is_supervised_antigravity(id, spawned.process_started_at)
@@ -1157,7 +1178,10 @@ async fn relay_until_exit(
                         if let Some(driver) = pty_driver.as_mut()
                             && !fresh.is_empty()
                         {
-                            driver.tracker.feed(fresh, Utc::now());
+                            let now = Utc::now();
+                            if let Some(report) = driver.feed(fresh, spawned.session.as_ref(), now) {
+                                driver.report(daemon, id, spawned.process_started_at, now, report);
+                            }
                         }
                     }
                     Ok(Some(OwnerReport::Gap { from, to })) => {
@@ -1249,8 +1273,8 @@ async fn relay_until_exit(
                             );
                             driver.wake_in_flight = None;
                             driver.ctrl_u_sent_at = None;
-                            driver.last_report_at = Some(now);
-                            daemon.report_supervised_pty_channel(
+                            driver.report(
+                                daemon,
                                 id,
                                 spawned.process_started_at,
                                 now,
@@ -1287,8 +1311,8 @@ async fn relay_until_exit(
                                 Some(ScreenMatch::EmptyIdle { .. })
                             );
                             driver.wake_in_flight = None;
-                            driver.last_report_at = Some(now);
-                            daemon.report_supervised_pty_channel(
+                            driver.report(
+                                daemon,
                                 id,
                                 spawned.process_started_at,
                                 now,
@@ -1301,50 +1325,15 @@ async fn relay_until_exit(
                         continue;
                     }
 
-                    let typing_until = match agentdocker_core::typing::decide(driver.last_typed_at, now) {
-                        agentdocker_core::typing::Hold::Until(until) => Some(until),
-                        agentdocker_core::typing::Hold::Deliver => None,
-                    };
-                    if let Some(screen) = driver.tracker.observation_at(now) {
-                        let heartbeat_due = driver
-                            .last_report_at
-                            .is_none_or(|at| now - at >= chrono::Duration::seconds(30));
-                        let unrecognised_tick = screen == PtyScreenObservation::Unrecognised
-                            && !snap.paused
-                            && snap.lifecycle.allows_wake()
-                            && agentdocker_core::pty_channel::unrecognised_report_due(
-                                driver.last_report_at,
-                                now,
-                            );
-                        // While the hooks say a turn runs, an idle composer
-                        // drawn anew is news: how a cancelled turn, which
-                        // ends with no hook, is known.
-                        let idle_since = driver.tracker.idle_since(now);
-                        let stood_anew = !snap.lifecycle.allows_wake()
-                            && idle_since.is_some()
-                            && idle_since != driver.last_reported_idle_since;
-                        if driver.last_reported_screen != Some(screen)
-                            || driver.last_reported_typing != typing_until
-                            || unrecognised_tick
-                            || stood_anew
-                            || heartbeat_due
-                        {
-                            driver.last_reported_screen = Some(screen);
-                            driver.last_reported_typing = typing_until;
-                            driver.last_reported_idle_since = idle_since;
-                            driver.last_report_at = Some(now);
-                            daemon.report_supervised_pty_channel(
-                                id,
-                                spawned.process_started_at,
-                                now,
-                                PtyChannelReport::State {
-                                    surface: PtyChannelSurface::Supervised,
-                                    screen,
-                                    typing_until,
-                                    idle_since,
-                                },
-                            );
-                        }
+                    if let Some(report) = driver.reports.on_tick(
+                        PtyChannelSurface::Supervised,
+                        &driver.tracker,
+                        driver.last_typed_at,
+                        snap.lifecycle.allows_wake(),
+                        snap.paused,
+                        now,
+                    ) {
+                        driver.report(daemon, id, spawned.process_started_at, now, report);
                     }
 
                     // Re-check user input immediately before writing wake bytes (`D2`).
@@ -1376,8 +1365,8 @@ async fn relay_until_exit(
                             break Some(error);
                         }
                         driver.wake_in_flight = Some(now_inject);
-                        driver.last_report_at = Some(now_inject);
-                        daemon.report_supervised_pty_channel(
+                        driver.report(
+                            daemon,
                             id,
                             spawned.process_started_at,
                             now_inject,
@@ -1679,6 +1668,29 @@ pub(crate) fn group_exists(group: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninterrupted_owner_output_reports_even_without_a_timer_tick() {
+        let mut driver = SupervisedPtyDriver::new(80, 24);
+        let start = Utc::now();
+        for frame in 0..=3000 {
+            let now = start + chrono::Duration::milliseconds(frame * 100);
+            let report = driver.feed(b"\rworking", None, now);
+            assert_eq!(report.is_some(), frame % 300 == 0);
+            if let Some(report) = report {
+                assert!(matches!(
+                    report,
+                    PtyChannelReport::State {
+                        surface: PtyChannelSurface::Supervised,
+                        screen: agentdocker_core::PtyScreenObservation::Unsettled,
+                        idle_since: None,
+                        ..
+                    }
+                ));
+                driver.reports.sent(&report, now);
+            }
+        }
+    }
 
     /// An Antigravity CLI session that learned its conversation is
     /// relaunched resuming the latest it was in (after a /clear, that one),
