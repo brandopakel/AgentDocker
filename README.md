@@ -4,8 +4,9 @@
 
 <p align="center">
   <strong>Local orchestration for AI agents.</strong><br>
-  A native daemon that creates, supervises, organises and connects the agents on your
-  computer, whatever model or vendor is behind them.
+  Run agents from different vendors as one team on your computer: one writes,
+  another vendor's agent reviews the exact commit, and one command says whether
+  the change may land.
 </p>
 
 <p align="center">
@@ -34,8 +35,8 @@ It runs on the host: a native per-user daemon, CLI and desktop using local IPC â
 
 If you know [herdr](https://github.com/herdrdev/herdr), the two are complements rather than rivals: herdr owns the terminals agents live in, AgentDocker owns what they may touch, what they changed, and who else needs to know. See [Where AgentDocker sits](docs/ARCHITECTURE.md#where-agentdocker-sits). The same goes for [Dax](https://getdax.app/) (a macOS menu-bar companion whose Shepherd window embeds herdr) and [Paprika](https://paprika.ai/) (a hosted Kanban board where agents pull cards over MCP): they say what the work is and where it lives; AgentDocker helps agents coordinate their work, surfaces conflicts, and records what happened. A herdr, tmux, screen or zellij session is recognised and shown with the agent (an agent in a herdr pane with no hooks of its own shows herdr's working, waiting or idle), and a local board of cards with acceptance text, pulled once over a `task:<id>` lease, is in the app. There is no herdr prompt/focus bridge and no Paprika card-to-lease bridge.
 
-AgentDocker targets **macOS, Linux and native Windows**. The app is described
-screen by screen in [Desktop UX](docs/DESKTOP-UX.md).
+AgentDocker runs on **macOS and Linux**. Windows is not released yet.
+The app is described screen by screen in [Desktop UX](docs/DESKTOP-UX.md).
 
 ## The Docker analogy
 
