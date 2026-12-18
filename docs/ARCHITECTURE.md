@@ -1450,16 +1450,17 @@ alone that nothing has been heard from for `SESSION_PRESENCE`: it reads when
 it is next used); *waits for prompt*; *ready*. Each has exactly one fix per
 runtime:
 
-| State | Claude Code | Codex | OpenCode | Other runtimes |
-|---|---|---|---|---|
-| ended | `reconnect`: its resume command when a resumed terminal comes back under its record, `agentdocker reconnect <id>` when only the daemon can bring it back, else `none` | `codex_resume` when a resumed terminal comes back under its record, else `none` | `none` | `none` |
-| provider blocked | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` |
-| paused | `review_delivery` | `review_delivery` | `review_delivery` | `review_delivery` |
-| silent, waits for prompt | `reconnect` as above, else `setup_then_reconnect` | `launch_live` | `none` (its plugin wakes it) | `read_inbox` |
-| unreachable | `setup_then_reconnect` | `codex_resume` as above, else `launch_live` | `setup_then_reconnect` | `read_inbox` |
-| awaits check-in | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` |
-| awaits channel consent | `attach` (`command`: `agentdocker attach <name-or-id>`) | — | — | — |
-| ready | `none` | `none` | `none` | `none` |
+| State | Claude Code | Codex | Antigravity | OpenCode | Other runtimes |
+|---|---|---|---|---|---|
+| ended | `reconnect`: its resume command when a resumed terminal comes back under its record, `agentdocker reconnect <id>` when only the daemon can bring it back, else `none` | `codex_resume` when a resumed terminal comes back under its record, else `none` | `none` | `none` | `none` |
+| provider blocked | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` |
+| paused | `review_delivery` | `review_delivery` | `review_delivery` | `review_delivery` | `review_delivery` |
+| silent, waits for prompt | `reconnect` as above, else `setup_then_reconnect` | `start_live_channel` (`agentdocker codex --resume <uuid>`) when a terminal-resumable UUID is known, else `launch_live` | `start_live_channel` (`agentdocker agy -- --conversation <id>`, plus optional `standby_bound_secs` when armed) on Unix when a terminal-resumable conversation is known, else `none` | `none` (its plugin wakes it) | `read_inbox` |
+| unreachable | `setup_then_reconnect` | `codex_resume` as above, else `launch_live` | `setup_then_reconnect` | `setup_then_reconnect` | `read_inbox` |
+| awaits check-in | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` |
+| awaits first prompt | — | — | `type_first_prompt` | — | — |
+| awaits channel consent | `attach` (`command`: `agentdocker attach <name-or-id>`) | — | — | — | — |
+| ready | `none` | `none` | `none` | `none` | `none` |
 
 An unreachable Claude Code session is set up first: without
 `agentdocker setup claude-code` it has no AgentDocker MCP entry, and the
@@ -1504,12 +1505,30 @@ check-in*, *awaits first prompt* and *awaits channel consent*, which the fix tel
 gone) and an optional `fix`: `{"kind": …}` with `reconnect` (and the whole
 `command` to paste, which includes a session label only when it is a bounded
 ASCII identifier, never shell syntax), `attach` (and `command`, `agentdocker
-attach <name-or-id>`), `setup_then_reconnect`, `codex_resume`
+attach <name-or-id>`), `start_live_channel` (and `command`, a folder-prefixed
+`agentdocker agy -- --conversation <id>` or `agentdocker codex --resume <uuid>`,
+plus optional positive `standby_bound_secs` when an Antigravity session carries
+a standby bound), `setup_then_reconnect`, `codex_resume`
 (and its `session`), `launch_live`, `wait_for_provider`, `review_delivery`,
 `read_inbox`, `wait_for_check_in`, `type_first_prompt` or `none`. A kind a client does not know, or
-a command or session with control characters in it, reads as unknown and the
+a command or session with control characters in it (or a non-positive/invalid `standby_bound_secs`), reads as unknown and the
 client points at `ps --input-details`; a detail without `fix`, from an older
-daemon, is said without one. A runtime with no input adapter (`custom`,
+daemon, is said without one.
+
+The same readiness decision (`readiness::first_turn_notice` and
+`readiness::is_deaf_typed_launch`) also drives the one-line terminal notice
+emitted on first-turn orientation for unwrapped guided-start sessions (rendered
+directly via `systemMessage` in Claude Code and Codex; relayed via a model
+instruction plus `metadata.user_markdown` in Antigravity CLI because its
+terminal UI does not display `user_markdown` directly; skipped when a live
+channel is already configured on the host process, such as Claude's channel
+flag before MCP reports or `agy` whose direct parent PID matches
+`AGENTDOCKER_PTY_CHANNEL_WRAPPER`, and skipped on compaction) as well as the
+conditional `ps` shell-wrapper footer. When `resume_session` folds an ended
+Antigravity record into its resumed process, an armed standby (`bound_secs > 0`)
+carries `bound_secs` and `set_by` forward onto the resumed record with
+`launched: false` and cleared transient wait state (`standing_by`,
+`listening_until`, `ended` set to `None`), while `bound_secs == 0` stays `None`. A runtime with no input adapter (`custom`,
 `gemini-cli`, `cursor`, …) is told the message waits in its queue for the
 agent's own read (`inbox`/`watch --as <id>`, `read_inbox`) — never an
 instruction to reconnect a receiver that cannot exist. MCP includes the

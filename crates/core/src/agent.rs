@@ -634,6 +634,24 @@ pub struct Standby {
 }
 
 impl Standby {
+    /// The standby carried across a session resume (`AD-181`): keeps the
+    /// armed bound and who set it when `bound_secs > 0`, clears all per-run
+    /// listening state (`standing_by`, `listening_until`, `ended`), and resets
+    /// `launched` to `false` (a plain resume was not launched to stand by, so
+    /// self-arm authority does not carry over and an explicit `PrepareLaunch`
+    /// grant on resume still applies through the normal guard). Returns `None`
+    /// when standby was explicitly turned off (`bound_secs == 0`).
+    pub fn carried_across_resume(&self) -> Option<Self> {
+        (self.bound_secs > 0).then(|| Self {
+            bound_secs: self.bound_secs,
+            set_by: self.set_by.clone(),
+            launched: false,
+            standing_by: None,
+            listening_until: None,
+            ended: None,
+        })
+    }
+
     /// The listening a wait beginning at `now` belongs to, where an
     /// earlier wait left one to take up: the one in progress, or one whose
     /// last wait ran out at its bound no longer than

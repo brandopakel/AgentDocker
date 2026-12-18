@@ -252,6 +252,38 @@ pub(crate) fn session_word(agent: &AgentRecord) -> Option<&str> {
         })
 }
 
+/// Wrap `command` so it runs inside `agent`'s project folder (the record's
+/// `workdir`, falling back to `project.root`), returning `None` if no valid
+/// folder path without control characters is recorded.
+fn in_folder_command(agent: &AgentRecord, command: &str, windows: bool) -> Option<String> {
+    let folder = agent
+        .spec
+        .workdir
+        .as_deref()
+        .or_else(|| agent.project.as_ref().map(|p| p.root.as_path()))?
+        .to_str()?;
+    if folder.is_empty() || folder.chars().any(char::is_control) {
+        return None;
+    }
+    Some(if windows {
+        // PowerShell reads the curly single quotes as quotes too; each is
+        // doubled inside the literal. The command runs only once the folder is
+        // entered: a folder that is gone runs nothing.
+        let folder: String = folder
+            .chars()
+            .flat_map(|c| {
+                let quote = matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}');
+                std::iter::once(c).chain(quote.then_some(c))
+            })
+            .collect();
+        format!(
+            "if (Set-Location -LiteralPath '{folder}' -PassThru -ErrorAction SilentlyContinue) {{ {command} }}"
+        )
+    } else {
+        format!("cd '{}' && {command}", folder.replace('\'', "'\\''"))
+    })
+}
+
 /// The one command that brings a Claude Code session back with the
 /// AgentDocker channel, exactly as it is pasted into a terminal: into its
 /// own folder, its own conversation, with the channel. None for another
@@ -262,38 +294,49 @@ pub fn claude_resume_command(agent: &AgentRecord, windows: bool) -> Option<Strin
         return None;
     }
     let session = session_word(agent)?;
-    let folder = agent
-        .spec
-        .workdir
-        .as_deref()
-        .or_else(|| agent.project.as_ref().map(|p| p.root.as_path()))?
-        .to_str()?;
-    if folder.is_empty() || folder.chars().any(char::is_control) {
-        return None;
-    }
     let resume = format!(
         "claude --resume {session} --dangerously-load-development-channels server:agentdocker"
     );
-    Some(if windows {
-        // PowerShell reads the curly single quotes as quotes too; each is
-        // doubled inside the literal. Claude starts only once the folder is
-        // entered: a folder that is gone runs nothing.
-        let folder: String = folder
-            .chars()
-            .flat_map(|c| {
-                let quote = matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}');
-                std::iter::once(c).chain(quote.then_some(c))
-            })
-            .collect();
-        format!(
-            "if (Set-Location -LiteralPath '{folder}' -PassThru -ErrorAction SilentlyContinue) {{ $env:AGENTDOCKER_CLAUDE_CHANNEL_INPUT='1'; {resume} }}"
-        )
+    let inner = if windows {
+        format!("$env:AGENTDOCKER_CLAUDE_CHANNEL_INPUT='1'; {resume}")
     } else {
-        format!(
-            "cd '{}' && AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1 {resume}",
-            folder.replace('\'', "'\\''")
-        )
-    })
+        format!("AGENTDOCKER_CLAUDE_CHANNEL_INPUT=1 {resume}")
+    };
+    in_folder_command(agent, &inner, windows)
+}
+
+/// The one command that reopens an Antigravity CLI conversation under
+/// `agentdocker agy`'s live terminal channel, in its own folder. Uses
+/// [`crate::identity::resumed_session_id`] so a session that switched
+/// conversations (`/clear`) names the conversation it is in now. `None` on
+/// Windows (where the owned-PTY wrapper does not run), for other runtimes, or
+/// without a plain conversation id and folder.
+pub fn antigravity_resume_command(agent: &AgentRecord, windows: bool) -> Option<String> {
+    if windows || agent.spec.runtime != "antigravity" {
+        return None;
+    }
+    let session = crate::identity::resumed_session_id(agent)
+        .filter(|id| crate::identity::plain_session_id(id))?;
+    in_folder_command(
+        agent,
+        &format!("agentdocker agy -- --conversation {session}"),
+        false,
+    )
+}
+
+/// The one command that reopens a Codex conversation through AgentDocker's
+/// live terminal launcher (`agentdocker codex --resume <uuid>`), in its own
+/// folder. Requires a valid UUID conversation id (matching `codex --resume`).
+pub fn codex_live_resume_command(agent: &AgentRecord, windows: bool) -> Option<String> {
+    if agent.spec.runtime != "codex" {
+        return None;
+    }
+    let session = session_word(agent).filter(|id| uuid::Uuid::parse_str(id).is_ok())?;
+    in_folder_command(
+        agent,
+        &format!("agentdocker codex --resume {session}"),
+        windows,
+    )
 }
 
 impl SendReadiness {
@@ -406,6 +449,17 @@ mod tests {
                     Some(Fix::ReviewRetained),
                     Some(Fix::ReadInbox),
                     Some(Fix::WaitForCheckIn),
+                    Some(Fix::Attach {
+                        command: "agentdocker attach claude-1".into(),
+                    }),
+                    Some(Fix::StartLiveChannel {
+                        command: "cd '/w' && agentdocker agy -- --conversation c1".into(),
+                        standby_bound_secs: None,
+                    }),
+                    Some(Fix::StartLiveChannel {
+                        command: "cd '/w' && agentdocker agy -- --conversation c1".into(),
+                        standby_bound_secs: Some(28_800),
+                    }),
                     Some(Fix::None),
                     Some(Fix::Other),
                 ] {
