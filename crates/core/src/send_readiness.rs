@@ -151,9 +151,10 @@ impl RecipientReadiness {
             State::Unreachable => SendIssue::Unreachable,
             State::StandbyEnded => SendIssue::StandbyEnded,
             State::HeldForDraft => SendIssue::HeldForDraft,
-            State::AwaitsCheckIn | State::AwaitsFirstPrompt | State::WaitsForPrompt => {
-                SendIssue::NoReceiver
-            }
+            State::AwaitsCheckIn
+            | State::AwaitsFirstPrompt
+            | State::AwaitsChannelConsent
+            | State::WaitsForPrompt => SendIssue::NoReceiver,
             // Nothing for the sender to do: it goes in once the person
             // stops typing.
             State::Ready { .. } | State::HeldForTyping | State::StandingBy => return None,
@@ -184,6 +185,9 @@ impl RecipientReadiness {
             SendIssue::NoReceiver if self.fix == Some(Fix::WaitForCheckIn) => State::AwaitsCheckIn,
             SendIssue::NoReceiver if self.fix == Some(Fix::TypeFirstPrompt) => {
                 State::AwaitsFirstPrompt
+            }
+            SendIssue::NoReceiver if matches!(self.fix, Some(Fix::Attach { .. })) => {
+                State::AwaitsChannelConsent
             }
             SendIssue::NoReceiver => State::WaitsForPrompt,
             SendIssue::UnknownSession | SendIssue::Unknown => return None,

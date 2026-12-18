@@ -3194,10 +3194,13 @@ async fn run() -> Result<()> {
                     }
                 }
             }
-            if !unadopted.is_empty() {
+            let adoptable = unadopted
+                .iter()
+                .filter(|p| duplicate_live_holder(p, sources).is_none())
+                .count();
+            if adoptable > 0 {
                 let note = format!(
-                    "{} running agent process(es) nobody registered; `agentdocker adopt <pid>` brings one in",
-                    unadopted.len()
+                    "{adoptable} running agent process(es) nobody registered; `agentdocker adopt <pid>` brings one in"
                 );
                 // The same words on stderr; set back where stderr itself
                 // is a terminal with colour, whatever stdout is.
@@ -5221,6 +5224,8 @@ async fn run() -> Result<()> {
                 &me,
             )
             .context("cannot reconstruct the Claude session launch")?;
+            let channel_relaunch =
+                agentdocker_core::readiness::claude_channel_flag_names_us(&spec.command);
             match client
                 .call(&Request::ResumeSession {
                     agent: record.id.to_string(),
@@ -5228,7 +5233,17 @@ async fn run() -> Result<()> {
                 })
                 .await?
             {
-                Response::Agent { agent } => println!("{}", agent.id),
+                Response::Agent { agent } => {
+                    println!("{}", agent.id);
+                    if channel_relaunch {
+                        eprintln!(
+                            "{}",
+                            agentdocker_core::readiness::claude_prompt_notice(
+                                &agentdocker_core::readiness::attach_command(&agent),
+                            )
+                        );
+                    }
+                }
                 other => bail!("unexpected reply to reconnect: {other:?}"),
             }
         }
@@ -7189,9 +7204,13 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                 if a.spec.runtime == agentdocker_core::HUMAN_RUNTIME {
                     "App inbox".into()
                 } else {
-                    agentdocker_core::readiness::decide_among(a, input_sources, now)
-                        .state
-                        .words(a, now)
+                    let decision = agentdocker_core::readiness::decide_among(a, input_sources, now);
+                    match &decision.fix {
+                        agentdocker_core::readiness::Fix::Attach { command } => {
+                            format!("{} · {command}", decision.state.label())
+                        }
+                        _ => decision.state.words(a, now),
+                    }
                 },
                 doing(&a.id),
             ];
@@ -7223,6 +7242,13 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
         .collect();
     let first_unadopted = rows.len();
     rows.extend(unadopted.iter().map(|p| {
+        let (status_cell, input_cell) = match duplicate_live_holder(p, input_sources) {
+            Some(holder) => (
+                "duplicate".to_owned(),
+                agentdocker_core::readiness::live_session_duplicate_message(holder),
+            ),
+            None => ("unadopted".to_owned(), "Not connected".to_owned()),
+        };
         let mut row = vec![
             "-".to_owned(),
             p.default_name(),
@@ -7234,8 +7260,8 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
             "-".to_owned(),
             p.runtime.clone(),
             "-".to_owned(),
-            "unadopted".to_owned(),
-            "Not connected".to_owned(),
+            status_cell,
+            input_cell,
             "-".to_owned(),
         ];
         if with_tokens {
@@ -7281,6 +7307,44 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
         tones,
         set_back: first_unadopted,
     }
+}
+
+/// Match an unadopted process whose command line explicitly names a resumed
+/// conversation against a live record already holding that conversation in the
+/// same project (for runtimes enforcing one live process per conversation).
+/// Picker (`--resume` with no id) and `--continue` resumes return `None` here
+/// and are reported inside the session if refused.
+fn duplicate_live_holder<'a>(
+    process: &DiscoveredProcess,
+    sources: &'a [AgentRecord],
+) -> Option<&'a AgentRecord> {
+    if !agentdocker_core::runtime::refuses_live_duplicate_session(&process.runtime) {
+        return None;
+    }
+    let project = process.project.as_ref()?;
+    let argv: Vec<String> = process
+        .command
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let session = agentdocker_host::procinfo::resume_request(&argv)?.session?;
+    let mut matches: Vec<&AgentRecord> = sources
+        .iter()
+        .filter(|agent| agent.status.is_live())
+        .filter(|agent| agent.spec.runtime == process.runtime)
+        .filter(|agent| agent.pid != Some(process.pid))
+        .filter(|agent| {
+            agent
+                .project
+                .as_ref()
+                .is_some_and(|other| other.root == project.root)
+        })
+        .filter(|agent| {
+            agentdocker_core::identity::resumed_session_id(agent) == Some(session.as_str())
+        })
+        .collect();
+    matches.sort_by(|a, b| a.id.cmp(&b.id));
+    matches.first().copied()
 }
 
 /// The `ps` THREAD cell: what the provider says of the agent's own thread.
@@ -8811,5 +8875,96 @@ mod ps_table_tests {
         for restarts in [&matched, &mismatched, &none] {
             assert_eq!(said(restarts, false), known);
         }
+    }
+
+    #[test]
+    fn ps_shows_channel_consent_attach_and_named_duplicate_rows() {
+        let now = "2026-01-02T03:04:05Z";
+        let project = ProjectRef::directory("/work/orchard");
+        let mut claude = record("id-claude", "claude-lead", "2026-01-02T03:00:00Z");
+        claude.managed = true;
+        claude.spec.tty = true;
+        claude.spec.env.insert(
+            agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV.into(),
+            "1".into(),
+        );
+        claude.spec.command = vec![
+            "claude".into(),
+            "--dangerously-load-development-channels".into(),
+            "server:agentdocker".into(),
+            "--resume".into(),
+            "conv-1".into(),
+        ];
+        claude
+            .spec
+            .labels
+            .insert("session_id".into(), "conv-1".into());
+        claude.project = Some(project.clone());
+        claude.process_started_at = Some(at("2026-01-02T03:00:00Z"));
+
+        let mut agy = record("id-agy", "agy-worker", "2026-01-02T03:00:00Z");
+        agy.spec.runtime = "antigravity".into();
+        agy.pid = Some(5000);
+        agy.project = Some(project.clone());
+        agy.spec
+            .labels
+            .insert("session_id".into(), "agy-old".into());
+        agy.conversation = Some("agy-cur".into());
+
+        let discovered = |pid, runtime: &str, command: &str| DiscoveredProcess {
+            pid,
+            ppid: 1,
+            runtime: runtime.into(),
+            command: command.into(),
+            cwd: Some("/work/orchard".into()),
+            project: Some(project.clone()),
+            started_at: Some(at(now)),
+            session: None,
+            team: None,
+        };
+        let unadopted = vec![
+            discovered(9001, "claude-code", "claude --resume conv-1"),
+            discovered(9002, "antigravity", "agy --conversation=agy-cur"),
+            discovered(9003, "claude-code", "claude --resume"),
+            discovered(9004, "claude-code", "claude --continue"),
+            discovered(9005, "claude-code", "claude --resume conv-1 --fork-session"),
+        ];
+        let agents = vec![claude, agy];
+        let restarts = BTreeMap::new();
+        let made = agent_table(
+            &Fleet {
+                agents: &agents,
+                unadopted: &unadopted,
+                activity: &[],
+                input_sources: &agents,
+                tokens: &HashMap::new(),
+                restarts: &restarts,
+            },
+            at(now),
+            true,
+        );
+        assert_eq!(
+            cell(&made, 0, "INPUT"),
+            "Waiting for you to accept Claude's prompt · agentdocker attach claude-lead"
+        );
+        assert_eq!(cell(&made, 2, "STATUS"), "duplicate");
+        assert_eq!(
+            cell(&made, 2, "INPUT"),
+            "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it."
+        );
+        assert_eq!(cell(&made, 3, "STATUS"), "duplicate");
+        assert_eq!(
+            cell(&made, 3, "INPUT"),
+            "this conversation is already live as agy-worker; return to that session to use it."
+        );
+        // Bare picker, --continue, and --fork-session stay unadopted.
+        assert_eq!(cell(&made, 4, "STATUS"), "unadopted");
+        assert_eq!(cell(&made, 5, "STATUS"), "unadopted");
+        assert_eq!(cell(&made, 6, "STATUS"), "unadopted");
+        let adoptable = unadopted
+            .iter()
+            .filter(|p| duplicate_live_holder(p, &agents).is_none())
+            .count();
+        assert_eq!(adoptable, 3);
     }
 }

@@ -921,7 +921,16 @@ and `ps --input-details` show, from its project folder. The first two bring the
 session back under its own record with its conversation and the channel — what
 was queued for it stays its own — and refuse with the reason while its process
 is still running, in another checkout, or with somebody attached; the app opens
-its pane, and `reconnect` prints the same id. Accept Claude's prompt there. Recorded launch options and explicit environment values are preserved, including
+its pane, and `reconnect` prints the same bare id on stdout. For a channel
+relaunch, `reconnect` also prints one line on stderr — `The session is waiting
+for you to accept Claude's prompt; agentdocker attach <name> takes you to it;
+Ctrl-] leaves it running.` — and running `reconnect` again while it waits at
+that prompt refuses with that same line. `agentdocker ps` reads **Waiting for
+you to accept Claude's prompt · `agentdocker attach <name>`** (and `ps
+--input-details` prints the full line) until the channel connects. Both
+`agentdocker attach` and **Attach** in the app only place you in front of
+Claude's prompt and type nothing: accepting the prompt is always yours, and
+`Ctrl-]` detaches while leaving the session running. Recorded launch options and explicit environment values are preserved, including
 permission/tool restrictions and the provider profile. The original prompt is
 not submitted again. Unsupported or ambiguous options refuse with guidance to
 resume explicitly; options never recorded for an external session cannot be
@@ -2245,6 +2254,7 @@ Current behaviour that the sections above do not already state, by area.
 
 - **Resuming a team member.** Once a session's process has exited, start it again in the same checkout with its runtime's resume syntax so it comes back on its existing record (keeping its agent id, name, roles, queued messages, cards and leases) with no manual `register`, `role`, or card take-over:
   - **Claude Code:** `claude --resume <session-id>` (or `-r <id>`, `--resume=<id>`, bare `--resume` picker, `--continue` / `-c`, or `--from-pr`), or **Reconnect here** in the desktop app.
+  - **If the conversation is already live in another process (`claude-code`, `antigravity`):** AgentDocker refuses to register the second process as a duplicate agent (`live_session` conflict), naming the live session and pointing you to `agentdocker attach <name>` (or back to that session when it is unmanaged) rather than asking you to stop it first. Its deferred MCP server stops polling and refuses tool calls without creating a sessionless record. A named resume (`--resume <id>`, `--conversation <id>`) also appears as `duplicate` in `ps` (excluded from `agentdocker adopt`); a bare `--resume` picker or `--continue` resume is told inside the session when refused and remains listed as unregistered in `ps`.
   - **Antigravity CLI (`agy`, macOS and Linux):** `agentdocker agy -- --conversation=<conversation-id>` or `agentdocker agy -- --conversation <conversation-id>` (also plain `agy --conversation=<id>`, `--resume <id>`, `-r <id>`, `--continue` / `-c`). A stale transient PTY binding left by an ended `agentdocker agy` wrapper is verified dead and cleared automatically on resume, and if the session switched conversations before ending, pass the conversation it finished on. Because Antigravity only runs hooks during a turn, a resumed interactive session (started without `-p`) stays unbound until you send a first prompt — type `ready` (or any prompt) to have it take back its record. Until that first prompt, the ended record continues to read `Session ended` in `ps --all` and the desktop app rather than `Waiting for its first prompt · type "ready"`, and the live process appears as `unadopted` (`Not connected`) in `ps` (do not run `agentdocker adopt` on it, or it will register without its session id and leave the earlier record separate).
   - **Codex:** `codex resume <thread-id>` (or `codex resume --last`, bare `codex resume`, or `agentdocker codex --resume <thread-id>`).
   - **OpenCode:** `opencode --session <session-id>` (or `-s <id>`, `--continue` / `-c`) with AgentDocker's OpenCode plugin installed.

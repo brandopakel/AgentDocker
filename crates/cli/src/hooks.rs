@@ -1841,13 +1841,31 @@ pub async fn claude_code<B: Backend>(
             Ok(None)
         }
         "SessionStart" => {
-            let me = ensure_registered(backend, input).await?;
+            let me = match ensure_registered(backend, input).await {
+                Ok(me) => me,
+                Err(err) => {
+                    if let Some(conflict) = err.downcast_ref::<LiveSessionConflict>() {
+                        return Ok(Some(live_session_output("SessionStart", &conflict.0)));
+                    }
+                    return Err(err);
+                }
+            };
             session_orientation(backend, &me, input, opts, "SessionStart", false)
                 .await
                 .map(Some)
         }
         "UserPromptSubmit" | "PostToolUse" => {
-            let me = ensure_registered(backend, input).await?;
+            let me = match ensure_registered(backend, input).await {
+                Ok(me) => me,
+                Err(err) => {
+                    if input.hook_event_name == "UserPromptSubmit"
+                        && let Some(conflict) = err.downcast_ref::<LiveSessionConflict>()
+                    {
+                        return Ok(Some(live_session_output("UserPromptSubmit", &conflict.0)));
+                    }
+                    return Err(err);
+                }
+            };
             if input.hook_event_name == "UserPromptSubmit"
                 && input.agent_id.is_none()
                 && input.runtime() != "opencode"
@@ -2950,6 +2968,31 @@ fn same_hook_session(
             .is_some_and(|theirs| theirs.canonicalize().is_ok_and(|theirs| theirs == workdir))
 }
 
+/// Typed error for a daemon `Conflict` with `details.conflict == "live_session"`.
+#[derive(Debug)]
+struct LiveSessionConflict(String);
+
+impl std::fmt::Display for LiveSessionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LiveSessionConflict {}
+
+fn live_session_conflict_error(
+    code: ErrorCode,
+    message: &str,
+    details: Option<&Value>,
+) -> Option<anyhow::Error> {
+    (code == ErrorCode::Conflict
+        && details
+            .and_then(|d| d.get("conflict"))
+            .and_then(Value::as_str)
+            == Some("live_session"))
+    .then(|| anyhow::Error::new(LiveSessionConflict(message.to_owned())))
+}
+
 async fn ensure_registered<B: Backend>(backend: &B, input: &HookInput) -> Result<AgentRecord> {
     let named = current_agent(backend, input).await?;
     let explicit = std::env::var("AGENTDOCKER_AGENT_ID")
@@ -3032,7 +3075,16 @@ async fn registered_as<B: Backend>(
         .await?
     {
         Response::Agent { agent } => Ok(agent),
-        Response::Error { message, .. } => bail!("registration refused: {message}"),
+        Response::Error {
+            code,
+            message,
+            details,
+        } => {
+            if let Some(err) = live_session_conflict_error(code, &message, details.as_ref()) {
+                return Err(err);
+            }
+            bail!("registration refused: {message}")
+        }
         other => bail!("unexpected reply to register: {other:?}"),
     }
 }
@@ -3095,7 +3147,16 @@ async fn bind_start_session<B: Backend>(
         {
             Ok(agent)
         }
-        Response::Error { message, .. } => bail!("session binding refused: {message}"),
+        Response::Error {
+            code,
+            message,
+            details,
+        } => {
+            if let Some(err) = live_session_conflict_error(code, &message, details.as_ref()) {
+                return Err(err);
+            }
+            bail!("session binding refused: {message}")
+        }
         _ => bail!("session binding did not preserve the verified Claude identity"),
     }
 }
@@ -3902,6 +3963,20 @@ async fn session_orientation<B: Backend>(
 
 fn context_output(event: &str, text: String) -> Value {
     json!({
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": text,
+        }
+    })
+}
+
+/// Emit a live-session duplicate refusal to both the person (`systemMessage`)
+/// and the model (`hookSpecificOutput.additionalContext`). Antigravity maps
+/// `additionalContext` into `injectSteps` via `antigravity::Event::answer`.
+fn live_session_output(event: &str, message: &str) -> Value {
+    let text = format!("AgentDocker: {message}");
+    json!({
+        "systemMessage": text,
         "hookSpecificOutput": {
             "hookEventName": event,
             "additionalContext": text,
@@ -10526,6 +10601,75 @@ mod tests {
             backend.inspects.borrow().len(),
             MAX_SENDER_LOOKUPS,
             "missing sender lookups must stay bounded"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_session_conflict_emits_system_message_and_additional_context() {
+        struct ConflictBackend;
+        impl Backend for ConflictBackend {
+            async fn call(&self, request: Request) -> Result<Response> {
+                match request {
+                    Request::List { .. } => Ok(Response::Agents {
+                        agents: Vec::new(),
+                        aliases: std::collections::BTreeMap::new(),
+                    }),
+                    Request::Inspect { .. } => {
+                        Ok(Response::error(ErrorCode::NotFound, "not found"))
+                    }
+                    Request::Register { .. } => Ok(Response::Error {
+                        code: ErrorCode::Conflict,
+                        message: "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it.".into(),
+                        details: Some(json!({
+                            "conflict": "live_session",
+                            "session_id": "conv-live",
+                            "name": "claude-lead",
+                        })),
+                    }),
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        }
+
+        for event_name in ["SessionStart", "UserPromptSubmit"] {
+            let out = claude_code(&ConflictBackend, &input(event_name), &opts())
+                .await
+                .unwrap()
+                .expect("conflict must emit hook output");
+            assert_eq!(
+                out["systemMessage"],
+                "AgentDocker: this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it."
+            );
+            assert_eq!(out["hookSpecificOutput"]["hookEventName"], event_name);
+            assert_eq!(
+                out["hookSpecificOutput"]["additionalContext"],
+                out["systemMessage"]
+            );
+        }
+        // PostToolUse fails open (Err -> logged to stderr by runner) rather than registering.
+        let post = claude_code(&ConflictBackend, &input("PostToolUse"), &opts()).await;
+        assert!(
+            post.is_err(),
+            "PostToolUse must propagate refusal: {post:?}"
+        );
+
+        // Antigravity translates additionalContext into injectSteps.
+        let agy_event: antigravity::Event = serde_json::from_value(json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "conv-live",
+        }))
+        .unwrap();
+        let rendered = agy_event
+            .answer(Some(&live_session_output(
+                "SessionStart",
+                "this conversation is already live as agy-1; return to that session to use it.",
+            )))
+            .unwrap();
+        assert!(
+            rendered["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("already live as agy-1")
         );
     }
 }

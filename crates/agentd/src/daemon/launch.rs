@@ -1,5 +1,19 @@
 use super::*;
 
+/// Removes an agent from [`State::launching`] on drop so a finished, failed,
+/// timed-out, or cancelled `launch()` never leaves a `Created` record blocking
+/// live-session duplicate checks.
+struct LaunchingGuard {
+    daemon: Arc<Daemon>,
+    id: AgentId,
+}
+
+impl Drop for LaunchingGuard {
+    fn drop(&mut self) {
+        lock(&self.daemon.state).launching.remove(&self.id);
+    }
+}
+
 impl Daemon {
     pub(super) async fn run(self: &Arc<Self>, spec: AgentSpec) -> Response {
         self.run_trusting(spec, false).await
@@ -65,7 +79,24 @@ impl Daemon {
         record.project = project;
         record.vcs = vcs;
         self.check_registration_liveness(&record);
-        let inserted = lock(&self.state).insert_record(record.clone());
+        let (inserted, launching) = {
+            let mut state = lock(&self.state);
+            let inserted = state.insert_record(record.clone());
+            let launching = match &inserted {
+                Response::Agent { agent }
+                    if agent.managed && agent.status == AgentStatus::Created =>
+                {
+                    state.launching.insert(agent.id.clone(), Instant::now());
+                    Some(LaunchingGuard {
+                        daemon: self.clone(),
+                        id: agent.id.clone(),
+                    })
+                }
+                _ => None,
+            };
+            (inserted, launching)
+        };
+        let _launching = launching;
         let record = match inserted {
             Response::Agent { agent } => agent,
             other => {
@@ -133,6 +164,16 @@ impl Daemon {
         // that process.
         let launch = spec.clone();
         let refusal = |state: &State, record: &AgentRecord| -> Option<Response> {
+            if record.status.is_live()
+                && agentdocker_core::readiness::claude_awaits_channel_consent(record)
+            {
+                return Some(Response::error(
+                    ErrorCode::Invalid,
+                    agentdocker_core::readiness::claude_prompt_notice(
+                        &agentdocker_core::readiness::attach_command(record),
+                    ),
+                ));
+            }
             if let Err(reason) = agentdocker_core::identity::relaunch_check(record, &launch) {
                 return Some(Response::error(ErrorCode::Invalid, reason));
             }
@@ -263,20 +304,31 @@ impl Daemon {
                     // supervision left installed is not its, and must not
                     // be taken for the installation of this start.
                     state.supervised.remove(&record.id);
+                    state.launching.insert(record.id.clone(), Instant::now());
                 },
             );
             match state.write_failure() {
-                Some(error) => Err(error),
-                None if committed == Persisted::Committed => Ok(()),
-                None => Err(Response::error(
-                    ErrorCode::Unavailable,
-                    "the relaunch was not committed",
-                )),
+                Some(error) => {
+                    state.launching.remove(&record.id);
+                    Err(error)
+                }
+                None if committed == Persisted::Committed => Ok(LaunchingGuard {
+                    daemon: self.clone(),
+                    id: record.id.clone(),
+                }),
+                None => {
+                    state.launching.remove(&record.id);
+                    Err(Response::error(
+                        ErrorCode::Unavailable,
+                        "the relaunch was not committed",
+                    ))
+                }
             }
         };
-        if let Err(error) = committed {
-            return error;
-        }
+        let _launching = match committed {
+            Ok(guard) => guard,
+            Err(error) => return error,
+        };
         self.launch(record).await
     }
 
@@ -284,6 +336,18 @@ impl Daemon {
     /// marked running and supervised — or marked failed, with the record
     /// left as it was for a later attempt.
     pub(super) async fn launch(self: &Arc<Self>, record: AgentRecord) -> Response {
+        let _launching_here = {
+            let mut state = lock(&self.state);
+            if state.launching.contains_key(&record.id) {
+                None
+            } else {
+                state.launching.insert(record.id.clone(), Instant::now());
+                Some(LaunchingGuard {
+                    daemon: self.clone(),
+                    id: record.id.clone(),
+                })
+            }
+        };
         // Watched before the process exists, so its first edit is seen.
         if watchable(&record) {
             if let Err(reason) = self.ensure_watched(&record, WATCHER_LAUNCH_TIMEOUT).await {
@@ -347,6 +411,7 @@ impl Daemon {
                             },
                         );
                         if committed == Persisted::Committed {
+                            state.launching.remove(&record.id);
                             state.written(&supervising);
                             if running.spec.runtime == "antigravity"
                                 && standby::stands_by("antigravity")

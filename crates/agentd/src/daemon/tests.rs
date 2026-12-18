@@ -986,12 +986,36 @@ async fn a_session_that_comes_back_takes_up_its_ended_record() {
         .find(|(_, target)| **target == earlier.id)
         .map(|(retired, _)| retired.clone())
         .expect("the newcomer's id is an alias");
-    // While that life runs, another process names the session (under
-    // a name of its own — a live name is taken): it is not the return
-    // of anything and gets a record of its own. A broadcast then
-    // reaches both lives, each life gets words of its own, and the
-    // earlier one asks the person something.
-    let first = register(&daemon, "claude-bbbb", Some("session-a"), p2.id()).await;
+    // While that life runs, another live Claude process naming the same
+    // session is refused as a live duplicate (`Conflict` / `live_session`)
+    // rather than taking up or duplicating the live record. A second record
+    // left over from before the guard (here seeded as sessionless while live
+    // and tagged with `session-a` once ended) still folds cleanly on the next
+    // resume after both ended.
+    let mut dup_spec = spec_here("claude-bbbb");
+    dup_spec.runtime = "claude-code".to_owned();
+    dup_spec
+        .labels
+        .insert("session_id".to_owned(), "session-a".to_owned());
+    let dup_reply = daemon
+        .handle(Request::Register {
+            spec: dup_spec,
+            pid: Some(p2.id()),
+            session: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            dup_reply,
+            Response::Error {
+                code: ErrorCode::Conflict,
+                details: Some(ref d),
+                ..
+            } if d["conflict"] == "live_session"
+        ),
+        "live session duplicate must be refused: {dup_reply:?}"
+    );
+    let first = register(&daemon, "claude-bbbb", None, p2.id()).await;
     assert_ne!(first.id, earlier.id, "the other process is still there");
     assert_eq!(
         register(&daemon, "claude-code-1", None, p2.id()).await.id,
@@ -1080,6 +1104,15 @@ async fn a_session_that_comes_back_takes_up_its_ended_record() {
     ended(&daemon, &first.id, 1);
     p2.kill().unwrap();
     p2.wait().unwrap();
+    {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&first.id).unwrap();
+        rec.spec
+            .labels
+            .insert("session_id".to_owned(), "session-a".to_owned());
+        let updated = rec.clone();
+        state.store.upsert_agent(&updated).unwrap();
+    }
 
     // The session's next life takes up the record that ended last;
     // the earlier life and the newcomer fold into it.
@@ -18460,4 +18493,403 @@ async fn antigravity_resume_clears_dead_pty_binding_preserves_role_path_and_swit
     );
     let _ = f_proc.kill();
     let _ = f_proc.wait();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repeat_resume_while_awaiting_claude_prompt_and_live_session_duplicate_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let subdir = repo.join("sub");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let out = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let repo = repo.canonicalize().unwrap();
+    let subdir = subdir.canonicalize().unwrap();
+
+    let daemon = open(&tmp);
+    let mut proc_a = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut proc_b = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+
+    // 1. Live managed Claude waiting at Claude's channel prompt refuses repeat ResumeSession
+    //    with ErrorCode::Invalid and the single shared notice (not "still live").
+    let mut spec_a = AgentSpec {
+        name: "claude-lead".into(),
+        runtime: "claude-code".into(),
+        workdir: Some(repo.clone()),
+        command: vec![
+            "claude".into(),
+            "--dangerously-load-development-channels".into(),
+            "server:agentdocker".into(),
+            "--resume".into(),
+            "conv-1".into(),
+        ],
+        env: std::collections::BTreeMap::from([(
+            agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV.into(),
+            "1".into(),
+        )]),
+        tty: true,
+        ..AgentSpec::default()
+    };
+    spec_a.labels.insert("session_id".into(), "conv-1".into());
+    let Response::Agent { agent: live_a } = daemon
+        .handle(Request::Register {
+            spec: spec_a.clone(),
+            pid: Some(proc_a.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register live_a");
+    };
+    {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&live_a.id).unwrap();
+        rec.managed = true;
+    }
+    let repeat = daemon
+        .handle(Request::ResumeSession {
+            agent: live_a.id.to_string(),
+            spec: spec_a.clone(),
+        })
+        .await;
+    match repeat {
+        Response::Error {
+            code: ErrorCode::Invalid,
+            message,
+            ..
+        } => {
+            assert_eq!(
+                message,
+                agentdocker_core::readiness::claude_prompt_notice("agentdocker attach claude-lead")
+            );
+            assert!(!message.contains("still live"), "{message}");
+        }
+        other => panic!("expected Invalid with shared notice, got {other:?}"),
+    }
+
+    // 2. Same process (including moved shell subdir) still joins live_a cleanly.
+    let mut moved = spec_a.clone();
+    moved.workdir = Some(subdir.clone());
+    let Response::Agent { agent: joined } = daemon
+        .handle(Request::Register {
+            spec: moved,
+            pid: Some(proc_a.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("same process in moved shell must still join");
+    };
+    assert_eq!(joined.id, live_a.id);
+
+    // 3. Different verified live process registering conv-1 directly is refused Conflict/live_session.
+    let mut dup_spec = AgentSpec {
+        name: "claude-dup".into(),
+        runtime: "claude-code".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    dup_spec.labels.insert("session_id".into(), "conv-1".into());
+    let refused = daemon
+        .handle(Request::Register {
+            spec: dup_spec.clone(),
+            pid: Some(proc_b.id()),
+            session: None,
+        })
+        .await;
+    match refused {
+        Response::Error {
+            code: ErrorCode::Conflict,
+            message,
+            details: Some(details),
+        } => {
+            assert_eq!(details["conflict"], "live_session");
+            assert_eq!(details["name"], "claude-lead");
+            assert_eq!(
+                message,
+                "this conversation is already live as claude-lead; agentdocker attach claude-lead takes you to it."
+            );
+        }
+        other => panic!("expected Conflict/live_session, got {other:?}"),
+    }
+
+    // 4. Different process that registered sessionless first (MCP-first) cannot learn conv-1 either.
+    let Response::Agent { agent: mcp_b } = daemon
+        .handle(Request::Register {
+            spec: AgentSpec {
+                name: "claude-mcp-b".into(),
+                runtime: "claude-code".into(),
+                workdir: Some(repo.clone()),
+                ..AgentSpec::default()
+            },
+            pid: Some(proc_b.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("register sessionless mcp_b");
+    };
+    let learn_refused = daemon
+        .handle(Request::Register {
+            spec: dup_spec.clone(),
+            pid: Some(proc_b.id()),
+            session: None,
+        })
+        .await;
+    assert!(matches!(
+        learn_refused,
+        Response::Error {
+            code: ErrorCode::Conflict,
+            details: Some(ref d),
+            ..
+        } if d["conflict"] == "live_session"
+    ));
+    assert!(
+        !lock(&daemon.state)
+            .registry
+            .get(&mcp_b.id)
+            .unwrap()
+            .spec
+            .labels
+            .contains_key("session_id"),
+        "refused learn must not attach session_id"
+    );
+
+    // 5. Same pid is never refused even when caller birth is unknown; missing
+    //    or mismatched birth on live_a does not count as verified live -> does not refuse.
+    let mut proc_c = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let project_id = live_a.project.as_ref().unwrap().id();
+    {
+        let mut state = lock(&daemon.state);
+        assert!(
+            state
+                .live_session_conflict("claude-code", &project_id, "conv-1", None, live_a.pid,)
+                .is_none(),
+            "same live pid must not be refused"
+        );
+        state
+            .registry
+            .get_mut(&live_a.id)
+            .unwrap()
+            .process_started_at = None;
+        assert!(
+            state
+                .live_session_conflict(
+                    "claude-code",
+                    &project_id,
+                    "conv-1",
+                    None,
+                    Some(proc_c.id()),
+                )
+                .is_none(),
+            "missing birth must not refuse"
+        );
+        state
+            .registry
+            .get_mut(&live_a.id)
+            .unwrap()
+            .process_started_at = Some(Utc::now() - chrono::Duration::hours(2));
+        assert!(
+            state
+                .live_session_conflict(
+                    "claude-code",
+                    &project_id,
+                    "conv-1",
+                    None,
+                    Some(proc_c.id()),
+                )
+                .is_none(),
+            "mismatched birth must not refuse"
+        );
+    }
+    let allowed = daemon
+        .handle(Request::Register {
+            spec: dup_spec.clone(),
+            pid: Some(proc_c.id()),
+            session: None,
+        })
+        .await;
+    assert!(
+        matches!(allowed, Response::Agent { .. }),
+        "mismatched birth must not refuse: {allowed:?}"
+    );
+    // Clean up proc_c & restore live_a as managed && Created to test launching guard.
+    let _ = proc_c.kill();
+    let _ = proc_c.wait();
+    let mut proc_d = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&live_a.id).unwrap();
+        rec.status = AgentStatus::Created;
+        rec.pid = None;
+        rec.process_started_at = None;
+        state.launching.insert(live_a.id.clone(), Instant::now());
+    }
+    let created_refused = daemon
+        .handle(Request::Register {
+            spec: dup_spec.clone(),
+            pid: Some(proc_d.id()),
+            session: None,
+        })
+        .await;
+    assert!(matches!(
+        created_refused,
+        Response::Error {
+            code: ErrorCode::Conflict,
+            details: Some(ref d),
+            ..
+        } if d["conflict"] == "live_session"
+    ));
+
+    // Stalled (not in launching, or expired past LAUNCH_GUARD_TIMEOUT) Created record does not refuse.
+    {
+        let mut state = lock(&daemon.state);
+        state.launching.insert(
+            live_a.id.clone(),
+            Instant::now()
+                .checked_sub(LAUNCH_GUARD_TIMEOUT + std::time::Duration::from_secs(1))
+                .expect("clock instant past launch guard timeout"),
+        );
+    }
+    let stalled_allowed = daemon
+        .handle(Request::Register {
+            spec: dup_spec.clone(),
+            pid: Some(proc_d.id()),
+            session: None,
+        })
+        .await;
+    assert!(
+        matches!(stalled_allowed, Response::Agent { .. }),
+        "expired Created launch must not refuse: {stalled_allowed:?}"
+    );
+    let _ = proc_d.kill();
+    let _ = proc_d.wait();
+    // Absent launching entry also does not refuse.
+    let mut proc_e = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    {
+        let mut state = lock(&daemon.state);
+        state.launching.remove(&live_a.id);
+    }
+    let orphan_allowed = daemon
+        .handle(Request::Register {
+            spec: dup_spec,
+            pid: Some(proc_e.id()),
+            session: None,
+        })
+        .await;
+    assert!(
+        matches!(orphan_allowed, Response::Agent { .. }),
+        "orphan Created launch without launching entry must not refuse: {orphan_allowed:?}"
+    );
+
+    // 6. Runtime table: antigravity enforces guard; opencode stays excluded.
+    let mut agy_a = AgentSpec {
+        name: "agy-a".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    agy_a.labels.insert("session_id".into(), "agy-conv".into());
+    assert!(matches!(
+        daemon
+            .handle(Request::Register {
+                spec: agy_a.clone(),
+                pid: Some(proc_a.id()),
+                session: None,
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    let mut agy_b = agy_a;
+    agy_b.name = "agy-b".into();
+    let agy_refused = daemon
+        .handle(Request::Register {
+            spec: agy_b,
+            pid: Some(proc_b.id()),
+            session: None,
+        })
+        .await;
+    assert!(matches!(
+        agy_refused,
+        Response::Error {
+            code: ErrorCode::Conflict,
+            details: Some(ref d),
+            ..
+        } if d["conflict"] == "live_session"
+    ));
+
+    let mut oc_a = AgentSpec {
+        name: "oc-a".into(),
+        runtime: "opencode".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    oc_a.labels.insert("session_id".into(), "oc-conv".into());
+    assert!(matches!(
+        daemon
+            .handle(Request::Register {
+                spec: oc_a.clone(),
+                pid: Some(proc_a.id()),
+                session: None,
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    let mut oc_b = oc_a;
+    oc_b.name = "oc-b".into();
+    assert!(matches!(
+        daemon
+            .handle(Request::Register {
+                spec: oc_b,
+                pid: Some(proc_b.id()),
+                session: None,
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+
+    let _ = proc_a.kill();
+    let _ = proc_a.wait();
+    let _ = proc_b.kill();
+    let _ = proc_b.wait();
+    let _ = proc_e.kill();
+    let _ = proc_e.wait();
 }
