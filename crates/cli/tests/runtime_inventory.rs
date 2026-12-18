@@ -317,3 +317,121 @@ fn runtimes_reports_unfinished_setup_from_daemon_in_json_and_table() {
         "{applying_line}"
     );
 }
+
+/// Run both commands against one daemon whose environment never changes.
+/// Only the invoking shell can distinguish an inherited marker from its own.
+#[test]
+fn shell_status_agrees_across_commands_and_rejects_inherited_markers() {
+    let tmp = tempfile::Builder::new()
+        .prefix("ad-shell-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = tmp.path().join("state");
+    let machine = tmp.path().join("machine");
+    let bin = tmp.path().join("bin");
+    let dot = machine.join("my dotfiles");
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let daemon = RunningDaemon::start(&home, &tmp.path().join("d.sock"), &machine, &bin);
+    let exe = env!("CARGO_BIN_EXE_agentdocker");
+    let run = |shell: &str, command: &str| {
+        let mut cmd = Command::new(shell);
+        // Keep this shell alive as the CLI's direct parent, even in zsh.
+        let output = cmd
+            .args(["-ic", &format!("{command}; :")])
+            .env_clear()
+            .current_dir(&machine)
+            .env("HOME", &machine)
+            .env("ZDOTDIR", &dot)
+            .env("SHELL", shell)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AD", exe)
+            .env("AGENTDOCKER_HOME", &home)
+            .env("AGENTDOCKER_SOCKET", &daemon.socket)
+            .env("AGENTDOCKER_NO_AUTOSTART", "1")
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {output:?}"))
+    };
+    let compare = |shell: &str, prefix: &str, suffix: &str, expected: &str| {
+        let health = run(
+            shell,
+            &format!("{prefix}\"$AD\" setup --health --json{suffix}"),
+        );
+        let inventory = run(shell, &format!("{prefix}\"$AD\" runtimes --json{suffix}"));
+        let status = &health["shell_status"];
+        assert_eq!(status["message"], expected);
+        for tool in ["claude-code", "codex", "antigravity"] {
+            let row = inventory
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == tool)
+                .unwrap();
+            assert_eq!(&row["shell_status"], status);
+        }
+        status.clone()
+    };
+    for (shell, rc, skip) in [
+        ("/bin/bash", machine.join(".bashrc"), "--norc -ic"),
+        ("/bin/zsh", dot.join(".zshrc"), "-fic"),
+    ] {
+        if !Path::new(shell).exists() {
+            continue;
+        }
+        if shell == "/bin/zsh" {
+            let other = machine.join(".zshrc");
+            std::fs::write(&other, agentdocker_host::runtimes::shell::block("zsh")).unwrap();
+            compare(
+                shell,
+                "",
+                "",
+                &format!(
+                    "The wrappers are in {}, which this shell does not read (it reads {}). Run `agentdocker setup --shell` again.",
+                    other.display(),
+                    rc.display()
+                ),
+            );
+        }
+        let before = "# untouched by preview\n";
+        std::fs::write(&rc, before).unwrap();
+        let preview = run(shell, r#""$AD" setup --shell --json"#);
+        assert_eq!(preview["changes"][0]["path"], json!(rc));
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), before);
+        let id = preview["id"].as_str().unwrap();
+        compare(
+            shell,
+            "",
+            "",
+            &format!("Nothing is installed yet. Run `agentdocker setup --apply {id}`."),
+        );
+        let applied = run(shell, &format!(r#""$AD" setup --apply {id} --json"#));
+        assert_eq!(applied["changes"][0]["path"], json!(rc));
+        let loaded = format!(
+            "The wrappers are loaded in this shell (from {}).",
+            rc.display()
+        );
+        compare(shell, "", "", &loaded);
+        let child = format!("{} {} '", shell, skip);
+        let unloaded = format!(
+            "The wrappers are in {}; this shell has not loaded them. Open a new terminal.",
+            rc.display()
+        );
+        let report = compare(shell, &child, "; :'", &unloaded);
+        assert!(
+            report["check"]
+                .as_str()
+                .unwrap()
+                .contains("claude codex agy")
+        );
+        let file = format!(
+            "The wrappers are in {}. New terminals that read this file load them.",
+            rc.display()
+        );
+        compare(shell, &format!("{shell} -c '"), "; :'", &file);
+        let undone = run(shell, &format!(r#""$AD" setup --undo {id} --json"#));
+        assert_eq!(undone["changes"][0]["path"], json!(rc));
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), before);
+    }
+}

@@ -38,6 +38,8 @@ pub struct Roots {
     pub browser_dirs: Vec<browser::BrowserDir>,
     /// The person's login shell (`$SHELL`), for the terminal-launch check.
     pub shell: Option<String>,
+    /// Only an absolute ZDOTDIR exported to this process can select a different zsh startup file.
+    pub zdotdir: Option<PathBuf>,
     /// Ask each CLI for its version; off in tests that only lay out files.
     pub versions: bool,
     /// Where each runtime's hooks leave word that they ran
@@ -122,6 +124,9 @@ impl Roots {
                 vars("LOCALAPPDATA").map(PathBuf::from).as_deref(),
             ),
             shell: shell::login_shell_of(vars("SHELL")),
+            zdotdir: set("ZDOTDIR")
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute()),
             home,
             path,
             app_dirs,
@@ -145,6 +150,7 @@ impl Roots {
             app_dirs: Vec::new(),
             browser_dirs: browser::browser_dirs(home, std::env::consts::OS, None),
             shell: None,
+            zdotdir: None,
             versions: false,
             hook_stamps: None,
         }
@@ -1246,6 +1252,7 @@ mod tests {
             app_dirs: vec![apps],
             browser_dirs: vec![],
             shell: None,
+            zdotdir: None,
             versions: false,
             hook_stamps: None,
         };

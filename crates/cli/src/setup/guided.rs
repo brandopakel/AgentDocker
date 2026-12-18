@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 
 use crate::client::Client;
 
+mod shell;
+pub(crate) use shell::shell_status;
+
 const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1470,8 +1473,7 @@ fn telemetry_note(usage: Option<&agentdocker_core::config::UsageConfig>) -> Stri
     }
 }
 
-/// What `--shell` asks for: every terminal `claude` carrying the channel
-/// flag, through a marked block in the shell's startup file.
+/// Plan guided start for all three terminal tools. Only applying the plan writes the file.
 fn prepare_shell(plan: &mut Plan, roots: &Roots) -> Result<()> {
     let Some(shell) = runtimes::shell::shell(roots) else {
         plan.notes.push(format!(
@@ -1484,13 +1486,13 @@ fn prepare_shell(plan: &mut Plan, roots: &Roots) -> Result<()> {
     match runtimes::shell::state(roots) {
         runtimes::shell::ShellState::Current => {
             plan.notes.push(format!(
-                "shell: {} already wires `claude`, `codex`, and `agy` for guided terminal start; open a new terminal for it to apply",
+                "shell: {} already wires `claude`, `codex`, and `agy` for guided terminal start",
                 shell.rc.display()
             ));
             return Ok(());
         }
-        runtimes::shell::ShellState::Legacy => plan.notes.push(format!(
-            "shell: {} holds an earlier agentdocker shell block (`claude`-only); this plan upgrades it in place for `claude`, `codex`, and `agy`",
+        runtimes::shell::ShellState::Legacy | runtimes::shell::ShellState::BeforeMarker => plan.notes.push(format!(
+            "shell: {} holds an earlier agentdocker shell block. This plan upgrades it in place for `claude`, `codex`, and `agy`",
             shell.rc.display()
         )),
         runtimes::shell::ShellState::Unverified => plan.notes.push(format!(
@@ -2393,6 +2395,10 @@ fn save(directory: &Path, plan: &Plan) -> Result<()> {
 /// Load a private receipt with explicit format and size validation.
 fn load(directory: &Path, id: &str) -> Result<Plan> {
     let file = dirs::private_file(&receipt(directory, id)?, false, false)?;
+    parse_plan(file, id)
+}
+
+fn parse_plan(file: std::fs::File, id: &str) -> Result<Plan> {
     ensure!(
         file.metadata()?.len() <= 64 * 1024 * 1024,
         "setup receipt exceeds 64 MiB"
@@ -2506,6 +2512,45 @@ fn refused(refusal: Refusal, plan: &Plan) -> String {
     }
 }
 
+/// Diagnostics use the same executable and stale-file checks as apply,
+/// without taking mutation locks or altering a receipt.
+fn check_executable(plan: &Plan) -> Result<()> {
+    let executable_path = plan
+        .executable
+        .as_deref()
+        .context("the previewed agentdocker executable is no longer available")?;
+    let executable = std::fs::metadata(executable_path)
+        .context("the previewed agentdocker executable is no longer available")?;
+    #[cfg(unix)]
+    ensure!(
+        executable.is_file() && executable.permissions().mode() & 0o111 != 0,
+        "the previewed agentdocker path is not executable"
+    );
+    #[cfg(windows)]
+    ensure!(
+        executable.is_file(),
+        "the previewed agentdocker path is not a file"
+    );
+    Ok(())
+}
+
+fn check_file(change: &Change, phase: Phase) -> Result<()> {
+    let current = check(change)?;
+    let expected = match phase.files() {
+        Files::Before => Some(change.before.as_deref()),
+        Files::After => Some(change.after.as_deref()),
+        Files::Either => None,
+    };
+    if let Some(expected) = expected {
+        ensure!(
+            current.as_deref() == expected,
+            "{} changed after the last setup step",
+            change.path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Apply or undo a saved plan, allowing mixed states only during recovery.
 /// What the move does from the plan's phase is [`Phase::next`]'s to say.
 fn apply(directory: &Path, plan: &mut Plan, undo: bool) -> Result<()> {
@@ -2520,40 +2565,13 @@ fn apply(directory: &Path, plan: &mut Plan, undo: bool) -> Result<()> {
         Err(refusal) => bail!(refused(refusal, plan)),
     };
     if !undo {
-        let executable_path = plan
-            .executable
-            .as_deref()
-            .context("the previewed agentdocker executable is no longer available")?;
-        let executable = std::fs::metadata(executable_path)
-            .context("the previewed agentdocker executable is no longer available")?;
-        #[cfg(unix)]
-        ensure!(
-            executable.is_file() && executable.permissions().mode() & 0o111 != 0,
-            "the previewed agentdocker path is not executable"
-        );
-        #[cfg(windows)]
-        ensure!(
-            executable.is_file(),
-            "the previewed agentdocker path is not a file"
-        );
+        check_executable(plan)?;
     }
     // Prepared/applied/completed receipts have one exact expected state.
     // Only a durable in-progress receipt can explain a mix of before/after.
     for change in &plan.changes {
         mutation.covers(&change.path)?;
-        let current = check(change)?;
-        let expected = match plan.phase.files() {
-            Files::Before => Some(change.before.as_deref()),
-            Files::After => Some(change.after.as_deref()),
-            Files::Either => None,
-        };
-        if let Some(expected) = expected {
-            ensure!(
-                current.as_deref() == expected,
-                "{} changed after the last setup step",
-                change.path.display()
-            );
-        }
+        check_file(change, plan.phase)?;
     }
     for step in &plan.delegated {
         mutation.covers(&step.path)?;
@@ -3340,6 +3358,7 @@ fn health_report(
         })
         .collect::<Vec<_>>();
     Ok(json!({
+        "shell_status": shell::ShellStatus::observe(roots).report(setup_dir, &summaries),
         "daemon_reachable": reachable,
         "daemon": diagnostic,
         "runtimes": runtimes,
@@ -3396,6 +3415,7 @@ pub async fn run(
         }
         return Ok(());
     }
+    let mut ending = None;
     let value = if list || show_id.is_some() {
         let home = dirs::home();
         let directory_path = home.join(agentdocker_core::paths::SETUP_DIR);
@@ -3497,6 +3517,9 @@ pub async fn run(
         } else {
             save(&directory, &plan)?;
         }
+        if !json_output {
+            ending = shell::ending(&roots, &plan, &action, shell);
+        }
         plan.view()
     };
     if json_output {
@@ -3513,13 +3536,18 @@ pub async fn run(
             eprintln!("Remove with: agentdocker setup --apply {id}");
         } else if install {
             eprintln!("Undo this setup: agentdocker setup --undo {id}");
-        } else if apply_id.is_none()
+        } else if ending.is_none()
+            && apply_id.is_none()
             && undo_id.is_none()
             && value["changes"].as_array().is_some_and(|c| !c.is_empty())
         {
             eprintln!("Apply with: agentdocker setup --apply {id}");
         }
         println!("{id}");
+        if let Some(line) = ending {
+            std::io::stdout().flush()?;
+            eprintln!("{line}");
+        }
     } else {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
@@ -3867,6 +3895,7 @@ mod tests {
             desktop_dirs: vec![],
             browser_dirs: vec![],
             shell: None,
+            zdotdir: None,
             versions: false,
             hook_stamps: None,
         }

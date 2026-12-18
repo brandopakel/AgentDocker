@@ -118,7 +118,9 @@ fn check_person(
 /// The variable a provider sets in every command it runs, if one is set:
 /// Claude Code's `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID`, Codex's
 /// `CODEX_THREAD_ID`, the Antigravity CLI's `ANTIGRAVITY_CONVERSATION_ID`.
-fn provider_environment(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&'static str> {
+pub(crate) fn provider_environment(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<&'static str> {
     [
         "CLAUDECODE",
         "CLAUDE_CODE_SESSION_ID",

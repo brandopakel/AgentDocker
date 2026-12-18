@@ -477,6 +477,7 @@ mod tests {
                 },
             ],
             shell: None,
+            zdotdir: None,
             versions: false,
             hook_stamps: None,
         };
