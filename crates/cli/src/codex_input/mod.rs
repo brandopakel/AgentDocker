@@ -39,6 +39,9 @@ const POLL: Duration = Duration::from_millis(500);
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Resume this exact persisted Codex thread UUID instead of starting a fresh thread.
+    #[arg(long)]
+    resume: Option<uuid::Uuid>,
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
 }
@@ -186,6 +189,7 @@ async fn run_owned(
         &mut provider,
         &mut ledger,
         terminal_mode.editing(),
+        args.resume,
     )
     .await;
     if let Err(error) = &result {
@@ -322,6 +326,7 @@ async fn session(
     provider: &mut Provider,
     ledger: &mut Ledger,
     terminal_editing: bool,
+    resume: Option<uuid::Uuid>,
 ) -> Result<()> {
     // Checking this before starting a thread keeps old daemons from launching
     // an input mode whose consumer reservation they do not understand.
@@ -337,43 +342,59 @@ async fn session(
     )?;
     // Codex does not persist an empty thread's rollout. Only a controller that
     // has never prepared input may replace that unused handle after restart.
-    let resumed = ledger.record().conversation_used();
-    if !resumed {
+    let ledger_resumed = ledger.record().conversation_used();
+    if !ledger_resumed {
         ledger.discard_unused_thread()?;
     }
-    let response = if let Some(thread) = &ledger.record().thread {
-        provider
-            .request(
-                "thread/resume",
-                json!({"threadId":thread,"excludeTurns":true,"config":overrides}),
-            )
-            .await?
+    let expected_resume = resume.map(|id| id.to_string());
+    check_ledger_resume_match(
+        ledger.record().thread.as_deref(),
+        expected_resume.as_deref(),
+    )?;
+    let (response, resumed_thread) = if let Some(thread) = &ledger.record().thread {
+        (
+            provider
+                .request(
+                    "thread/resume",
+                    json!({"threadId":thread,"excludeTurns":true,"config":overrides}),
+                )
+                .await?,
+            Some(thread.clone()),
+        )
+    } else if let Some(requested) = &expected_resume {
+        (
+            provider
+                .request(
+                    "thread/resume",
+                    json!({"threadId":requested,"excludeTurns":true,"config":overrides}),
+                )
+                .await?,
+            Some(requested.clone()),
+        )
     } else {
-        provider
-            .request(
-                "thread/start",
-                json!({"cwd":ledger.record().binding.cwd,"config":overrides}),
-            )
-            .await?
+        (
+            provider
+                .request(
+                    "thread/start",
+                    json!({"cwd":ledger.record().binding.cwd,"config":overrides}),
+                )
+                .await?,
+            None,
+        )
     };
-    let thread = response["thread"]["id"]
-        .as_str()
-        .context("Codex returned no conversation ID")?
-        .to_owned();
-    ensure!(
-        response["thread"]["cwd"]
-            .as_str()
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .as_ref()
-            == Some(&ledger.record().binding.cwd),
-        "Codex conversation has another checkout"
-    );
+    let thread = validate_thread_response(
+        resumed_thread.as_deref(),
+        &response,
+        &ledger.record().binding.cwd,
+    )?;
     ledger.bind_thread(thread.clone())?;
     let mut session_bound = false;
-    if resumed {
+    if ledger_resumed || resumed_thread.is_some() {
         session_identity::bind(client, agent, &thread).await?;
         session_bound = true;
-        recovery::recover(provider, client, ledger, agent).await?;
+        if ledger_resumed {
+            recovery::recover(provider, client, ledger, agent).await?;
+        }
     }
     // Who the person is, looked up: an agent's controller never moves the
     // person's record to where the agent works.
@@ -666,5 +687,73 @@ async fn session(
                 }
             }
         }
+    }
+}
+
+fn check_ledger_resume_match(ledger_thread: Option<&str>, requested: Option<&str>) -> Result<()> {
+    if let (Some(existing), Some(requested)) = (ledger_thread, requested) {
+        ensure!(
+            existing == requested,
+            "Codex input ledger already holds thread {existing}; refusing to resume different thread {requested}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_thread_response(
+    expected_thread: Option<&str>,
+    response: &Value,
+    expected_cwd: &std::path::Path,
+) -> Result<String> {
+    let thread = response["thread"]["id"]
+        .as_str()
+        .context("Codex returned no conversation ID")?
+        .to_owned();
+    if let Some(expected) = expected_thread {
+        ensure!(
+            thread == expected,
+            "Codex resumed a different conversation ({thread}) than requested ({expected})"
+        );
+    }
+    ensure!(
+        response["thread"]["cwd"]
+            .as_str()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .as_deref()
+            == Some(expected_cwd),
+        "Codex conversation has another checkout"
+    );
+    Ok(thread)
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    #[test]
+    fn codex_input_resume_validates_ledger_thread_id_and_canonical_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("repo");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let canonical = std::fs::canonicalize(&checkout).unwrap();
+
+        let id = "12345678-1234-4123-8123-123456789abc";
+        let wrong = "aaaaaaaa-1234-4123-8123-123456789abc";
+
+        assert!(check_ledger_resume_match(None, Some(id)).is_ok());
+        assert!(check_ledger_resume_match(Some(id), Some(id)).is_ok());
+        assert!(check_ledger_resume_match(Some(id), Some(wrong)).is_err());
+
+        let good = json!({"thread": {"id": id, "cwd": checkout.display().to_string()}});
+        assert_eq!(
+            validate_thread_response(Some(id), &good, &canonical).unwrap(),
+            id
+        );
+        let wrong_id = json!({"thread": {"id": wrong, "cwd": checkout.display().to_string()}});
+        assert!(validate_thread_response(Some(id), &wrong_id, &canonical).is_err());
+        let wrong_cwd = json!({"thread": {"id": id, "cwd": other.display().to_string()}});
+        assert!(validate_thread_response(Some(id), &wrong_cwd, &canonical).is_err());
     }
 }

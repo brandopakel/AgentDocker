@@ -241,19 +241,27 @@ pub fn decide(
 ) -> Decision {
     let state = state(agent, now, provider_block);
     Decision {
-        fix: fix(agent, state),
+        fix: fix_among(agent, state, &[]),
         state,
     }
 }
 
-/// [`decide`], with the provider block looked up among `agents` — every
-/// record that could hold one, ended ones and other projects' included.
+/// [`decide`], with the provider block and reconnect-name collisions looked up
+/// among `agents` — every record that could hold a block or shadow a name,
+/// ended ones and other projects' included.
 pub fn decide_among<'a>(
     agent: &AgentRecord,
     agents: impl IntoIterator<Item = &'a AgentRecord>,
     now: DateTime<Utc>,
 ) -> Decision {
-    decide(agent, now, provider_issue(agent, agents))
+    let all: Vec<&AgentRecord> = agents.into_iter().collect();
+    let owned: Vec<AgentRecord> = all.iter().map(|a| (*a).clone()).collect();
+    let provider_block = provider_issue(agent, all.iter().copied());
+    let state = state(agent, now, provider_block);
+    Decision {
+        fix: fix_among(agent, state, &owned),
+        state,
+    }
 }
 
 /// The kind of the provider block among `agents` that affects `agent`.
@@ -269,6 +277,10 @@ pub fn provider_issue<'a>(
 /// Environment variable that opts a managed Claude Code launch into
 /// AgentDocker's channel input adapter.
 pub const CLAUDE_CHANNEL_INPUT_ENV: &str = "AGENTDOCKER_CLAUDE_CHANNEL_INPUT";
+
+/// Environment variable that opts a managed Codex launch into AgentDocker's
+/// `codex-input` bridge.
+pub const CODEX_INPUT_ENV: &str = "AGENTDOCKER_CODEX_INPUT";
 
 /// `--dangerously-load-development-channels server:agentdocker`, as one
 /// argument or two, before any `--` that ends the flags. A prompt that
@@ -306,6 +318,28 @@ pub fn attach_command(agent: &AgentRecord) -> String {
         agent.id.as_str()
     };
     format!("agentdocker attach {target}")
+}
+
+/// The one-line `agentdocker reconnect` command for an ended session, using
+/// its name when unambiguous within `agents`, otherwise its short id. Returns
+/// `None` if either the record's id or resolved reference contains non-plain
+/// shell characters.
+pub fn reconnect_command(agent: &AgentRecord, agents: &[AgentRecord]) -> Option<String> {
+    if !crate::identity::plain_session_id(agent.id.as_str()) {
+        return None;
+    }
+    let target = crate::identity::reconnect_reference(agent, agents, cfg!(windows));
+    crate::identity::plain_session_id(&target).then(|| format!("agentdocker reconnect {target}"))
+}
+
+/// The one-line stderr notice printed when a detached non-Claude session is
+/// brought back through `agentdocker reconnect --detach` or a non-TTY call.
+pub fn reconnected_attach_notice(agent: &AgentRecord) -> String {
+    format!(
+        "Reconnected {}; {} takes you to it; Ctrl-] leaves it running.",
+        agent.spec.name,
+        attach_command(agent),
+    )
 }
 
 /// The single sentence explaining a Claude Code session waiting at Claude's
@@ -629,26 +663,31 @@ fn state(
     }
 }
 
-fn fix(agent: &AgentRecord, state: State) -> Fix {
-    use crate::identity::{plain_session_id, relaunches_here, resumes_from_a_terminal};
-    // A resume command only for a record a resumed terminal comes back
-    // under: anything else would be a fresh record beside its queue. A
-    // Claude session AgentDocker supervised comes back through the daemon
-    // instead (`agentdocker reconnect`, Reconnect here in the app).
-    let reconnect = || {
+fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
+    use crate::identity::{can_bring_back_on, relaunches_here, resumes_from_a_terminal};
+    // A resume command for a LIVE record whose terminal was started without
+    // its live channel: plain resume with channel for an unmanaged Claude,
+    // `agentdocker reconnect <id>` for a supervised Claude.
+    let live_claude_reconnect = || {
         if resumes_from_a_terminal(agent) {
             crate::send_readiness::claude_resume_command(agent, cfg!(windows))
                 .map(|command| Fix::Reconnect { command })
-        } else if relaunches_here(agent) && plain_session_id(agent.id.as_str()) {
-            Some(Fix::Reconnect {
-                command: format!("agentdocker reconnect {}", agent.id),
-            })
+        } else if relaunches_here(agent) {
+            reconnect_command(agent, agents).map(|command| Fix::Reconnect { command })
         } else {
             None
         }
     };
-    // Codex has no relaunch through the daemon: a supervised or bound
-    // record gets no command.
+    // For an ENDED record that can be brought back (Claude Code, Codex, or
+    // Antigravity CLI on Unix, with a known conversation and no live duplicate),
+    // the one command on every surface is `agentdocker reconnect <ref>`.
+    let ended_reconnect = || {
+        if can_bring_back_on(agent, agents.iter(), cfg!(windows)) {
+            reconnect_command(agent, agents).map(|command| Fix::Reconnect { command })
+        } else {
+            None
+        }
+    };
     let codex_resume = || {
         resumes_from_a_terminal(agent)
             .then(|| crate::send_readiness::session_word(agent))
@@ -683,12 +722,7 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
             command: attach_command(agent),
         },
         // Back under its own record with its queue, or nothing here can.
-        State::Ended => match runtime {
-            "claude-code" => reconnect(),
-            "codex" => codex_resume(),
-            _ => None,
-        }
-        .unwrap_or(Fix::None),
+        State::Ended => ended_reconnect().unwrap_or(Fix::None),
         // Nothing of it reached AgentDocker. For Claude the resume command
         // alone fails: without setup there is no MCP entry to load.
         State::Unreachable => match runtime {
@@ -699,7 +733,7 @@ fn fix(agent: &AgentRecord, state: State) -> Fix {
         // In touch, nothing wakes it. A Claude session without a command
         // to write never reported its conversation: its hooks are missing.
         State::WaitsForPrompt | State::Silent => match runtime {
-            "claude-code" => reconnect().unwrap_or(Fix::SetupThenReconnect),
+            "claude-code" => live_claude_reconnect().unwrap_or(Fix::SetupThenReconnect),
             "codex" => resumes_from_a_terminal(agent)
                 .then(|| crate::send_readiness::codex_live_resume_command(agent, cfg!(windows)))
                 .flatten()
@@ -821,8 +855,13 @@ impl Decision {
         let why = why(self.state, runtime);
         let id = agent.short();
         let fix = match &self.fix {
+            Fix::Reconnect { command } if self.state == State::Ended && runtime == "claude-code" => {
+                format!(
+                    "Bring it back with the AgentDocker channel by running this in a terminal: {command}. Complete Claude's channel consent when it asks."
+                )
+            }
             Fix::Reconnect { command } if self.state == State::Ended => format!(
-                "Bring it back with the AgentDocker channel by running this in a terminal: {command}. Complete Claude's channel consent when it asks."
+                "Bring it back on its live channel by running this in a terminal: {command}."
             ),
             // The pasted resume loads the user's own MCP entry; the
             // daemon's relaunch supplies its own.
@@ -972,10 +1011,10 @@ mod tests {
         if known {
             agent.spec.workdir = Some(CHECKOUT.into());
             agent.project = Some(crate::ProjectRef::directory(CHECKOUT));
-            agent
-                .spec
-                .labels
-                .insert("session_id".into(), "1a2b3c4d-5e6f".into());
+            agent.spec.labels.insert(
+                "session_id".into(),
+                "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
+            );
         }
         let contact = |agent: &mut AgentRecord| {
             agent.adapter_contacts.insert(
@@ -1054,7 +1093,10 @@ mod tests {
             command: crate::send_readiness::claude_resume_command(agent, cfg!(windows)).unwrap(),
         };
         let resume = || Fix::CodexResume {
-            session: "1a2b3c4d-5e6f".into(),
+            session: "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
+        };
+        let reconnect_by_name = |agent: &AgentRecord| Fix::Reconnect {
+            command: format!("agentdocker reconnect {}", agent.spec.name),
         };
         for known in [true, false] {
             for runtime in RUNTIMES {
@@ -1081,8 +1123,10 @@ mod tests {
                         (State::ProviderBlocked(_), ..) => Fix::WaitForProvider,
                         (State::Paused, ..) => Fix::ReviewDelivery,
                         (State::AwaitsCheckIn, ..) => Fix::WaitForCheckIn,
-                        (State::Ended, "claude-code", true) => command(&agent),
-                        (State::Ended, "codex", true) => resume(),
+                        (State::Ended, "claude-code" | "codex", true) => reconnect_by_name(&agent),
+                        (State::Ended, "antigravity", true) if !cfg!(windows) => {
+                            reconnect_by_name(&agent)
+                        }
                         (State::Ended, ..) => Fix::None,
                         (State::Unreachable, "claude-code" | "opencode" | "antigravity", _) => {
                             Fix::SetupThenReconnect
@@ -1092,7 +1136,15 @@ mod tests {
                         (State::Unreachable, ..) => Fix::ReadInbox,
                         (_, "claude-code", true) => command(&agent),
                         (_, "claude-code", false) => Fix::SetupThenReconnect,
-                        (_, "codex", _) => Fix::LaunchLive,
+                        (_, "codex", true) => Fix::StartLiveChannel {
+                            command: crate::send_readiness::codex_live_resume_command(
+                                &agent,
+                                cfg!(windows),
+                            )
+                            .unwrap(),
+                            standby_bound_secs: None,
+                        },
+                        (_, "codex", false) => Fix::LaunchLive,
                         (_, "antigravity", true) if !cfg!(windows) => Fix::StartLiveChannel {
                             command: crate::send_readiness::antigravity_resume_command(
                                 &agent,
@@ -1185,7 +1237,7 @@ mod tests {
                     pid: 8,
                     started_at: born(),
                 },
-                session: "1a2b3c4d-5e6f".into(),
+                session: "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
                 profile: "default".into(),
             },
             controller: crate::ProcessIdentity {
@@ -1206,17 +1258,43 @@ mod tests {
             managed.managed = true;
             let mut bound = plain.clone();
             bound.input_binding = Some(binding(&plain));
-            let resume = Fix::CodexResume {
-                session: "1a2b3c4d-5e6f".into(),
-            };
-            let none = if state == "ended" {
-                Fix::None
+            if state == "ended" {
+                assert_eq!(
+                    decide(&plain, now, None).fix,
+                    Fix::Reconnect {
+                        command: "agentdocker reconnect codex-1".into()
+                    },
+                    "ended unmanaged codex reconnects by name"
+                );
+                assert_eq!(
+                    decide(&managed, now, None).fix,
+                    Fix::Reconnect {
+                        command: "agentdocker reconnect codex-1".into()
+                    },
+                    "ended managed codex reconnects by name"
+                );
+                // Unconfirmed delivery keeps an ended bound Codex from offering reconnect.
+                assert_eq!(
+                    decide(&bound, now, None).fix,
+                    Fix::None,
+                    "ended bound uncertain"
+                );
             } else {
-                Fix::LaunchLive
-            };
-            assert_eq!(decide(&plain, now, None).fix, resume, "{state}");
-            assert_eq!(decide(&managed, now, None).fix, none, "{state} managed");
-            assert_eq!(decide(&bound, now, None).fix, none, "{state} bound");
+                let resume = Fix::CodexResume {
+                    session: "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
+                };
+                assert_eq!(decide(&plain, now, None).fix, resume, "{state}");
+                assert_eq!(
+                    decide(&managed, now, None).fix,
+                    Fix::LaunchLive,
+                    "{state} managed"
+                );
+                assert_eq!(
+                    decide(&bound, now, None).fix,
+                    Fix::LaunchLive,
+                    "{state} bound"
+                );
+            }
         }
         let (plain, now, _) = session("claude-code", "ended", true);
         let mut managed = plain.clone();
@@ -1226,7 +1304,7 @@ mod tests {
         assert_eq!(
             decide(&managed, now, None).fix,
             Fix::Reconnect {
-                command: "agentdocker reconnect 0123456789abcdef0123456789abcdef".into()
+                command: "agentdocker reconnect claude-code-1".into()
             },
             "back under its own record through the daemon"
         );

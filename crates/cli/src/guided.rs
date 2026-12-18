@@ -530,6 +530,45 @@ pub(crate) fn default_role_index(catalog: &[RoleDef], live_agents: &[AgentRecord
     catalog.len()
 }
 
+/// Ended sessions in this project that held a role and can be brought back
+/// directly from `agentdocker start`: filtered by `fixed_runtime` when set,
+/// ordered newest ended first, deduplicated to one entry per name (the newest),
+/// and capped at five.
+pub(crate) fn bring_back_candidates(
+    project_agents: &[AgentRecord],
+    fixed_runtime: Option<&str>,
+    windows: bool,
+) -> Vec<AgentRecord> {
+    let mut eligible: Vec<&AgentRecord> = project_agents
+        .iter()
+        .filter(|a| {
+            !a.status.is_live()
+                && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME
+                && !a.roles().is_empty()
+                && fixed_runtime.is_none_or(|rt| a.spec.runtime == rt)
+                && agentdocker_core::identity::can_bring_back_on(a, project_agents, windows)
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        b.finished_at
+            .unwrap_or(b.last_seen)
+            .cmp(&a.finished_at.unwrap_or(a.last_seen))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut seen_names = BTreeSet::new();
+    let mut out = Vec::new();
+    for agent in eligible {
+        if seen_names.insert(agent.spec.name.clone()) {
+            out.push(agent.clone());
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// An installed runtime offered in Step 2 of `agentdocker start`.
 #[derive(Clone, Debug)]
 pub(crate) struct ToolCandidate {
@@ -1004,21 +1043,23 @@ mod unix {
     async fn fetch_project_context(
         client: &Client,
         project_selector: &str,
-    ) -> Result<(Vec<AgentRecord>, Vec<RoleDef>)> {
-        let agents = match client
+    ) -> Result<(Vec<AgentRecord>, Vec<AgentRecord>, Vec<RoleDef>)> {
+        let all_agents = match client
             .call(&Request::List {
-                all: false,
+                all: true,
                 project: Some(project_selector.to_owned()),
                 labels: BTreeMap::new(),
             })
             .await?
         {
-            Response::Agents { agents, .. } => agents
-                .into_iter()
-                .filter(|a| a.status.is_live() && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME)
-                .collect(),
+            Response::Agents { agents, .. } => agents,
             other => bail!("unexpected reply listing agents: {other:?}"),
         };
+        let live_agents = all_agents
+            .iter()
+            .filter(|a| a.status.is_live() && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME)
+            .cloned()
+            .collect();
         let roles = match client
             .call(&Request::RoleCatalog {
                 project: Some(project_selector.to_owned()),
@@ -1028,7 +1069,7 @@ mod unix {
             Response::RoleCatalog { roles } => roles,
             other => bail!("unexpected reply reading project roles: {other:?}"),
         };
-        Ok((agents, roles))
+        Ok((all_agents, live_agents, roles))
     }
 
     struct PendingLaunch {
@@ -1042,6 +1083,7 @@ mod unix {
     enum StartDecision {
         Done,
         StartPlain,
+        BringBack(Box<(AgentRecord, Vec<AgentRecord>)>),
         Launch(Box<PendingLaunch>),
     }
 
@@ -1116,6 +1158,16 @@ mod unix {
         match run_start_flow(&client, args, true).await {
             Ok(StartDecision::Done) => Ok(()),
             Ok(StartDecision::StartPlain) => exec_plain(runtime, &program, &plain_args),
+            Ok(StartDecision::BringBack(picked)) => {
+                let (record, all_agents) = *picked;
+                crate::reconnect::reconnect_record(
+                    &client,
+                    record,
+                    &all_agents,
+                    crate::reconnect::Options::default(),
+                )
+                .await
+            }
             Ok(StartDecision::Launch(pending)) => {
                 launch_selected_tool(
                     client,
@@ -1139,8 +1191,21 @@ mod unix {
     }
 
     pub(super) async fn run_start_interactive(client: Client, args: StartArgs) -> Result<()> {
-        if let StartDecision::Launch(pending) = run_start_flow(&client, args, false).await? {
-            launch_selected_tool(client, *pending, None).await?;
+        match run_start_flow(&client, args, false).await? {
+            StartDecision::Launch(pending) => {
+                launch_selected_tool(client, *pending, None).await?;
+            }
+            StartDecision::BringBack(picked) => {
+                let (record, all_agents) = *picked;
+                crate::reconnect::reconnect_record(
+                    &client,
+                    record,
+                    &all_agents,
+                    crate::reconnect::Options::default(),
+                )
+                .await?;
+            }
+            StartDecision::Done | StartDecision::StartPlain => {}
         }
         Ok(())
     }
@@ -1172,7 +1237,8 @@ mod unix {
             }
         };
 
-        let (mut live_agents, catalog) = fetch_project_context(client, &project_root).await?;
+        let (mut all_project_agents, mut live_agents, catalog) =
+            fetch_project_context(client, &project_root).await?;
         let mut tools = discover_tools()?;
         let fixed_tool = match &args.tool {
             Some(name) => {
@@ -1211,12 +1277,22 @@ mod unix {
         loop {
             match std::mem::replace(&mut step, Step::Role) {
                 Step::Role => {
+                    let bring_back = bring_back_candidates(
+                        &all_project_agents,
+                        fixed_tool.as_ref().map(|t| t.spec.name),
+                        cfg!(windows),
+                    );
                     let roleless: Vec<&AgentRecord> = live_agents
                         .iter()
                         .filter(|a| a.roles().is_empty())
                         .collect();
                     let mut header = vec![format!(
-                        "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 1: Role for this session"
+                        "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 1: {}",
+                        if bring_back.is_empty() {
+                            "Role for this session"
+                        } else {
+                            "Bring back a session, or pick a role for a new one"
+                        }
                     )];
                     let mut hotkeys = Vec::new();
                     if !roleless.is_empty() {
@@ -1228,29 +1304,45 @@ mod unix {
                         ));
                         hotkeys.push('r');
                     }
-                    let mut items: Vec<String> = catalog
+                    let now = chrono::Utc::now();
+                    let mut items: Vec<String> = bring_back
                         .iter()
-                        .map(|r| {
-                            let holders: Vec<&str> = live_agents
-                                .iter()
-                                .filter(|a| a.roles().contains(&r.role.as_str()))
-                                .map(|a| a.spec.name.as_str())
-                                .collect();
-                            if holders.is_empty() {
-                                if r.description.is_empty() {
-                                    r.name.clone()
-                                } else {
-                                    format!("{}  \x1b[2m— {}\x1b[0m", r.name, r.description)
-                                }
-                            } else {
-                                format!(
-                                    "{}  \x1b[33m(held by {})\x1b[0m",
-                                    r.name,
-                                    holders.join(", ")
-                                )
-                            }
+                        .map(|a| {
+                            let roles_text = a.roles().join(", ");
+                            let tool_label = agentdocker_core::runtime::spec(&a.spec.runtime)
+                                .map(|s| s.label)
+                                .unwrap_or(a.spec.runtime.as_str());
+                            let ended_when = agentdocker_core::journal::ago(
+                                now,
+                                a.finished_at.unwrap_or(a.last_seen),
+                            );
+                            format!(
+                                "Bring back {}  \x1b[2m({roles_text} · {tool_label} · ended {ended_when})\x1b[0m",
+                                a.spec.name
+                            )
                         })
                         .collect();
+                    items.extend(catalog.iter().map(|r| {
+                        let holders: Vec<&str> = live_agents
+                            .iter()
+                            .filter(|a| a.roles().contains(&r.role.as_str()))
+                            .map(|a| a.spec.name.as_str())
+                            .collect();
+                        if holders.is_empty() {
+                            if r.description.is_empty() {
+                                r.name.clone()
+                            } else {
+                                format!("{}  \x1b[2m— {}\x1b[0m", r.name, r.description)
+                            }
+                        } else {
+                            format!(
+                                "{}  \x1b[33m(held by {})\x1b[0m",
+                                r.name,
+                                holders.join(", ")
+                            )
+                        }
+                    }));
+                    let no_role_idx = bring_back.len() + catalog.len();
                     items.push("No role".to_owned());
                     let mute_idx = if from_shell {
                         items.push("Start plain (don't ask again in this project)".to_owned());
@@ -1258,7 +1350,11 @@ mod unix {
                     } else {
                         None
                     };
-                    let default_idx = default_role_index(&catalog, &live_agents);
+                    let default_idx = if bring_back.is_empty() {
+                        default_role_index(&catalog, &live_agents)
+                    } else {
+                        0
+                    };
                     match run_menu(
                         &mut term,
                         &header,
@@ -1282,13 +1378,21 @@ mod unix {
                             )
                             .await?;
                             if assigned {
-                                let (refreshed, _) =
+                                let (refreshed_all, refreshed_live, _) =
                                     fetch_project_context(client, &project_root).await?;
-                                live_agents = refreshed;
+                                all_project_agents = refreshed_all;
+                                live_agents = refreshed_live;
                             }
                             step = Step::Role;
                         }
                         MenuOutcome::Selected(idx) => {
+                            if idx < bring_back.len() {
+                                term.finish();
+                                return Ok(StartDecision::BringBack(Box::new((
+                                    bring_back[idx].clone(),
+                                    all_project_agents,
+                                ))));
+                            }
                             if Some(idx) == mute_idx {
                                 term.finish();
                                 match mute_project(&dirs::home(), &found.root) {
@@ -1301,7 +1405,7 @@ mod unix {
                                 }
                                 return Ok(StartDecision::StartPlain);
                             }
-                            if idx == catalog.len() {
+                            if idx == no_role_idx {
                                 chosen_role = Some(None);
                                 step = match &fixed_tool {
                                     Some(tool) => {
@@ -1314,7 +1418,7 @@ mod unix {
                                     None => Step::Tool,
                                 };
                             } else {
-                                let role = catalog[idx].role.clone();
+                                let role = catalog[idx - bring_back.len()].role.clone();
                                 let holders: Vec<AgentRecord> = live_agents
                                     .iter()
                                     .filter(|a| a.roles().contains(&role.as_str()))
@@ -1646,7 +1750,11 @@ mod unix {
                     }
                 };
                 let launch_args = claude_launch_args(&user_args);
-                if let Some(launch_role) = role {
+                let recorded_command =
+                    agentdocker_host::provider_input::sanitize_claude_launch_command(
+                        &program, &user_args,
+                    );
+                if role.is_some() || recorded_command.is_some() {
                     let prepare_result: Result<()> = async {
                         let pid = std::process::id();
                         let born = agentdocker_host::procinfo::start_time(pid)
@@ -1657,8 +1765,10 @@ mod unix {
                                 project: Some(project_root),
                                 pid,
                                 born,
-                                role: Some(launch_role),
+                                role,
                                 standby_secs: None,
+                                command: recorded_command,
+                                allow_agentdocker_tools: false,
                             })
                             .await?;
                         Ok(())
@@ -1907,7 +2017,7 @@ mod unix {
         let cwd = std::env::current_dir().context("cannot read the current directory")?;
         let found = project::discover(&cwd);
         let project_root = found.root.display().to_string();
-        let (live_agents, catalog) = fetch_project_context(client, &project_root).await?;
+        let (_, live_agents, catalog) = fetch_project_context(client, &project_root).await?;
         ensure!(
             !live_agents.is_empty(),
             "no live agent sessions in this project; start one with `agentdocker start`"
@@ -1942,7 +2052,7 @@ mod unix {
         let cwd = std::env::current_dir().context("cannot read the current directory")?;
         let found = project::discover(&cwd);
         let project_root = found.root.display().to_string();
-        let (live_agents, _) = fetch_project_context(client, &project_root).await?;
+        let (_, live_agents, _) = fetch_project_context(client, &project_root).await?;
         let standby_agents: Vec<AgentRecord> = live_agents
             .into_iter()
             .filter(|a| {
@@ -2445,5 +2555,153 @@ mod tests {
         // Corrupt JSON fails open on read.
         std::fs::write(prefs_path(&home), "{not json").unwrap();
         assert!(!is_project_muted(&home, &proj));
+    }
+
+    #[test]
+    fn bring_back_candidates_filters_roles_dedups_by_name_orders_newest_and_caps_at_five() {
+        let base = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let project = agentdocker_core::ProjectRef::directory("/work/app");
+        let make = |id: &str,
+                    name: &str,
+                    runtime: &str,
+                    role: Option<&str>,
+                    session: Option<&str>,
+                    ended_offset_secs: Option<i64>| {
+            let mut labels = BTreeMap::new();
+            if let Some(role) = role {
+                labels.insert(agentdocker_core::agent::ROLE_LABEL.into(), role.into());
+            }
+            if let Some(session) = session {
+                labels.insert("session_id".into(), session.into());
+            }
+            let mut rec = AgentRecord::new(
+                agentdocker_core::AgentSpec {
+                    name: name.into(),
+                    runtime: runtime.into(),
+                    workdir: Some(PathBuf::from("/work/app")),
+                    labels,
+                    ..Default::default()
+                },
+                false,
+                base,
+            );
+            rec.id = id.into();
+            rec.project = Some(project.clone());
+            if let Some(offset) = ended_offset_secs {
+                rec.status = agentdocker_core::AgentStatus::Exited { code: Some(0) };
+                rec.finished_at = Some(base + chrono::Duration::seconds(offset));
+            } else {
+                rec.status = agentdocker_core::AgentStatus::Running;
+            }
+            rec
+        };
+
+        let agents = vec![
+            // Older and newer duplicate name: only newest should be offered.
+            make(
+                "1111",
+                "neon",
+                "antigravity",
+                Some("implementer"),
+                Some("conv-old"),
+                Some(10),
+            ),
+            make(
+                "2222",
+                "neon",
+                "antigravity",
+                Some("implementer"),
+                Some("conv-new"),
+                Some(60),
+            ),
+            // Roleless ended session: excluded.
+            make(
+                "3333",
+                "no-role",
+                "claude-code",
+                None,
+                Some("conv-nr"),
+                Some(90),
+            ),
+            // Unsupported runtime: excluded.
+            make(
+                "4444",
+                "oc",
+                "opencode",
+                Some("reviewer"),
+                Some("conv-oc"),
+                Some(95),
+            ),
+            // Live session holding a role: excluded.
+            make(
+                "5555",
+                "live-lead",
+                "claude-code",
+                Some("lead"),
+                Some("conv-live"),
+                None,
+            ),
+            // Five more distinct eligible sessions to verify 5-item cap and newest-first order.
+            make(
+                "6666",
+                "codex-a",
+                "codex",
+                Some("reviewer"),
+                Some("11111111-1111-4111-8111-111111111111"),
+                Some(50),
+            ),
+            make(
+                "7777",
+                "claude-b",
+                "claude-code",
+                Some("lead"),
+                Some("conv-b"),
+                Some(40),
+            ),
+            make(
+                "8888",
+                "claude-c",
+                "claude-code",
+                Some("tester"),
+                Some("conv-c"),
+                Some(30),
+            ),
+            make(
+                "9999",
+                "claude-d",
+                "claude-code",
+                Some("explorer"),
+                Some("conv-d"),
+                Some(20),
+            ),
+            make(
+                "aaaa",
+                "claude-e",
+                "claude-code",
+                Some("implementer"),
+                Some("conv-e"),
+                Some(5),
+            ),
+        ];
+
+        // Unix: neon (60), codex-a (50), claude-b (40), claude-c (30), claude-d (20); claude-e (5) capped out.
+        let unix_all = bring_back_candidates(&agents, None, false);
+        let ids: Vec<&str> = unix_all.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["2222", "6666", "7777", "8888", "9999"]);
+
+        // Filtered by --tool codex: only codex-a.
+        let codex_only = bring_back_candidates(&agents, Some("codex"), false);
+        assert_eq!(
+            codex_only
+                .iter()
+                .map(|a| a.spec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex-a"]
+        );
+
+        // On Windows: Antigravity is excluded, so claude-e enters the top 5.
+        let win_all = bring_back_candidates(&agents, None, true);
+        let win_ids: Vec<&str> = win_all.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(win_ids, vec!["6666", "7777", "8888", "9999", "aaaa"]);
     }
 }

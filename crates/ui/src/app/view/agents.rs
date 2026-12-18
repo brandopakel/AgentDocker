@@ -126,6 +126,12 @@ impl App {
         let mut words = readiness
             .chip_for(format!("row-readiness-{id}"), agent)
             .words;
+        if !agent.status.is_live()
+            && self.reconnects_here(agent)
+            && let Fix::Reconnect { command } = &decision.fix
+        {
+            words.push_str(&format!(" · {command}"));
+        }
         if pending {
             words.push_str(&match self.undelivered(agent) {
                 Some(count) => format!(" · {count} not delivered"),

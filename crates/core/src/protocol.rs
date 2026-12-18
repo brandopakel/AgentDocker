@@ -539,8 +539,9 @@ pub enum Request {
     /// The person's pre-launch grant (`agentdocker start`, `agentdocker agy`),
     /// keyed on the launched process `(pid, born)` verified against the kernel.
     /// Grants a role (with optional atomic holder replacement), a standby
-    /// bound, or both, consumed at most once when that process registers.
-    /// Answers `ok`.
+    /// bound, recorded launch command options (without prompts, tokens, or
+    /// settings snapshots), or `allow_agentdocker_tools`, consumed at most once
+    /// when that process registers. Answers `ok`.
     PrepareLaunch {
         from: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,6 +552,15 @@ pub enum Request {
         role: Option<LaunchRole>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standby_secs: Option<u64>,
+        /// Sanitized launch command (`[program, ...options]`) to preserve on
+        /// the registered record for `agentdocker reconnect`. Never carries
+        /// initial prompts, capability tokens, or `--settings` snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<Vec<String>>,
+        /// Whether the person explicitly opted into `--allow-agentdocker-tools`
+        /// for this Antigravity CLI launch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_agentdocker_tools: bool,
     },
     /// A turn-end hook stands by for `agent`, as process `pid` (born at
     /// `born`), until `until`. Held: answered `standby {ended}` when a

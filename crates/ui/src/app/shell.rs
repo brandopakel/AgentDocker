@@ -5608,34 +5608,105 @@ impl App {
         Ok(spec)
     }
 
-    /// Why a session cannot be reconnected here right now, or nothing
-    /// when it can: it must be a Claude Code session with a conversation
-    /// to resume, its process must have ended (the app cannot exit a
-    /// session it does not own, and resuming a conversation a live
-    /// process still holds would start a second one), and its tool must
-    /// be installed. The words are the button's.
+    /// Why a session cannot be reconnected here right now, or nothing when it
+    /// can: its runtime must support reconnect on this platform, it must be on
+    /// this host outside a container with a valid conversation id (a UUID for
+    /// Codex) and checkout, it must have ended with no other live session
+    /// holding that conversation and no conflicting input binding, and its
+    /// tool must be recorded or installed.
     pub(super) fn reconnect_blocker(
         &self,
         agent: &agentdocker_core::AgentRecord,
-    ) -> Option<&'static str> {
-        if agent.spec.runtime != "claude-code" {
-            return Some("Only a Claude Code session can be reconnected here.");
+    ) -> Option<String> {
+        if let agentdocker_core::identity::ReconnectSupport::Unsupported(reason) =
+            agentdocker_core::identity::reconnect_support(&agent.spec.runtime)
+        {
+            return Some(reason);
         }
-        if !agent.spec.labels.contains_key("session_id") {
-            return Some("This session has no conversation id to resume.");
+        if agent.host != "local" || agent.container.is_some() {
+            return Some(
+                "Only a session on this host, outside a container, can be reconnected here."
+                    .to_owned(),
+            );
         }
         if agent.status.is_live() {
             return Some(
-                "Exit the session in its terminal first (/exit); this enables when it has.",
+                "Exit the session in its terminal first (/exit); this enables when it has."
+                    .to_owned(),
             );
         }
-        if agent.spec.command.first().is_none_or(String::is_empty)
+        if let Some(holder) =
+            agentdocker_core::identity::live_conversation_holder(agent, &self.agents)
+        {
+            return Some(agentdocker_core::readiness::live_session_duplicate_message(
+                holder,
+            ));
+        }
+        let Some(session) =
+            agentdocker_core::identity::resumed_session_id(agent).filter(|id| !id.is_empty())
+        else {
+            return Some("This session has no conversation id to resume.".to_owned());
+        };
+        if !agentdocker_core::identity::plain_session_id(session) {
+            return Some("This session's conversation id is not a plain identifier.".to_owned());
+        }
+        if agent.spec.runtime == "codex"
+            && !agentdocker_core::identity::is_valid_codex_conversation(session)
+        {
+            return Some("This Codex session's conversation id is not a valid UUID.".to_owned());
+        }
+        if agent.spec.workdir.is_none() {
+            return Some("This session has no checkout to resume in.".to_owned());
+        }
+        match agent.spec.runtime.as_str() {
+            "claude-code" if agent.input_binding.is_some() => {
+                return Some(
+                    "This session still has an input binding; release it first.".to_owned(),
+                );
+            }
+            "antigravity"
+                if agent
+                    .input_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.launch.is_some()) =>
+            {
+                return Some(
+                    "This session still has an input binding; release it first.".to_owned(),
+                );
+            }
+            "codex"
+                if agent
+                    .input_binding
+                    .as_ref()
+                    .is_some_and(|binding| !binding.uncertain.is_empty()) =>
+            {
+                return Some(
+                    "This session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it."
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        let has_recorded_program = match agent.spec.runtime.as_str() {
+            "codex" => {
+                agentdocker_host::provider_input::codex_recorded_program(&agent.spec).is_some()
+            }
+            "antigravity" => {
+                agentdocker_host::provider_input::antigravity_recorded_program(&agent.spec)
+                    .is_some()
+            }
+            _ => agent.spec.command.first().is_some_and(|p| !p.is_empty()),
+        };
+        if !has_recorded_program
             && !self
                 .runtimes
                 .iter()
-                .any(|r| r.name == "claude-code" && r.cli.is_some())
+                .any(|r| r.name == agent.spec.runtime && r.cli.is_some())
         {
-            return Some("Claude Code is not installed here.");
+            let label = agentdocker_core::runtime::spec(&agent.spec.runtime)
+                .map(|s| s.label)
+                .unwrap_or(agent.spec.runtime.as_str());
+            return Some(format!("{label} is not installed here."));
         }
         None
     }
@@ -5660,13 +5731,9 @@ impl App {
         }
     }
 
-    /// The launch that reconnects an ended Claude Code session: its own
-    /// tool, `--resume` with its conversation, in its own checkout, with
-    /// the AgentDocker channel, under its name. The daemon checks it
-    /// against the record and brings the record back under its own id
-    /// with its queue. Nothing is sent or acknowledged on its behalf;
-    /// consent is Claude's own prompt in the pane this opens.
-    fn reconnect_spec(
+    /// The launch that reconnects an ended Claude Code, Codex, or Antigravity
+    /// CLI session under its own record, id, roles, cards, and queue.
+    pub(super) fn reconnect_spec(
         &self,
         id: &str,
         cli: Result<PathBuf, String>,
@@ -5677,32 +5744,72 @@ impl App {
             .find(|a| a.id.as_str() == id)
             .ok_or("This session is no longer listed")?;
         if let Some(blocker) = self.reconnect_blocker(agent) {
-            return Err(blocker.to_owned());
+            return Err(blocker);
         }
-        let session = agent
-            .spec
-            .labels
-            .get("session_id")
-            .cloned()
+        let session = agentdocker_core::identity::resumed_session_id(agent)
+            .filter(|id| !id.is_empty())
             .ok_or("This session has no conversation id to resume")?;
-        if agent.spec.workdir.is_none() {
-            return Err("This session has no checkout to resume in".into());
-        }
-        let claude = agent
-            .spec
-            .command
-            .first()
-            .map(PathBuf::from)
-            .or_else(|| {
-                self.runtimes
-                    .iter()
-                    .find(|r| r.name == "claude-code")
-                    .and_then(|r| r.cli.clone())
-            })
-            .ok_or("Claude Code is not installed here")?;
         let cli = cli.map_err(|error| format!("Cannot enable live messages: {error}"))?;
-        agentdocker_host::provider_input::reconnect_claude(&agent.spec, &session, &claude, &cli)
-            .map_err(|error| format!("Cannot reconstruct the Claude session launch: {error}"))
+        let installed = |runtime: &str| {
+            self.runtimes
+                .iter()
+                .find(|r| r.name == runtime)
+                .and_then(|r| r.cli.clone())
+        };
+        match agent.spec.runtime.as_str() {
+            "claude-code" => {
+                let program = agent
+                    .spec
+                    .command
+                    .first()
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| installed("claude-code"))
+                    .ok_or("Claude Code is not installed here")?;
+                agentdocker_host::provider_input::reconnect_claude(
+                    &agent.spec,
+                    session,
+                    &program,
+                    &cli,
+                )
+                .map_err(|error| format!("Cannot reconstruct the Claude session launch: {error}"))
+            }
+            "codex" => {
+                let program = agentdocker_host::provider_input::codex_recorded_program(&agent.spec)
+                    .map(PathBuf::from)
+                    .or_else(|| installed("codex"))
+                    .ok_or("Codex is not installed here")?;
+                agentdocker_host::provider_input::reconnect_codex(
+                    &agent.spec,
+                    session,
+                    &program,
+                    &cli,
+                )
+                .map_err(|error| format!("Cannot reconstruct the Codex session launch: {error}"))
+            }
+            "antigravity" => {
+                let program =
+                    agentdocker_host::provider_input::antigravity_recorded_program(&agent.spec)
+                        .map(PathBuf::from)
+                        .or_else(|| installed("antigravity"))
+                        .ok_or("Antigravity CLI is not installed here")?;
+                agentdocker_host::provider_input::reconnect_antigravity(
+                    &agent.spec,
+                    session,
+                    &program,
+                    &cli,
+                )
+                .map_err(|error| {
+                    format!("Cannot reconstruct the Antigravity CLI session launch: {error}")
+                })
+            }
+            other => match agentdocker_core::identity::reconnect_support(other) {
+                agentdocker_core::identity::ReconnectSupport::Unsupported(reason) => Err(reason),
+                agentdocker_core::identity::ReconnectSupport::Supported => {
+                    Err(format!("Reconnect is not implemented for {other}"))
+                }
+            },
+        }
     }
 
     /// Refresh only the open Codex form. Late reads cannot change a newer form.
@@ -12641,7 +12748,7 @@ mod tests {
         // A live process is refused with the reason, and nothing launches.
         app.agents[0].status = agentdocker_core::AgentStatus::Running;
         assert_eq!(
-            app.reconnect_blocker(&app.agents[0]),
+            app.reconnect_blocker(&app.agents[0]).as_deref(),
             Some("Exit the session in its terminal first (/exit); this enables when it has.")
         );
         let _ = app.update(Message::Reconnect("ended-claude".into()));
@@ -12654,9 +12761,9 @@ mod tests {
         );
         assert_eq!(commands.try_iter().count(), 0);
 
-        // Another runtime, no conversation id, no installed tool.
+        // Unsupported runtime, no conversation id, no installed tool.
         app.agents[0].status = agentdocker_core::AgentStatus::Exited { code: Some(0) };
-        app.agents[0].spec.runtime = "codex".into();
+        app.agents[0].spec.runtime = "opencode".into();
         assert!(app.reconnect_blocker(&app.agents[0]).is_some());
         app.agents[0].spec.runtime = "claude-code".into();
         app.agents[0].spec.labels.clear();

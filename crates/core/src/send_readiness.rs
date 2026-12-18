@@ -582,8 +582,12 @@ mod tests {
         ended.spec.workdir = Some(CHECKOUT.into());
         ended.project = Some(crate::ProjectRef::directory(CHECKOUT));
         let readiness = RecipientReadiness::for_agent(&ended, ended.created_at, None).unwrap();
-        let command = claude_resume_command(&ended, cfg!(windows)).unwrap();
-        assert_eq!(readiness.fix, Some(Fix::Reconnect { command }));
+        assert_eq!(
+            readiness.fix,
+            Some(Fix::Reconnect {
+                command: "agentdocker reconnect reviewer".into(),
+            })
+        );
         assert_eq!(readiness.hint(), "Run this in a terminal to bring it back.");
     }
 

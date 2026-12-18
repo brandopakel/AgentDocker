@@ -108,9 +108,9 @@ impl App {
         )
     }
 
-    /// Whether this window can do the session's fix itself: an ended
-    /// Claude Code session whose decided fix is its reconnect, with nothing
-    /// in the way of **Reconnect here**.
+    /// Whether this window can do the session's fix itself: an ended session
+    /// whose decided fix is its reconnect, with nothing in the way of
+    /// **Reconnect here**.
     pub(super) fn reconnects_here(&self, agent: &AgentRecord) -> bool {
         !agent.status.is_live()
             && matches!(

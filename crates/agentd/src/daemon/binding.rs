@@ -1189,6 +1189,16 @@ impl State {
         canonical.take_model(&caller);
         canonical.last_seen = now;
         canonical.vcs = caller.vcs.clone();
+        if canonical.spec.command.is_empty() && !caller.spec.command.is_empty() {
+            canonical.spec.command = caller.spec.command.clone();
+        }
+        for (key, value) in &caller.spec.env {
+            canonical
+                .spec
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
         for (key, value) in &caller.spec.labels {
             canonical
                 .spec

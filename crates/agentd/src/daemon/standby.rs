@@ -56,6 +56,8 @@ pub(super) struct LaunchGrant {
     project: Option<ProjectId>,
     role: Option<LaunchRole>,
     standby_secs: Option<u64>,
+    command: Option<Vec<String>>,
+    allow_agentdocker_tools: bool,
     at: DateTime<Utc>,
 }
 
@@ -287,6 +289,8 @@ impl State {
             project: None,
             role: None,
             standby_secs: Some(bound_secs),
+            command: None,
+            allow_agentdocker_tools: false,
             at: Utc::now(),
         });
         Response::Ok
@@ -294,6 +298,7 @@ impl State {
 
     /// The person's pre-launch grant (`agentdocker start`, `agentdocker agy`),
     /// keyed on `(pid, born)` and stored in the single launch-grant table.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_launch(
         &mut self,
         reference: &str,
@@ -302,6 +307,8 @@ impl State {
         born: DateTime<Utc>,
         role: Option<LaunchRole>,
         standby_secs: Option<u64>,
+        command: Option<Vec<String>>,
+        allow_agentdocker_tools: bool,
     ) -> Response {
         let actor = match self.actor(reference) {
             Ok(actor) => actor,
@@ -314,11 +321,36 @@ impl State {
             );
         }
         let standby_secs = standby_secs.filter(|secs| *secs > 0);
-        if role.is_none() && standby_secs.is_none() {
+        if role.is_none() && standby_secs.is_none() && command.is_none() && !allow_agentdocker_tools
+        {
             return Response::error(
                 ErrorCode::Invalid,
-                "prepare_launch requires a role or a standby bound",
+                "prepare_launch requires a role, standby bound, launch command, or tool opt-in",
             );
+        }
+        if let Some(words) = &command {
+            if words.first().is_none_or(String::is_empty) {
+                return Response::error(
+                    ErrorCode::Invalid,
+                    "prepare_launch command needs a nonempty executable",
+                );
+            }
+            if words.iter().any(|word| word.contains('\0')) {
+                return Response::error(
+                    ErrorCode::Invalid,
+                    "prepare_launch command must not contain NUL bytes",
+                );
+            }
+            if words
+                .iter()
+                .skip(1)
+                .any(|word| word == "--settings" || word.starts_with("--settings="))
+            {
+                return Response::error(
+                    ErrorCode::Invalid,
+                    "prepare_launch command must not persist --settings snapshots",
+                );
+            }
         }
         if let Some(bound_secs) = standby_secs {
             if bound_secs > agentdocker_core::agent::STANDBY_MAX_SECS {
@@ -367,6 +399,8 @@ impl State {
             project,
             role,
             standby_secs,
+            command,
+            allow_agentdocker_tools,
             at: Utc::now(),
         };
         // If the session already registered during the launch race window,
@@ -480,6 +514,34 @@ impl State {
                 },
             );
         }
+        if (grant.command.is_some() || grant.allow_agentdocker_tools)
+            && let Some(mut current) = self.registry.get(&registered.id).cloned()
+        {
+            let mut changed = false;
+            if let Some(command) = grant.command
+                && current.spec.command.is_empty()
+            {
+                current.spec.command = command;
+                changed = true;
+            }
+            if grant.allow_agentdocker_tools
+                && current.spec.runtime == "antigravity"
+                && !current.spec.allow_agentdocker_tools
+            {
+                current.spec.allow_agentdocker_tools = true;
+                changed = true;
+            }
+            if changed {
+                let id = current.id.clone();
+                if self.persist("launch options recorded", |store| {
+                    store.upsert_agent(&current)
+                }) == Persisted::Committed
+                    && let Some(slot) = self.registry.get_mut(&id)
+                {
+                    *slot = current;
+                }
+            }
+        }
         self.registry.get(&registered.id).cloned()
     }
 
@@ -511,6 +573,9 @@ impl State {
             }
         }
         for (grant, reason) in expired {
+            if grant.role.is_none() && grant.standby_secs.is_none() {
+                continue;
+            }
             self.record_launch_grant_expired(
                 grant.project,
                 grant.role.map(|r| r.role),
@@ -2835,6 +2900,8 @@ mod tests {
                         replace: vec![old_lead.id.clone()],
                     }),
                     standby_secs: None,
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Error {
@@ -2856,6 +2923,8 @@ mod tests {
                         replace: vec![old_lead.id.clone()],
                     }),
                     standby_secs: Some(3600),
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Ok
@@ -2945,6 +3014,8 @@ mod tests {
                         replace: Vec::new(),
                     }),
                     standby_secs: None,
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Ok
@@ -3055,6 +3126,8 @@ mod tests {
                         replace: Vec::new(),
                     }),
                     standby_secs: None,
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Ok
@@ -3077,6 +3150,8 @@ mod tests {
                         replace: Vec::new(),
                     }),
                     standby_secs: None,
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Ok
@@ -3098,6 +3173,8 @@ mod tests {
                         replace: Vec::new(),
                     }),
                     standby_secs: None,
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Ok
@@ -3142,6 +3219,8 @@ mod tests {
                         replace: Vec::new(),
                     }),
                     standby_secs: None,
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Ok
@@ -3348,6 +3427,8 @@ mod tests {
                         replace: vec![old_lead.id.clone()],
                     }),
                     standby_secs: Some(3600),
+                    command: None,
+                    allow_agentdocker_tools: false,
                 })
                 .await,
             Response::Ok

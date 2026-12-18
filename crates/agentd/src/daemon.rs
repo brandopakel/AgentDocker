@@ -3252,6 +3252,8 @@ impl Daemon {
                 born,
                 role,
                 standby_secs,
+                command,
+                allow_agentdocker_tools,
             } => {
                 let project_id = if project.is_some() || role.is_some() {
                     match self.named_project(project.as_deref(), None).await {
@@ -3261,7 +3263,16 @@ impl Daemon {
                 } else {
                     None
                 };
-                lock(&self.state).prepare_launch(&from, project_id, pid, born, role, standby_secs)
+                lock(&self.state).prepare_launch(
+                    &from,
+                    project_id,
+                    pid,
+                    born,
+                    role,
+                    standby_secs,
+                    command,
+                    allow_agentdocker_tools,
+                )
             }
             Request::Standby {
                 agent,
@@ -8412,6 +8423,22 @@ impl State {
         canonical.conversation = fresh.conversation.clone().or_else(|| {
             (prior.conversation.as_deref() == Some(session.as_str())).then(|| session.clone())
         });
+        if canonical.spec.command.is_empty() && !fresh.spec.command.is_empty() {
+            canonical.spec.command = fresh.spec.command.clone();
+        }
+        if !canonical.spec.allow_agentdocker_tools
+            && fresh.spec.allow_agentdocker_tools
+            && canonical.spec.runtime == "antigravity"
+        {
+            canonical.spec.allow_agentdocker_tools = true;
+        }
+        for (key, value) in &fresh.spec.env {
+            canonical
+                .spec
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
         let prior_roles = prior.roles();
         let fresh_roles: Vec<String> = fresh
             .roles()

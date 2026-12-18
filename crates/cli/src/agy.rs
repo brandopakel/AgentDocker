@@ -59,18 +59,145 @@ pub struct Args {
     /// own terminal: an agent cannot give it.
     #[arg(long)]
     allow_agentdocker_tools: bool,
+    /// Internal managed reconnect wrapper: inspect the live managed record,
+    /// apply fresh session settings when allowed, attach the fixed resume
+    /// standby prompt, and exec this `agy` binary in place so the daemon's
+    /// supervised PTY channel owns the session directly.
+    #[arg(long, hide = true)]
+    managed_program: Option<std::path::PathBuf>,
     /// The Antigravity CLI's own options, after `--`.
     #[arg(last = true, allow_hyphen_values = true)]
     arguments: Vec<String>,
 }
 
 pub async fn run(client: Client, args: Args) -> Result<()> {
-    run_with_launch(client, args, None, None).await
+    if let Some(program) = args.managed_program {
+        return run_managed(client, program, args.arguments).await;
+    }
+    run_with_launch(client, args, None, None, None).await
+}
+
+/// Foreground native reconnect for an ended Antigravity CLI session in its own
+/// checkout (`workdir`), keeping its saved options and tool opt-in.
+pub(crate) async fn run_reconnect(
+    client: Client,
+    program: std::path::PathBuf,
+    workdir: std::path::PathBuf,
+    arguments: Vec<String>,
+    allow_agentdocker_tools: bool,
+) -> Result<()> {
+    std::env::set_current_dir(&workdir).with_context(|| {
+        format!(
+            "cannot switch to the session's checkout {}",
+            workdir.display()
+        )
+    })?;
+    let args = Args {
+        standby: agentdocker_core::agent::STANDBY_LAUNCH_SECS,
+        no_prompt: false,
+        allow_agentdocker_tools,
+        managed_program: None,
+        arguments,
+    };
+    run_with_launch(client, args, None, None, Some(program)).await
+}
+
+/// Managed reconnect wrapper started by `agentd`'s session owner under
+/// `Request::ResumeSession`: verifies the exact live supervised record,
+/// constructs fresh `--settings` if permitted, appends the fixed
+/// `RESUME_PROMPT_STANDBY` (never an old user prompt), and `exec`s `agy` in
+/// place so the daemon's supervised PTY (Surface A) and hooks own the same PID.
+async fn run_managed(
+    client: Client,
+    program: std::path::PathBuf,
+    raw_arguments: Vec<String>,
+) -> Result<()> {
+    ensure!(
+        !cfg!(windows),
+        "Antigravity CLI reconnect is not supported on Windows"
+    );
+    ensure!(
+        !raw_arguments.iter().any(|word| {
+            matches!(
+                word.split('=').next().unwrap_or(word.as_str()),
+                "-i" | "--prompt-interactive"
+                    | "-p"
+                    | "--print"
+                    | "--prompt"
+                    | "--settings"
+                    | "-settings"
+            )
+        }),
+        "managed Antigravity reconnect must not carry prompts or --settings snapshots"
+    );
+    let agent_id = std::env::var("AGENTDOCKER_AGENT_ID")
+        .context("managed Antigravity reconnect has no supervised identity")?;
+    let me_pid = std::process::id();
+    let me_born = agentdocker_host::procinfo::start_time(me_pid)
+        .context("cannot read managed Antigravity wrapper process birth")?;
+    let mut record = None;
+    for _ in 0..20 {
+        if let agentdocker_core::Response::Agent { agent } = client
+            .call(&Request::Inspect {
+                agent: agent_id.clone(),
+            })
+            .await?
+            && agent.pid == Some(me_pid)
+        {
+            record = Some(agent);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let record = record.context("managed Antigravity reconnect is not the registered process")?;
+    ensure!(
+        record.managed
+            && record.status.is_live()
+            && record.spec.runtime == antigravity::RUNTIME
+            && record.process_started_at == Some(me_born)
+            && agentdocker_core::identity::is_managed_antigravity_wrapper(&record.spec.command),
+        "managed Antigravity reconnect requires its exact live supervised record"
+    );
+    let allow = record.spec.allow_agentdocker_tools
+        && record
+            .spec
+            .labels
+            .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
+            .map(String::as_str)
+            == Some(HUMAN);
+    let worktree = record
+        .trust_worktree
+        .then_some(record.spec.workdir.as_deref())
+        .flatten()
+        .map(|path| {
+            std::fs::canonicalize(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        });
+    let session_settings = if allow || worktree.is_some() {
+        let roots = agentdocker_host::runtimes::Roots::from_env();
+        let person = agentdocker_host::runtimes::antigravity_person_settings(&roots.home).map_err(
+            |why| anyhow::anyhow!("the Antigravity CLI's settings cannot be read: {why}"),
+        )?;
+        agentdocker_core::runtime::antigravity_settings(&person, worktree.as_deref(), allow)
+            .map(|settings| settings.to_string())
+    } else {
+        None
+    };
+    let arguments = prepare_arguments(
+        raw_arguments,
+        agentdocker_core::agent::STANDBY_MAX_SECS,
+        false,
+        session_settings,
+    );
+    exec(&program, &arguments)
 }
 
 pub(crate) struct PreparedGuidedAgy {
     program: std::path::PathBuf,
     arguments: Vec<String>,
+    recorded_command: Option<Vec<String>>,
     standby: u64,
     launch_project: Option<String>,
     launch_role: Option<agentdocker_core::LaunchRole>,
@@ -109,6 +236,8 @@ pub(crate) fn prepare_guided(
             "the Antigravity CLI's hooks are not set up with room for a standby: run `agentdocker setup antigravity` first"
         );
     }
+    let recorded_command =
+        agentdocker_host::provider_input::sanitize_antigravity_launch_command(&program, &arguments);
     let arguments = prepare_arguments(arguments, standby, false, None);
     #[cfg(unix)]
     let owned_pty = {
@@ -124,6 +253,7 @@ pub(crate) fn prepare_guided(
     Ok(PreparedGuidedAgy {
         program,
         arguments,
+        recorded_command,
         standby,
         launch_project,
         launch_role,
@@ -144,12 +274,15 @@ pub(crate) async fn run_prepared_guided(client: Client, prepared: PreparedGuided
             prepared.standby,
             prepared.launch_project,
             prepared.launch_role,
+            prepared.recorded_command,
+            false,
             Some(pty),
         )
         .await?;
         std::process::exit(code);
     }
-    if prepared.standby > 0 || prepared.launch_role.is_some() {
+    if prepared.standby > 0 || prepared.launch_role.is_some() || prepared.recorded_command.is_some()
+    {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
             .context("this process's start cannot be read")?;
@@ -161,6 +294,8 @@ pub(crate) async fn run_prepared_guided(client: Client, prepared: PreparedGuided
                 born,
                 role: prepared.launch_role,
                 standby_secs: (prepared.standby > 0).then_some(prepared.standby),
+                command: prepared.recorded_command,
+                allow_agentdocker_tools: false,
             })
             .await?;
         if prepared.standby > 0 {
@@ -178,6 +313,7 @@ async fn run_with_launch(
     args: Args,
     launch_project: Option<String>,
     launch_role: Option<agentdocker_core::LaunchRole>,
+    explicit_program: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let spec = agentdocker_core::runtime::spec(antigravity::RUNTIME)
         .context("this build knows no Antigravity CLI")?;
@@ -186,8 +322,11 @@ async fn run_with_launch(
         "the Antigravity CLI's hooks are not installed on Windows, so a session there cannot stand by"
     );
     let roots = agentdocker_host::runtimes::Roots::from_env();
-    let program = agentdocker_host::runtimes::find_cli(spec, &roots)
-        .context("the Antigravity CLI (agy) is not on PATH")?;
+    let program = match explicit_program {
+        Some(program) => program,
+        None => agentdocker_host::runtimes::find_cli(spec, &roots)
+            .context("the Antigravity CLI (agy) is not on PATH")?,
+    };
     if args.standby > 0 {
         // A standby the CLI kills at the hook's timeout loses its answer:
         // the hooks must be set up with room for one.
@@ -226,6 +365,10 @@ async fn run_with_launch(
     } else {
         None
     };
+    let recorded_command = agentdocker_host::provider_input::sanitize_antigravity_launch_command(
+        &program,
+        &args.arguments,
+    );
     let arguments = prepare_arguments(
         args.arguments,
         args.standby,
@@ -253,12 +396,18 @@ async fn run_with_launch(
                 args.standby,
                 launch_project,
                 launch_role,
+                recorded_command,
+                args.allow_agentdocker_tools,
             )
             .await?;
             std::process::exit(code);
         }
     }
-    if args.standby > 0 || launch_role.is_some() {
+    if args.standby > 0
+        || launch_role.is_some()
+        || recorded_command.is_some()
+        || args.allow_agentdocker_tools
+    {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
             .context("this process's start cannot be read")?;
@@ -270,6 +419,8 @@ async fn run_with_launch(
                 born,
                 role: launch_role,
                 standby_secs: (args.standby > 0).then_some(args.standby),
+                command: recorded_command,
+                allow_agentdocker_tools: args.allow_agentdocker_tools,
             })
             .await?;
         if args.standby > 0 {

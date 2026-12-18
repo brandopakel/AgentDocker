@@ -370,6 +370,28 @@ fn command_of(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Vec<Strin
         .conversation
         .clone()
         .or_else(|| record.spec.labels.get("session_id").cloned());
+    if record.spec.runtime == "antigravity"
+        && agentdocker_core::identity::is_managed_antigravity_wrapper(&record.spec.command)
+    {
+        // Managed `agentdocker agy --managed-program <agy> -- <agy-args...>`
+        // builds fresh `--settings` for the child `agy` itself after checking
+        // `record.spec.allow_agentdocker_tools`, `record.trust_worktree`, and
+        // `launched_by=user`, so do not splice `--settings` ahead of `agy`.
+        // Update `--conversation` inside the child argument tail if the
+        // session moved to a newer conversation (`/clear`).
+        let mut command = record.spec.command.clone();
+        if let Some(conversation) = conversation
+            && let Some(sep) = command.iter().position(|word| word == "--")
+        {
+            let mut synthetic = vec!["agy".to_owned()];
+            synthetic.extend(command[sep + 1..].iter().cloned());
+            let updated =
+                agentdocker_core::runtime::antigravity_relaunch(&synthetic, &conversation);
+            command.truncate(sep + 1);
+            command.extend(updated.into_iter().skip(1));
+        }
+        return Ok(command);
+    }
     let base = match conversation {
         Some(conversation) if record.spec.runtime == "antigravity" => {
             agentdocker_core::runtime::antigravity_relaunch(&record.spec.command, &conversation)
@@ -1775,6 +1797,59 @@ mod tests {
             command_of(&daemon, &record).unwrap(),
             record.spec.command,
             "another runtime as it was"
+        );
+    }
+
+    #[test]
+    fn managed_antigravity_wrapper_updates_conversation_without_splicing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon =
+            crate::daemon::Daemon::open(dir.path().to_path_buf(), dir.path().join("s")).unwrap();
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("session_id".into(), "conv-initial".into());
+        labels.insert(
+            agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+            agentdocker_core::HUMAN.into(),
+        );
+        let mut record = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "neon".into(),
+                runtime: "antigravity".into(),
+                command: vec![
+                    "/usr/local/bin/agentdocker".into(),
+                    "agy".into(),
+                    "--managed-program".into(),
+                    "/opt/agy".into(),
+                    "--".into(),
+                    "--model".into(),
+                    "gemini-example-high".into(),
+                    "--conversation".into(),
+                    "conv-initial".into(),
+                ],
+                labels,
+                allow_agentdocker_tools: true,
+                tty: true,
+                ..Default::default()
+            },
+            true,
+            chrono::Utc::now(),
+        );
+        record.conversation = Some("conv-after-clear".into());
+        let built = command_of(&daemon, &record).unwrap();
+        assert_eq!(
+            built,
+            vec![
+                "/usr/local/bin/agentdocker",
+                "agy",
+                "--managed-program",
+                "/opt/agy",
+                "--",
+                "--model",
+                "gemini-example-high",
+                "--conversation",
+                "conv-after-clear",
+            ],
+            "managed wrapper updates --conversation after -- and never splices --settings ahead of agy"
         );
     }
     use agentdocker_core::session::ChildIdentity;

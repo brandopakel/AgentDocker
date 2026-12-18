@@ -440,6 +440,7 @@ mod unix {
         Pty::open().context("cannot open terminal pair for Antigravity CLI")
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_owned(
         client: Client,
         program: &Path,
@@ -448,6 +449,8 @@ mod unix {
         standby_secs: u64,
         launch_project: Option<String>,
         launch_role: Option<agentdocker_core::LaunchRole>,
+        launch_command: Option<Vec<String>>,
+        allow_agentdocker_tools: bool,
     ) -> Result<i32> {
         run_owned_with_pty(
             client,
@@ -457,6 +460,8 @@ mod unix {
             standby_secs,
             launch_project,
             launch_role,
+            launch_command,
+            allow_agentdocker_tools,
             None,
         )
         .await
@@ -471,6 +476,8 @@ mod unix {
         standby_secs: u64,
         launch_project: Option<String>,
         launch_role: Option<agentdocker_core::LaunchRole>,
+        launch_command: Option<Vec<String>>,
+        allow_agentdocker_tools: bool,
         preopened_pty: Option<Pty>,
     ) -> Result<i32> {
         // Best-effort warm-up so `agentd` is already listening before `agy`
@@ -519,7 +526,11 @@ mod unix {
         let child_pid = child.id();
         let child_born = agentdocker_host::procinfo::start_time(child_pid).unwrap_or_else(Utc::now);
 
-        if standby_secs > 0 || launch_role.is_some() {
+        if standby_secs > 0
+            || launch_role.is_some()
+            || launch_command.is_some()
+            || allow_agentdocker_tools
+        {
             let launch_req = Request::PrepareLaunch {
                 from: HUMAN.into(),
                 project: launch_project,
@@ -527,6 +538,8 @@ mod unix {
                 born: child_born,
                 role: launch_role.clone(),
                 standby_secs: (standby_secs > 0).then_some(standby_secs),
+                command: launch_command,
+                allow_agentdocker_tools,
             };
             // The channel does not depend on the fallback, so a refusal does
             // not stop the session; it is said, since a paused channel then
