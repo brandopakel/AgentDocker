@@ -5592,6 +5592,7 @@ mod tests {
     #[tokio::test]
     async fn read_only_hints_agree_with_the_requests_the_tools_send() {
         let mut findings = Vec::new();
+        let (_dir, reviewer, head) = review_session();
         for tool in tool_definitions() {
             let name = tool["name"].as_str().unwrap();
             let base = match name {
@@ -5611,11 +5612,34 @@ mod tests {
             };
             let read_only = tool["annotations"]["readOnlyHint"] == true;
             let mut wrote = false;
-            for (index, arguments) in argument_variants(&tool["inputSchema"], &base)
+            for (index, mut arguments) in argument_variants(&tool["inputSchema"], &base)
                 .into_iter()
                 .enumerate()
             {
-                let mut s = server(vec![]);
+                // A review first inspects the session and verifies the
+                // commit locally. Exercise the actual gate or write on
+                // every variant, including explicit project and base.
+                let review = matches!(name, "review_gate" | "review_verdict");
+                let mut s = if review {
+                    arguments["head"] = json!(head);
+                    if arguments.get("from").is_some() {
+                        arguments["from"] = json!(head);
+                    }
+                    if arguments.get("project").is_some() {
+                        arguments["project"] = json!(".");
+                    }
+                    if arguments.get("since").is_some() {
+                        arguments["since"] = json!(chrono::Utc::now());
+                    }
+                    server(vec![
+                        Response::Ok, // adapter contact
+                        Response::Agent {
+                            agent: reviewer.clone(),
+                        },
+                    ])
+                } else {
+                    server(vec![])
+                };
                 // A provider report is bound to the process that made it.
                 s.identity.host_started_at = Some(chrono::Utc::now());
                 s.handle(rpc(
@@ -5634,6 +5658,15 @@ mod tests {
                     .into_iter()
                     .filter(|request| !matches!(request, Request::ReportAdapter { .. }))
                     .collect();
+                if review
+                    && !matches!(
+                        (name, requests.last()),
+                        ("review_gate", Some(Request::ReviewGate { .. }))
+                            | ("review_verdict", Some(Request::CodeVerdict { .. }))
+                    )
+                {
+                    findings.push(format!("{name} stopped before the review with {arguments}"));
+                }
                 if requests.is_empty() {
                     // The base arguments must reach the daemon; a variant
                     // the tool refuses before any request wrote nothing.
