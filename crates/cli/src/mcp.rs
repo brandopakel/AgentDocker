@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use agentdocker_core::{
     AgentSpec, ErrorCode, LeaseId, LeaseMode, MessageId, Request, Response,
-    protocol::DEFAULT_LEASE_TTL_SECS,
+    protocol::DEFAULT_LEASE_TTL_SECS, readiness::Fix,
 };
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -2224,12 +2224,7 @@ impl<B: Backend> McpServer<B> {
                 let Response::Agent { agent } = response else {
                     return Ok(render(response, verbose));
                 };
-                let (sources, aliases) = self.decision_sources(&agent).await;
-                let mut record = if verbose {
-                    whole_agent(&agent, &sources, &aliases)
-                } else {
-                    brief_agent(&agent, &sources, &aliases)
-                };
+                let mut record = self.inspected_agent(&agent, verbose).await;
                 // Whether its project is paused, so an agent checking a
                 // lifecycle notice needs no shell: a sandboxed provider
                 // cannot reach the daemon for `agentdocker pause --list`
@@ -2294,13 +2289,7 @@ impl<B: Backend> McpServer<B> {
                             || a.project.as_ref().map(agentdocker_core::ProjectRef::id) == mine)
                 });
                 let agents: Vec<Value> = agents
-                    .map(|a| {
-                        if verbose {
-                            whole_agent(a, &everyone, &aliases)
-                        } else {
-                            brief_agent(a, &everyone, &aliases)
-                        }
-                    })
+                    .map(|a| project_agent(a, agent_fix(a, &everyone, &aliases), verbose))
                     .collect();
                 Ok(text_result(&json!({ "agents": agents }), false))
             }
@@ -2314,12 +2303,7 @@ impl<B: Backend> McpServer<B> {
                 let Response::Agent { agent } = response else {
                     return Ok(render(response, verbose));
                 };
-                let (sources, aliases) = self.decision_sources(&agent).await;
-                let record = if verbose {
-                    whole_agent(&agent, &sources, &aliases)
-                } else {
-                    brief_agent(&agent, &sources, &aliases)
-                };
+                let record = self.inspected_agent(&agent, verbose).await;
                 Ok(text_result(&record, false))
             }
             "send_message" => {
@@ -2796,16 +2780,10 @@ impl<B: Backend> McpServer<B> {
         Ok(render(Response::Questions { questions }, false))
     }
 
-    /// `verbose` returns whole records; the default is a projection of
-    /// what an agent actually reads.
-    /// Every record, the sources one agent's readiness fix is decided
-    /// among, as `list_agents`, `send` and `ps` decide it: a provider block
-    /// that holds it can come from another record, an ended session sharing
-    /// its quota. A daemon that cannot list leaves the agent's own record.
-    async fn decision_sources(
-        &self,
-        agent: &agentdocker_core::AgentRecord,
-    ) -> (Vec<agentdocker_core::AgentRecord>, SessionAliases) {
+    /// An inspection alone cannot resolve a repair target or a shared
+    /// provider block. Use the matching row and aliases from one list.
+    /// A failed list or a vanished row leaves the inspection without a fix.
+    async fn inspected_agent(&self, agent: &agentdocker_core::AgentRecord, verbose: bool) -> Value {
         let listed = self
             .backend
             .call(Request::List {
@@ -2814,18 +2792,14 @@ impl<B: Backend> McpServer<B> {
                 labels: Default::default(),
             })
             .await;
-        match listed {
-            Ok(Response::Agents {
-                mut agents,
-                aliases,
-            }) => {
-                if !agents.iter().any(|a| a.id == agent.id) {
-                    agents.push(agent.clone());
-                }
-                (agents, aliases)
-            }
-            _ => (vec![agent.clone()], SessionAliases::new()),
+        if let Ok(Response::Agents { agents, aliases }) = listed
+            && let Some(current) = agents
+                .iter()
+                .find(|a| a.id == agent.id && a.project == agent.project)
+        {
+            return project_agent(current, agent_fix(current, &agents, &aliases), verbose);
         }
+        project_agent(agent, None, verbose)
     }
 
     async fn forward_as(&self, request: Request, verbose: bool) -> Result<Value, (i64, String)> {
@@ -3192,29 +3166,34 @@ fn agent_fix(
     agent: &agentdocker_core::AgentRecord,
     sources: &[agentdocker_core::AgentRecord],
     aliases: &SessionAliases,
-) -> Option<agentdocker_core::readiness::Fix> {
+) -> Option<Fix> {
     let decision =
         agentdocker_core::readiness::decide_in(agent, sources, chrono::Utc::now(), |word| {
             aliases.get(&word.into()).is_some_and(|id| id != &agent.id)
         });
-    (decision.fix != agentdocker_core::readiness::Fix::None).then_some(decision.fix)
+    (decision.fix != Fix::None).then_some(decision.fix)
+}
+
+/// Only callers with the full list can supply a checked fix. In particular
+/// a single record returned by a mutation carries no resolution context.
+fn project_agent(agent: &agentdocker_core::AgentRecord, fix: Option<Fix>, verbose: bool) -> Value {
+    if verbose {
+        whole_agent(agent, fix)
+    } else {
+        brief_agent(agent, fix)
+    }
 }
 
 /// What one agent needs to know about another. The whole record is most
 /// of a kilobyte of daemon bookkeeping — pids, timestamps, process
-/// groups — that no model reads. `sources` are the records a provider
-/// block may come from.
-fn brief_agent(
-    agent: &agentdocker_core::AgentRecord,
-    sources: &[agentdocker_core::AgentRecord],
-    aliases: &SessionAliases,
-) -> Value {
+/// groups — that no model reads.
+fn brief_agent(agent: &agentdocker_core::AgentRecord, fix: Option<Fix>) -> Value {
     tight(json!({
         "id": agent.id,
         "name": agent.spec.name,
         "runtime": agent.spec.runtime,
         "input_readiness": agentdocker_core::InputReadiness::for_agent(agent, chrono::Utc::now()),
-        "fix": agent_fix(agent, sources, aliases),
+        "fix": fix,
         "provider_availability": agent.provider_availability,
         "status": agent.status.to_string(),
         "project": agent.project.as_ref().map(|p| p.name()),
@@ -3229,17 +3208,13 @@ fn brief_agent(
 }
 
 /// Verbose records keep derived readiness alongside the persisted evidence.
-fn whole_agent(
-    agent: &agentdocker_core::AgentRecord,
-    sources: &[agentdocker_core::AgentRecord],
-    aliases: &SessionAliases,
-) -> Value {
+fn whole_agent(agent: &agentdocker_core::AgentRecord, fix: Option<Fix>) -> Value {
     let mut record = json!(agent);
     record["input_readiness"] = json!(agentdocker_core::InputReadiness::for_agent(
         agent,
         chrono::Utc::now()
     ));
-    if let Some(fix) = agent_fix(agent, sources, aliases) {
+    if let Some(fix) = fix {
         record["fix"] = json!(fix);
     }
     // What `run -e` set is the person's to see, not every model's that
@@ -3360,12 +3335,9 @@ fn render(response: Response, verbose: bool) -> Value {
             &json!({ "contests": contests.iter().map(brief_contest).collect::<Vec<_>>() }),
             false,
         ),
-        Response::Agent { agent } => text_result(
-            &brief_agent(&agent, std::slice::from_ref(&agent), &SessionAliases::new()),
-            false,
-        ),
+        Response::Agent { agent } => text_result(&brief_agent(&agent, None), false),
         Response::Agents { agents, aliases } => text_result(
-            &json!({ "agents": agents.iter().map(|a| brief_agent(a, &agents, &aliases)).collect::<Vec<_>>() }),
+            &json!({ "agents": agents.iter().map(|a| brief_agent(a, agent_fix(a, &agents, &aliases))).collect::<Vec<_>>() }),
             false,
         ),
         Response::Lease { lease } => text_result(&brief_lease(&lease), false),
@@ -3392,12 +3364,9 @@ fn render_whole(response: Response) -> Value {
             &json!({ "error": message, "code": code, "details": details }),
             true,
         ),
-        Response::Agent { agent } => text_result(
-            &whole_agent(&agent, std::slice::from_ref(&agent), &SessionAliases::new()),
-            false,
-        ),
+        Response::Agent { agent } => text_result(&whole_agent(&agent, None), false),
         Response::Agents { agents, aliases } => text_result(
-            &json!({ "agents": agents.iter().map(|a| whole_agent(a, &agents, &aliases)).collect::<Vec<_>>() }),
+            &json!({ "agents": agents.iter().map(|a| whole_agent(a, agent_fix(a, &agents, &aliases))).collect::<Vec<_>>() }),
             false,
         ),
         Response::Sent {
@@ -4487,7 +4456,7 @@ mod tests {
             chrono::Utc::now(),
         );
         agent.status = agentdocker_core::AgentStatus::Running;
-        let whole = whole_agent(&agent, std::slice::from_ref(&agent), &SessionAliases::new());
+        let whole = whole_agent(&agent, None);
         assert_eq!(whole["spec"]["env"]["API_TOKEN"], REDACTED);
         for rendered in [
             render(
@@ -6583,6 +6552,55 @@ mod tests {
         cases
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_repairs_require_the_full_list_in_both_projections() {
+        let (mut agent, _) = readiness_cases()
+            .into_iter()
+            .find(|(a, _)| a.spec.name == "antigravity-waits")
+            .unwrap();
+        agent.id = "11111111111122223333444455556666".into();
+        let mut other = agent.clone();
+        other.id = "111111111111aaaa3333444455556666".into();
+        let everyone = Response::Agents {
+            agents: vec![agent.clone(), other.clone()],
+            aliases: [("1111111111112".into(), other.id.clone())].into(),
+        };
+        for verbose in [false, true] {
+            let bare = render(
+                Response::Agent {
+                    agent: agent.clone(),
+                },
+                verbose,
+            );
+            let record: Value =
+                serde_json::from_str(bare["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(record.get("fix").is_none(), "{record}");
+            assert!(record.get("input_readiness").is_some());
+            for incomplete in [
+                Response::error(ErrorCode::Unavailable, "no list"),
+                Response::Agents {
+                    agents: vec![other.clone()],
+                    aliases: Default::default(),
+                },
+            ] {
+                let s = server(vec![incomplete]);
+                let row = s.inspected_agent(&agent, verbose).await;
+                assert!(row.get("fix").is_none(), "{row}");
+            }
+            let s = server(vec![everyone.clone()]);
+            let row = s.inspected_agent(&agent, verbose).await;
+            assert_eq!(
+                row["fix"]["command"],
+                "agentdocker standby 11111111111122 8h"
+            );
+            let listed = render(everyone.clone(), verbose);
+            let rows: Value =
+                serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(rows["agents"][0]["fix"], row["fix"]);
+        }
+    }
+
     /// `list_agents` decides each shown agent's fix among every record the
     /// daemon holds: an ended session in another project whose unresolved
     /// quota block it shares holds it, as `send` and `ps` say, though that
@@ -6728,7 +6746,10 @@ mod tests {
                 assert!(repairs.is_empty());
             }
             // An agent inspecting it is told the same fix.
-            let brief = brief_agent(&agent, std::slice::from_ref(&agent), &SessionAliases::new());
+            let brief = brief_agent(
+                &agent,
+                agent_fix(&agent, std::slice::from_ref(&agent), &SessionAliases::new()),
+            );
             if block.is_none() {
                 let expected = match decision.fix {
                     agentdocker_core::readiness::Fix::None => Value::Null,

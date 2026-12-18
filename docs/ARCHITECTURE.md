@@ -1477,6 +1477,11 @@ The lookup includes filtered records and aliases. A plain name must resolve
 to this record, otherwise the ID prefix grows from 12 characters until it
 does. Conversation IDs in resume commands remain whole.
 
+MCP uses the full list and its aliases to decide fixes, including for
+`whoami` and `inspect_agent`. A single-record reply without that context
+still reports input readiness but omits `fix`. This also applies if the
+list lookup fails or the inspected record has left the project.
+
 `arm_standby` requires a runtime with `RuntimeSpec.standby` and supported
 hooks, a local unwrapped process waiting for a prompt, hook evidence for its
 current generation and no safe same-record live restart. An owned PTY, a

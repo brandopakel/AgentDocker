@@ -842,9 +842,6 @@ impl Decision {
             (Fix::Reconnect { .. }, _) if live => "Quit it, then run this in a terminal.",
             (Fix::Reconnect { .. }, _) => "Run this in a terminal to bring it back.",
             (Fix::ArmStandby { .. }, _) => "Listen for up to 8 hours after each turn.",
-            (Fix::StartLiveChannel { .. }, State::StandbyEnded) => {
-                "Standby ended. Quit it, then run this for unlimited wake."
-            }
             (Fix::SetupThenReconnect, _) => "Run this, then restart it.",
             (Fix::CodexResume { .. }, _) => "Run this in its project folder.",
             (Fix::LaunchLive, State::Unreachable) => {
@@ -865,7 +862,7 @@ impl Decision {
                     standby_bound_secs: Some(_),
                     ..
                 },
-                _,
+                State::WaitsForPrompt,
             ) => "Stands by after turn; quit and run this for unlimited wake.",
             (Fix::StartLiveChannel { .. }, _) => "Quit it, then run this in a terminal.",
             (Fix::None, State::Ended) => "Its messages wait until it is resumed.",
@@ -1734,6 +1731,7 @@ mod tests {
         let ended = decide(&known, now, None);
         assert_eq!(ended.state, State::StandbyEnded);
         assert!(matches!(ended.fix, Fix::StartLiveChannel { .. }));
+        assert_eq!(ended.hint(), "Quit it, then run this in a terminal.");
         assert!(
             !ended
                 .guidance("antigravity", &known.id)
