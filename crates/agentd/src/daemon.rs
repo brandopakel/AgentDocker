@@ -7614,7 +7614,14 @@ impl State {
                         agent,
                         blocked_sources.iter().copied(),
                     );
-                    agentdocker_core::RecipientReadiness::for_agent(agent, now, blocked)
+                    let decision = agentdocker_core::readiness::decide_with(
+                        agent,
+                        now,
+                        blocked,
+                        &[],
+                        &|word| self.registry.resolve(word).as_ref().ok() != Some(&agent.id),
+                    );
+                    agentdocker_core::RecipientReadiness::from_decision(agent, &decision)
                 },
             );
             readiness.observe(issue);

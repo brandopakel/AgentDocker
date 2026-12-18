@@ -102,14 +102,17 @@ impl SendIssue {
     }
 }
 
+// Commands must survive terminal escaping byte for byte. A folder with
+// a direction mark is not one we can print as a command to paste.
+pub(crate) fn plain_character(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c as u32, 0x061c | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
+}
+
 fn plain(value: &str, limit: usize) -> String {
     value
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(*c as u32,
-        0x061c | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
-        })
+        .filter(|&c| plain_character(c))
         .take(limit)
         .collect()
 }
@@ -134,15 +137,15 @@ impl RecipientReadiness {
         now: DateTime<Utc>,
         blocked: Option<ProviderIssueKind>,
     ) -> Option<Self> {
-        if agent.spec.runtime == HUMAN_RUNTIME {
-            return None;
-        }
         Self::from_decision(agent, &crate::readiness::decide(agent, now, blocked))
     }
 
     /// The wire form of a decision about `agent`: its state as the send
     /// issue it has always been, and its fix beside it.
     pub fn from_decision(agent: &AgentRecord, decision: &Decision) -> Option<Self> {
+        if agent.spec.runtime == HUMAN_RUNTIME {
+            return None;
+        }
         let issue = match decision.state {
             State::Ended => SendIssue::SessionEnded,
             State::ProviderBlocked(kind) => SendIssue::ProviderBlocked(kind),
@@ -221,7 +224,7 @@ impl RecipientReadiness {
     /// Why it cannot take messages now and the one fix, in full.
     pub fn guidance(&self) -> String {
         if let Some(decision) = self.decision() {
-            return decision.guidance(&self.runtime, &self.agent);
+            return decision.guidance_for(&self.runtime, &self.agent, &self.name);
         }
         match (self.state(), self.issue) {
             (Some(state), _) => format!(
@@ -262,7 +265,7 @@ fn in_folder_command(agent: &AgentRecord, command: &str, windows: bool) -> Optio
         .as_deref()
         .or_else(|| agent.project.as_ref().map(|p| p.root.as_path()))?
         .to_str()?;
-    if folder.is_empty() || folder.chars().any(char::is_control) {
+    if folder.is_empty() || !folder.chars().all(plain_character) {
         return None;
     }
     Some(if windows {
@@ -437,6 +440,7 @@ mod tests {
                 for fix in [
                     None,
                     Some(Fix::Reconnect {
+                        via_daemon: false,
                         command: "cd '/w' && claude".into(),
                     }),
                     Some(Fix::SetupThenReconnect),
@@ -585,6 +589,7 @@ mod tests {
         assert_eq!(
             readiness.fix,
             Some(Fix::Reconnect {
+                via_daemon: true,
                 command: "agentdocker reconnect reviewer".into(),
             })
         );

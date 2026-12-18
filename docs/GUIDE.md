@@ -837,6 +837,20 @@ prints plainly on stdout.
 | `webhook deliveries <name>` | A webhook sink's latest attempts to post, oldest first: the event, which attempt, whether it was delivered, will be retried (and when) or was given up, the receiver's status code or a word for why there was none, and how long it took; `--limit` (up to 200), `--json` |
 | `ping` | Check the daemon is reachable. A daemon that is not serving says so after its uptime: offering coordination to a successor or a candidate opened while another daemon's handover offer was open, whose writes answer `transferring` until that offer settles; or handed off, its offer settled, staying fenced with its writes still answering `transferring`. A daemon whose storage failed refuses it, and the refusal prints the failure with the daemon's pid and version |
 
+At a terminal, `agentdocker ps` lists up to five live sessions that need
+your help just below the table, on stderr, in table order. Each line names
+the session and gives one step. A live command such as `agentdocker attach`
+goes here so it stays whole even in a narrow window. An ended session keeps
+its bring-back command in INPUT on `ps --all` so you can find it beside the
+right past session. A command uses the live name when safe and unambiguous,
+otherwise enough of the ID to pick that session, starting with 12 characters.
+
+If more sessions need help, the last line gives the count. Run
+`agentdocker ps --input-details` for all the explanations in place of the
+short list. A session waiting for its own check-in needs no action. Plain
+output (`--format plain` or a pipe by default) keeps the original table,
+including the inline attach command, without the new list.
+
 An agent that has ended shows the exit code that was recorded for it: `exited (0)`, `exited (1)`. `exited (code unknown)` means no code was recorded, and says nothing of why the process ended: the daemon found a process it only watches (a registered or adopted session) gone without seeing it end, or the process ended without a code, as one ended by a signal does. `up` says the same of an entry as `exited with unknown code`; an entry waiting for that one to exit 0 is not started, since an unknown code is not a 0.
 
 ### Start, adopt and stop
@@ -935,8 +949,8 @@ nothing (`Ctrl-]` leaves it running); when detached (`--detach` or non-TTY),
 `reconnect` prints `The session is waiting for you to accept Claude's prompt;
 agentdocker attach <name> takes you to it; Ctrl-] leaves it running.` on stderr
 (and running `reconnect` again while it waits refuses with that same line), and
-`agentdocker ps` reads **Waiting for you to accept Claude's prompt · `agentdocker
-attach <name>`** until the channel connects. Recorded launch options from
+`agentdocker ps` reads **Waiting for you to accept Claude's prompt** until the
+channel connects. The line below the table tells you how to attach. Recorded launch options from
 AgentDocker-owned launches and explicit environment values (such as
 `CLAUDE_CONFIG_DIR` or `CODEX_HOME`) carry over without replaying any original
 prompt: for Codex, permission overrides like `--yolo` are restored from Codex's
@@ -1289,6 +1303,16 @@ pause. An older daemon accepts the new heartbeat as an unknown screen. An
 older wrapper can still go quiet during a long redraw even with an updated
 daemon. Restart the session under the updated `agentdocker agy` wrapper to
 get the new heartbeat.
+
+For a plain `agy` session, `ps` and the app first offer the command that
+reopens the same conversation in its folder on the live channel, when they
+can establish both. Otherwise, once a hook has run in this process, they can
+offer `agentdocker standby <name-or-id> 8h`. Run it in your terminal to opt in.
+Listening starts when the next turn finishes and background work is idle.
+You can choose up to 24 hours. An existing bound or an explicit `off` keeps
+that suggestion out. If standby has ended, the session is still live. When
+there is no live-channel command, type a line in its terminal to make it
+stand by again at the end of that turn.
 
 Turn-end standby (`agentdocker standby <agent> 8h`, `off` ends it, at most 24h)
 is both the wake path for a plain `agy` session you arm by hand and the automatic

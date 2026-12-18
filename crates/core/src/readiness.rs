@@ -4,6 +4,8 @@
 //! send result, `ps`, the MCP tools and the desktop all render its
 //! [`Decision`], so a label, a short hint and the long guidance never name
 //! different fixes for the same session.
+mod repairs;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -130,9 +132,15 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Fix {
-    /// Resume the Claude Code conversation with the AgentDocker channel:
-    /// the whole command to paste ([`crate::send_readiness::claude_resume_command`]).
-    Reconnect { command: String },
+    /// Reopen a live Claude Code conversation with its channel, or bring
+    /// back an eligible ended session through the daemon.
+    Reconnect {
+        command: String,
+        /// The daemon owns the relaunch and supplies its own channel.
+        /// Older send results carried only the command.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        via_daemon: bool,
+    },
     /// Write the runtime's AgentDocker setup (`agentdocker setup
     /// <runtime>`), then restart the session so it loads it.
     SetupThenReconnect,
@@ -167,6 +175,8 @@ pub enum Fix {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standby_bound_secs: Option<u64>,
     },
+    /// A person can arm the current session's turn-end hook without a restart.
+    ArmStandby { command: String },
     /// Nothing to do, or nothing here can do it.
     None,
     /// A fix from a newer daemon.
@@ -182,13 +192,21 @@ impl<'de> Deserialize<'de> for Fix {
             value
                 .get(name)
                 .and_then(serde_json::Value::as_str)
-                .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+                .filter(|text| {
+                    !text.is_empty() && text.chars().all(crate::send_readiness::plain_character)
+                })
                 .map(str::to_owned)
         };
         Ok(
             match value.get("kind").and_then(serde_json::Value::as_str) {
                 Some("reconnect") => {
-                    field("command").map_or(Self::Other, |command| Self::Reconnect { command })
+                    field("command").map_or(Self::Other, |command| Self::Reconnect {
+                        command,
+                        via_daemon: value
+                            .get("via_daemon")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                    })
                 }
                 Some("setup_then_reconnect") => Self::SetupThenReconnect,
                 Some("codex_resume") => {
@@ -217,6 +235,9 @@ impl<'de> Deserialize<'de> for Fix {
                         _ => Self::Other,
                     }
                 }
+                Some("arm_standby") => field("command")
+                    .filter(|command| repairs::valid_standby_command(command))
+                    .map_or(Self::Other, |command| Self::ArmStandby { command }),
                 Some("none") => Self::None,
                 _ => Self::Other,
             },
@@ -239,27 +260,53 @@ pub fn decide(
     now: DateTime<Utc>,
     provider_block: Option<ProviderIssueKind>,
 ) -> Decision {
-    let state = state(agent, now, provider_block);
-    Decision {
-        fix: fix_among(agent, state, &[]),
-        state,
-    }
+    decide_with(agent, now, provider_block, &[], &|_| false)
 }
 
-/// [`decide`], with the provider block and reconnect-name collisions looked up
-/// among `agents` — every record that could hold a block or shadow a name,
-/// ended ones and other projects' included.
+/// Decide for a snapshot, including off-screen records that can block a
+/// provider or shadow a name.
 pub fn decide_among<'a>(
     agent: &AgentRecord,
     agents: impl IntoIterator<Item = &'a AgentRecord>,
     now: DateTime<Utc>,
 ) -> Decision {
-    let all: Vec<&AgentRecord> = agents.into_iter().collect();
-    let owned: Vec<AgentRecord> = all.iter().map(|a| (*a).clone()).collect();
-    let provider_block = provider_issue(agent, all.iter().copied());
+    let all: Vec<_> = agents.into_iter().collect();
+    let blocked = provider_issue(agent, all.iter().copied());
+    if agent.status.is_live() {
+        return decide_with(agent, now, blocked, &[], &|word| {
+            repairs::shadowed(agent, word, all.iter().copied())
+        });
+    }
+    let records: Vec<_> = all.into_iter().cloned().collect();
+    decide_with(agent, now, blocked, &records, &|_| false)
+}
+
+/// The complete list reply, including retired identities. Only an exact
+/// alias shadows a reference. Aliases do not take part in prefix matching.
+pub fn decide_in(
+    agent: &AgentRecord,
+    agents: &[AgentRecord],
+    now: DateTime<Utc>,
+    alias_shadows: impl Fn(&str) -> bool,
+) -> Decision {
+    let blocked = provider_issue(agent, agents);
+    decide_with(agent, now, blocked, agents, &|word| {
+        alias_shadows(word) || repairs::shadowed(agent, word, agents.iter())
+    })
+}
+
+/// A send already has the provider block and the authoritative registry.
+/// Only look up a live target if this decision actually names one.
+pub fn decide_with(
+    agent: &AgentRecord,
+    now: DateTime<Utc>,
+    provider_block: Option<ProviderIssueKind>,
+    agents: &[AgentRecord],
+    shadowed: &dyn Fn(&str) -> bool,
+) -> Decision {
     let state = state(agent, now, provider_block);
     Decision {
-        fix: fix_among(agent, state, &owned),
+        fix: fix_among(agent, state, agents, shadowed),
         state,
     }
 }
@@ -426,26 +473,25 @@ pub fn is_deaf_typed_launch(agent: &AgentRecord, decision: &Decision) -> bool {
     {
         return false;
     }
-    match agent.spec.runtime.as_str() {
-        "claude-code" => matches!(
-            &decision.fix,
-            Fix::Reconnect { command } if !command.starts_with("agentdocker ")
-        ),
-        "antigravity" => matches!(
-            &decision.fix,
-            Fix::StartLiveChannel {
-                standby_bound_secs: None,
-                ..
-            }
-        ),
-        "codex" => matches!(
-            &decision.fix,
-            Fix::StartLiveChannel {
-                standby_bound_secs: None,
-                ..
-            } | Fix::LaunchLive
-        ),
-        _ => false,
+    decision.typed_launch()
+}
+
+/// The decision itself distinguishes a plain launch from an ended
+/// session's reconnect. Never use the spelling of a shell command as state.
+impl Decision {
+    fn typed_launch(&self) -> bool {
+        self.state == State::WaitsForPrompt
+            && matches!(
+                self.fix,
+                Fix::Reconnect {
+                    via_daemon: false,
+                    ..
+                } | Fix::StartLiveChannel {
+                    standby_bound_secs: None,
+                    ..
+                } | Fix::LaunchLive
+                    | Fix::ArmStandby { .. }
+            )
     }
 }
 
@@ -492,7 +538,7 @@ pub fn first_turn_notice(
             command,
             standby_bound_secs: None,
         }
-        | Fix::Reconnect { command }
+        | Fix::Reconnect { command, .. }
             if is_deaf_typed_launch(&observed, &decision) =>
         {
             Some(FirstTurnNotice::NoIdleWake {
@@ -524,9 +570,7 @@ pub fn fix_notice(decision: &Decision) -> Option<String> {
                 standby_bound_secs: None,
             },
         ) => Some(no_idle_wake_notice(command)),
-        (State::WaitsForPrompt, Fix::Reconnect { command })
-            if !command.starts_with("agentdocker ") =>
-        {
+        (State::WaitsForPrompt, Fix::Reconnect { command, .. }) if decision.typed_launch() => {
             Some(no_idle_wake_notice(command))
         }
         _ => None,
@@ -663,17 +707,30 @@ fn state(
     }
 }
 
-fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
+fn fix_among(
+    agent: &AgentRecord,
+    state: State,
+    agents: &[AgentRecord],
+    shadowed: &dyn Fn(&str) -> bool,
+) -> Fix {
+    let target = || repairs::live_target(agent, shadowed);
     use crate::identity::{can_bring_back_on, relaunches_here, resumes_from_a_terminal};
     // A resume command for a LIVE record whose terminal was started without
     // its live channel: plain resume with channel for an unmanaged Claude,
     // `agentdocker reconnect <id>` for a supervised Claude.
     let live_claude_reconnect = || {
         if resumes_from_a_terminal(agent) {
-            crate::send_readiness::claude_resume_command(agent, cfg!(windows))
-                .map(|command| Fix::Reconnect { command })
+            crate::send_readiness::claude_resume_command(agent, cfg!(windows)).map(|command| {
+                Fix::Reconnect {
+                    command,
+                    via_daemon: false,
+                }
+            })
         } else if relaunches_here(agent) {
-            reconnect_command(agent, agents).map(|command| Fix::Reconnect { command })
+            target().map(|word| Fix::Reconnect {
+                via_daemon: true,
+                command: format!("agentdocker reconnect {word}"),
+            })
         } else {
             None
         }
@@ -683,7 +740,10 @@ fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
     // the one command on every surface is `agentdocker reconnect <ref>`.
     let ended_reconnect = || {
         if can_bring_back_on(agent, agents.iter(), cfg!(windows)) {
-            reconnect_command(agent, agents).map(|command| Fix::Reconnect { command })
+            reconnect_command(agent, agents).map(|command| Fix::Reconnect {
+                command,
+                via_daemon: true,
+            })
         } else {
             None
         }
@@ -701,8 +761,7 @@ fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
         State::Ready { .. } | State::HeldForTyping | State::HeldForDraft | State::StandingBy => {
             Fix::None
         }
-        // Only a line at its own prompt starts it listening again.
-        State::StandbyEnded => Fix::None,
+        State::StandbyEnded => repairs::live_channel(agent).unwrap_or(Fix::None),
         // A simultaneous provider limit keeps its label. Waiting for
         // the limit to lift cannot settle a retained message.
         State::Paused | State::ProviderBlocked(_)
@@ -718,9 +777,9 @@ fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
         State::AwaitsFirstPrompt => Fix::TypeFirstPrompt,
-        State::AwaitsChannelConsent => Fix::Attach {
-            command: attach_command(agent),
-        },
+        State::AwaitsChannelConsent => target().map_or(Fix::None, |word| Fix::Attach {
+            command: format!("agentdocker attach {word}"),
+        }),
         // Back under its own record with its queue, or nothing here can.
         State::Ended => ended_reconnect().unwrap_or(Fix::None),
         // Nothing of it reached AgentDocker. For Claude the resume command
@@ -732,32 +791,33 @@ fn fix_among(agent: &AgentRecord, state: State, agents: &[AgentRecord]) -> Fix {
         },
         // In touch, nothing wakes it. A Claude session without a command
         // to write never reported its conversation: its hooks are missing.
-        State::WaitsForPrompt | State::Silent => match runtime {
-            "claude-code" => live_claude_reconnect().unwrap_or(Fix::SetupThenReconnect),
-            "codex" => resumes_from_a_terminal(agent)
-                .then(|| crate::send_readiness::codex_live_resume_command(agent, cfg!(windows)))
-                .flatten()
-                .map(|command| Fix::StartLiveChannel {
-                    command,
-                    standby_bound_secs: None,
-                })
-                .unwrap_or(Fix::LaunchLive),
-            // Its plugin wakes it and reports no receiver to wait for.
-            "opencode" => Fix::None,
-            "antigravity" => resumes_from_a_terminal(agent)
-                .then(|| crate::send_readiness::antigravity_resume_command(agent, cfg!(windows)))
-                .flatten()
-                .map(|command| Fix::StartLiveChannel {
-                    command,
-                    standby_bound_secs: agent
-                        .standby
-                        .as_ref()
-                        .map(|standby| standby.bound_secs)
-                        .filter(|&secs| secs > 0),
-                })
-                .unwrap_or(Fix::None),
-            _ => Fix::ReadInbox,
-        },
+        State::WaitsForPrompt | State::Silent => {
+            if let Some(channel) = repairs::live_channel(agent) {
+                return channel;
+            }
+            if repairs::can_offer_standby(agent, state, !cfg!(windows))
+                && let Some(word) = target()
+            {
+                return Fix::ArmStandby {
+                    command: format!("agentdocker standby {word} 8h"),
+                };
+            }
+            match runtime {
+                "claude-code" => live_claude_reconnect().unwrap_or(Fix::SetupThenReconnect),
+                "codex" => resumes_from_a_terminal(agent)
+                    .then(|| crate::send_readiness::codex_live_resume_command(agent, cfg!(windows)))
+                    .flatten()
+                    .map(|command| Fix::StartLiveChannel {
+                        command,
+                        standby_bound_secs: None,
+                    })
+                    .unwrap_or(Fix::LaunchLive),
+                // Its plugin wakes it and reports no receiver to wait for.
+                "opencode" => Fix::None,
+                "antigravity" => Fix::None,
+                _ => Fix::ReadInbox,
+            }
+        }
     }
 }
 
@@ -781,6 +841,10 @@ impl Decision {
         match (&self.fix, self.state) {
             (Fix::Reconnect { .. }, _) if live => "Quit it, then run this in a terminal.",
             (Fix::Reconnect { .. }, _) => "Run this in a terminal to bring it back.",
+            (Fix::ArmStandby { .. }, _) => "Listen for up to 8 hours after each turn.",
+            (Fix::StartLiveChannel { .. }, State::StandbyEnded) => {
+                "Standby ended. Quit it, then run this for unlimited wake."
+            }
             (Fix::SetupThenReconnect, _) => "Run this, then restart it.",
             (Fix::CodexResume { .. }, _) => "Run this in its project folder.",
             (Fix::LaunchLive, State::Unreachable) => {
@@ -811,6 +875,7 @@ impl Decision {
             (Fix::None, State::StandbyEnded) => {
                 "Type a line in its terminal to start it listening again."
             }
+            (Fix::None, State::WaitsForPrompt) => "It takes messages at its next prompt.",
             (Fix::None, _) => "Its plugin wakes it; without it, at its next turn.",
             (Fix::Other, _) => "Check it in AgentDocker before sending again.",
         }
@@ -820,56 +885,33 @@ impl Decision {
     /// fix is one: the Claude resume, the setup, the Codex resume.
     pub fn command(&self, runtime: &str) -> Option<String> {
         match &self.fix {
-            Fix::Reconnect { command } | Fix::StartLiveChannel { command, .. } => {
-                Some(command.clone())
-            }
+            Fix::Reconnect { command, .. }
+            | Fix::StartLiveChannel { command, .. }
+            | Fix::ArmStandby { command } => Some(command.clone()),
             Fix::SetupThenReconnect => Some(format!("agentdocker setup {runtime}")),
             Fix::CodexResume { session } => Some(format!("codex resume {session}")),
             _ => None,
         }
     }
 
-    /// Why it cannot take messages now and the one fix, in full.
-    pub fn guidance(&self, runtime: &str, agent: &AgentId) -> String {
-        if let Fix::Attach { command } = &self.fix
-            && self.state == State::AwaitsChannelConsent
-        {
-            return format!("{} Its messages are kept.", claude_prompt_notice(command));
+    /// One instruction the person can act on, shared by the row tip,
+    /// human ps and the sender. Passive waits remain states on the row.
+    pub fn person_action(&self, runtime: &str, name: &str) -> Option<String> {
+        if self.state == State::Ended {
+            return None;
         }
-        if self.state == State::WaitsForPrompt {
-            match &self.fix {
-                Fix::StartLiveChannel {
-                    command,
-                    standby_bound_secs: Some(bound_secs),
-                } => return standby_limit_notice(*bound_secs, command),
-                Fix::StartLiveChannel {
-                    command,
-                    standby_bound_secs: None,
-                } => return no_idle_wake_notice(command),
-                Fix::Reconnect { command } if !command.starts_with("agentdocker ") => {
-                    return no_idle_wake_notice(command);
-                }
-                _ => {}
-            }
+        if let Some(notice) = fix_notice(self) {
+            return Some(notice);
         }
-        let why = why(self.state, runtime);
-        let id = agent.short();
-        let fix = match &self.fix {
-            Fix::Reconnect { command } if self.state == State::Ended && runtime == "claude-code" => {
-                format!(
-                    "Bring it back with the AgentDocker channel by running this in a terminal: {command}. Complete Claude's channel consent when it asks."
-                )
-            }
-            Fix::Reconnect { command } if self.state == State::Ended => format!(
-                "Bring it back on its live channel by running this in a terminal: {command}."
+        Some(match &self.fix {
+            Fix::ArmStandby { command } => format!(
+                "To listen for up to 8 hours after each turn, run {command} in your terminal. Listening starts when its next turn finishes and background work is idle."
             ),
-            // The pasted resume loads the user's own MCP entry; the
-            // daemon's relaunch supplies its own.
-            Fix::Reconnect { command } if command.starts_with("agentdocker ") => format!(
-                "After saving work and exiting it, run this in a terminal: {command}. Complete Claude's channel consent when it asks."
-            ),
-            Fix::Reconnect { command } => format!(
+            Fix::Reconnect { command, via_daemon: false } => format!(
                 "After saving work and exiting it, run this in a terminal: {command}. Complete Claude's channel consent; AgentDocker's MCP entry must include --claude-channel."
+            ),
+            Fix::Reconnect { command, via_daemon: true } => format!(
+                "After saving work and exiting it, run this in a terminal: {command}. Complete Claude's channel consent when it asks."
             ),
             Fix::SetupThenReconnect if runtime == "claude-code" => "Run agentdocker setup claude-code, then exit it and resume it from its project folder with the AgentDocker channel, completing Claude's channel consent.".into(),
             Fix::SetupThenReconnect if runtime == "opencode" => "Run agentdocker setup opencode, then restart OpenCode so it loads AgentDocker's plugin.".into(),
@@ -883,23 +925,61 @@ impl Decision {
             Fix::WaitForProvider => "Check the provider limit or sign-in, then explicitly resume input after recovery.".into(),
             Fix::ReviewRetained => "Your message is waiting behind one whose delivery is unconfirmed. The person must review delivery in AgentDocker. Do not send it again.".into(),
             Fix::ReviewDelivery => "Review its delivery in AgentDocker before reconnecting it.".into(),
-            Fix::ReadInbox => format!(
-                "It takes them when the agent reads its inbox: agentdocker inbox --as {id}, watch --as {id} or the MCP read_inbox tool."
-            ),
-            Fix::WaitForCheckIn => "It takes them the next time it is used.".into(),
             Fix::TypeFirstPrompt => "Type \"ready\" in its terminal to run its first turn so its hooks register and its standby can listen.".into(),
             Fix::Attach { command } => claude_prompt_notice(command),
             Fix::StartLiveChannel { command, .. } => format!(
                 "After saving work and exiting it, run this in a terminal: {command}."
             ),
-            Fix::None => String::new(),
-            Fix::Other => "This client does not know the fix the daemon named; agentdocker ps --input-details shows it.".into(),
-        };
-        if fix.is_empty() {
-            why
-        } else {
-            format!("{why} {fix}")
+            Fix::None if self.state == State::StandbyEnded => format!(
+                "Type a line in {name}'s terminal: it is not listening, and stands by again at the end of that turn."
+            ),
+            Fix::WaitForCheckIn | Fix::ReadInbox | Fix::None | Fix::Other => return None,
+        })
+    }
+
+    /// Why it cannot take messages now and the one fix, in full.
+    pub fn guidance(&self, runtime: &str, agent: &AgentId) -> String {
+        self.guidance_for(runtime, agent, agent.short())
+    }
+
+    pub(crate) fn guidance_for(&self, runtime: &str, agent: &AgentId, name: &str) -> String {
+        let id = agent.short();
+        if let Some(action) = self.person_action(runtime, name) {
+            return match (&self.fix, self.state) {
+                (Fix::Attach { .. }, State::AwaitsChannelConsent) => {
+                    format!("{action} Its messages are kept.")
+                }
+                (
+                    Fix::StartLiveChannel { .. }
+                    | Fix::Reconnect {
+                        via_daemon: false, ..
+                    }
+                    | Fix::ArmStandby { .. },
+                    State::WaitsForPrompt,
+                )
+                | (Fix::None, State::StandbyEnded) => action,
+                (Fix::StartLiveChannel { .. }, State::StandbyEnded) => {
+                    format!("Standby ended: not listening. {action}")
+                }
+                _ => format!("{} {action}", why(self.state, runtime)),
+            };
         }
+        let why = why(self.state, runtime);
+        let detail = match &self.fix {
+            Fix::Reconnect { command, .. } if runtime == "claude-code" => format!(
+                "Bring it back with the AgentDocker channel by running this in a terminal: {command}. Complete Claude's channel consent when it asks."
+            ),
+            Fix::Reconnect { command, .. } => format!(
+                "Bring it back on its live channel by running this in a terminal: {command}."
+            ),
+            Fix::ReadInbox => format!(
+                "It takes them when the agent reads its inbox: agentdocker inbox --as {id}, watch --as {id} or the MCP read_inbox tool."
+            ),
+            Fix::WaitForCheckIn => "It takes them the next time it is used.".into(),
+            Fix::Other => "This client does not know the fix the daemon named; agentdocker ps --input-details shows it.".into(),
+            _ => return why,
+        };
+        format!("{why} {detail}")
     }
 }
 
@@ -930,7 +1010,7 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
                 "This {name} session takes messages at its next prompt; nothing wakes it while it is idle."
             ),
             "antigravity" => format!(
-                "This {name} session takes messages at its next prompt; nothing wakes it while it is idle unless it stands by (`agentdocker standby`, for up to 24h after a turn)."
+                "This {name} session takes messages at its next prompt or while it stands by."
             ),
             "opencode" => "An OpenCode session with AgentDocker's plugin takes this at its next turn, and is woken for it when idle.".into(),
             other => format!("A {other} session cannot be woken by a message."),
@@ -1090,12 +1170,14 @@ mod tests {
     #[test]
     fn every_state_and_runtime_has_exactly_one_fix() {
         let command = |agent: &AgentRecord| Fix::Reconnect {
+            via_daemon: false,
             command: crate::send_readiness::claude_resume_command(agent, cfg!(windows)).unwrap(),
         };
         let resume = || Fix::CodexResume {
             session: "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
         };
         let reconnect_by_name = |agent: &AgentRecord| Fix::Reconnect {
+            via_daemon: true,
             command: format!("agentdocker reconnect {}", agent.spec.name),
         };
         for known in [true, false] {
@@ -1153,6 +1235,11 @@ mod tests {
                             .unwrap(),
                             standby_bound_secs: None,
                         },
+                        (State::WaitsForPrompt, "antigravity", false) if !cfg!(windows) => {
+                            Fix::ArmStandby {
+                                command: format!("agentdocker standby {} 8h", agent.spec.name),
+                            }
+                        }
                         (_, "opencode" | "antigravity", _) => Fix::None,
                         _ => Fix::ReadInbox,
                     };
@@ -1218,6 +1305,19 @@ mod tests {
                         serde_json::from_value(serde_json::to_value(&readiness).unwrap()).unwrap();
                     assert_eq!(wire.decision(), Some(decision.clone()), "{runtime} {name}");
                     assert_eq!(wire.label(), decision.state.label());
+                    let step = decision.person_action(runtime, &agent.spec.name);
+                    let passive = matches!(
+                        decision.fix,
+                        Fix::ReadInbox | Fix::WaitForCheckIn | Fix::None | Fix::Other
+                    );
+                    assert_eq!(
+                        step.is_some(),
+                        agent.status.is_live() && !passive,
+                        "{runtime} {name}"
+                    );
+                    if let Some(step) = step {
+                        assert!(wire.guidance().contains(&step), "{runtime} {name}: {step}");
+                    }
                     assert_eq!(wire.hint(), decision.hint());
                     assert_eq!(wire.guidance(), decision.guidance(runtime, &agent.id));
                 }
@@ -1252,6 +1352,9 @@ mod tests {
             launch: None,
             restart: Default::default(),
         };
+        let (mut no_channel, now, _) = session("antigravity", "waits_for_prompt", false);
+        no_channel.input_binding = Some(binding(&no_channel));
+        assert_eq!(decide(&no_channel, now, None).fix, Fix::None);
         for state in ["ended", "unreachable"] {
             let (plain, now, _) = session("codex", state, true);
             let mut managed = plain.clone();
@@ -1262,6 +1365,7 @@ mod tests {
                 assert_eq!(
                     decide(&plain, now, None).fix,
                     Fix::Reconnect {
+                        via_daemon: true,
                         command: "agentdocker reconnect codex-1".into()
                     },
                     "ended unmanaged codex reconnects by name"
@@ -1269,6 +1373,7 @@ mod tests {
                 assert_eq!(
                     decide(&managed, now, None).fix,
                     Fix::Reconnect {
+                        via_daemon: true,
                         command: "agentdocker reconnect codex-1".into()
                     },
                     "ended managed codex reconnects by name"
@@ -1304,6 +1409,7 @@ mod tests {
         assert_eq!(
             decide(&managed, now, None).fix,
             Fix::Reconnect {
+                via_daemon: true,
                 command: "agentdocker reconnect claude-code-1".into()
             },
             "back under its own record through the daemon"
@@ -1382,6 +1488,7 @@ mod tests {
             (
                 serde_json::json!({"kind": "reconnect", "command": "cd '/w' && claude"}),
                 Fix::Reconnect {
+                    via_daemon: false,
                     command: "cd '/w' && claude".into(),
                 },
             ),
@@ -1415,17 +1522,257 @@ mod tests {
         );
     }
 
-    /// An Antigravity session past its standby bound waits for its next
-    /// prompt, and both readiness and a sender's warning say the standby
-    /// lasts up to 24h after a turn.
+    #[test]
+    fn reconnect_uses_state_and_ownership_even_when_the_command_is_identical() {
+        let (mut agent, now, _) = session("claude-code", "waits_for_prompt", true);
+        let plain = decide(&agent, now, None);
+        assert!(is_deaf_typed_launch(&agent, &plain));
+        assert!(fix_notice(&plain).is_some());
+        agent.managed = true;
+        let live = decide(&agent, now, None);
+        let step = live.person_action("claude-code", &agent.spec.name).unwrap();
+        assert!(step.contains("agentdocker reconnect claude-code-1"));
+        assert!(step.contains("consent"));
+        assert!(!is_deaf_typed_launch(&agent, &live));
+        assert!(fix_notice(&live).is_none());
+        agent.status = AgentStatus::Exited { code: None };
+        let ended = decide(&agent, now, None);
+        assert_eq!(ended.fix, live.fix);
+        assert!(
+            ended
+                .person_action("claude-code", &agent.spec.name)
+                .is_none()
+        );
+        assert!(fix_notice(&ended).is_none());
+        assert!(!is_deaf_typed_launch(&agent, &ended));
+    }
+
+    #[test]
+    fn standby_wire_preserves_the_issue_across_old_and_new_clients() {
+        use serde_json::json;
+        let decode = |value| serde_json::from_value::<Fix>(value).unwrap();
+        let command = "agentdocker standby worker 8h";
+        let wire = json!({"kind":"arm_standby","command":command});
+        let fix = Fix::ArmStandby {
+            command: command.into(),
+        };
+        assert_eq!(serde_json::to_value(&fix).unwrap(), wire);
+        assert_eq!(decode(wire.clone()), fix);
+        for bad in [
+            json!(null),
+            json!(1),
+            json!(""),
+            json!("standby"),
+            json!("agentdocker standby a;exit 8h"),
+            json!("agentdocker standby -a 8h"),
+            json!("agentdocker standby a\n 8h"),
+            json!("agentdocker standby worker 24h"),
+        ] {
+            assert_eq!(
+                decode(json!({"kind":"arm_standby", "command":bad})),
+                Fix::Other
+            );
+        }
+        assert_eq!(decode(json!({"kind":"arm_standby"})), Fix::Other);
+        let mut sent = json!({"agent":"abc", "runtime":"antigravity","name":"worker","issue":{"kind":"no_receiver"}});
+        let old: RecipientReadiness = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(old.issue, SendIssue::NoReceiver);
+        assert_eq!(old.fix, None);
+        sent["fix"] = wire;
+        // A client predating this kind accepts the send and retains the issue.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum EarlierFix {
+            None,
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct EarlierReadiness {
+            issue: SendIssue,
+            fix: EarlierFix,
+        }
+        let earlier: EarlierReadiness = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(earlier.issue, SendIssue::NoReceiver);
+        assert!(matches!(earlier.fix, EarlierFix::Other));
+        let current: RecipientReadiness = serde_json::from_value(sent).unwrap();
+        assert_eq!(current.issue, SendIssue::NoReceiver);
+        assert_eq!(current.fix, Some(fix));
+        assert!(current.guidance().contains(command));
+    }
+
+    #[test]
+    fn live_commands_prefer_the_name_then_the_shortest_resolving_prefix() {
+        let (mut a, now, _) = session("claude-code", "waits_for_prompt", true);
+        a.managed = true;
+        a.id = "0123456789abcdef0123456789abcdef".into();
+        a.spec.name = "writer".into();
+        let mut b = a.clone();
+        b.id = "0123456789abffff0123456789abcdef".into();
+        let check = |a: &AgentRecord, others: &[AgentRecord], alias: &str, expected: &str| {
+            let decision = decide_in(a, others, now, |word| word == alias);
+            assert_eq!(
+                decision.command("claude-code").unwrap(),
+                format!("agentdocker reconnect {expected}")
+            );
+        };
+        check(&a, &[], "", "writer");
+        check(&a, std::slice::from_ref(&b), "", "0123456789abc");
+        check(
+            &a,
+            std::slice::from_ref(&b),
+            "0123456789abc",
+            "0123456789abcd",
+        );
+        b.status = AgentStatus::Exited { code: None };
+        check(&a, std::slice::from_ref(&b), "", "writer");
+        a.spec.name = b.id.to_string();
+        check(&a, std::slice::from_ref(&b), "", "0123456789abc");
+        a.spec.name = "bad; name".into();
+        check(&a, &[], "", "0123456789ab");
+        b.spec.name = "0123456789abc".into();
+        check(&a, std::slice::from_ref(&b), "", "0123456789abcd");
+        b.id = "0123456789abcdef0123456789abcdee".into();
+        check(&a, &[b], "", a.id.as_str());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_requires_current_hooks_capability_and_an_unowned_wait_without_a_safe_resume() {
+        let (a, now, _) = session("antigravity", "waits_for_prompt", false);
+        let waits = State::WaitsForPrompt;
+        assert!(!repairs::can_offer_standby(&a, waits, false));
+        assert!(repairs::can_offer_standby(&a, waits, true));
+        for state in [
+            State::Paused,
+            State::Silent,
+            State::ProviderBlocked(ProviderIssueKind::Usage),
+            State::HeldForDraft,
+            State::HeldForTyping,
+            State::StandingBy,
+            State::StandbyEnded,
+            State::Ready { receiving: true },
+            State::Ended,
+            State::AwaitsCheckIn,
+            State::AwaitsFirstPrompt,
+            State::Unreachable,
+        ] {
+            assert!(!repairs::can_offer_standby(&a, state, true), "{state:?}");
+            assert!(!matches!(
+                fix_among(&a, state, &[], &|_| false),
+                Fix::ArmStandby { .. }
+            ));
+        }
+        let changes: [fn(&mut AgentRecord); 6] = [
+            |a| a.managed = true,
+            |a| a.spec.in_pane = true,
+            |a| a.host = "remote".into(),
+            |a| a.spec.runtime = "codex".into(),
+            |a| a.adapter_contacts.clear(),
+            |a| {
+                a.adapter_contacts
+                    .get_mut(&AdapterKind::Hooks)
+                    .unwrap()
+                    .process_started_at -= chrono::Duration::seconds(1)
+            },
+        ];
+        for change in changes {
+            let mut changed = a.clone();
+            change(&mut changed);
+            assert!(!repairs::can_offer_standby(&changed, waits, true));
+        }
+        let (mut known, _, _) = session("antigravity", "waits_for_prompt", true);
+        known
+            .spec
+            .labels
+            .insert("session_id".into(), "bad id".into());
+        assert!(matches!(
+            decide(&known, now, None).fix,
+            Fix::ArmStandby { .. }
+        ));
+        known.conversation = Some("current-after-clear".into());
+        let mut unsafe_path = known.clone();
+        unsafe_path.spec.workdir = Some("/work/\u{202e}hidden".into());
+        assert!(matches!(
+            decide(&unsafe_path, now, None).fix,
+            Fix::ArmStandby { .. }
+        ));
+        for bound in [0, 600] {
+            let mut unknown = a.clone();
+            let standby = crate::agent::Standby {
+                bound_secs: bound,
+                set_by: crate::HUMAN.into(),
+                launched: false,
+                standing_by: None,
+                listening_until: None,
+                ended: None,
+            };
+            unknown.standby = Some(standby.clone());
+            let no_offer = decide(&unknown, now, None);
+            assert_eq!(no_offer.fix, Fix::None);
+            assert!(
+                !no_offer
+                    .guidance("antigravity", &unknown.id)
+                    .contains("agentdocker standby")
+            );
+            known.standby = Some(standby);
+            let live = decide(&known, now, None);
+            assert!(
+                matches!(live.fix, Fix::StartLiveChannel { standby_bound_secs, .. }
+                if standby_bound_secs == (bound > 0).then_some(bound))
+            );
+            assert!(
+                live.command("antigravity")
+                    .unwrap()
+                    .ends_with("--conversation current-after-clear")
+            );
+        }
+        known.standby.as_mut().unwrap().ended = Some(crate::agent::StandbyEnded {
+            at: now,
+            reason: crate::agent::StandbyEnd::Closed,
+        });
+        let ended = decide(&known, now, None);
+        assert_eq!(ended.state, State::StandbyEnded);
+        assert!(matches!(ended.fix, Fix::StartLiveChannel { .. }));
+        assert!(
+            !ended
+                .guidance("antigravity", &known.id)
+                .contains("stands by for messages")
+        );
+        known.project = None;
+        let expired = decide(&known, now, None);
+        assert_eq!(expired.fix, Fix::None);
+        let action = expired
+            .person_action("antigravity", &known.spec.name)
+            .unwrap();
+        assert_eq!(
+            action,
+            "Type a line in antigravity-1's terminal: it is not listening, and stands by again at the end of that turn."
+        );
+        assert_eq!(
+            RecipientReadiness::from_decision(&known, &expired)
+                .unwrap()
+                .guidance(),
+            action
+        );
+    }
+
+    /// An unwrapped session gets a live channel when it can come back
+    /// on the same record, otherwise an offer to arm its turn-end hook.
     #[test]
     fn antigravity_waits_for_prompt_names_the_standby_bound() {
-        // Without a known conversation id / folder, guidance falls back to the 24h standby bound.
+        // No usable conversation for a live restart.
         let (unknown, now, _) = session("antigravity", "waits_for_prompt", false);
         let decision = decide(&unknown, now, None);
         assert_eq!(decision.state, State::WaitsForPrompt);
         let guidance = decision.guidance("antigravity", &unknown.id);
-        assert!(guidance.contains("24h"), "{guidance}");
+        if !cfg!(windows) {
+            assert!(
+                guidance.contains("agentdocker standby antigravity-1 8h"),
+                "{guidance}"
+            );
+            assert!(guidance.contains("next turn"), "{guidance}");
+        }
         let readiness = RecipientReadiness::for_agent(&unknown, now, None).unwrap();
         assert_eq!(readiness.guidance(), guidance);
 

@@ -10719,7 +10719,7 @@ async fn send_readiness_reports_only_queued_recipients_and_never_receipts() {
         // to show as it is.
         assert!(matches!(
             &report.details[0].fix,
-            Some(agentdocker_core::readiness::Fix::Reconnect { command })
+            Some(agentdocker_core::readiness::Fix::Reconnect { command, .. })
                 if command.contains("claude --resume resume-session")
         ));
         assert!(
@@ -10794,6 +10794,51 @@ async fn send_readiness_reports_only_queued_recipients_and_never_receipts() {
             .cloned()
             .collect::<Vec<_>>(),
         queued
+    );
+}
+
+/// Even when the provider block index is empty, a reference in a
+/// recipient's repair must resolve against the whole registry.
+#[cfg(unix)]
+#[tokio::test]
+async fn send_readiness_standby_target_cannot_name_an_unrelated_record() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+    let sender = register_in(&daemon, "sender", dir.path()).await;
+    let target = register_in(&daemon, "listener", dir.path()).await;
+    let other = register_in(&daemon, "unrelated", dir.path()).await;
+    {
+        let mut state = lock(&daemon.state);
+        let a = state.registry.get_mut(&target.id).unwrap();
+        a.spec.name = other.id.to_string();
+        a.spec.runtime = "antigravity".into();
+        a.spec.labels.clear();
+        let birth = Utc::now();
+        a.process_started_at = Some(birth);
+        a.adapter_contacts.insert(
+            agentdocker_core::AdapterKind::Hooks,
+            agentdocker_core::AdapterContact {
+                process_started_at: birth,
+                observed_at: birth,
+            },
+        );
+    }
+    let Response::Sent {
+        recipient_readiness: Some(report),
+        ..
+    } = send(&daemon, sender.id.as_str(), target.id.as_str()).await
+    else {
+        panic!("send failed")
+    };
+    assert_eq!(
+        report.details[0].issue,
+        agentdocker_core::SendIssue::NoReceiver
+    );
+    assert_eq!(
+        report.details[0].fix,
+        Some(agentdocker_core::readiness::Fix::ArmStandby {
+            command: format!("agentdocker standby {} 8h", target.id.short())
+        })
     );
 }
 

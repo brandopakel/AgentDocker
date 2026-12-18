@@ -48,9 +48,9 @@ panel. These are the facts when the message was queued, not a receipt.
 
 A session's panel says how to get it taking messages in as few words as do it:
 the one fix AgentDocker decided for it, the same one `ps --input-details` and a
-send's warning name, and one action for it, never two. A live Claude Code,
+send's warning name, and one action for it, never two. When a live Claude Code,
 Antigravity CLI, or Codex session started outside AgentDocker's live channel
-shows the one folder-prefixed command to paste — reopening its own conversation
+can reopen its own conversation, Details shows the one folder-prefixed command to paste — reopening its own conversation
 through AgentDocker's live channel — whole, on a step of tone with a copy button
 that copies exactly it, and the same one-line notice printed in its terminal
 (*A message cannot wake this session while it is idle; it waits until you type
@@ -533,12 +533,24 @@ session with a carried standby bound shows `stands by <duration> after turn`
 beside `Messages may wait for its next prompt` before its first turn ends). A
 paused terminal can add the reason to its words. **Review delivery** opens the
 session's review, including a message awaiting confirmation even during a
-provider limit. **Copy command** appears on rows whose fix is a live-channel
-reopen command (`Reconnect` for Claude Code or `StartLiveChannel` for
-Antigravity CLI and Codex) and copies the exact command; hovering it or opening
-Details shows the shared idle-wake or standby-limit notice. **Start a live
-Codex** opens the launch form in that session's project when no resumable
-conversation UUID is known.
+provider limit. Point anywhere on the signal for the same step as the
+terminal's `ps` list and the sender's guidance. A step you take in the
+session's own terminal adds no button or focus stop. The signal wraps
+under the session name on a narrow row.
+
+| What the live session needs | At the signal and in its tip |
+|---|---|
+| A live channel, setup or a terminal resume | **Copy command** copies the whole command shown in Details. The tip names the step and any carried standby limit. |
+| A first prompt | The words say to type `"ready"` in its terminal. |
+| Claude's consent | **Attach** opens the terminal. The tip gives the attach command and how to detach. |
+| A turn-end hook with no safe live restart or standby setting | **Copy command** offers `agentdocker standby <name-or-id> 8h`. Listening starts after the next idle turn. |
+| Standby ended | The elapsed clock stays visible. Copy the live-channel command if available, otherwise the tip says to type a line in that terminal. |
+| A live Codex without a resumable conversation | **Start a live Codex** opens Launch in its project when known. |
+| Delivery review or a provider limit | **Review delivery** for a pause or retained message. For a limit, the tip explains when to resume in Details. |
+| Its own check-in | The words and tip explain the wait. |
+
+A disconnected window offers no live repair. Ended sessions stay in
+**Earlier** with their own **Reconnect here** action when available.
 
 Beside the standing word, a chip shows time left to answer while the
 session waits on you, otherwise its pull request when known.

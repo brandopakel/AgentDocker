@@ -782,7 +782,7 @@ fn resumable_without_binding(record: &AgentRecord) -> bool {
 
 /// A record whose process is nobody else's to run: not supervised,
 /// restored, contained or paned, on this host, and not input-bound.
-fn resumable(record: &AgentRecord) -> bool {
+pub(crate) fn resumable(record: &AgentRecord) -> bool {
     resumable_without_binding(record) && record.input_binding.is_none()
 }
 
