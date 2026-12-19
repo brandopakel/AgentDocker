@@ -231,13 +231,38 @@ fn last_setting(runtime: &str, given: &[String], which: Setting) -> Option<Strin
 
 /// The program a launch command runs as its provider's CLI and the
 /// arguments it gives it: the command's own, or, for a supervised Codex
-/// terminal (`agentdocker codex-input -- codex …`), the Codex program's.
+/// terminal (`agentdocker codex-input [--resume <uuid>] -- codex …`), the
+/// Codex program's, or, for a managed Antigravity wrapper (`agentdocker agy
+/// --managed-program <agy> … -- …`), the `agy` program's.
 fn provider_command(command: &[String]) -> (Option<&str>, &[String]) {
     match command {
         [_, wrapper, separator, program, rest @ ..]
             if wrapper == "codex-input" && separator == "--" =>
         {
             (Some(program), rest)
+        }
+        [
+            _,
+            wrapper,
+            resume_flag,
+            _uuid,
+            separator,
+            program,
+            rest @ ..,
+        ] if wrapper == "codex-input" && resume_flag == "--resume" && separator == "--" => {
+            (Some(program), rest)
+        }
+        [_, wrapper, tail @ ..] if wrapper == "agy" => {
+            if let Some(sep) = tail.iter().position(|arg| arg == "--") {
+                let prefix = &tail[..sep];
+                let program = prefix
+                    .windows(2)
+                    .find_map(|pair| (pair[0] == "--managed-program").then_some(pair[1].as_str()));
+                if let Some(program) = program {
+                    return (Some(program), &tail[sep + 1..]);
+                }
+            }
+            (Some(&command[0]), &command[1..])
         }
         [program, rest @ ..] => (Some(program), rest),
         [] => (None, &[]),

@@ -124,6 +124,12 @@ impl Daemon {
         if spec.command.first().is_none_or(String::is_empty) {
             return Response::error(ErrorCode::Invalid, "a relaunch needs a nonempty command");
         }
+        if spec.allow_agentdocker_tools && spec.runtime != "antigravity" {
+            return Response::error(
+                ErrorCode::Invalid,
+                "only an Antigravity CLI launch takes allow_agentdocker_tools",
+            );
+        }
         // The checkout as the record spells it: canonical, existing.
         let mut spec = spec;
         if let Err(refusal) = held_to_command(&mut spec) {
@@ -158,11 +164,12 @@ impl Daemon {
             }
         }
         // What the record must satisfy, checked now and again at the
-        // commit: the pure rule, nobody subscribed, and the old process
-        // gone in fact, not only in the record — a pid still alive whose
-        // start time is the recorded one, or one that cannot be asked, is
-        // that process.
+        // commit: the pure rule, no other live session holding the same
+        // conversation, nobody subscribed, the old process (and any bound
+        // controller/provider/restart) gone in fact, and for Codex no pending
+        // delivery ledger entry left unresolved.
         let launch = spec.clone();
+        let home = self.home.clone();
         let refusal = |state: &State, record: &AgentRecord| -> Option<Response> {
             if record.status.is_live()
                 && agentdocker_core::readiness::claude_awaits_channel_consent(record)
@@ -177,6 +184,29 @@ impl Daemon {
             if let Err(reason) = agentdocker_core::identity::relaunch_check(record, &launch) {
                 return Some(Response::error(ErrorCode::Invalid, reason));
             }
+            if let Some(holder) =
+                agentdocker_core::identity::live_conversation_holder(record, state.registry.all())
+                && if holder.managed && holder.status == AgentStatus::Created {
+                    state
+                        .launching
+                        .get(&holder.id)
+                        .is_some_and(|started| started.elapsed() < LAUNCH_GUARD_TIMEOUT)
+                } else {
+                    holder
+                        .pid
+                        .is_some_and(|pid| verified_live_process(pid, holder.process_started_at))
+                }
+            {
+                return Some(Response::Error {
+                    code: ErrorCode::Conflict,
+                    message: agentdocker_core::readiness::live_session_duplicate_message(holder),
+                    details: Some(serde_json::json!({
+                        "conflict": "live_session",
+                        "agent": holder.id,
+                        "name": holder.spec.name,
+                    })),
+                });
+            }
             if state.live_subscribers.get(&record.id).copied().unwrap_or(0) > 0 {
                 return Some(Response::error(
                     ErrorCode::Conflict,
@@ -190,6 +220,32 @@ impl Daemon {
                     ErrorCode::Conflict,
                     "the session's process is still running; exit it first",
                 ));
+            }
+            if let Some(binding) = &record.input_binding {
+                if binding::is_running(&binding.provider.process)
+                    || binding::is_running(&binding.controller)
+                    || binding
+                        .restart
+                        .launched
+                        .as_ref()
+                        .is_some_and(binding::is_running)
+                {
+                    return Some(Response::error(
+                        ErrorCode::Conflict,
+                        "a process of the prior generation is still running; exit it first",
+                    ));
+                }
+                if !binding.uncertain.is_empty() {
+                    return Some(Response::error(
+                        ErrorCode::Conflict,
+                        "the session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it",
+                    ));
+                }
+                if record.spec.runtime == "codex"
+                    && let Some(ledger_refusal) = codex_ledger_pending_refusal(&home, &record.id)
+                {
+                    return Some(ledger_refusal);
+                }
             }
             None
         };
@@ -212,19 +268,49 @@ impl Daemon {
             }
             record
         };
-        let session = ended
-            .spec
+        let original_session = ended.spec.labels.get("session_id").cloned();
+        let session = agentdocker_core::identity::resumed_session_id(&ended)
+            .unwrap_or_default()
+            .to_owned();
+        // Who is asking NOW: read `launched_by` from the incoming request's own
+        // labels BEFORE merging `ended.spec.labels`. The server strips client
+        // labels and `mark_launcher` sets `launched_by=user` only when this
+        // request is traced to the person, so a non-person relaunch never
+        // inherits the ended record's `launched_by=user` or tool opt-in.
+        let request_launched_by = spec
             .labels
-            .get("session_id")
-            .cloned()
-            .unwrap_or_default();
+            .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
+            .cloned();
+        let requester_is_person = request_launched_by.as_deref() == Some(agentdocker_core::HUMAN);
+        if !requester_is_person && spec.allow_agentdocker_tools {
+            return Response::error(
+                ErrorCode::Forbidden,
+                "only the person allows AgentDocker's own tools in an Antigravity session, on a launch of their own",
+            );
+        }
+        let allow_agentdocker_tools = ended.spec.runtime == "antigravity"
+            && requester_is_person
+            && (spec.allow_agentdocker_tools || ended.spec.allow_agentdocker_tools);
+
         // The record as it returns: the launch's command, environment and
         // terminal, its own name, labels, project and checkout, nothing of
-        // the old process, and supervised from here on.
+        // the old process or dead input binding, and supervised from here on.
         let mut record = ended.clone();
         let mut labels = ended.spec.labels.clone();
         labels.extend(spec.labels.clone());
-        labels.insert("session_id".to_owned(), session.clone());
+        match request_launched_by {
+            Some(by) => {
+                labels.insert(agentdocker_core::agent::LAUNCHED_BY_LABEL.to_owned(), by);
+            }
+            None => {
+                labels.remove(agentdocker_core::agent::LAUNCHED_BY_LABEL);
+            }
+        }
+        if let Some(original) = original_session {
+            labels.insert("session_id".to_owned(), original);
+        } else if !session.is_empty() {
+            labels.insert("session_id".to_owned(), session.clone());
+        }
         // The record keeps its own name, so it keeps what that name is: a
         // launch's generated-name label must not relabel a chosen one.
         if let Some(kind) = ended.spec.labels.get(agentdocker_core::agent::NAME_LABEL) {
@@ -234,8 +320,34 @@ impl Daemon {
             name: ended.spec.name.clone(),
             labels,
             workdir: spec.workdir.clone(),
+            allow_agentdocker_tools,
             ..spec
         };
+        if record.spec.runtime == "antigravity" {
+            if agentdocker_core::identity::is_managed_antigravity_wrapper(&record.spec.command) {
+                if record
+                    .spec
+                    .command
+                    .iter()
+                    .any(|word| word == "--settings" || word.starts_with("--settings="))
+                {
+                    return Response::error(
+                        ErrorCode::Invalid,
+                        "a managed Antigravity reconnect must not pass --settings; AgentDocker builds fresh settings when needed",
+                    );
+                }
+            } else {
+                let worktree = record
+                    .trust_worktree
+                    .then_some(record.spec.workdir.as_deref())
+                    .flatten();
+                if let Err(refusal) =
+                    self.antigravity_session_command(&record.spec, worktree, &record.spec.command)
+                {
+                    return *refusal;
+                }
+            }
+        }
         record.managed = true;
         record.status = AgentStatus::Created;
         // A new run, committed with `session_relaunched`.
@@ -248,6 +360,13 @@ impl Daemon {
         record.finished_at = None;
         record.session = None;
         record.terminal = None;
+        record.input_binding = None;
+        record.pty_channel = None;
+        record.input_delivery = None;
+        record.standby = ended
+            .standby
+            .as_ref()
+            .and_then(agentdocker_core::agent::Standby::carried_across_resume);
         if let Err(response) = self.admit_run(&mut record).await {
             return *response;
         }
@@ -260,6 +379,7 @@ impl Daemon {
                 hold.wait().await;
             }
         }
+        let had_binding = ended.input_binding.is_some();
         let committed = {
             let mut state = lock(&self.state);
             // Nothing may have changed underneath: the record is still,
@@ -284,22 +404,35 @@ impl Daemon {
                 return refused;
             }
             let now = Utc::now();
-            let event = Event::new(
+            let mut events = Vec::with_capacity(2);
+            if had_binding {
+                events.push(Event::new(
+                    EventKind::InputUnbound {
+                        agent: record.id.clone(),
+                        reason: "cleared dead input binding on session relaunch".into(),
+                    },
+                    now,
+                ));
+            }
+            events.push(Event::new(
                 EventKind::SessionRelaunched {
                     agent: record.id.clone(),
                     session,
                 },
                 now,
-            );
-            let committed = state.transition(
+            ));
+            let committed = state.commit(
                 "session relaunch",
-                event,
-                |store, event| store.agent_transition(&record, event),
-                |state| {
+                events,
+                |store, events| store.agent_transition_events(&record, events),
+                |state, _, ()| {
                     *state
                         .registry
                         .get_mut(&record.id)
                         .expect("relaunched record retained") = record.clone();
+                    if had_binding {
+                        state.controller_pins.remove(&record.id);
+                    }
                     // A new start under this id: whatever an earlier run's
                     // supervision left installed is not its, and must not
                     // be taken for the installation of this start.
@@ -1056,6 +1189,67 @@ impl Daemon {
 pub(super) fn held_to_command(spec: &mut AgentSpec) -> Result<(), Box<Response>> {
     agentdocker_core::model_choice::hold_to_command(spec)
         .map_err(|why| Box::new(Response::error(ErrorCode::Invalid, why)))
+}
+
+/// Fail-closed check of a Codex external-queue delivery ledger before clearing
+/// a dead `input_binding` on `ResumeSession`. A missing ledger is clean; an
+/// unreadable, malformed, or pending (`attempt` present or any `manual_reads`
+/// entry unacknowledged) ledger refuses relaunch so unconfirmed messages are
+/// never dropped or double-sent.
+fn codex_ledger_pending_refusal(home: &std::path::Path, agent: &AgentId) -> Option<Response> {
+    let path = home
+        .join(agentdocker_core::paths::CODEX_QUEUE_DIR)
+        .join(agent.as_str())
+        .join("delivery.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            return Some(Response::error(
+                ErrorCode::Conflict,
+                "cannot read the session's Codex delivery ledger to verify no message is pending; review its delivery before reconnecting",
+            ));
+        }
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Some(Response::error(
+            ErrorCode::Conflict,
+            "the session's Codex delivery ledger could not be parsed; review its delivery before reconnecting",
+        ));
+    };
+    let Some(object) = value.as_object() else {
+        return Some(Response::error(
+            ErrorCode::Conflict,
+            "the session's Codex delivery ledger is malformed; review its delivery before reconnecting",
+        ));
+    };
+    if object
+        .get("attempt")
+        .is_some_and(|attempt| !attempt.is_null())
+    {
+        return Some(Response::error(
+            ErrorCode::Conflict,
+            "the session has a pending or unconfirmed message in its Codex delivery ledger; review its delivery before reconnecting",
+        ));
+    }
+    if let Some(manual_reads) = object.get("manual_reads") {
+        let Some(entries) = manual_reads.as_array() else {
+            return Some(Response::error(
+                ErrorCode::Conflict,
+                "the session's Codex delivery ledger is malformed; review its delivery before reconnecting",
+            ));
+        };
+        if entries
+            .iter()
+            .any(|entry| entry.get("acknowledged").and_then(|v| v.as_bool()) != Some(true))
+        {
+            return Some(Response::error(
+                ErrorCode::Conflict,
+                "the session has an unacknowledged manual readback in its Codex delivery ledger; review its delivery before reconnecting",
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

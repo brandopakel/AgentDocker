@@ -1189,6 +1189,16 @@ impl State {
         canonical.take_model(&caller);
         canonical.last_seen = now;
         canonical.vcs = caller.vcs.clone();
+        if canonical.spec.command.is_empty() && !caller.spec.command.is_empty() {
+            canonical.spec.command = caller.spec.command.clone();
+        }
+        for (key, value) in &caller.spec.env {
+            canonical
+                .spec
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
         for (key, value) in &caller.spec.labels {
             canonical
                 .spec
@@ -4045,5 +4055,191 @@ mod tests {
         assert_eq!(binding_of(&daemon, &receiver.id), binding);
         daemon.tend_controllers();
         assert!(is_running(&me()));
+    }
+
+    /// Foreground Codex reconnect (`codex-native --resume` -> `ResumeInput`)
+    /// folds the newly launched Codex process back onto the ended predecessor:
+    /// same canonical id, name, roles, held board card, and queued messages.
+    #[tokio::test]
+    async fn codex_foreground_resume_input_folds_identity_roles_card_and_queue() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+        let daemon = open(&dir);
+
+        let codex_uuid = "11112222-3333-4444-8555-666677778888";
+        let profile = dir.path().join("codex-home").display().to_string();
+        let old_provider = Other::spawn();
+        let old_controller = Other::spawn();
+        let register_codex = async |name: &str, pid: u32| {
+            let mut spec = AgentSpec {
+                name: name.into(),
+                runtime: "codex".into(),
+                workdir: Some(canonical_repo.clone()),
+                command: vec!["/opt/codex".into(), "--yolo".into()],
+                ..Default::default()
+            };
+            spec.labels.insert("session_id".into(), codex_uuid.into());
+            match daemon
+                .handle(Request::Register {
+                    spec,
+                    pid: Some(pid),
+                    session: None,
+                })
+                .await
+            {
+                Response::Agent { agent } => agent,
+                other => panic!("register codex: {other:?}"),
+            }
+        };
+
+        let prior = register_codex("codex-fg", old_provider.0.id()).await;
+        assert!(matches!(
+            daemon
+                .handle(Request::RoleAssign {
+                    from: agentdocker_core::HUMAN.into(),
+                    agent: prior.id.to_string(),
+                    add: vec!["reviewer".into()],
+                    remove: Vec::new(),
+                    replace: Vec::new(),
+                })
+                .await,
+            Response::Agent { .. }
+        ));
+        let Response::Task { task } = daemon
+            .handle(Request::TaskCreate {
+                from: agentdocker_core::HUMAN.into(),
+                project: Some(canonical_repo.display().to_string()),
+                title: "Foreground Codex reconnect".into(),
+                acceptance: String::new(),
+                column: None,
+                links: Vec::new(),
+                board: None,
+                lane: None,
+                description: String::new(),
+                priority: None,
+                size: None,
+                due: None,
+                external_blocker: String::new(),
+                parent: None,
+                blocked_by: Vec::new(),
+                tags: Vec::new(),
+                plan: None,
+            })
+            .await
+        else {
+            panic!("create task");
+        };
+        assert!(matches!(
+            daemon
+                .handle(Request::TaskPull {
+                    agent: prior.id.to_string(),
+                    task: Some(task.id.to_string()),
+                    take_over_from: None,
+                    project: None,
+                    board: None,
+                    unblock: None,
+                })
+                .await,
+            Response::TaskDetail { .. }
+        ));
+        let sender = peer(&daemon, "coordinator").await;
+        let queued_msg = send(&daemon, &sender, &prior, "resume this card").await;
+
+        assert!(matches!(
+            daemon
+                .handle(Request::BindInput {
+                    agent: prior.id.to_string(),
+                    provider: ProviderGeneration {
+                        process: old_provider.identity(),
+                        session: codex_uuid.into(),
+                        profile: profile.clone(),
+                    },
+                    controller: old_controller.identity(),
+                    token: TOKEN.into(),
+                    launch: Some(ControllerLaunch {
+                        args: vec!["-c".into(), "exit 1".into()],
+                        ..descriptor(&dir)
+                    }),
+                })
+                .await,
+            Response::InputBound { .. }
+        ));
+        drop(old_provider);
+        drop(old_controller);
+        daemon.mark_exited(&prior.id, AgentStatus::Exited { code: Some(0) });
+
+        // Foreground `codex-native --resume` launches a new process that registers fresh,
+        // then folds back into `prior` through `Request::ResumeInput`.
+        let fresh = register_codex("codex-fresh", std::process::id()).await;
+        let resumed = daemon
+            .handle(Request::ResumeInput {
+                agent: fresh.id.to_string(),
+                predecessor: prior.id.to_string(),
+                provider: ProviderGeneration {
+                    process: me(),
+                    session: codex_uuid.into(),
+                    profile: profile.clone(),
+                },
+                launch: descriptor(&dir),
+            })
+            .await;
+        assert!(
+            matches!(
+                resumed,
+                Response::InputResumed {
+                    ref agent,
+                    ref retired,
+                    ..
+                } if *agent == prior.id && *retired == fresh.id
+            ),
+            "expected InputResumed folding fresh into prior, got {resumed:?}"
+        );
+
+        let Response::Agent { agent: canonical } = daemon
+            .handle(Request::Inspect {
+                agent: prior.id.to_string(),
+            })
+            .await
+        else {
+            panic!("inspect prior");
+        };
+        assert_eq!(canonical.id, prior.id);
+        assert_eq!(canonical.spec.name, "codex-fg");
+        assert_eq!(canonical.roles(), vec!["reviewer"]);
+        assert!(canonical.status.is_live());
+        assert!(canonical.input_binding.is_some());
+
+        // Resolving the retired fresh id aliases back to the canonical predecessor.
+        let Response::Agent { agent: via_alias } = daemon
+            .handle(Request::Inspect {
+                agent: fresh.id.to_string(),
+            })
+            .await
+        else {
+            panic!("inspect retired alias");
+        };
+        assert_eq!(via_alias.id, prior.id);
+
+        // Held card and queued message stay on the canonical predecessor.
+        let Response::TaskDetail {
+            task: held_task, ..
+        } = daemon
+            .handle(Request::TaskGet {
+                task: task.id.to_string(),
+            })
+            .await
+        else {
+            panic!("get task");
+        };
+        assert_eq!(held_task.assignee.as_ref(), Some(&prior.id));
+        let state = lock(&daemon.state);
+        assert!(
+            state.inboxes[&prior.id]
+                .iter()
+                .any(|message| message.id == queued_msg),
+            "queued message stays on the canonical predecessor"
+        );
     }
 }

@@ -30,6 +30,7 @@ mod opencode_plugin;
 mod out;
 mod provider_status;
 mod pty_channel;
+mod reconnect;
 mod repo;
 mod rtk;
 mod secret_review;
@@ -683,9 +684,9 @@ enum Command {
         /// The new name: up to 64 characters, unique among live agents.
         name: String,
     },
-    /// Bring an ended Claude Code session back under its own record, with
-    /// its conversation and live messages, as a process the daemon runs.
-    Reconnect(ReconnectArgs),
+    /// Bring an ended session back under its own record, with its
+    /// conversation, roles, cards, and live messages.
+    Reconnect(Box<ReconnectArgs>),
     /// Signal an agent to stop.
     Stop {
         agent: String,
@@ -2363,9 +2364,19 @@ struct UsageArgs {
 struct ReconnectArgs {
     /// The ended session: id, name or unique prefix.
     agent: String,
-    /// The tool's executable when it is not on PATH as `claude`.
+    /// Keep the reconnected session running in the background and print its id,
+    /// instead of opening or attaching to its terminal here.
+    #[arg(long)]
+    detach: bool,
+    /// The Claude Code executable when it is not on PATH as `claude`.
     #[arg(long, value_name = "PATH")]
     claude: Option<PathBuf>,
+    /// The Codex executable when it is not on PATH as `codex`.
+    #[arg(long, value_name = "PATH")]
+    codex: Option<PathBuf>,
+    /// The Antigravity CLI executable when it is not on PATH as `agy`.
+    #[arg(long, value_name = "PATH")]
+    agy: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -5209,57 +5220,25 @@ async fn run() -> Result<()> {
         Command::Rm { agent } => {
             client.call(&Request::Remove { agent }).await?;
         }
-        Command::Reconnect(ReconnectArgs { agent, claude }) => {
-            // The record says what to resume and where; this command
-            // says with what, and the daemon checks both against each
-            // other before anything starts.
-            let Response::Agent { agent: record } =
-                client.call(&Request::Inspect { agent }).await?
-            else {
-                bail!("unexpected reply to inspect");
-            };
-            if record.spec.runtime != "claude-code" {
-                bail!("only a Claude Code session is reconnected here");
-            }
-            let session = record
-                .spec
-                .labels
-                .get("session_id")
-                .cloned()
-                .ok_or_else(|| anyhow!("this session has no conversation id to resume"))?;
-            let claude = claude
-                .or_else(|| record.spec.command.first().map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("claude"));
-            let me = std::env::current_exe().context("cannot find this executable")?;
-            let spec = agentdocker_host::provider_input::reconnect_claude(
-                &record.spec,
-                &session,
-                &claude,
-                &me,
+        Command::Reconnect(args) => {
+            let ReconnectArgs {
+                agent,
+                detach,
+                claude,
+                codex,
+                agy,
+            } = *args;
+            reconnect::run(
+                &client,
+                &agent,
+                reconnect::Options {
+                    detach,
+                    claude,
+                    codex,
+                    agy,
+                },
             )
-            .context("cannot reconstruct the Claude session launch")?;
-            let channel_relaunch =
-                agentdocker_core::readiness::claude_channel_flag_names_us(&spec.command);
-            match client
-                .call(&Request::ResumeSession {
-                    agent: record.id.to_string(),
-                    spec,
-                })
-                .await?
-            {
-                Response::Agent { agent } => {
-                    println!("{}", agent.id);
-                    if channel_relaunch {
-                        eprintln!(
-                            "{}",
-                            agentdocker_core::readiness::claude_prompt_notice(
-                                &agentdocker_core::readiness::attach_command(&agent),
-                            )
-                        );
-                    }
-                }
-                other => bail!("unexpected reply to reconnect: {other:?}"),
-            }
+            .await?;
         }
         Command::Role(RoleArgs {
             agent,
@@ -7115,8 +7094,7 @@ fn readiness_details(
     agents
         .iter()
         .filter_map(|agent| {
-            let blocked = agentdocker_core::readiness::provider_issue(agent, input_sources);
-            agentdocker_core::RecipientReadiness::for_agent(agent, now, blocked)
+            agentdocker_core::RecipientReadiness::for_agent_among(agent, input_sources, now)
         })
         .collect()
 }
@@ -7235,6 +7213,11 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                     let decision = agentdocker_core::readiness::decide_among(a, input_sources, now);
                     match &decision.fix {
                         agentdocker_core::readiness::Fix::Attach { command } => {
+                            format!("{} · {command}", decision.state.label())
+                        }
+                        agentdocker_core::readiness::Fix::Reconnect { command }
+                            if decision.state == agentdocker_core::readiness::State::Ended =>
+                        {
                             format!("{} · {command}", decision.state.label())
                         }
                         _ => decision.state.words(a, now),
@@ -8534,6 +8517,51 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_and_codex_input_resume_flags_parse() {
+        let parsed = parse_cli([
+            "agentdocker",
+            "reconnect",
+            "neon",
+            "--detach",
+            "--claude",
+            "/opt/claude",
+            "--codex",
+            "/opt/codex",
+            "--agy",
+            "/opt/agy",
+        ])
+        .unwrap();
+        let Some(Command::Reconnect(args)) = parsed.command else {
+            panic!("expected reconnect")
+        };
+        let ReconnectArgs {
+            agent,
+            detach,
+            claude,
+            codex,
+            agy,
+        } = *args;
+        assert_eq!(agent, "neon");
+        assert!(detach);
+        assert_eq!(claude.as_deref(), Some(Path::new("/opt/claude")));
+        assert_eq!(codex.as_deref(), Some(Path::new("/opt/codex")));
+        assert_eq!(agy.as_deref(), Some(Path::new("/opt/agy")));
+
+        let codex_in = parse_cli([
+            "agentdocker",
+            "codex-input",
+            "--resume",
+            "12345678-1234-4123-8123-123456789abc",
+            "--",
+            "/opt/codex",
+            "-c",
+            "approval_policy=\"never\"",
+        ])
+        .unwrap();
+        assert!(matches!(codex_in.command, Some(Command::CodexInput(_))));
+    }
+
+    #[test]
     fn guided_start_bare_role_and_standby_parse_as_designed() {
         let bare = parse_cli(["agentdocker"]).unwrap();
         assert!(bare.command.is_none());
@@ -9109,5 +9137,192 @@ mod ps_table_tests {
             std::slice::from_ref(&ended),
             now
         ));
+    }
+
+    #[test]
+    fn ps_all_shows_reconnect_reference_for_duplicate_names_and_hides_unreconnectable_rows() {
+        let ts = |secs: i64| chrono::DateTime::from_timestamp(secs, 0).unwrap();
+        let now = 1_700_000_000_i64;
+        let project = ProjectRef::directory("/work/app");
+        let make =
+            |id: &str, name: &str, runtime: &str, session: Option<&str>, finished: Option<i64>| {
+                let mut labels = BTreeMap::new();
+                if let Some(session) = session {
+                    labels.insert("session_id".into(), session.into());
+                }
+                let mut agent = AgentRecord::new(
+                    AgentSpec {
+                        name: name.into(),
+                        runtime: runtime.into(),
+                        workdir: Some(PathBuf::from("/work/app")),
+                        labels,
+                        ..AgentSpec::default()
+                    },
+                    false,
+                    ts(finished.unwrap_or(now) - 60),
+                );
+                agent.id = id.into();
+                agent.project = Some(project.clone());
+                if let Some(done) = finished {
+                    agent.status = agentdocker_core::AgentStatus::Exited { code: Some(0) };
+                    agent.finished_at = Some(ts(done));
+                } else {
+                    agent.status = agentdocker_core::AgentStatus::Running;
+                    agent.pid = Some(4242);
+                    agent.process_started_at = Some(ts(now - 60));
+                }
+                agent
+            };
+
+        let older_neon = make(
+            "aaaa1111bbbb2222cccc3333dddd4444",
+            "neon",
+            "claude-code",
+            Some("conv-old"),
+            Some(now - 200),
+        );
+        let newer_neon = make(
+            "bbbb2222cccc3333dddd4444eeee5555",
+            "neon",
+            "claude-code",
+            Some("conv-new"),
+            Some(now - 50),
+        );
+        let live_codex = make(
+            "cccc3333dddd4444eeee5555ffff6666",
+            "codex",
+            "codex",
+            Some("11111111-1111-4111-8111-111111111111"),
+            None,
+        );
+        let shadowed_codex = make(
+            "dddd4444eeee5555ffff6666aaaa7777",
+            "codex",
+            "codex",
+            Some("22222222-2222-4222-8222-222222222222"),
+            Some(now - 100),
+        );
+        let unsupported_opencode = make(
+            "eeee5555ffff6666aaaa7777bbbb8888",
+            "opencode-1",
+            "opencode",
+            Some("oc-1"),
+            Some(now - 90),
+        );
+        let sessionless_agy = make(
+            "ffff6666aaaa7777bbbb8888cccc9999",
+            "agy-none",
+            "antigravity",
+            None,
+            Some(now - 80),
+        );
+
+        let mut live_plain_claude = make(
+            "1111aaaa2222bbbb3333cccc4444dddd",
+            "claude-plain",
+            "claude-code",
+            Some("conv-live-plain"),
+            None,
+        );
+        live_plain_claude.adapter_contacts.insert(
+            agentdocker_core::AdapterKind::Hooks,
+            agentdocker_core::AdapterContact {
+                process_started_at: ts(now - 60),
+                observed_at: ts(now - 10),
+            },
+        );
+
+        let mut carbon_a = make(
+            "2222aaaa3333bbbb4444cccc5555dddd",
+            "carbon",
+            "codex",
+            Some("33333333-3333-4333-8333-333333333333"),
+            Some(now - 70),
+        );
+        carbon_a.project = Some(project.clone());
+        let mut carbon_b = make(
+            "3333aaaa4444bbbb5555cccc6666eeee",
+            "carbon",
+            "codex",
+            Some("44444444-4444-4444-8444-444444444444"),
+            Some(now - 30),
+        );
+        carbon_b.project = Some(ProjectRef::directory("/work/other"));
+        carbon_b.spec.workdir = Some(PathBuf::from("/work/other"));
+
+        let agents = vec![
+            older_neon,
+            newer_neon,
+            live_codex,
+            shadowed_codex,
+            unsupported_opencode,
+            sessionless_agy,
+            live_plain_claude,
+            carbon_a,
+            carbon_b,
+        ];
+        let restarts = BTreeMap::new();
+        let made = agent_table(
+            &Fleet {
+                agents: &agents,
+                unadopted: &[],
+                activity: &[],
+                input_sources: &agents,
+                tokens: &HashMap::new(),
+                restarts: &restarts,
+            },
+            ts(now),
+            true,
+        );
+        assert_eq!(
+            cell(&made, 0, "INPUT"),
+            "Session ended · agentdocker reconnect aaaa1111bbbb"
+        );
+        assert_eq!(
+            cell(&made, 1, "INPUT"),
+            "Session ended · agentdocker reconnect neon"
+        );
+        assert_eq!(
+            cell(&made, 3, "INPUT"),
+            "Session ended · agentdocker reconnect dddd4444eeee"
+        );
+        assert_eq!(cell(&made, 4, "INPUT"), "Session ended");
+        assert_eq!(cell(&made, 5, "INPUT"), "Session ended");
+        assert_eq!(
+            cell(&made, 6, "INPUT"),
+            "Messages may wait for its next prompt",
+            "live plain Claude must keep its status words without inline reconnect command"
+        );
+        assert_eq!(
+            cell(&made, 7, "INPUT"),
+            "Session ended · agentdocker reconnect 2222aaaa3333",
+            "cross-project namesake in project A must emit short id"
+        );
+        assert_eq!(
+            cell(&made, 8, "INPUT"),
+            "Session ended · agentdocker reconnect 3333aaaa4444",
+            "cross-project namesake in project B must emit short id"
+        );
+        let details = readiness_details(&agents, &agents, ts(now));
+        let carbon_a_fix = details
+            .iter()
+            .find(|r| r.agent.as_str() == "2222aaaa3333bbbb4444cccc5555dddd")
+            .and_then(|r| r.fix.as_ref());
+        let carbon_b_fix = details
+            .iter()
+            .find(|r| r.agent.as_str() == "3333aaaa4444bbbb5555cccc6666eeee")
+            .and_then(|r| r.fix.as_ref());
+        assert_eq!(
+            carbon_a_fix,
+            Some(&agentdocker_core::readiness::Fix::Reconnect {
+                command: "agentdocker reconnect 2222aaaa3333".to_owned()
+            })
+        );
+        assert_eq!(
+            carbon_b_fix,
+            Some(&agentdocker_core::readiness::Fix::Reconnect {
+                command: "agentdocker reconnect 3333aaaa4444".to_owned()
+            })
+        );
     }
 }

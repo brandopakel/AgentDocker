@@ -476,6 +476,11 @@ mod tests {
             reconnect.3 && reconnect.1 == format!("Reconnect {} here", app.display_name(&agent))
         );
         assert!(row.texts.contains(&"Reconnect here".into()));
+        assert!(
+            row.reads("Session ended · agentdocker reconnect claude-code-1"),
+            "Earlier row names reconnect command beside Reconnect here: {:?}",
+            row.texts
+        );
         let button = view
             .control(&format!("reconnect-{}", agent.id))
             .expect("Reconnect here");
@@ -498,7 +503,7 @@ mod tests {
         managed.spec.tty = true;
         app.agents = vec![managed.clone()];
         let view = seen(app.fix_view(&managed, "inspector", c).unwrap());
-        assert!(view.reads(&format!("agentdocker reconnect {}", managed.id)));
+        assert!(view.reads("agentdocker reconnect claude-code-1"));
         assert!(!view.reads("claude --resume"));
         claude_installed(&mut app);
         let view = seen(app.fix_view(&managed, "inspector", c).unwrap());
@@ -581,9 +586,12 @@ mod tests {
                 app.input_readiness(agent),
                 Readiness::Decided(decision.state)
             );
-            let readiness =
-                agentdocker_core::RecipientReadiness::for_agent(agent, chrono::Utc::now(), None)
-                    .unwrap();
+            let readiness = agentdocker_core::RecipientReadiness::for_agent_among(
+                agent,
+                &agents,
+                chrono::Utc::now(),
+            )
+            .unwrap();
             assert_eq!(readiness.label(), decision.state.label());
             assert_eq!(readiness.fix.as_ref(), Some(&decision.fix));
             let row = seen(app.session_rows(&[agent], c));
@@ -839,5 +847,150 @@ mod tests {
             );
             assert!(!carried_view.reads("cannot wake"));
         }
+    }
+
+    #[test]
+    fn earlier_rows_and_reconnect_here_cover_codex_antigravity_duplicates_and_unsupported() {
+        let cli = tempfile::NamedTempFile::new().unwrap();
+        let now = chrono::Utc::now();
+        let project = agentdocker_core::ProjectRef::directory(CHECKOUT);
+
+        let mut codex = session("codex");
+        codex.id = "11112222333344445555666677778888".into();
+        codex.spec.name = "codex-rev".into();
+        codex.spec.labels.insert(
+            "session_id".into(),
+            "12345678-1234-4123-8123-123456789abc".into(),
+        );
+        codex.spec.command = vec!["/opt/codex".into(), "--yolo".into()];
+        codex
+            .spec
+            .env
+            .insert("CODEX_HOME".into(), "/private/codex".into());
+        codex.project = Some(project.clone());
+        codex.status = AgentStatus::Exited { code: Some(0) };
+        codex.finished_at = Some(now - chrono::Duration::minutes(5));
+
+        let mut older_codex = codex.clone();
+        older_codex.id = "9999aaaabbbbccccddddeeeeffff0000".into();
+        older_codex.spec.labels.insert(
+            "session_id".into(),
+            "aaaaaaaa-1234-4123-8123-123456789abc".into(),
+        );
+        older_codex.finished_at = Some(now - chrono::Duration::minutes(30));
+
+        let mut agy = session("antigravity");
+        agy.id = "aaaa1111bbbb2222cccc3333dddd4444".into();
+        agy.spec.name = "neon".into();
+        agy.spec.labels.insert("session_id".into(), "conv-1".into());
+        agy.conversation = Some("conv-after-clear".into());
+        agy.spec.command = vec![
+            "/opt/agy".into(),
+            "--model".into(),
+            "gemini-example-high".into(),
+        ];
+        agy.spec.allow_agentdocker_tools = true;
+        agy.project = Some(project.clone());
+        agy.status = AgentStatus::Exited { code: Some(0) };
+        agy.finished_at = Some(now - chrono::Duration::minutes(2));
+
+        let mut unsupported = session("opencode");
+        unsupported.id = "bbbb2222cccc3333dddd4444eeee5555".into();
+        unsupported.spec.name = "oc-1".into();
+        unsupported.project = Some(project);
+        unsupported.status = AgentStatus::Exited { code: Some(0) };
+        unsupported.finished_at = Some(now - chrono::Duration::minutes(1));
+
+        let mut app = app(vec![
+            codex.clone(),
+            older_codex.clone(),
+            agy.clone(),
+            unsupported.clone(),
+        ]);
+        for runtime in ["claude-code", "codex", "antigravity"] {
+            let (support_tier, missing_capabilities) =
+                agentdocker_core::runtime::support_of(runtime);
+            app.runtimes.push(agentdocker_core::runtime::RuntimeInfo {
+                name: runtime.into(),
+                vendor: "fixture".into(),
+                label: runtime.into(),
+                cli: Some(std::path::PathBuf::from(format!(
+                    "/usr/local/bin/{runtime}"
+                ))),
+                version: None,
+                apps: vec![],
+                extensions: vec![],
+                incomplete: vec![],
+                config_dir: None,
+                mcp: agentdocker_core::runtime::Wiring::Wired,
+                hooks: agentdocker_core::runtime::Wiring::Wired,
+                hooks_missing: vec![],
+                shell: agentdocker_core::runtime::Wiring::Unsupported,
+                running: 0,
+                support_tier,
+                missing_capabilities,
+                unfinished_setup: None,
+            });
+        }
+        let c = Colors::new(false);
+
+        // Newest Codex row shows name + Reconnect here, older duplicate shows short id + Reconnect here.
+        let codex_row = seen(app.session_rows(&[&codex], c));
+        assert!(codex_row.reads("Session ended · agentdocker reconnect codex-rev"));
+        assert!(
+            codex_row
+                .control(&format!("row-reconnect-{}", codex.id))
+                .is_some()
+        );
+        let older_row = seen(app.session_rows(&[&older_codex], c));
+        assert!(older_row.reads("Session ended · agentdocker reconnect 9999aaaabbbb"));
+        assert!(
+            older_row
+                .control(&format!("row-reconnect-{}", older_codex.id))
+                .is_some()
+        );
+        // Codex reconnect spec preserves --yolo and CODEX_HOME.
+        let codex_spec = app
+            .reconnect_spec(codex.id.as_str(), Ok(cli.path().to_path_buf()))
+            .unwrap();
+        assert!(
+            codex_spec
+                .command
+                .contains(&"approval_policy=\"never\"".to_owned())
+        );
+        assert!(
+            codex_spec
+                .command
+                .contains(&"sandbox_mode=\"danger-full-access\"".to_owned())
+        );
+        assert_eq!(codex_spec.env["CODEX_HOME"], "/private/codex");
+
+        // Antigravity (Unix) shows name + Reconnect here and resumes /clear conversation.
+        if !cfg!(windows) {
+            let agy_row = seen(app.session_rows(&[&agy], c));
+            assert!(agy_row.reads("Session ended · agentdocker reconnect neon"));
+            assert!(
+                agy_row
+                    .control(&format!("row-reconnect-{}", agy.id))
+                    .is_some()
+            );
+            let agy_spec = app
+                .reconnect_spec(agy.id.as_str(), Ok(cli.path().to_path_buf()))
+                .unwrap();
+            assert!(agy_spec.command.contains(&"conv-after-clear".to_owned()));
+            // The request leaves `allow_agentdocker_tools` false so the daemon
+            // carries the ended record's opt-in only when traced to the person.
+            assert!(!agy_spec.allow_agentdocker_tools);
+        }
+
+        // Unsupported runtime stays plain `Session ended` with no Reconnect here button.
+        let oc_row = seen(app.session_rows(&[&unsupported], c));
+        assert!(oc_row.reads("Session ended"));
+        assert!(!oc_row.reads("agentdocker reconnect"));
+        assert!(
+            oc_row
+                .control(&format!("row-reconnect-{}", unsupported.id))
+                .is_none()
+        );
     }
 }

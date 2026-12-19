@@ -3,11 +3,22 @@ use agentdocker_core::AgentSpec;
 use std::io;
 use std::path::Path;
 
+mod antigravity_resume;
 mod claude_resume;
-pub use claude_resume::reconnect_claude;
+mod codex_resume;
+pub use antigravity_resume::{
+    AntigravityReconnectPlan, antigravity_recorded_program, plan_antigravity_reconnect,
+    reconnect_antigravity, sanitize_antigravity_launch_command,
+};
+pub use claude_resume::{reconnect_claude, sanitize_claude_launch_command};
+pub use codex_resume::{
+    CODEX_PERMISSION_CONFIG_ROOTS, CodexReconnectPlan, codex_permission_override_root,
+    codex_recorded_program, plan_codex_reconnect, reconnect_codex,
+    split_codex_remote_resume_options,
+};
 
-pub const CLAUDE_CHANNEL_ENV: &str = "AGENTDOCKER_CLAUDE_CHANNEL_INPUT";
-pub const CODEX_INPUT_ENV: &str = "AGENTDOCKER_CODEX_INPUT";
+pub const CLAUDE_CHANNEL_ENV: &str = agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV;
+pub const CODEX_INPUT_ENV: &str = agentdocker_core::readiness::CODEX_INPUT_ENV;
 
 pub fn is_codex_input(agent: &agentdocker_core::AgentRecord) -> bool {
     agent.managed
@@ -80,14 +91,7 @@ fn is_input_launcher(
     ) {
         return false;
     }
-    let Some(at) = spec
-        .command
-        .windows(2)
-        .position(|args| args == ["codex-input", "--"])
-    else {
-        return false;
-    };
-    let Some(selected) = spec.command.get(at + 2) else {
+    let Some(selected) = codex_recorded_program(spec) else {
         return false;
     };
     let selected = Path::new(selected);

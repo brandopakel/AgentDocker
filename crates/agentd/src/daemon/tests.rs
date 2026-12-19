@@ -18306,6 +18306,8 @@ async fn antigravity_resume_clears_dead_pty_binding_preserves_role_path_and_swit
                     replace: vec![displaced.id.clone()],
                 }),
                 standby_secs: Some(3600),
+                command: None,
+                allow_agentdocker_tools: false,
             })
             .await,
         Response::Ok
@@ -18933,6 +18935,8 @@ async fn antigravity_resume_carries_armed_standby_without_launch_authority() {
                 born: born1,
                 role: None,
                 standby_secs: Some(28_800),
+                command: None,
+                allow_agentdocker_tools: false,
             })
             .await,
         Response::Ok
@@ -19182,6 +19186,8 @@ async fn antigravity_resume_carries_armed_standby_without_launch_authority() {
                 born: born4,
                 role: None,
                 standby_secs: Some(3_600),
+                command: None,
+                allow_agentdocker_tools: false,
             })
             .await,
         Response::Ok
@@ -19216,4 +19222,749 @@ async fn antigravity_resume_carries_armed_standby_without_launch_authority() {
 
     let _ = proc4.kill();
     let _ = proc4.wait();
+}
+
+#[tokio::test]
+async fn prepare_launch_records_sanitized_command_and_rejects_settings_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let daemon = open(&dir);
+
+    let mut proc1 = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let born1 = agentdocker_host::procinfo::start_time(proc1.id()).unwrap();
+
+    // --settings snapshots and NUL bytes are rejected at the daemon boundary.
+    assert!(matches!(
+        daemon
+            .handle(Request::PrepareLaunch {
+                from: agentdocker_core::HUMAN.into(),
+                project: None,
+                pid: proc1.id(),
+                born: born1,
+                role: None,
+                standby_secs: None,
+                command: Some(vec![
+                    "/opt/agy".into(),
+                    "--settings".into(),
+                    "{\"permissions\":{}}".into(),
+                ]),
+                allow_agentdocker_tools: false,
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Invalid,
+            ..
+        }
+    ));
+    assert!(matches!(
+        daemon
+            .handle(Request::PrepareLaunch {
+                from: agentdocker_core::HUMAN.into(),
+                project: None,
+                pid: proc1.id(),
+                born: born1,
+                role: None,
+                standby_secs: None,
+                command: Some(vec!["/opt/agy".into(), "bad\0arg".into()]),
+                allow_agentdocker_tools: false,
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Invalid,
+            ..
+        }
+    ));
+
+    // Sanitized command + allow_agentdocker_tools apply when the process registers.
+    assert!(matches!(
+        daemon
+            .handle(Request::PrepareLaunch {
+                from: agentdocker_core::HUMAN.into(),
+                project: None,
+                pid: proc1.id(),
+                born: born1,
+                role: None,
+                standby_secs: None,
+                command: Some(vec![
+                    "/opt/agy".into(),
+                    "--model".into(),
+                    "gemini-example-high".into(),
+                ]),
+                allow_agentdocker_tools: true,
+            })
+            .await,
+        Response::Ok
+    ));
+    let mut spec = AgentSpec {
+        name: "neon-test".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(repo.clone()),
+        ..AgentSpec::default()
+    };
+    spec.labels.insert("session_id".into(), "conv-opts".into());
+    let Response::Agent { agent } = daemon
+        .handle(Request::Register {
+            spec,
+            pid: Some(proc1.id()),
+            session: None,
+        })
+        .await
+    else {
+        panic!("expected registered agent");
+    };
+    assert_eq!(
+        agent.spec.command,
+        vec!["/opt/agy", "--model", "gemini-example-high"]
+    );
+    assert!(agent.spec.allow_agentdocker_tools);
+    let _ = proc1.kill();
+    let _ = proc1.wait();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+    let daemon = open(&dir);
+
+    // Build a stub executable that sleeps long enough for ResumeSession to observe running.
+    let stub = dir.path().join("stub-cli");
+    std::fs::write(&stub, "#!/bin/sh\nsleep 30\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // --- 1. Codex: role, held card, queued message, --yolo, dead input_binding + ledger checks ---
+    let codex_uuid = "12345678-1234-4123-8123-123456789abc";
+    let mut codex_spec = AgentSpec {
+        name: "codex-rev".into(),
+        runtime: "codex".into(),
+        workdir: Some(canonical_repo.clone()),
+        command: vec![
+            "/opt/codex".into(),
+            "-c".into(),
+            "approval_policy=\"never\"".into(),
+            "-c".into(),
+            "sandbox_mode=\"danger-full-access\"".into(),
+        ],
+        env: std::collections::BTreeMap::from([(
+            "CODEX_HOME".into(),
+            "/private/codex-profile".into(),
+        )]),
+        ..AgentSpec::default()
+    };
+    codex_spec
+        .labels
+        .insert("session_id".into(), codex_uuid.into());
+    let Response::Agent { agent: codex } = daemon
+        .handle(Request::Register {
+            spec: codex_spec,
+            pid: None,
+            session: None,
+        })
+        .await
+    else {
+        panic!("register codex");
+    };
+    // Assign role, create+pull card, and queue a message before exiting.
+    assert!(matches!(
+        daemon
+            .handle(Request::RoleAssign {
+                from: agentdocker_core::HUMAN.into(),
+                agent: codex.id.to_string(),
+                add: vec!["reviewer".into()],
+                remove: Vec::new(),
+                replace: Vec::new(),
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    let Response::Task { task } = daemon
+        .handle(Request::TaskCreate {
+            from: agentdocker_core::HUMAN.into(),
+            project: Some(canonical_repo.display().to_string()),
+            title: "Verify reconnect".into(),
+            acceptance: String::new(),
+            column: None,
+            links: Vec::new(),
+            board: None,
+            lane: None,
+            description: String::new(),
+            priority: None,
+            size: None,
+            due: None,
+            external_blocker: String::new(),
+            parent: None,
+            blocked_by: Vec::new(),
+            tags: Vec::new(),
+            plan: None,
+        })
+        .await
+    else {
+        panic!("create task");
+    };
+    assert!(matches!(
+        daemon
+            .handle(Request::TaskPull {
+                agent: codex.id.to_string(),
+                task: Some(task.id.to_string()),
+                take_over_from: None,
+                project: None,
+                board: None,
+                unblock: None,
+            })
+            .await,
+        Response::TaskDetail { .. }
+    ));
+    let Response::Sent {
+        message: msg_id, ..
+    } = daemon
+        .handle(Request::Send {
+            from: agentdocker_core::HUMAN.into(),
+            to: codex.id.to_string(),
+            kind: "chat".into(),
+            payload: serde_json::json!({"text": "finish review"}),
+            reply_to: None,
+            links: Vec::new(),
+            idempotency_key: None,
+        })
+        .await
+    else {
+        panic!("send message");
+    };
+    daemon.mark_exited(&codex.id, AgentStatus::Exited { code: Some(0) });
+
+    // Attach a dead input_binding (dead PIDs, empty uncertain) to simulate an ended codex-native session.
+    let dead_born = Utc::now() - chrono::Duration::hours(2);
+    let dead_binding = agentdocker_core::InputBinding {
+        provider: agentdocker_core::ProviderGeneration {
+            process: agentdocker_core::ProcessIdentity {
+                pid: 999_991,
+                started_at: dead_born,
+            },
+            session: codex_uuid.into(),
+            profile: "/private/codex-profile".into(),
+        },
+        controller: agentdocker_core::ProcessIdentity {
+            pid: 999_992,
+            started_at: dead_born,
+        },
+        controller_since: dead_born,
+        token_sha256: "dead-digest".into(),
+        bound_at: dead_born,
+        controller_generations: 1,
+        uncertain: Vec::new(),
+        launch: None,
+        restart: Default::default(),
+    };
+    {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&codex.id).unwrap();
+        rec.input_binding = Some(dead_binding);
+        let snapshot = rec.clone();
+        state.store.upsert_agent(&snapshot).unwrap();
+    }
+
+    let codex_relaunch_spec = || {
+        agentdocker_host::provider_input::reconnect_codex(
+            &lock(&daemon.state).registry.get(&codex.id).unwrap().spec,
+            codex_uuid,
+            std::path::Path::new("/opt/codex"),
+            &stub,
+        )
+        .unwrap()
+    };
+
+    // Pending attempt in codex-queue ledger MUST refuse fail-closed.
+    let ledger_dir = daemon
+        .home
+        .join(agentdocker_core::paths::CODEX_QUEUE_DIR)
+        .join(codex.id.as_str());
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let ledger_file = ledger_dir.join("delivery.json");
+    std::fs::write(
+        &ledger_file,
+        serde_json::json!({"version": 1, "attempt": {"message": "m-1"}}).to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        daemon
+            .handle(Request::ResumeSession {
+                agent: codex.id.to_string(),
+                spec: codex_relaunch_spec(),
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
+
+    // Malformed ledger MUST refuse fail-closed too.
+    std::fs::write(&ledger_file, "{not-json").unwrap();
+    assert!(matches!(
+        daemon
+            .handle(Request::ResumeSession {
+                agent: codex.id.to_string(),
+                spec: codex_relaunch_spec(),
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
+
+    // Clean ledger (no pending attempt, no unacked manual reads) allows ResumeSession.
+    std::fs::write(
+        &ledger_file,
+        serde_json::json!({"version": 1, "attempt": null, "manual_reads": []}).to_string(),
+    )
+    .unwrap();
+    let mut events = daemon.subscribe_events();
+    let Response::Agent {
+        agent: resumed_codex,
+    } = daemon
+        .handle(Request::ResumeSession {
+            agent: codex.id.to_string(),
+            spec: codex_relaunch_spec(),
+        })
+        .await
+    else {
+        panic!("expected Codex ResumeSession to succeed");
+    };
+    assert_eq!(resumed_codex.id, codex.id);
+    assert_eq!(resumed_codex.spec.name, "codex-rev");
+    assert_eq!(resumed_codex.roles(), vec!["reviewer"]);
+    assert!(resumed_codex.input_binding.is_none());
+    assert!(
+        resumed_codex
+            .spec
+            .command
+            .contains(&"approval_policy=\"never\"".to_owned())
+    );
+    assert!(
+        resumed_codex
+            .spec
+            .command
+            .contains(&"sandbox_mode=\"danger-full-access\"".to_owned())
+    );
+    assert_eq!(
+        resumed_codex.spec.env.get("CODEX_HOME").map(String::as_str),
+        Some("/private/codex-profile")
+    );
+    // Card stays assigned and queued message stays in inbox.
+    let Response::TaskDetail {
+        task: after_task, ..
+    } = daemon
+        .handle(Request::TaskGet {
+            task: task.id.to_string(),
+        })
+        .await
+    else {
+        panic!("task get");
+    };
+    assert_eq!(after_task.assignee.as_ref(), Some(&codex.id));
+    let queued = inbox(&daemon, codex.id.as_str(), false).await;
+    assert!(queued.iter().any(|m| m.id == msg_id));
+
+    // Verify InputUnbound was emitted ahead of SessionRelaunched.
+    let mut seen = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        seen.push(ev.kind);
+    }
+    let unbound_pos = seen
+        .iter()
+        .position(|k| matches!(k, EventKind::InputUnbound { agent, .. } if *agent == codex.id));
+    let relaunched_pos = seen.iter().position(
+        |k| matches!(k, EventKind::SessionRelaunched { agent, .. } if *agent == codex.id),
+    );
+    assert!(
+        unbound_pos.is_some() && relaunched_pos.is_some() && unbound_pos < relaunched_pos,
+        "expected InputUnbound ahead of SessionRelaunched: {seen:?}"
+    );
+
+    // Another ended record sharing the same live Codex conversation refuses with live_session Conflict.
+    let mut dup_spec = AgentSpec {
+        name: "codex-dup".into(),
+        runtime: "codex".into(),
+        workdir: Some(canonical_repo.clone()),
+        ..AgentSpec::default()
+    };
+    dup_spec
+        .labels
+        .insert("session_id".into(), codex_uuid.into());
+    let mut dup_record = AgentRecord::new(dup_spec, false, Utc::now());
+    dup_record.project = resumed_codex.project.clone();
+    dup_record.status = AgentStatus::Exited { code: Some(0) };
+    {
+        let mut state = lock(&daemon.state);
+        state.store.upsert_agent(&dup_record).unwrap();
+        let _ = state.registry.insert(dup_record.clone());
+    }
+    let dup_relaunch = agentdocker_host::provider_input::reconnect_codex(
+        &dup_record.spec,
+        codex_uuid,
+        std::path::Path::new("/opt/codex"),
+        &stub,
+    )
+    .unwrap();
+    let dup_resp = daemon
+        .handle(Request::ResumeSession {
+            agent: dup_record.id.to_string(),
+            spec: dup_relaunch,
+        })
+        .await;
+    assert!(
+        matches!(
+            dup_resp,
+            Response::Error {
+                code: ErrorCode::Conflict,
+                ref message,
+                ..
+            } if message.contains("codex-rev")
+        ),
+        "expected live_session conflict naming live holder, got {dup_resp:?}"
+    );
+    let _ = daemon
+        .handle(Request::Stop {
+            agent: codex.id.to_string(),
+            force: true,
+        })
+        .await;
+
+    // --- 2. Antigravity: role, queued message, /clear conversation, allow_agentdocker_tools, dead transient PTY binding ---
+    let mut agy_spec = AgentSpec {
+        name: "neon-agy".into(),
+        runtime: "antigravity".into(),
+        workdir: Some(canonical_repo.clone()),
+        command: vec![
+            "/opt/agy".into(),
+            "--model".into(),
+            "gemini-example-high".into(),
+        ],
+        allow_agentdocker_tools: true,
+        ..AgentSpec::default()
+    };
+    agy_spec
+        .labels
+        .insert("session_id".into(), "conv-initial".into());
+    agy_spec.labels.insert(
+        agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+        agentdocker_core::HUMAN.into(),
+    );
+    let Response::Agent { agent: agy } = daemon
+        .handle(Request::Register {
+            spec: agy_spec,
+            pid: None,
+            session: None,
+        })
+        .await
+    else {
+        panic!("register agy");
+    };
+    assert!(matches!(
+        daemon
+            .handle(Request::RoleAssign {
+                from: agentdocker_core::HUMAN.into(),
+                agent: agy.id.to_string(),
+                add: vec!["implementer".into()],
+                remove: Vec::new(),
+                replace: Vec::new(),
+            })
+            .await,
+        Response::Agent { .. }
+    ));
+    let Response::Sent {
+        message: agy_msg, ..
+    } = daemon
+        .handle(Request::Send {
+            from: agentdocker_core::HUMAN.into(),
+            to: agy.id.to_string(),
+            kind: "chat".into(),
+            payload: serde_json::json!({"text": "keep implementing"}),
+            reply_to: None,
+            links: Vec::new(),
+            idempotency_key: None,
+        })
+        .await
+    else {
+        panic!("send agy message");
+    };
+    // Simulate /clear moving conversation before ending, plus dead transient PTY binding (`launch: None`).
+    assert!(matches!(
+        daemon
+            .handle(Request::ReportConversation {
+                agent: agy.id.to_string(),
+                conversation: "conv-after-clear".into(),
+            })
+            .await,
+        Response::Ok
+    ));
+    daemon.mark_exited(&agy.id, AgentStatus::Exited { code: Some(0) });
+    {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&agy.id).unwrap();
+        rec.spec.labels.insert(
+            agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+            agentdocker_core::HUMAN.into(),
+        );
+        rec.input_binding = Some(agentdocker_core::InputBinding {
+            provider: agentdocker_core::ProviderGeneration {
+                process: agentdocker_core::ProcessIdentity {
+                    pid: 999_993,
+                    started_at: dead_born,
+                },
+                session: "conv-initial".into(),
+                profile: "/private/agy-profile".into(),
+            },
+            controller: agentdocker_core::ProcessIdentity {
+                pid: 999_994,
+                started_at: dead_born,
+            },
+            controller_since: dead_born,
+            token_sha256: "dead-pty-digest".into(),
+            bound_at: dead_born,
+            controller_generations: 1,
+            uncertain: Vec::new(),
+            launch: None,
+            restart: Default::default(),
+        });
+        let snapshot = rec.clone();
+        state.store.upsert_agent(&snapshot).unwrap();
+    }
+    let agy_relaunch_base = || {
+        agentdocker_host::provider_input::reconnect_antigravity(
+            &lock(&daemon.state).registry.get(&agy.id).unwrap().spec,
+            "conv-after-clear",
+            std::path::Path::new("/opt/agy"),
+            &stub,
+        )
+        .unwrap()
+    };
+
+    // 2a. Non-person (agent-traced, no `launched_by=user` on the request) ResumeSession
+    //     that explicitly sets `spec.allow_agentdocker_tools = true` MUST be refused Forbidden,
+    //     even though the ended record had `launched_by=user` and `allow_agentdocker_tools=true`.
+    let mut agent_forged_allow = agy_relaunch_base();
+    agent_forged_allow.allow_agentdocker_tools = true;
+    assert!(matches!(
+        daemon
+            .handle(Request::ResumeSession {
+                agent: agy.id.to_string(),
+                spec: agent_forged_allow,
+            })
+            .await,
+        Response::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    // 2b. Non-person ResumeSession with `spec.allow_agentdocker_tools = false` succeeds,
+    //     drops the ended record's `allow_agentdocker_tools`, and clears `launched_by`.
+    let Response::Agent {
+        agent: agent_resumed_agy,
+    } = daemon
+        .handle(Request::ResumeSession {
+            agent: agy.id.to_string(),
+            spec: agy_relaunch_base(),
+        })
+        .await
+    else {
+        panic!("expected non-person Antigravity ResumeSession without allow opt-in to succeed");
+    };
+    assert!(!agent_resumed_agy.spec.allow_agentdocker_tools);
+    assert!(
+        !agent_resumed_agy
+            .spec
+            .labels
+            .contains_key(agentdocker_core::agent::LAUNCHED_BY_LABEL),
+        "non-person ResumeSession must not inherit the ended record's launched_by=user"
+    );
+    let _ = daemon
+        .handle(Request::Stop {
+            agent: agy.id.to_string(),
+            force: true,
+        })
+        .await;
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while lock(&daemon.state)
+        .registry
+        .get(&agy.id)
+        .is_some_and(|r| r.status.is_live())
+        && std::time::Instant::now() < stop_deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // Restore ended record's opt-in + person launcher label so we can verify person-traced carry.
+    {
+        let mut state = lock(&daemon.state);
+        let rec = state.registry.get_mut(&agy.id).unwrap();
+        rec.spec.allow_agentdocker_tools = true;
+        rec.spec.labels.insert(
+            agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+            agentdocker_core::HUMAN.into(),
+        );
+        let snapshot = rec.clone();
+        state.store.upsert_agent(&snapshot).unwrap();
+    }
+
+    // 2c. Person-traced ResumeSession (`launched_by=user` on the incoming request, as
+    //     `mark_launcher` sets for the person) carries `allow_agentdocker_tools = true`
+    //     and preserves `launched_by=user`, roles, /clear conversation, and queued messages.
+    let mut person_relaunch = agy_relaunch_base();
+    person_relaunch.labels.insert(
+        agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+        agentdocker_core::HUMAN.into(),
+    );
+    let resumed_agy = match daemon
+        .handle(Request::ResumeSession {
+            agent: agy.id.to_string(),
+            spec: person_relaunch,
+        })
+        .await
+    {
+        Response::Agent { agent } => agent,
+        other => {
+            panic!("expected person-traced Antigravity ResumeSession to succeed, got {other:?}")
+        }
+    };
+    assert_eq!(resumed_agy.id, agy.id);
+    assert_eq!(resumed_agy.spec.name, "neon-agy");
+    assert_eq!(resumed_agy.roles(), vec!["implementer"]);
+    assert!(resumed_agy.spec.allow_agentdocker_tools);
+    assert_eq!(
+        resumed_agy
+            .spec
+            .labels
+            .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
+            .map(String::as_str),
+        Some(agentdocker_core::HUMAN)
+    );
+    assert_eq!(
+        resumed_agy.conversation.as_deref(),
+        Some("conv-after-clear")
+    );
+    assert_eq!(
+        resumed_agy
+            .spec
+            .labels
+            .get("session_id")
+            .map(String::as_str),
+        Some("conv-initial")
+    );
+    assert!(resumed_agy.input_binding.is_none());
+    let agy_queued = inbox(&daemon, agy.id.as_str(), false).await;
+    assert!(agy_queued.iter().any(|m| m.id == agy_msg));
+    let _ = daemon
+        .handle(Request::Stop {
+            agent: agy.id.to_string(),
+            force: true,
+        })
+        .await;
+
+    // --- 3. Send readiness for ended recipients uses full registry for reconnect reference ---
+    let other_repo = dir.path().join("other-repo");
+    std::fs::create_dir_all(&other_repo).unwrap();
+    let canonical_other = std::fs::canonicalize(&other_repo).unwrap();
+    let mut carbon_a_spec = AgentSpec {
+        name: "carbon".into(),
+        runtime: "codex".into(),
+        workdir: Some(canonical_repo.clone()),
+        ..AgentSpec::default()
+    };
+    carbon_a_spec.labels.insert(
+        "session_id".into(),
+        "aaaa1111-2222-4333-8444-555566667777".into(),
+    );
+    let Response::Agent { agent: carbon_a } = daemon
+        .handle(Request::Register {
+            spec: carbon_a_spec,
+            pid: None,
+            session: None,
+        })
+        .await
+    else {
+        panic!("register carbon_a");
+    };
+    daemon.mark_exited(&carbon_a.id, AgentStatus::Exited { code: Some(0) });
+
+    // Alone across all projects: send readiness suggests bare name.
+    let Response::Sent {
+        recipient_readiness: Some(unique_readiness),
+        ..
+    } = daemon
+        .handle(Request::Send {
+            from: agentdocker_core::HUMAN.into(),
+            to: carbon_a.id.to_string(),
+            kind: "chat".into(),
+            payload: serde_json::json!({"text": "ping unique"}),
+            reply_to: None,
+            links: Vec::new(),
+            idempotency_key: None,
+        })
+        .await
+    else {
+        panic!("send to unique carbon");
+    };
+    assert_eq!(
+        unique_readiness.details[0].fix,
+        Some(agentdocker_core::readiness::Fix::Reconnect {
+            command: "agentdocker reconnect carbon".into()
+        })
+    );
+
+    // Once another project also has a `carbon`, send readiness switches to short id.
+    let mut carbon_b_spec = AgentSpec {
+        name: "carbon".into(),
+        runtime: "codex".into(),
+        workdir: Some(canonical_other),
+        ..AgentSpec::default()
+    };
+    carbon_b_spec.labels.insert(
+        "session_id".into(),
+        "bbbb1111-2222-4333-8444-555566667777".into(),
+    );
+    let Response::Agent { agent: carbon_b } = daemon
+        .handle(Request::Register {
+            spec: carbon_b_spec,
+            pid: None,
+            session: None,
+        })
+        .await
+    else {
+        panic!("register carbon_b");
+    };
+    daemon.mark_exited(&carbon_b.id, AgentStatus::Exited { code: Some(0) });
+
+    let Response::Sent {
+        recipient_readiness: Some(colliding_readiness),
+        ..
+    } = daemon
+        .handle(Request::Send {
+            from: agentdocker_core::HUMAN.into(),
+            to: carbon_a.id.to_string(),
+            kind: "chat".into(),
+            payload: serde_json::json!({"text": "ping colliding"}),
+            reply_to: None,
+            links: Vec::new(),
+            idempotency_key: None,
+        })
+        .await
+    else {
+        panic!("send to colliding carbon");
+    };
+    assert_eq!(
+        colliding_readiness.details[0].fix,
+        Some(agentdocker_core::readiness::Fix::Reconnect {
+            command: format!("agentdocker reconnect {}", carbon_a.id.short())
+        })
+    );
 }

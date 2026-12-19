@@ -43,6 +43,33 @@ pub fn reconnect_claude(
     Ok(spec)
 }
 
+/// Build a sanitized `[program, ...kept_options]` command suitable for
+/// recording in `Request::PrepareLaunch`. Strips initial prompts and session
+/// selectors, refuses `--settings` snapshots, and returns `None` if an option
+/// is unsupported or ambiguous so nothing unsafe is recorded.
+pub fn sanitize_claude_launch_command(program: &Path, user_args: &[String]) -> Option<Vec<String>> {
+    if program.as_os_str().is_empty() {
+        return None;
+    }
+    let mut command = vec![program.to_string_lossy().into_owned()];
+    command.extend(user_args.iter().cloned());
+    let temp = AgentSpec {
+        runtime: "claude-code".into(),
+        command,
+        ..Default::default()
+    };
+    let kept = resume_options(&temp).ok()?;
+    if kept
+        .iter()
+        .any(|word| word == "--settings" || word.starts_with("--settings="))
+    {
+        return None;
+    }
+    let mut sanitized = vec![program.to_string_lossy().into_owned()];
+    sanitized.extend(kept);
+    Some(sanitized)
+}
+
 /// Strip only the exact channel prefix that our launcher owns. A changed or
 /// additional MCP configuration must not silently disappear on reconnect.
 fn recorded_arguments(previous: &AgentSpec) -> io::Result<&[String]> {
@@ -455,5 +482,47 @@ mod tests {
         assert_eq!(resumed.env[CLAUDE_CHANNEL_ENV], "1");
         assert_eq!(resumed.env["CLAUDE_CONFIG_DIR"], "private-profile");
         assert_eq!(previous.env[CLAUDE_CHANNEL_ENV], "0");
+    }
+
+    #[test]
+    fn sanitize_claude_launch_command_strips_prompts_and_refuses_settings_snapshots() {
+        let kept = sanitize_claude_launch_command(
+            Path::new("/opt/claude"),
+            &[
+                "--model".into(),
+                "claude-sonnet".into(),
+                "--permission-mode".into(),
+                "plan".into(),
+                "--resume".into(),
+                "old-session".into(),
+                "do not persist initial prompt".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            kept,
+            [
+                "/opt/claude",
+                "--model",
+                "claude-sonnet",
+                "--permission-mode",
+                "plan"
+            ]
+        );
+        assert!(
+            sanitize_claude_launch_command(
+                Path::new("/opt/claude"),
+                &["--settings".into(), "{\"permissions\":{}}".into()],
+            )
+            .is_none(),
+            "settings snapshots must never be persisted via PrepareLaunch"
+        );
+        assert!(
+            sanitize_claude_launch_command(
+                Path::new("/opt/claude"),
+                &["--unknown-flag".into(), "secret".into()],
+            )
+            .is_none()
+        );
     }
 }

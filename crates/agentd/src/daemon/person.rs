@@ -602,14 +602,14 @@ fn loads_code(key: &str) -> bool {
     key.starts_with("LD_") || key.starts_with("DYLD_")
 }
 
-/// A client's launch that asks to be a supervised Codex terminal must run
-/// this daemon's own `agentdocker codex-input`: the controller is let send
-/// what the person typed, so it is never a program of the client's choosing.
-/// The command is resolved to the real file here, once, and launched as
-/// that, so a link changed afterwards changes nothing; and nothing that
-/// loads code into it may come with it. It is compared by resolved path,
-/// not by file: `agentd` is the same file, and launched by that name it
-/// would be the daemon, not the CLI.
+/// A client's launch that asks to be a supervised Codex terminal or a managed
+/// Antigravity PTY wrapper must run this daemon's own `agentdocker` binary:
+/// the controller/wrapper is trusted to deliver input or manage the child PTY,
+/// so it is never a program of the client's choosing. The command is resolved
+/// to the real file here, once, and launched as that, so a link changed
+/// afterwards changes nothing; and nothing that loads code into it may come
+/// with it. It is compared by resolved path, not by file: `agentd` is the same
+/// file, and launched by that name it would be the daemon, not the CLI.
 pub(crate) fn admit_controller_launch(request: &mut Request) -> Option<Response> {
     admit_controller_launch_beside(request, companion_cli())
 }
@@ -618,22 +618,30 @@ fn admit_controller_launch_beside(
     request: &mut Request,
     companion: Option<std::path::PathBuf>,
 ) -> Option<Response> {
-    let (Request::Run { spec } | Request::RunContainer { spec, .. }) = request else {
+    let (Request::Run { spec }
+    | Request::RunContainer { spec, .. }
+    | Request::ResumeSession { spec, .. }) = request
+    else {
         return None;
     };
-    if !spec
+    let is_codex = spec
         .env
         .get(agentdocker_host::provider_input::CODEX_INPUT_ENV)
         .is_some_and(|value| value == "1")
-    {
+        || spec.command.get(1).map(String::as_str) == Some("codex-input");
+    let is_agy_wrapper = agentdocker_core::identity::is_managed_antigravity_wrapper(&spec.command);
+    if !is_codex && !is_agy_wrapper {
         return None;
     }
+    let what = if is_codex {
+        "a supervised Codex terminal is started through this AgentDocker's own `agentdocker codex-input`"
+    } else {
+        "a managed Antigravity reconnect is started through this AgentDocker's own `agentdocker agy`"
+    };
     let refuse = |why: &str| {
         Some(Response::error(
             ErrorCode::Invalid,
-            format!(
-                "a supervised Codex terminal is started through this AgentDocker's own `agentdocker codex-input`, {why}"
-            ),
+            format!("{what}, {why}"),
         ))
     };
     if spec.env.keys().any(|key| loads_code(key)) {
@@ -644,11 +652,13 @@ fn admit_controller_launch_beside(
         .first()
         .and_then(|program| std::fs::canonicalize(program).ok());
     let companion = companion.and_then(|cli| std::fs::canonicalize(cli).ok());
+    let subcommand_ok = if is_codex {
+        spec.command.get(1).map(String::as_str) == Some("codex-input")
+    } else {
+        spec.command.get(1).map(String::as_str) == Some("agy")
+    };
     match (resolved, companion) {
-        (Some(resolved), Some(companion))
-            if resolved == companion
-                && spec.command.get(1).map(String::as_str) == Some("codex-input") =>
-        {
+        (Some(resolved), Some(companion)) if resolved == companion && subcommand_ok => {
             spec.command[0] = resolved.display().to_string();
             None
         }
@@ -2423,8 +2433,155 @@ mod tests {
                 replace: Vec::new(),
             }),
             standby_secs: None,
+            command: None,
+            allow_agentdocker_tools: false,
         };
         assert!(mutates(&prep));
         assert!(acting(&prep).contains(&HUMAN.to_owned()));
+    }
+
+    #[test]
+    fn admit_controller_launch_guards_resume_session_codex_and_managed_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let companion = dir.path().join("agentdocker");
+        let stranger = dir.path().join("stranger");
+        std::fs::write(&companion, b"cli").unwrap();
+        std::fs::write(&stranger, b"other").unwrap();
+        let resolved_companion = std::fs::canonicalize(&companion).unwrap();
+
+        let make_resume = |runtime: &str, command: Vec<String>, codex_env: bool, preload: bool| {
+            let mut env = std::collections::BTreeMap::new();
+            if codex_env {
+                env.insert(
+                    agentdocker_host::provider_input::CODEX_INPUT_ENV.into(),
+                    "1".into(),
+                );
+            }
+            if preload {
+                env.insert("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into());
+            }
+            Request::ResumeSession {
+                agent: "target".into(),
+                spec: AgentSpec {
+                    name: "target".into(),
+                    runtime: runtime.into(),
+                    command,
+                    env,
+                    tty: true,
+                    ..Default::default()
+                },
+            }
+        };
+
+        // Companion `codex-input --resume` is admitted and canonicalized.
+        let mut codex_ok = make_resume(
+            "codex",
+            vec![
+                companion.display().to_string(),
+                "codex-input".into(),
+                "--resume".into(),
+                "12345678-1234-4123-8123-123456789abc".into(),
+                "--".into(),
+                "/opt/codex".into(),
+            ],
+            true,
+            false,
+        );
+        assert!(admit_controller_launch_beside(&mut codex_ok, Some(companion.clone())).is_none());
+        let Request::ResumeSession { spec, .. } = codex_ok else {
+            unreachable!()
+        };
+        assert_eq!(spec.command[0], resolved_companion.display().to_string());
+
+        // Stranger binary or loader env on `codex-input` is refused.
+        let mut codex_bad_bin = make_resume(
+            "codex",
+            vec![
+                stranger.display().to_string(),
+                "codex-input".into(),
+                "--resume".into(),
+                "12345678-1234-4123-8123-123456789abc".into(),
+                "--".into(),
+                "/opt/codex".into(),
+            ],
+            true,
+            false,
+        );
+        assert!(
+            admit_controller_launch_beside(&mut codex_bad_bin, Some(companion.clone())).is_some()
+        );
+        let mut codex_preload = make_resume(
+            "codex",
+            vec![
+                companion.display().to_string(),
+                "codex-input".into(),
+                "--resume".into(),
+                "12345678-1234-4123-8123-123456789abc".into(),
+                "--".into(),
+                "/opt/codex".into(),
+            ],
+            true,
+            true,
+        );
+        assert!(
+            admit_controller_launch_beside(&mut codex_preload, Some(companion.clone())).is_some()
+        );
+
+        // Companion managed `agy --managed-program` is admitted and canonicalized.
+        let mut agy_ok = make_resume(
+            "antigravity",
+            vec![
+                companion.display().to_string(),
+                "agy".into(),
+                "--managed-program".into(),
+                "/opt/agy".into(),
+                "--".into(),
+                "--conversation".into(),
+                "conv-1".into(),
+            ],
+            false,
+            false,
+        );
+        assert!(admit_controller_launch_beside(&mut agy_ok, Some(companion.clone())).is_none());
+        let Request::ResumeSession { spec, .. } = agy_ok else {
+            unreachable!()
+        };
+        assert_eq!(spec.command[0], resolved_companion.display().to_string());
+
+        // Stranger binary or loader env on managed `agy` wrapper is refused.
+        let mut agy_bad_bin = make_resume(
+            "antigravity",
+            vec![
+                stranger.display().to_string(),
+                "agy".into(),
+                "--managed-program".into(),
+                "/opt/agy".into(),
+                "--".into(),
+                "--conversation".into(),
+                "conv-1".into(),
+            ],
+            false,
+            false,
+        );
+        assert!(
+            admit_controller_launch_beside(&mut agy_bad_bin, Some(companion.clone())).is_some()
+        );
+        let mut agy_preload = make_resume(
+            "antigravity",
+            vec![
+                companion.display().to_string(),
+                "agy".into(),
+                "--managed-program".into(),
+                "/opt/agy".into(),
+                "--".into(),
+                "--conversation".into(),
+                "conv-1".into(),
+            ],
+            false,
+            true,
+        );
+        assert!(
+            admit_controller_launch_beside(&mut agy_preload, Some(companion.clone())).is_some()
+        );
     }
 }

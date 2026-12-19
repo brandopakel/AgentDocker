@@ -80,6 +80,16 @@ impl Args {
         self
     }
 
+    pub fn with_cwd(mut self, cwd: Option<PathBuf>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+
+    pub fn with_profile(mut self, profile: Option<PathBuf>) -> Self {
+        self.profile = profile;
+        self
+    }
+
     pub fn with_role(mut self, role: Option<agentdocker_core::LaunchRole>) -> Self {
         if let Some(lr) = role {
             self.role = Some(lr.role);
@@ -139,27 +149,11 @@ fn native_arguments(arguments: &[String], resume: bool) -> Result<Vec<String>> {
             if !matches!(flag.as_str(), "-c" | "--config") {
                 continue;
             }
-            let Some((key, _)) = value.split_once('=') else {
-                continue;
-            };
-            let root = key.trim().split('.').next().unwrap_or_default().trim();
-            // Also refuse a quoted spelling of a permission root. Codex may
-            // reject that spelling as an unknown key; do not start children
-            // for an attempted permission override either way.
-            let root = root.trim_matches(['"', '\'']);
-            ensure!(
-                !matches!(
-                    root,
-                    "approval_policy"
-                        | "approvals_reviewer"
-                        | "default_permissions"
-                        | "sandbox_mode"
-                        | "sandbox_workspace_write"
-                        | "permissions"
-                        | "network"
-                ),
-                "native Codex --resume restores saved permissions and cannot apply launch override {root}; omit this override to reuse saved permissions, or start a new conversation"
-            );
+            if let Some(root) = provider_input::codex_permission_override_root(value) {
+                bail!(
+                    "native Codex --resume restores saved permissions and cannot apply launch override {root}; omit this override to reuse saved permissions, or start a new conversation"
+                );
+            }
         }
     }
     Ok(options)
@@ -369,6 +363,7 @@ struct Startup<'a> {
     name: Option<String>,
     resume: Option<&'a str>,
     options: &'a [String],
+    explicit_profile: bool,
 }
 
 fn resumed_root(thread: &Value, session: &str, cwd: &Path) -> bool {
@@ -520,6 +515,15 @@ impl Startup<'_> {
         // What the launch's own options give Codex is what this run is
         // registered as configured with: none when they state none.
         let (model, _) = agentdocker_core::model_choice::given_choices("codex", self.options);
+        let mut recorded_command = vec![self.program.to_string_lossy().into_owned()];
+        recorded_command.extend(self.options.iter().cloned());
+        let mut recorded_env = std::collections::BTreeMap::new();
+        if self.explicit_profile {
+            recorded_env.insert(
+                "CODEX_HOME".to_owned(),
+                self.profile.to_string_lossy().into_owned(),
+            );
+        }
         let spec = AgentSpec {
             name: self
                 .name
@@ -528,7 +532,9 @@ impl Startup<'_> {
             runtime: "codex".into(),
             provider: agentdocker_core::model_choice::given_provider("codex", self.options),
             model,
+            command: recorded_command,
             workdir: Some(self.cwd.into()),
+            env: recorded_env,
             labels: [("session_id".into(), session)].into(),
             ..Default::default()
         };
@@ -589,6 +595,7 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
         .cwd
         .unwrap_or(std::env::current_dir()?)
         .canonicalize()?;
+    let explicit_profile = args.profile.is_some() || std::env::var_os("CODEX_HOME").is_some();
     let profile = args
         .profile
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
@@ -661,6 +668,7 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
         name: args.name,
         resume: resume.as_deref(),
         options: &options,
+        explicit_profile,
     };
     let result = tokio::select! {
         _ = stop_signal() => Ok(()),
@@ -952,6 +960,7 @@ mod tests {
                 name: None,
                 resume,
                 options: &options,
+                explicit_profile: false,
             };
             let command = startup.terminal_command();
             let actual: Vec<_> = command

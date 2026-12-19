@@ -1,7 +1,9 @@
 //! Durable identity redirects and the evidence required before reconciling them.
 //! No name, idle state or empty inbox proves that two records are one session.
 
-use crate::{AgentId, AgentRecord, ProjectRef};
+use std::collections::BTreeMap;
+
+use crate::{AgentId, AgentRecord, HUMAN_RUNTIME, ProjectId, ProjectRef};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -278,53 +280,331 @@ pub fn plain_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Why `launch` cannot bring `ended` back as this daemon's own process,
-/// or nothing when it can: the record must have ended on this host with a
-/// plain session id, the launch must be the same runtime (one this rule
-/// knows how to resume) in the record's own checkout with `--resume` and
-/// that session, not isolated, paned or restored, and nothing may be
-/// bound to the record. Whether it needs a terminal is the launcher's
-/// business; the process being gone is the host's to check.
-pub fn relaunch_check(ended: &AgentRecord, launch: &crate::AgentSpec) -> Result<(), &'static str> {
-    if ended.status.is_live() {
-        return Err("the session is still live; a live session is not relaunched");
+/// Whether a runtime supports `agentdocker reconnect` / **Reconnect here** on
+/// a platform, or the user-facing refusal explaining what does work instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconnectSupport {
+    Supported,
+    Unsupported(String),
+}
+
+fn indefinite_article(label: &str) -> &'static str {
+    match label.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
     }
-    if ended.host != "local" || ended.container.is_some() {
-        return Err("only a session on this host, outside a container, is relaunched here");
+}
+
+/// Whether `runtime` can be brought back through `agentdocker reconnect` on
+/// this platform (`windows`), or the single user-facing refusal naming the
+/// tool and what works instead. Every entry in [`crate::runtime::RUNTIMES`] is
+/// classified explicitly so no runtime is silently left out.
+pub fn reconnect_support_on(runtime: &str, windows: bool) -> ReconnectSupport {
+    match runtime {
+        "claude-code" | "codex" => ReconnectSupport::Supported,
+        "antigravity" => {
+            if windows {
+                ReconnectSupport::Unsupported(
+                    "Antigravity CLI reconnect is not supported on Windows.".to_owned(),
+                )
+            } else {
+                ReconnectSupport::Supported
+            }
+        }
+        HUMAN_RUNTIME => ReconnectSupport::Unsupported(
+            "The person's own record cannot be reconnected.".to_owned(),
+        ),
+        "opencode" => ReconnectSupport::Unsupported(
+            "AgentDocker cannot bring back an OpenCode session yet. Start a new one with `agentdocker start` (it can take the ended session's cards with `agentdocker task pull <card> --take-over-from <name>`), or resume it directly with `opencode --session <id>` in its project folder.".to_owned(),
+        ),
+        other => {
+            if let Some(spec) = crate::runtime::spec(other) {
+                ReconnectSupport::Unsupported(format!(
+                    "AgentDocker cannot bring back {} {} session yet. Start a new one with `agentdocker start`; it can take the ended session's cards with `agentdocker task pull <card> --take-over-from <name>`.",
+                    indefinite_article(spec.label),
+                    spec.label,
+                ))
+            } else {
+                ReconnectSupport::Unsupported(format!(
+                    "AgentDocker cannot bring back a `{other}` session yet. Start a new one with `agentdocker start`; it can take the ended session's cards with `agentdocker task pull <card> --take-over-from <name>`."
+                ))
+            }
+        }
     }
-    if ended.input_binding.is_some() {
-        return Err("the session still has an input binding; release it first");
+}
+
+/// [`reconnect_support_on`] for the current platform.
+pub fn reconnect_support(runtime: &str) -> ReconnectSupport {
+    reconnect_support_on(runtime, cfg!(windows))
+}
+
+/// How an ended session is brought back for a given caller surface:
+/// one rule shared by `agentdocker reconnect`, `agentdocker start`
+/// ("Bring back"), and the desktop app (**Reconnect here**).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconnectMode {
+    /// Foreground native live-channel launch in the person's terminal
+    /// (`codex-native` or `agentdocker agy`), folding back into the same
+    /// record, name, role, cards, and queue.
+    ForegroundNative,
+    /// Daemon-supervised `Request::ResumeSession`, followed immediately by
+    /// `attach` in the same command (supervised records and Claude Code on an
+    /// interactive terminal).
+    SupervisedAttach,
+    /// Daemon-supervised `Request::ResumeSession` only (desktop app, scripts /
+    /// non-TTY callers, or explicit `--detach`).
+    SupervisedDetached,
+}
+
+/// Choose the reconnect path for `record` given whether the caller is a
+/// person's interactive terminal (`interactive_tty`) and whether `--detach`
+/// was asked for.
+pub fn reconnect_mode(record: &AgentRecord, interactive_tty: bool, detach: bool) -> ReconnectMode {
+    if !interactive_tty || detach {
+        return ReconnectMode::SupervisedDetached;
     }
-    let Some(session) = session_id(ended) else {
-        return Err("the session has no conversation id to resume");
+    if !record.managed && matches!(record.spec.runtime.as_str(), "codex" | "antigravity") {
+        ReconnectMode::ForegroundNative
+    } else {
+        ReconnectMode::SupervisedAttach
+    }
+}
+
+/// Another live session in `agents` already holding `record`'s conversation
+/// (`runtime`, `project`, and `resumed_session_id`), if any.
+pub fn live_conversation_holder<'a>(
+    record: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord>,
+) -> Option<&'a AgentRecord> {
+    let session = resumed_session_id(record).filter(|id| !id.is_empty())?;
+    let project = record.project.as_ref().map(ProjectRef::id);
+    agents.into_iter().find(|other| {
+        other.id != record.id
+            && other.status.is_live()
+            && other.spec.runtime == record.spec.runtime
+            && other.project.as_ref().map(ProjectRef::id) == project
+            && resumed_session_id(other) == Some(session)
+    })
+}
+
+/// Whether `command` is a valid managed Codex bridge relaunch for `session`:
+/// `<agentdocker> codex-input --resume <session> -- <program> [options...]`.
+pub fn is_codex_relaunch_command(command: &[String], session: &str) -> bool {
+    matches!(
+        command,
+        [cli, sub, flag, id, sep, program, ..]
+            if !cli.is_empty()
+                && sub == "codex-input"
+                && flag == "--resume"
+                && id == session
+                && sep == "--"
+                && !program.is_empty()
+    )
+}
+
+/// Whether `command` is a valid managed Antigravity PTY wrapper command:
+/// `<agentdocker> agy ... --managed-program <agy> ... -- ...`.
+pub fn is_managed_antigravity_wrapper(command: &[String]) -> bool {
+    let [cli, sub, tail @ ..] = command else {
+        return false;
+    };
+    if cli.is_empty() || sub != "agy" {
+        return false;
+    }
+    let Some(sep) = tail.iter().position(|arg| arg == "--") else {
+        return false;
+    };
+    tail[..sep]
+        .windows(2)
+        .any(|pair| pair[0] == "--managed-program" && !pair[1].is_empty())
+}
+
+/// Whether `command` is a valid Antigravity relaunch for `session`, either
+/// through the managed PTY wrapper (`<agentdocker> agy --managed-program <agy>
+/// ... -- ... --conversation <session>`) or direct `agy --conversation <session>`.
+pub fn is_antigravity_relaunch_command(command: &[String], session: &str) -> bool {
+    let args = if is_managed_antigravity_wrapper(command) {
+        let Some(sep) = command.iter().position(|arg| arg == "--") else {
+            return false;
+        };
+        &command[sep + 1..]
+    } else if command.first().is_some_and(|p| !p.is_empty()) {
+        &command[1..]
+    } else {
+        return false;
+    };
+    args.windows(2)
+        .any(|pair| pair[0] == "--conversation" && pair[1] == session)
+}
+
+/// Why a record itself cannot be relaunched on this host, before checking the
+/// incoming launch command or whether the tool is installed. Shared by
+/// [`relaunch_check_on`], [`relaunches_here_on`], the CLI, and the desktop UI
+/// so their eligibility and binding rules cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelaunchBlocker {
+    UnsupportedRuntime(String),
+    NotLocal,
+    InputBindingPresent,
+    UncertainDelivery,
+    MissingConversation,
+    NonPlainConversation,
+    InvalidCodexConversation,
+    MissingWorkdir,
+}
+
+/// Check `record`'s own eligibility for relaunch on `windows` (runtime support,
+/// host/container locality, stale input binding safety, plain conversation id,
+/// Codex UUID format, and recorded checkout). Does not check `record.status`
+/// (live vs ended) or live-conversation duplicates.
+pub fn relaunch_record_blocker_on(record: &AgentRecord, windows: bool) -> Option<RelaunchBlocker> {
+    if let ReconnectSupport::Unsupported(reason) =
+        reconnect_support_on(&record.spec.runtime, windows)
+    {
+        return Some(RelaunchBlocker::UnsupportedRuntime(reason));
+    }
+    if record.host != "local" || record.container.is_some() {
+        return Some(RelaunchBlocker::NotLocal);
+    }
+    match record.spec.runtime.as_str() {
+        "claude-code" if record.input_binding.is_some() => {
+            return Some(RelaunchBlocker::InputBindingPresent);
+        }
+        "antigravity"
+            if record
+                .input_binding
+                .as_ref()
+                .is_some_and(|binding| binding.launch.is_some()) =>
+        {
+            return Some(RelaunchBlocker::InputBindingPresent);
+        }
+        "codex"
+            if record
+                .input_binding
+                .as_ref()
+                .is_some_and(|binding| !binding.uncertain.is_empty()) =>
+        {
+            return Some(RelaunchBlocker::UncertainDelivery);
+        }
+        _ => {}
+    }
+    let Some(session) = resumed_session_id(record).filter(|id| !id.is_empty()) else {
+        return Some(RelaunchBlocker::MissingConversation);
     };
     if !plain_session_id(session) {
-        return Err("the session's conversation id is not a plain identifier");
+        return Some(RelaunchBlocker::NonPlainConversation);
     }
-    // Codex resumes as `codex resume <id>`, not `--resume`; until that
-    // route exists this is Claude Code's.
-    if ended.spec.runtime != "claude-code" {
-        return Err("only a Claude Code session is relaunched here");
+    if record.spec.runtime == "codex" && uuid::Uuid::parse_str(session).is_err() {
+        return Some(RelaunchBlocker::InvalidCodexConversation);
     }
+    if record.spec.workdir.is_none() {
+        return Some(RelaunchBlocker::MissingWorkdir);
+    }
+    None
+}
+
+/// [`relaunch_record_blocker_on`] for the current platform.
+pub fn relaunch_record_blocker(record: &AgentRecord) -> Option<RelaunchBlocker> {
+    relaunch_record_blocker_on(record, cfg!(windows))
+}
+
+/// Why `launch` cannot bring `ended` back as this daemon's own process,
+/// or nothing when it can: the record must have ended on this host with a
+/// plain conversation id (a valid UUID for Codex), the runtime must support
+/// reconnect on `windows`, the launch must be the same runtime in the record's
+/// own checkout resuming that exact conversation, not isolated, paned or
+/// restored, and any stale input binding must be safe to clear (none for
+/// Claude Code; transient `launch: None` for Antigravity; `uncertain` empty
+/// for Codex, with host-side dead-process and ledger checks done by the
+/// daemon).
+pub fn relaunch_check_on(
+    ended: &AgentRecord,
+    launch: &crate::AgentSpec,
+    windows: bool,
+) -> Result<(), String> {
+    if ended.status.is_live() {
+        return Err("the session is still live; a live session is not relaunched".to_owned());
+    }
+    if let Some(blocker) = relaunch_record_blocker_on(ended, windows) {
+        return Err(match blocker {
+            RelaunchBlocker::UnsupportedRuntime(reason) => reason,
+            RelaunchBlocker::NotLocal => {
+                "only a session on this host, outside a container, is relaunched here".to_owned()
+            }
+            RelaunchBlocker::InputBindingPresent => {
+                "the session still has an input binding; release it first".to_owned()
+            }
+            RelaunchBlocker::UncertainDelivery => {
+                "the session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it".to_owned()
+            }
+            RelaunchBlocker::MissingConversation => {
+                "the session has no conversation id to resume".to_owned()
+            }
+            RelaunchBlocker::NonPlainConversation => {
+                "the session's conversation id is not a plain identifier".to_owned()
+            }
+            RelaunchBlocker::InvalidCodexConversation => {
+                "the Codex session's conversation id is not a valid UUID".to_owned()
+            }
+            RelaunchBlocker::MissingWorkdir => {
+                "the session has no checkout to resume in".to_owned()
+            }
+        });
+    }
+    let session = resumed_session_id(ended).expect("checked by relaunch_record_blocker_on");
     if launch.runtime != ended.spec.runtime {
-        return Err("the launch is for another runtime than the session's");
+        return Err("the launch is for another runtime than the session's".to_owned());
     }
     if launch.in_pane || launch.isolate || launch.restore {
-        return Err("the launch must be a plain process, not paned, isolated or restored");
+        return Err(
+            "the launch must be a plain process, not paned, isolated or restored".to_owned(),
+        );
     }
     match (&launch.workdir, &ended.spec.workdir) {
         (Some(new), Some(old)) if new == old => {}
-        (_, None) => return Err("the session has no checkout to resume in"),
-        _ => return Err("the launch must run in the session's own checkout"),
+        _ => return Err("the launch must run in the session's own checkout".to_owned()),
     }
-    let resumes = launch
-        .command
-        .windows(2)
-        .any(|pair| pair[0] == "--resume" && pair[1] == session);
-    if !resumes {
-        return Err("the launch must resume the session's own conversation (--resume <id>)");
+    match ended.spec.runtime.as_str() {
+        "claude-code" => {
+            let resumes = launch
+                .command
+                .windows(2)
+                .any(|pair| pair[0] == "--resume" && pair[1] == session);
+            if !resumes {
+                return Err(
+                    "the launch must resume the session's own conversation (--resume <id>)"
+                        .to_owned(),
+                );
+            }
+        }
+        "codex" => {
+            if launch
+                .env
+                .get(crate::readiness::CODEX_INPUT_ENV)
+                .map(String::as_str)
+                != Some("1")
+                || !is_codex_relaunch_command(&launch.command, session)
+            {
+                return Err(
+                    "the launch must resume the Codex session through `agentdocker codex-input --resume <uuid> -- <codex>`"
+                        .to_owned(),
+                );
+            }
+        }
+        "antigravity" if !is_antigravity_relaunch_command(&launch.command, session) => {
+            return Err(
+                "the launch must resume the Antigravity session's own conversation (--conversation <id>)"
+                    .to_owned(),
+            );
+        }
+        _ => {}
     }
     Ok(())
+}
+
+/// [`relaunch_check_on`] for the current platform.
+pub fn relaunch_check(ended: &AgentRecord, launch: &crate::AgentSpec) -> Result<(), String> {
+    relaunch_check_on(ended, launch, cfg!(windows))
 }
 
 /// Whether a terminal that resumes this record's conversation comes back
@@ -351,18 +631,179 @@ pub fn resumes_from_a_terminal(record: &AgentRecord) -> bool {
             .is_some_and(|path| path.is_absolute())
 }
 
-/// Whether the daemon can bring this record back under its own id once it
-/// has ended ([`relaunch_check`]'s conditions on the record itself): a
-/// Claude Code session on this host, outside a container, with no input
-/// binding, a plain conversation id and a checkout to resume in. Managed
-/// or not; that is what `agentdocker reconnect` and Reconnect here do.
+/// Whether this record satisfies [`relaunch_check_on`]'s record-side
+/// conditions once it has ended: local, outside a container, supported runtime
+/// on `windows`, plain conversation id (UUID for Codex), checkout present, and
+/// no blocking input binding.
+pub fn relaunches_here_on(record: &AgentRecord, windows: bool) -> bool {
+    relaunch_record_blocker_on(record, windows).is_none()
+}
+
+/// [`relaunches_here_on`] for the current platform.
 pub fn relaunches_here(record: &AgentRecord) -> bool {
-    record.host == "local"
-        && record.container.is_none()
-        && record.input_binding.is_none()
-        && record.spec.runtime == "claude-code"
-        && session_id(record).is_some_and(plain_session_id)
-        && record.spec.workdir.is_some()
+    relaunches_here_on(record, cfg!(windows))
+}
+
+/// Whether an ended `record` can be brought back right now given the full
+/// `agents` list: it has ended, passes [`relaunches_here_on`], and no live
+/// session already holds the same conversation.
+pub fn can_bring_back_on<'a>(
+    record: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord>,
+    windows: bool,
+) -> bool {
+    !record.status.is_live()
+        && relaunches_here_on(record, windows)
+        && live_conversation_holder(record, agents).is_none()
+}
+
+/// [`can_bring_back_on`] for the current platform.
+pub fn can_bring_back<'a>(
+    record: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord>,
+) -> bool {
+    can_bring_back_on(record, agents, cfg!(windows))
+}
+
+/// Result of resolving a reconnect target (`agentdocker reconnect <ref>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconnectLookup<'a> {
+    Found(&'a AgentRecord),
+    NotFound,
+    Ambiguous,
+}
+
+fn ended_recency_key(record: &AgentRecord) -> (DateTime<Utc>, DateTime<Utc>, &str) {
+    (
+        record.finished_at.unwrap_or(record.created_at),
+        record.created_at,
+        record.id.as_str(),
+    )
+}
+
+/// Resolve `reference` (exact id/alias, name scoped to `project` first, or
+/// unique id prefix) to the record `agentdocker reconnect` acts on:
+/// - Exact id (following durable aliases) always wins.
+/// - For a name: scoped to `project` when `project` is `Some` and contains a
+///   matching record, else globally. A live match wins (so the caller reports
+///   it is live / points to `attach`); otherwise the newest ended record that
+///   can be brought back (`can_bring_back_on`), or if none can be brought
+///   back, the newest ended record of that name (so the caller explains why).
+/// - Otherwise unique id prefix across `agents`.
+pub fn resolve_reconnect_target<'a>(
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
+    aliases: &BTreeMap<AgentId, AgentId>,
+    reference: &str,
+    project: Option<&ProjectId>,
+    windows: bool,
+) -> ReconnectLookup<'a> {
+    if reference.is_empty() {
+        return ReconnectLookup::NotFound;
+    }
+    let exact = AgentId::from(reference);
+    let canonical = aliases.get(&exact).unwrap_or(&exact);
+    if let Some(found) = agents.clone().into_iter().find(|a| a.id == *canonical) {
+        return ReconnectLookup::Found(found);
+    }
+
+    let all_by_name: Vec<&'a AgentRecord> = agents
+        .clone()
+        .into_iter()
+        .filter(|a| a.spec.name == reference)
+        .collect();
+    if !all_by_name.is_empty() {
+        let scoped: Vec<&'a AgentRecord> = match project {
+            Some(pid) => {
+                let in_project: Vec<&'a AgentRecord> = all_by_name
+                    .iter()
+                    .copied()
+                    .filter(|a| a.project.as_ref().map(ProjectRef::id).as_ref() == Some(pid))
+                    .collect();
+                if in_project.is_empty() {
+                    all_by_name
+                } else {
+                    in_project
+                }
+            }
+            None => all_by_name,
+        };
+        let live: Vec<&'a AgentRecord> = scoped
+            .iter()
+            .copied()
+            .filter(|a| a.status.is_live())
+            .collect();
+        match live.as_slice() {
+            [one] => return ReconnectLookup::Found(one),
+            [] => {}
+            _ => return ReconnectLookup::Ambiguous,
+        }
+        let mut bringable: Vec<&'a AgentRecord> = scoped
+            .iter()
+            .copied()
+            .filter(|a| can_bring_back_on(a, agents.clone(), windows))
+            .collect();
+        if !bringable.is_empty() {
+            bringable.sort_by(|a, b| ended_recency_key(b).cmp(&ended_recency_key(a)));
+            return ReconnectLookup::Found(bringable[0]);
+        }
+        let mut ended = scoped;
+        ended.sort_by(|a, b| ended_recency_key(b).cmp(&ended_recency_key(a)));
+        return ReconnectLookup::Found(ended[0]);
+    }
+
+    let by_prefix: Vec<&'a AgentRecord> = agents
+        .into_iter()
+        .filter(|a| a.id.as_str().starts_with(reference))
+        .collect();
+    match by_prefix.as_slice() {
+        [one] => ReconnectLookup::Found(one),
+        [] => ReconnectLookup::NotFound,
+        _ => ReconnectLookup::Ambiguous,
+    }
+}
+
+/// The target word shown in `agentdocker reconnect <ref>` for `agent` within
+/// `agents`: its plain name only when `agents` is non-empty, every record of
+/// that name belongs to `agent`'s project, and [`resolve_reconnect_target`] on
+/// that name resolves back to `agent`; otherwise its 12-character short id (or
+/// full id if two records share that short prefix). Falling back to the short
+/// id when no record list is available guarantees no caller can emit an
+/// unchecked bare name that resolves to a newer, live, or other-project record.
+pub fn reconnect_reference<'a>(
+    agent: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
+    windows: bool,
+) -> String {
+    if plain_session_id(&agent.spec.name) && agents.clone().into_iter().next().is_some() {
+        let agent_project = agent.project.as_ref().map(ProjectRef::id);
+        let all_namesakes_in_same_project = agents.clone().into_iter().all(|other| {
+            other.spec.name != agent.spec.name
+                || other.project.as_ref().map(ProjectRef::id) == agent_project
+        });
+        if all_namesakes_in_same_project
+            && matches!(
+                resolve_reconnect_target(
+                    agents.clone(),
+                    &BTreeMap::new(),
+                    &agent.spec.name,
+                    None,
+                    windows,
+                ),
+                ReconnectLookup::Found(found) if found.id == agent.id
+            )
+        {
+            return agent.spec.name.clone();
+        }
+    }
+    let short = agent.id.short();
+    let short_collides = agents
+        .into_iter()
+        .any(|other| other.id != agent.id && other.id.as_str().starts_with(short));
+    if short_collides {
+        agent.id.as_str().to_owned()
+    } else {
+        short.to_owned()
+    }
 }
 
 /// A record whose process is nobody else's to run, ignoring `input_binding`.
@@ -783,11 +1224,11 @@ mod tests {
                 .contains("plain")
         );
         let mut other = ended.clone();
-        other.spec.runtime = "codex".into();
+        other.spec.runtime = "gemini-cli".into();
         assert!(
             relaunch_check(&other, &launch())
                 .unwrap_err()
-                .contains("only a Claude Code")
+                .contains("cannot bring back")
         );
         let mut wrong_runtime = launch();
         wrong_runtime.runtime = "codex".into();
@@ -953,5 +1394,280 @@ mod tests {
             resumed_session([&gemini_prior, &gemini_fresh], &gemini_fresh).is_empty(),
             "non-vouching MCP-only runtime is refused"
         );
+    }
+
+    #[test]
+    fn every_runtime_in_catalog_has_reconnect_decision_without_card_keys() {
+        for spec in crate::runtime::RUNTIMES {
+            for windows in [false, true] {
+                match reconnect_support_on(spec.name, windows) {
+                    ReconnectSupport::Supported => {
+                        assert!(
+                            matches!(spec.name, "claude-code" | "codex")
+                                || (spec.name == "antigravity" && !windows),
+                            "unexpected supported runtime {} (windows={windows})",
+                            spec.name
+                        );
+                    }
+                    ReconnectSupport::Unsupported(reason) => {
+                        assert!(
+                            !reason.is_empty(),
+                            "empty refusal for {} (windows={windows})",
+                            spec.name
+                        );
+                        assert!(
+                            !reason.contains("AD-"),
+                            "refusal must not expose internal board card keys: {reason}"
+                        );
+                        if spec.name == "antigravity" && windows {
+                            assert!(reason.contains("Windows"), "{reason}");
+                        } else {
+                            assert!(
+                                reason.contains(spec.label)
+                                    && reason.contains("agentdocker start")
+                                    && reason.contains("--take-over-from"),
+                                "refusal for {} must name tool and working alternative: {reason}",
+                                spec.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            reconnect_support(HUMAN_RUNTIME),
+            ReconnectSupport::Unsupported(_)
+        ));
+        match reconnect_support("mystery-agent") {
+            ReconnectSupport::Unsupported(reason) => {
+                assert!(reason.contains("mystery-agent") && !reason.contains("AD-"));
+            }
+            ReconnectSupport::Supported => panic!("unknown runtime must not be supported"),
+        }
+    }
+
+    #[test]
+    fn reconnect_mode_follows_record_ownership_and_caller() {
+        for runtime in ["claude-code", "codex", "antigravity"] {
+            let mut terminal = record("t", Some("12345678-1234-4123-8123-123456789abc"));
+            terminal.spec.runtime = runtime.into();
+            terminal.managed = false;
+            let mut managed = terminal.clone();
+            managed.managed = true;
+
+            assert_eq!(
+                reconnect_mode(&terminal, false, false),
+                ReconnectMode::SupervisedDetached
+            );
+            assert_eq!(
+                reconnect_mode(&terminal, true, true),
+                ReconnectMode::SupervisedDetached
+            );
+            assert_eq!(
+                reconnect_mode(&managed, true, false),
+                ReconnectMode::SupervisedAttach
+            );
+            assert_eq!(
+                reconnect_mode(&managed, false, false),
+                ReconnectMode::SupervisedDetached
+            );
+            let expected_terminal = if runtime == "claude-code" {
+                ReconnectMode::SupervisedAttach
+            } else {
+                ReconnectMode::ForegroundNative
+            };
+            assert_eq!(reconnect_mode(&terminal, true, false), expected_terminal);
+        }
+    }
+
+    #[test]
+    fn relaunch_check_supports_codex_and_antigravity_and_guards_bindings() {
+        let uuid = "12345678-1234-4123-8123-123456789abc";
+        let mut codex = record("codex-ended", Some(uuid));
+        codex.spec.runtime = "codex".into();
+        codex.status = crate::AgentStatus::Exited { code: Some(0) };
+        let mut codex_launch = AgentSpec {
+            runtime: "codex".into(),
+            command: vec![
+                "/bin/agentdocker".into(),
+                "codex-input".into(),
+                "--resume".into(),
+                uuid.into(),
+                "--".into(),
+                "/bin/codex".into(),
+                "-c".into(),
+                "approval_policy=\"never\"".into(),
+            ],
+            workdir: codex.spec.workdir.clone(),
+            tty: true,
+            ..Default::default()
+        };
+        codex_launch
+            .env
+            .insert(crate::readiness::CODEX_INPUT_ENV.into(), "1".into());
+        assert!(relaunches_here_on(&codex, false));
+        assert_eq!(relaunch_check_on(&codex, &codex_launch, false), Ok(()));
+
+        // Clean dead input_binding on Codex is permitted; uncertain messages fail closed.
+        let mut binding = crate::InputBinding {
+            provider: crate::ProviderGeneration {
+                process: crate::ProcessIdentity {
+                    pid: 8,
+                    started_at: codex.created_at,
+                },
+                session: uuid.into(),
+                profile: "/tmp/codex".into(),
+            },
+            controller: crate::ProcessIdentity {
+                pid: 9,
+                started_at: codex.created_at,
+            },
+            controller_since: codex.created_at,
+            token_sha256: String::new(),
+            bound_at: codex.created_at,
+            controller_generations: 1,
+            uncertain: Vec::new(),
+            launch: None,
+            restart: Default::default(),
+        };
+        codex.input_binding = Some(binding.clone());
+        assert!(relaunches_here_on(&codex, false));
+        assert_eq!(relaunch_check_on(&codex, &codex_launch, false), Ok(()));
+
+        binding
+            .uncertain
+            .push(crate::MessageId::from("m-1".to_owned()));
+        codex.input_binding = Some(binding);
+        assert!(!relaunches_here_on(&codex, false));
+        assert!(
+            relaunch_check_on(&codex, &codex_launch, false)
+                .unwrap_err()
+                .contains("unconfirmed")
+        );
+
+        // Antigravity uses latest `conversation` after `/clear` and is refused on Windows.
+        let mut agy = record("agy-ended", Some("conv-1"));
+        agy.spec.runtime = "antigravity".into();
+        agy.status = crate::AgentStatus::Exited { code: Some(0) };
+        agy.conversation = Some("conv-2".into());
+        let agy_launch = AgentSpec {
+            runtime: "antigravity".into(),
+            command: vec![
+                "/bin/agentdocker".into(),
+                "agy".into(),
+                "--managed-program".into(),
+                "/bin/agy".into(),
+                "--".into(),
+                "--conversation".into(),
+                "conv-2".into(),
+            ],
+            workdir: agy.spec.workdir.clone(),
+            tty: true,
+            ..Default::default()
+        };
+        assert!(relaunches_here_on(&agy, false));
+        assert!(!relaunches_here_on(&agy, true));
+        assert_eq!(relaunch_check_on(&agy, &agy_launch, false), Ok(()));
+        assert!(
+            relaunch_check_on(&agy, &agy_launch, true)
+                .unwrap_err()
+                .contains("Windows")
+        );
+    }
+
+    #[test]
+    fn duplicate_name_rows_get_unambiguous_reconnect_references() {
+        let mut older = record("aaaaaaaaaaaaaaaa1111111111111111", Some("conv-old"));
+        older.spec.name = "reviewer".into();
+        older.status = crate::AgentStatus::Exited { code: Some(0) };
+        older.finished_at = Some(older.created_at + chrono::Duration::minutes(5));
+
+        let mut newer = record("bbbbbbbbbbbbbbbb2222222222222222", Some("conv-new"));
+        newer.spec.name = "reviewer".into();
+        newer.status = crate::AgentStatus::Exited { code: Some(0) };
+        newer.finished_at = Some(older.created_at + chrono::Duration::minutes(15));
+
+        let project_a = older.project.as_ref().map(ProjectRef::id);
+        let project_b = Some(ProjectRef::directory("/fixture/other").id());
+        let project_c = Some(ProjectRef::directory("/fixture/unrelated").id());
+
+        // 0. Without a record list to verify uniqueness, fall back safely to the short id.
+        assert_eq!(
+            reconnect_reference(&newer, std::iter::empty::<&AgentRecord>(), false),
+            newer.id.short()
+        );
+
+        // 1. Same-project duplicate names (no namesake in another project):
+        // newest wins by bare name, older gets its short id, and both resolve
+        // back to their exact row from every caller project.
+        let single_project_agents = vec![older.clone(), newer.clone()];
+        let newer_ref = reconnect_reference(&newer, &single_project_agents, false);
+        let older_ref = reconnect_reference(&older, &single_project_agents, false);
+        assert_eq!(newer_ref, "reviewer");
+        assert_eq!(older_ref, older.id.short());
+        for caller in [
+            project_a.as_ref(),
+            project_b.as_ref(),
+            project_c.as_ref(),
+            None,
+        ] {
+            for (row, reference) in [(&newer, &newer_ref), (&older, &older_ref)] {
+                assert_eq!(
+                    resolve_reconnect_target(
+                        &single_project_agents,
+                        &BTreeMap::new(),
+                        reference,
+                        caller,
+                        false,
+                    ),
+                    ReconnectLookup::Found(row),
+                    "row reference `{reference}` must resolve to {} from caller {caller:?}",
+                    row.id
+                );
+            }
+        }
+
+        // 2. Two projects sharing a name (`carbon` in project A and project B):
+        // neither row may print bare `carbon` because running it from the other
+        // project or an unrelated checkout would hit the wrong session. Both
+        // emit their short id, which brings back that exact row everywhere.
+        let mut carbon_a = record("cccccccccccccccc1111111111111111", Some("conv-a"));
+        carbon_a.spec.name = "carbon".into();
+        carbon_a.status = crate::AgentStatus::Exited { code: Some(0) };
+        carbon_a.finished_at = Some(older.created_at + chrono::Duration::minutes(10));
+
+        let mut carbon_b = record("dddddddddddddddd2222222222222222", Some("conv-b"));
+        carbon_b.spec.name = "carbon".into();
+        carbon_b.status = crate::AgentStatus::Exited { code: Some(0) };
+        carbon_b.project = Some(ProjectRef::directory("/fixture/other"));
+        carbon_b.spec.workdir = Some("/fixture/other".into());
+        carbon_b.finished_at = Some(older.created_at + chrono::Duration::minutes(30));
+
+        let two_project_agents = vec![carbon_a.clone(), carbon_b.clone()];
+        let ref_a = reconnect_reference(&carbon_a, &two_project_agents, false);
+        let ref_b = reconnect_reference(&carbon_b, &two_project_agents, false);
+        assert_eq!(ref_a, carbon_a.id.short());
+        assert_eq!(ref_b, carbon_b.id.short());
+        for caller in [
+            project_a.as_ref(),
+            project_b.as_ref(),
+            project_c.as_ref(),
+            None,
+        ] {
+            for (row, reference) in [(&carbon_a, &ref_a), (&carbon_b, &ref_b)] {
+                assert_eq!(
+                    resolve_reconnect_target(
+                        &two_project_agents,
+                        &BTreeMap::new(),
+                        reference,
+                        caller,
+                        false,
+                    ),
+                    ReconnectLookup::Found(row),
+                    "two-project reference `{reference}` must resolve to {} from caller {caller:?}",
+                    row.id
+                );
+            }
+        }
     }
 }

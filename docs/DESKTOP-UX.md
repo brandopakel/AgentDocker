@@ -70,16 +70,20 @@ sending. In a small pane the feedback scrolls below the input, keeping typing
 and Send visible while every delivery action remains reachable.
 Session **Details** and expanded tool connection details show the same fix.
 Nothing is restarted or resent by opening these controls.
-Once a Claude Code session has ended, its fix is **Reconnect here**, on its row
-in the Earlier group and in its **Details**, in place of the command: it asks
-the daemon to bring the session back under its own record — its
-own tool with `--resume` and its conversation, in its own checkout, with the
-AgentDocker channel, under its name — so what was queued for it, its aliases,
+Once a Claude Code, Codex, or Antigravity CLI (macOS and Linux) session has ended
+with a resumable conversation, its fix is **Reconnect here**, on its row in the
+Earlier group (beside `Session ended · agentdocker reconnect <ref>`, switching
+`<ref>` to its short id when a newer or live session shares the name) and in its
+**Details**: it asks the daemon to bring the session back under its own record —
+its own tool resuming its conversation in its own checkout with live messages
+enabled, under its name — so what was queued for it, its aliases, roles,
 questions and cards stay its own; the daemon checks the launch against the
-record and refuses when the process is back, a checkout differs or somebody is
-attached, and the reason appears as the page's alert line. When the list shows the
-session running, its pane opens in this window and Claude's own prompt appears
-there for you to accept. While any managed channel-enabled Claude Code session
+record and refuses when the process or another live holder of that conversation
+is running, a checkout differs, unconfirmed delivery remains, or somebody is
+attached, and the reason appears as the page's alert line. When the list shows
+the session running, its embedded terminal pane opens in this window (for Claude
+Code, Claude's own channel prompt appears there for you to accept). While any
+managed channel-enabled Claude Code session
 waits for you to accept Claude's prompt (including one relaunched from a
 terminal with `agentdocker reconnect`), its row reads **Waiting for you to
 accept Claude's prompt** (amber lamp, alert tone) with an **Attach** button on
@@ -89,8 +93,11 @@ terminal in front of the prompt and never types or accepts anything for you. A
 session that ends at once stays in the list
 with its exit. A live session gets the command instead, because resuming a
 conversation a live process still holds would start a second one, and the app
-does not exit a session it does not own; where Claude Code is not installed
-here, an ended session gets the command too. One press is one resume; a second
+does not exit a session it does not own; where the tool is not installed
+here, an ended session gets `agentdocker reconnect <ref>` as a command well
+instead. Ended sessions that cannot be brought back (unsupported tool, missing
+conversation id, or Antigravity on Windows) keep **Session ended** alone with no
+**Reconnect here** button. One press is one resume; a second
 press while the first is unanswered does nothing. Nothing is sent or
 acknowledged on the session's behalf.
 
@@ -519,7 +526,7 @@ wrap as the list narrows. On a small screen they move within the same row.
 | Amber | Sent · waiting for the agent to take it · Messages may wait for its next prompt · Waits until it checks in · Waiting for its first prompt · type "ready" · Waiting for the person to stop typing · Waiting for an unsent draft in its composer · Readiness unavailable |
 | Red | Not receiving messages · Not heard from recently · Can't receive messages · Standby ended: not listening · Session ended with a delivery notice such as *2 not delivered* |
 | Red | Usage limit · Rate limit · Session budget reached · Provider credit unavailable · Provider capacity reached · Conversation context full · Provider sign-in needed · Provider unavailable · Provider availability unknown |
-| All dark | Session ended |
+| All dark | Session ended (or `Session ended · agentdocker reconnect <ref>` beside **Reconnect here** when the session can be brought back) |
 
 Standby includes its remaining or elapsed time (and a resumed Antigravity
 session with a carried standby bound shows `stands by <duration> after turn`
@@ -543,13 +550,14 @@ says (`Context 62 %`: the latest request's size against the model's
 window, an estimate from the provider's counts; nothing where no record
 says, or where the newest gives no figure because its model's window is
 unknown); the row's spoken name adds what it is doing. Sessions needing
-input appear first within each project. An ended Claude Code session that can
-come back carries **Reconnect here** on its row itself (the same action as in
-Details, which says why a session cannot be reconnected yet); while its
-resume is on its way the row says **Reconnecting…**, and once running while
-waiting for you to accept Claude's prompt it shows **Waiting for you to accept
-Claude's prompt** with an **Attach** button (putting you in front of the prompt
-without typing anything). One session is started at
+input appear first within each project. An ended Claude Code, Codex, or
+Antigravity CLI (macOS and Linux) session that can come back displays
+`Session ended · agentdocker reconnect <ref>` beside **Reconnect here** on its
+row itself (the same action as in Details, which says why a session cannot be
+reconnected yet); while its resume is on its way the row says **Reconnecting…**,
+and once running a Claude session waiting for you to accept Claude's prompt
+shows **Waiting for you to accept Claude's prompt** with an **Attach** button
+(putting you in front of the prompt without typing anything). One session is started at
 a time: while a reconnect or a launch is on its way the other **Reconnect
 here** buttons and the Launch form wait for it, and only the Launch form's own
 launch makes its button read **Launching…**. Select a row for terminal access, reply, or stop. On a narrow
