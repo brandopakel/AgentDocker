@@ -1160,10 +1160,12 @@ mod unix {
             Ok(StartDecision::StartPlain) => exec_plain(runtime, &program, &plain_args),
             Ok(StartDecision::BringBack(picked)) => {
                 let (record, all_agents) = *picked;
+                let current_project = crate::reconnect::current_project_id(&all_agents);
                 crate::reconnect::reconnect_record(
                     &client,
                     record,
                     &all_agents,
+                    current_project.as_ref(),
                     crate::reconnect::Options::default(),
                 )
                 .await
@@ -1197,10 +1199,12 @@ mod unix {
             }
             StartDecision::BringBack(picked) => {
                 let (record, all_agents) = *picked;
+                let current_project = crate::reconnect::current_project_id(&all_agents);
                 crate::reconnect::reconnect_record(
                     &client,
                     record,
                     &all_agents,
+                    current_project.as_ref(),
                     crate::reconnect::Options::default(),
                 )
                 .await?;

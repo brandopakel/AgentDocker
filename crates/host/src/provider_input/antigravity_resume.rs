@@ -208,6 +208,10 @@ pub fn plan_antigravity_reconnect(
     ];
     command.extend(agy_arguments.iter().cloned());
 
+    // Leave `spec.allow_agentdocker_tools` false on the ResumeSession request:
+    // the daemon carries the ended record's opt-in only when this request is
+    // traced to the person and drops it otherwise, whereas an explicit `true`
+    // from a non-person caller is refused as Forbidden.
     let spec = AgentSpec {
         name: previous.name.clone(),
         runtime: previous.runtime.clone(),
@@ -217,7 +221,7 @@ pub fn plan_antigravity_reconnect(
         workdir: previous.workdir.clone(),
         env: previous.env.clone(),
         tty: true,
-        allow_agentdocker_tools: previous.allow_agentdocker_tools,
+        allow_agentdocker_tools: false,
         ..Default::default()
     };
 
@@ -276,7 +280,7 @@ mod tests {
                 .unwrap();
         assert!(!plan.used_defaults);
         assert!(plan.allow_agentdocker_tools);
-        assert!(plan.spec.allow_agentdocker_tools);
+        assert!(!plan.spec.allow_agentdocker_tools);
         assert_eq!(
             plan.agy_arguments,
             [

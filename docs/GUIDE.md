@@ -20,18 +20,89 @@ If you want the reasoning instead of the instructions, read
 
 ## Install and first run
 
+Start an **Implementer** and a **Reviewer** with `agentdocker start`, pull a card,
+review the commit and check it with `agentdocker gate`.
+The [quick start](../README.md#quick-start) walks through one local change
+with tools from different vendors.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/brandopakel/AgentDocker/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+agentdocker start --help
+agentdocker runtimes    # Claude Code, Codex and Antigravity CLI are the supported tools
 ```
 
-On a Mac that installs the desktop app — with the `agentdocker` command and
+The installer selects the latest stable release. If `start` is unknown,
+check the [release notes](https://github.com/brandopakel/AgentDocker/releases)
+for a build with guided start before continuing.
+
+### Your first review
+
+For cross-vendor review, sign in to two supported tools from different vendors.
+With one tool, use two separate sessions for the same steps and both
+agents will be from the same vendor.
+Open three terminal tabs at the root of a Git repository with at least
+one commit. Check that
+`agentdocker` is on each tab’s `PATH`, the branch and folder below are new
+and `greeting.txt` does not exist. In the first tab create a worktree and a
+Ready card. Keep the printed card key.
+
+```sh
+git worktree add -b first-review ../first-review HEAD
+agentdocker task create "Add a greeting" --column ready \
+  --acceptance "greeting.txt contains just the line Hello."
+```
+
+In the second tab, change to `../first-review` and run `agentdocker start`.
+Choose **Implementer** and a tool. Review any setup it offers. Ask the
+writer to run `agentdocker task pull KEY` with the printed key, claim the
+file, make and stage the change and run `agentdocker commit -m "Add a greeting"`.
+Have it release only the file lease, run `agentdocker task move KEY review`
+and give you the full commit ID.
+
+In the third tab, stay on the original branch. Run `agentdocker start`,
+choose **Reviewer** and pick the second tool if available. Have the reviewer
+run `agentdocker task show KEY` and inspect `git show COMMIT`. Have it run
+`agentdocker verdict first-review --head COMMIT --pass` after a clean
+review, or use `--changes` with its findings. Replace `COMMIT` with the
+full ID it reviewed.
+
+Back in the first tab, check the board and the current local tip.
+If you installed the desktop app, `agentdocker ui` opens it with the same
+cards on the project’s **Board**.
+
+```sh
+agentdocker ps --project .
+agentdocker task list
+agentdocker gate first-review --head "$(git rev-parse first-review)"
+```
+
+A pass reads `gate=approved`. Another commit makes it stale. See
+[how the gate works](#board-plans-and-files) for pull requests and CI.
+
+### Installation details
+
+On a Mac the installer sets up the desktop app — with the `agentdocker` command and
 the daemon inside it — through the app's own installer, so `agentdocker desktop
 update` and rollback work from the first install; on Linux, or with
 `AGENTDOCKER_INSTALL=cli`, it puts the two commands under `~/.local/bin`. A
 release that has no desktop archive falls back to the commands and says so.
 An app not signed with a Developer ID is quarantined by macOS when downloaded:
 right-click it and choose **Open** once, or
-`xattr -dr com.apple.quarantine ~/Applications/AgentDocker.app`. From a checkout:
+`xattr -dr com.apple.quarantine ~/Applications/AgentDocker.app`.
+
+For source installs, the CLI and daemon declare Rust 1.87 as their minimum
+and the desktop app declares Rust 1.95. The checkout pins its build toolchain
+in `rust-toolchain.toml`. To install the commands from a release, replace
+`<release-tag>` with its Git tag. Use `--rev <reviewed-commit>` in place of
+`--tag <release-tag>` to select a specific commit. The `--locked` flag keeps
+dependency versions fixed.
+
+```sh
+cargo install --git https://github.com/brandopakel/AgentDocker --tag <release-tag> agentdocker --locked
+```
+
+To install from a local checkout, run the following at its root.
 
 ```sh
 cargo install --path crates/cli --locked   # agentdocker, which is also the daemon
@@ -52,8 +123,9 @@ distribution packages. Before launching an extracted archive, run `ldd` on its
 distribution. The CLI-only installer does not install the desktop or those
 libraries.
 
-On Windows x64, the preview ZIP can run portably or install for your account.
-From PowerShell in its extracted `AgentDocker` folder:
+Stable packages target macOS and Linux. For a local build of the
+[Windows port](WINDOWS-PORT.md), the following commands apply to an extracted
+package. From PowerShell in its `AgentDocker` folder:
 
 ```powershell
 .\agentdocker.exe desktop install --from . --local-preview
@@ -265,7 +337,7 @@ Then start agents from your terminal with arrow keys (macOS and Linux):
 
 ```sh
 cd <your-project>
-agentdocker                 # pick role -> tool -> inline setup if needed -> launch with idle wake
+agentdocker start           # pick role -> tool -> inline setup if needed -> launch with idle wake
 ```
 
 Optionally wire your shell so typing `claude`, `codex`, or `agy` in a project
@@ -903,8 +975,9 @@ stands and the one thing that would get it taking messages — the same fix
 `agentdocker ps --input-details`, the INPUT column's words and the desktop
 give: `agentdocker reconnect <ref>` for an ended Claude Code, Codex, or
 Antigravity CLI (macOS and Linux) session that can be brought back (`ps --all`
-reads `Session ended · agentdocker reconnect <ref>`, using `<short id>` when a
-newer or live record shares the name, and `Session ended` alone when a row
+reads `Session ended · agentdocker reconnect <ref>`, using `<short id>` when
+another project, a newer, or a live record shares the name, and `Session ended`
+alone when a row
 cannot be brought back), a live-channel reopen command for a live session
 started outside AgentDocker's channel, `agentdocker setup <runtime>`
 first for a session nothing of which ever reached AgentDocker, a live Codex from Launch agent, waiting out a provider
@@ -934,9 +1007,10 @@ messages, cards, and leases — run `agentdocker reconnect <name>` (or press
 `Bring back <name>` in `agentdocker start`). Name lookup checks the current
 project first; when several ended sessions share a name, the newest
 reconnectable one wins and `reconnect` prints `Bringing back <name> (<short id>,
-ended <when>)` before starting (every older namesake's row in `ps --all` and the
-app shows `agentdocker reconnect <short id>` so each row's command targets that
-exact row). Pass `--claude <path>`, `--codex <path>`, or `--agy <path>` to
+ended <when>)` — adding `in <folder>` when the session belongs to another
+project — before starting (older namesakes, and any name shared across projects,
+show `agentdocker reconnect <short id>` in `ps --all` and the app so each row's
+command targets that exact row wherever it is run). Pass `--claude <path>`, `--codex <path>`, or `--agy <path>` to
 override the tool executable; pass `--detach` to keep a supervised session in
 the background and print its bare id on stdout with an `agentdocker attach`
 notice on stderr. On an interactive terminal, unmanaged Codex and Antigravity
@@ -2304,7 +2378,7 @@ Current behaviour that the sections above do not already state, by area.
 - **Starting or resuming by a tool's own name without idle wake.** When a session registers through its hooks outside AgentDocker's live channel — plain `claude` or `claude --resume` without the channel flag, plain `agy` or `agy --conversation` outside `agentdocker agy`, or plain `codex` / `codex resume` outside AgentDocker's launcher — its first-turn hook emits one notice inside that session (`systemMessage` rendered directly in the terminal for Claude Code and Codex; for Antigravity CLI, whose terminal UI does not render `systemMessage` or `user_markdown` directly, the hook asks the model to tell the person once in those exact words while attaching `metadata.user_markdown` for web/UI surfaces) using the same sentence and folder-prefixed command shown in `ps --input-details` and the desktop app: *"A message cannot wake this session while it is idle; it waits until you type here. To be woken by messages, quit it and run: `<command>`"* (`cd '<folder>' && claude --dangerously-load-development-channels server:agentdocker --resume <id>`, `cd '<folder>' && agentdocker agy -- --conversation <id>`, or `cd '<folder>' && agentdocker codex --resume <uuid>`). A plain `agy` resume that carried a standby bound from its previous run instead notes the bound once on its first turn: *"This session stands by for messages for `<duration>` after each turn. For wake with no limit, quit it and run: `<command>`"*. Sessions already started with their live channel (including Claude Code with the channel flag before MCP reports, `agentdocker agy` before its PTY channel binds, and managed launches) never emit this notice, and compaction does not repeat it. Every step is offered only: AgentDocker never answers a permission prompt or restarts a session for you.
 
 - **Resuming a team member.** Once a session's process has exited, bring it back on its existing record (keeping its agent id, name, roles, queued messages, cards, and leases) with no manual `register`, `role`, or card take-over:
-  - **By name (recommended for Claude Code, Codex, and Antigravity CLI on macOS and Linux):** run `agentdocker reconnect <name>` (or pick `Bring back <name>` in `agentdocker start`, or press **Reconnect here** in the desktop app). `ps --all` and the app's Earlier group show `Session ended · agentdocker reconnect <ref>` on every ended row that can be brought back (switching `<ref>` to `<short id>` when a newer or live record shares that name). On an interactive terminal, unmanaged Codex and Antigravity sessions open in their own full-screen terminal on AgentDocker's live channel (a foreground reconnect ends when that terminal closes); Claude Code and previously supervised records relaunch under the daemon and immediately attach (`--detach` keeps them running in the background). Recorded launch options carry over without replaying earlier prompts (Codex's `--yolo` and permission settings restore from its saved conversation rollout on foreground reconnect and pass directly on supervised reconnect; managed Antigravity reconnect sends AgentDocker's fixed resume-standby prompt, which appears in the transcript).
+  - **By name (recommended for Claude Code, Codex, and Antigravity CLI on macOS and Linux):** run `agentdocker reconnect <name>` (or pick `Bring back <name>` in `agentdocker start`, or press **Reconnect here** in the desktop app). `ps --all` and the app's Earlier group show `Session ended · agentdocker reconnect <ref>` on every ended row that can be brought back (switching `<ref>` to `<short id>` when another project, a newer, or a live record shares that name). On an interactive terminal, unmanaged Codex and Antigravity sessions open in their own full-screen terminal on AgentDocker's live channel (a foreground reconnect ends when that terminal closes); Claude Code and previously supervised records relaunch under the daemon and immediately attach (`--detach` keeps them running in the background). Recorded launch options carry over without replaying earlier prompts (Codex's `--yolo` and permission settings restore from its saved conversation rollout on foreground reconnect and pass directly on supervised reconnect; managed Antigravity reconnect sends AgentDocker's fixed resume-standby prompt, which appears in the transcript; a non-person reconnect drops `--allow-agentdocker-tools` and says so on stderr).
   - **Manual tool-specific resume fallback (same checkout):**
     - **Claude Code:** `claude --resume <session-id>` (or `-r <id>`, `--resume=<id>`, bare `--resume` picker, `--continue` / `-c`, or `--from-pr`).
     - **Codex:** `agentdocker codex --resume <thread-id>` (or plain `codex resume <thread-id>`, `codex resume --last`, bare `codex resume`).

@@ -271,37 +271,30 @@ pub fn decide_among<'a>(
     now: DateTime<Utc>,
 ) -> Decision {
     let all: Vec<_> = agents.into_iter().collect();
-    let blocked = provider_issue(agent, all.iter().copied());
-    if agent.status.is_live() {
-        return decide_with(agent, now, blocked, &[], &|word| {
-            repairs::shadowed(agent, word, all.iter().copied())
-        });
-    }
-    let records: Vec<_> = all.into_iter().cloned().collect();
-    decide_with(agent, now, blocked, &records, &|_| false)
+    decide_in(agent, all.iter().copied(), now, |_| false)
 }
 
 /// The complete list reply, including retired identities. Only an exact
 /// alias shadows a reference. Aliases do not take part in prefix matching.
-pub fn decide_in(
+pub fn decide_in<'a>(
     agent: &AgentRecord,
-    agents: &[AgentRecord],
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
     now: DateTime<Utc>,
     alias_shadows: impl Fn(&str) -> bool,
 ) -> Decision {
-    let blocked = provider_issue(agent, agents);
-    decide_with(agent, now, blocked, agents, &|word| {
-        alias_shadows(word) || repairs::shadowed(agent, word, agents.iter())
+    let blocked = provider_issue(agent, agents.clone());
+    decide_with(agent, now, blocked, agents.clone(), &|word| {
+        alias_shadows(word) || repairs::shadowed(agent, word, agents.clone().into_iter())
     })
 }
 
 /// A send already has the provider block and the authoritative registry.
 /// Only look up a live target if this decision actually names one.
-pub fn decide_with(
+pub fn decide_with<'a>(
     agent: &AgentRecord,
     now: DateTime<Utc>,
     provider_block: Option<ProviderIssueKind>,
-    agents: &[AgentRecord],
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
     shadowed: &dyn Fn(&str) -> bool,
 ) -> Decision {
     let state = state(agent, now, provider_block);
@@ -371,7 +364,10 @@ pub fn attach_command(agent: &AgentRecord) -> String {
 /// its name when unambiguous within `agents`, otherwise its short id. Returns
 /// `None` if either the record's id or resolved reference contains non-plain
 /// shell characters.
-pub fn reconnect_command(agent: &AgentRecord, agents: &[AgentRecord]) -> Option<String> {
+pub fn reconnect_command<'a>(
+    agent: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
+) -> Option<String> {
     if !crate::identity::plain_session_id(agent.id.as_str()) {
         return None;
     }
@@ -707,10 +703,10 @@ fn state(
     }
 }
 
-fn fix_among(
+fn fix_among<'a>(
     agent: &AgentRecord,
     state: State,
-    agents: &[AgentRecord],
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
     shadowed: &dyn Fn(&str) -> bool,
 ) -> Fix {
     let target = || repairs::live_target(agent, shadowed);
@@ -727,7 +723,18 @@ fn fix_among(
                 }
             })
         } else if relaunches_here(agent) {
-            target().map(|word| Fix::Reconnect {
+            // Reconnect scopes names to the caller's project. Even an ended
+            // namesake there could win over this live session elsewhere.
+            repairs::live_target(agent, &|word| {
+                shadowed(word)
+                    || (word == agent.spec.name
+                        && !crate::identity::reconnect_name_resolves(
+                            agent,
+                            agents.clone(),
+                            cfg!(windows),
+                        ))
+            })
+            .map(|word| Fix::Reconnect {
                 via_daemon: true,
                 command: format!("agentdocker reconnect {word}"),
             })
@@ -739,8 +746,8 @@ fn fix_among(
     // Antigravity CLI on Unix, with a known conversation and no live duplicate),
     // the one command on every surface is `agentdocker reconnect <ref>`.
     let ended_reconnect = || {
-        if can_bring_back_on(agent, agents.iter(), cfg!(windows)) {
-            reconnect_command(agent, agents).map(|command| Fix::Reconnect {
+        if can_bring_back_on(agent, agents.clone(), cfg!(windows)) {
+            reconnect_command(agent, agents.clone()).map(|command| Fix::Reconnect {
                 command,
                 via_daemon: true,
             })
@@ -1173,9 +1180,12 @@ mod tests {
         let resume = || Fix::CodexResume {
             session: "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
         };
-        let reconnect_by_name = |agent: &AgentRecord| Fix::Reconnect {
+        // `decide` has no record list to verify name uniqueness, so it falls
+        // back safely to the short id (while `decide_among` with the record
+        // list emits the bare name when unique in its project).
+        let reconnect_by_id = |agent: &AgentRecord| Fix::Reconnect {
             via_daemon: true,
-            command: format!("agentdocker reconnect {}", agent.spec.name),
+            command: format!("agentdocker reconnect {}", agent.id.short()),
         };
         for known in [true, false] {
             for runtime in RUNTIMES {
@@ -1202,9 +1212,9 @@ mod tests {
                         (State::ProviderBlocked(_), ..) => Fix::WaitForProvider,
                         (State::Paused, ..) => Fix::ReviewDelivery,
                         (State::AwaitsCheckIn, ..) => Fix::WaitForCheckIn,
-                        (State::Ended, "claude-code" | "codex", true) => reconnect_by_name(&agent),
+                        (State::Ended, "claude-code" | "codex", true) => reconnect_by_id(&agent),
                         (State::Ended, "antigravity", true) if !cfg!(windows) => {
-                            reconnect_by_name(&agent)
+                            reconnect_by_id(&agent)
                         }
                         (State::Ended, ..) => Fix::None,
                         (State::Unreachable, "claude-code" | "opencode" | "antigravity", _) => {
@@ -1363,17 +1373,33 @@ mod tests {
                     decide(&plain, now, None).fix,
                     Fix::Reconnect {
                         via_daemon: true,
+                        command: format!("agentdocker reconnect {}", plain.id.short())
+                    },
+                    "ended unmanaged codex without record list falls back safely to short id"
+                );
+                assert_eq!(
+                    decide_among(&plain, std::slice::from_ref(&plain), now).fix,
+                    Fix::Reconnect {
+                        via_daemon: true,
                         command: "agentdocker reconnect codex-1".into()
                     },
-                    "ended unmanaged codex reconnects by name"
+                    "ended unmanaged codex reconnects by name when unique in record list"
                 );
                 assert_eq!(
                     decide(&managed, now, None).fix,
                     Fix::Reconnect {
                         via_daemon: true,
+                        command: format!("agentdocker reconnect {}", managed.id.short())
+                    },
+                    "ended managed codex without record list falls back safely to short id"
+                );
+                assert_eq!(
+                    decide_among(&managed, std::slice::from_ref(&managed), now).fix,
+                    Fix::Reconnect {
+                        via_daemon: true,
                         command: "agentdocker reconnect codex-1".into()
                     },
-                    "ended managed codex reconnects by name"
+                    "ended managed codex reconnects by name when unique in record list"
                 );
                 // Unconfirmed delivery keeps an ended bound Codex from offering reconnect.
                 assert_eq!(
@@ -1407,9 +1433,17 @@ mod tests {
             decide(&managed, now, None).fix,
             Fix::Reconnect {
                 via_daemon: true,
+                command: format!("agentdocker reconnect {}", managed.id.short())
+            },
+            "back under its own record through the daemon (short id without record list)"
+        );
+        assert_eq!(
+            decide_among(&managed, std::slice::from_ref(&managed), now).fix,
+            Fix::Reconnect {
+                via_daemon: true,
                 command: "agentdocker reconnect claude-code-1".into()
             },
-            "back under its own record through the daemon"
+            "back under its own record by name when unique in record list"
         );
         let mut bound = plain.clone();
         bound.input_binding = Some(binding(&plain));
@@ -1526,14 +1560,14 @@ mod tests {
         assert!(is_deaf_typed_launch(&agent, &plain));
         assert!(fix_notice(&plain).is_some());
         agent.managed = true;
-        let live = decide(&agent, now, None);
+        let live = decide_among(&agent, std::slice::from_ref(&agent), now);
         let step = live.person_action("claude-code", &agent.spec.name).unwrap();
         assert!(step.contains("agentdocker reconnect claude-code-1"));
         assert!(step.contains("consent"));
         assert!(!is_deaf_typed_launch(&agent, &live));
         assert!(fix_notice(&live).is_none());
         agent.status = AgentStatus::Exited { code: None };
-        let ended = decide(&agent, now, None);
+        let ended = decide_among(&agent, std::slice::from_ref(&agent), now);
         assert_eq!(ended.fix, live.fix);
         assert!(
             ended
@@ -1607,7 +1641,9 @@ mod tests {
         let mut b = a.clone();
         b.id = "0123456789abffff0123456789abcdef".into();
         let check = |a: &AgentRecord, others: &[AgentRecord], alias: &str, expected: &str| {
-            let decision = decide_in(a, others, now, |word| word == alias);
+            let decision = decide_in(a, std::iter::once(a).chain(others), now, |word| {
+                word == alias
+            });
             assert_eq!(
                 decision.command("claude-code").unwrap(),
                 format!("agentdocker reconnect {expected}")
@@ -1623,6 +1659,15 @@ mod tests {
         );
         b.status = AgentStatus::Exited { code: None };
         check(&a, std::slice::from_ref(&b), "", "writer");
+        b.project = Some(crate::ProjectRef::directory("/work/other"));
+        check(&a, std::slice::from_ref(&b), "", "0123456789abc");
+        // The fallback would be identical to the ambiguous name. The
+        // next character must disambiguate even with no other id collision.
+        let mut namesake = b.clone();
+        namesake.id = "ffffffffffff0123456789abcdef0123".into();
+        a.spec.name = a.id.short().to_owned();
+        namesake.spec.name.clone_from(&a.spec.name);
+        check(&a, &[namesake], "", "0123456789abc");
         a.spec.name = b.id.to_string();
         check(&a, std::slice::from_ref(&b), "", "0123456789abc");
         a.spec.name = "bad; name".into();

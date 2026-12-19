@@ -5618,16 +5618,17 @@ impl App {
         &self,
         agent: &agentdocker_core::AgentRecord,
     ) -> Option<String> {
-        if let agentdocker_core::identity::ReconnectSupport::Unsupported(reason) =
-            agentdocker_core::identity::reconnect_support(&agent.spec.runtime)
-        {
-            return Some(reason);
-        }
-        if agent.host != "local" || agent.container.is_some() {
-            return Some(
-                "Only a session on this host, outside a container, can be reconnected here."
-                    .to_owned(),
-            );
+        use agentdocker_core::identity::RelaunchBlocker;
+        let record_blocker = agentdocker_core::identity::relaunch_record_blocker(agent);
+        match &record_blocker {
+            Some(RelaunchBlocker::UnsupportedRuntime(reason)) => return Some(reason.clone()),
+            Some(RelaunchBlocker::NotLocal) => {
+                return Some(
+                    "Only a session on this host, outside a container, can be reconnected here."
+                        .to_owned(),
+                );
+            }
+            _ => {}
         }
         if agent.status.is_live() {
             return Some(
@@ -5642,50 +5643,33 @@ impl App {
                 holder,
             ));
         }
-        let Some(session) =
-            agentdocker_core::identity::resumed_session_id(agent).filter(|id| !id.is_empty())
-        else {
-            return Some("This session has no conversation id to resume.".to_owned());
-        };
-        if !agentdocker_core::identity::plain_session_id(session) {
-            return Some("This session's conversation id is not a plain identifier.".to_owned());
-        }
-        if agent.spec.runtime == "codex"
-            && !agentdocker_core::identity::is_valid_codex_conversation(session)
-        {
-            return Some("This Codex session's conversation id is not a valid UUID.".to_owned());
-        }
-        if agent.spec.workdir.is_none() {
-            return Some("This session has no checkout to resume in.".to_owned());
-        }
-        match agent.spec.runtime.as_str() {
-            "claude-code" if agent.input_binding.is_some() => {
-                return Some(
-                    "This session still has an input binding; release it first.".to_owned(),
-                );
-            }
-            "antigravity"
-                if agent
-                    .input_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.launch.is_some()) =>
-            {
-                return Some(
-                    "This session still has an input binding; release it first.".to_owned(),
-                );
-            }
-            "codex"
-                if agent
-                    .input_binding
-                    .as_ref()
-                    .is_some_and(|binding| !binding.uncertain.is_empty()) =>
-            {
-                return Some(
+        if let Some(blocker) = record_blocker {
+            return Some(match blocker {
+                RelaunchBlocker::UnsupportedRuntime(reason) => reason,
+                RelaunchBlocker::NotLocal => {
+                    "Only a session on this host, outside a container, can be reconnected here."
+                        .to_owned()
+                }
+                RelaunchBlocker::InputBindingPresent => {
+                    "This session still has an input binding; release it first.".to_owned()
+                }
+                RelaunchBlocker::UncertainDelivery => {
                     "This session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it."
-                        .to_owned(),
-                );
-            }
-            _ => {}
+                        .to_owned()
+                }
+                RelaunchBlocker::MissingConversation => {
+                    "This session has no conversation id to resume.".to_owned()
+                }
+                RelaunchBlocker::NonPlainConversation => {
+                    "This session's conversation id is not a plain identifier.".to_owned()
+                }
+                RelaunchBlocker::InvalidCodexConversation => {
+                    "This Codex session's conversation id is not a valid UUID.".to_owned()
+                }
+                RelaunchBlocker::MissingWorkdir => {
+                    "This session has no checkout to resume in.".to_owned()
+                }
+            });
         }
         let has_recorded_program = match agent.spec.runtime.as_str() {
             "codex" => {

@@ -7610,6 +7610,13 @@ impl State {
             let issue = self.registry.get(id).map_or_else(
                 || Some(agentdocker_core::RecipientReadiness::unknown(id.clone())),
                 |agent| {
+                    if !agent.status.is_live() {
+                        return agentdocker_core::RecipientReadiness::for_agent_among(
+                            agent,
+                            self.registry.all(),
+                            now,
+                        );
+                    }
                     let blocked = agentdocker_core::readiness::provider_issue(
                         agent,
                         blocked_sources.iter().copied(),
@@ -7618,7 +7625,7 @@ impl State {
                         agent,
                         now,
                         blocked,
-                        &[],
+                        self.registry.all(),
                         &|word| self.registry.resolve(word).as_ref().ok() != Some(&agent.id),
                     );
                     agentdocker_core::RecipientReadiness::from_decision(agent, &decision)

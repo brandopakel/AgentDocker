@@ -272,12 +272,40 @@ impl Daemon {
         let session = agentdocker_core::identity::resumed_session_id(&ended)
             .unwrap_or_default()
             .to_owned();
+        // Who is asking NOW: read `launched_by` from the incoming request's own
+        // labels BEFORE merging `ended.spec.labels`. The server strips client
+        // labels and `mark_launcher` sets `launched_by=user` only when this
+        // request is traced to the person, so a non-person relaunch never
+        // inherits the ended record's `launched_by=user` or tool opt-in.
+        let request_launched_by = spec
+            .labels
+            .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
+            .cloned();
+        let requester_is_person = request_launched_by.as_deref() == Some(agentdocker_core::HUMAN);
+        if !requester_is_person && spec.allow_agentdocker_tools {
+            return Response::error(
+                ErrorCode::Forbidden,
+                "only the person allows AgentDocker's own tools in an Antigravity session, on a launch of their own",
+            );
+        }
+        let allow_agentdocker_tools = ended.spec.runtime == "antigravity"
+            && requester_is_person
+            && (spec.allow_agentdocker_tools || ended.spec.allow_agentdocker_tools);
+
         // The record as it returns: the launch's command, environment and
         // terminal, its own name, labels, project and checkout, nothing of
         // the old process or dead input binding, and supervised from here on.
         let mut record = ended.clone();
         let mut labels = ended.spec.labels.clone();
         labels.extend(spec.labels.clone());
+        match request_launched_by {
+            Some(by) => {
+                labels.insert(agentdocker_core::agent::LAUNCHED_BY_LABEL.to_owned(), by);
+            }
+            None => {
+                labels.remove(agentdocker_core::agent::LAUNCHED_BY_LABEL);
+            }
+        }
         if let Some(original) = original_session {
             labels.insert("session_id".to_owned(), original);
         } else if !session.is_empty() {
@@ -287,20 +315,6 @@ impl Daemon {
         // launch's generated-name label must not relabel a chosen one.
         if let Some(kind) = ended.spec.labels.get(agentdocker_core::agent::NAME_LABEL) {
             labels.insert(agentdocker_core::agent::NAME_LABEL.to_owned(), kind.clone());
-        }
-        let allow_agentdocker_tools = (spec.allow_agentdocker_tools
-            || ended.spec.allow_agentdocker_tools)
-            && ended.spec.runtime == "antigravity";
-        if allow_agentdocker_tools
-            && labels
-                .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
-                .map(String::as_str)
-                != Some(agentdocker_core::HUMAN)
-        {
-            return Response::error(
-                ErrorCode::Forbidden,
-                "only the person allows AgentDocker's own tools in an Antigravity session, on a launch of their own",
-            );
         }
         record.spec = AgentSpec {
             name: ended.spec.name.clone(),

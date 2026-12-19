@@ -6751,7 +6751,12 @@ mod tests {
                 agent_fix(&agent, std::slice::from_ref(&agent), &SessionAliases::new()),
             );
             if block.is_none() {
-                let expected = match decision.fix {
+                let among = agentdocker_core::readiness::decide_among(
+                    &agent,
+                    std::slice::from_ref(&agent),
+                    now,
+                );
+                let expected = match among.fix {
                     agentdocker_core::readiness::Fix::None => Value::Null,
                     ref fix => json!(fix),
                 };

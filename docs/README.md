@@ -4,6 +4,11 @@ What each document is for.
 
 ## Using it
 
+Start an **Implementer** and a **Reviewer** with `agentdocker start`, pull a card,
+review the commit and check it with `agentdocker gate`.
+Follow the [quick start](../README.md#quick-start) or the
+[first review in the guide](GUIDE.md#your-first-review).
+
 - [Root README](../README.md) — what it is, install, quick start, known limitations, how to report.
 - [Guide](GUIDE.md) — every command, tool and screen, with recipes.
 - [Desktop UX](DESKTOP-UX.md) — the app screen by screen: what every control does and will not claim.

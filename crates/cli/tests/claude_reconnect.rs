@@ -334,12 +334,12 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     let newer = make_codex(new_uuid, 5);
     let worker = serve_many(&socket, vec![older, newer.clone()], 2);
     let output = cli(root.path(), &socket, &["reconnect", "codex", "--detach"]);
-    let requests = worker.join().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let requests = worker.join().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         newer.id.as_str()
@@ -357,13 +357,20 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
             .any(|w| w == "sandbox_mode=\"danger-full-access\"")
     );
 
-    // 2. Antigravity detached reconnect resumes /clear conversation and preserves allow_agentdocker_tools.
+    // 2. Antigravity detached reconnect resumes /clear conversation, preserves recorded program,
+    //    leaves spec.allow_agentdocker_tools false (so daemon carries it only for the person),
+    //    and reports on stderr when the daemon drops --allow-agentdocker-tools.
     let socket_agy = root.path().join("d-agy.sock");
+    let fake_agy = root.path().join("recorded-agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_agy_str = fake_agy.to_string_lossy().into_owned();
     let mut agy_spec = AgentSpec {
         name: "neon".into(),
         runtime: "antigravity".into(),
         command: vec![
-            "/opt/agy".into(),
+            fake_agy_str.clone(),
             "--model".into(),
             "gemini-example-high".into(),
         ],
@@ -381,21 +388,69 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     agy.finished_at = Some(now - chrono::Duration::minutes(3));
     let worker = serve(&socket_agy, agy.clone(), 2);
     let output = cli(root.path(), &socket_agy, &["reconnect", "neon", "--detach"]);
-    let requests = worker.join().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let requests = worker.join().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         agy.id.as_str()
     );
+    let agy_stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !agy_stderr.contains("dropped --allow-agentdocker-tools"),
+        "person-carried opt-in must not print drop note: {agy_stderr}"
+    );
     assert_eq!(requests[1]["op"], "resume_session");
-    assert_eq!(requests[1]["spec"]["allow_agentdocker_tools"], true);
+    assert_eq!(
+        requests[1]["spec"].get("allow_agentdocker_tools"),
+        None,
+        "CLI must not set allow_agentdocker_tools=true on ResumeSession; daemon carries it only for the person"
+    );
     let agy_cmd = requests[1]["spec"]["command"].as_array().unwrap();
     assert!(agy_cmd.iter().any(|w| w == "--managed-program"));
+    assert!(agy_cmd.iter().any(|w| w == fake_agy_str.as_str()));
     assert!(agy_cmd.iter().any(|w| w == "conv-after-clear"));
+
+    // 2b. When the daemon drops allow_agentdocker_tools (non-person reconnect), stderr says so.
+    let socket_agy_drop = root.path().join("d-agy-drop.sock");
+    let listener = UnixListener::bind(&socket_agy_drop).unwrap();
+    let agy_listed = agy.clone();
+    let mut agy_dropped = agy.clone();
+    agy_dropped.spec.allow_agentdocker_tools = false;
+    let drop_worker = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut input)
+                .unwrap();
+            let req: Value = serde_json::from_str(&input).unwrap();
+            let reply = match req["op"].as_str() {
+                Some("list") => json!({"type": "agents", "agents": [agy_listed], "unadopted": []}),
+                _ => json!({"type": "agent", "agent": agy_dropped}),
+            };
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+    let output = cli(
+        root.path(),
+        &socket_agy_drop,
+        &["reconnect", "neon", "--detach"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop_worker.join().unwrap();
+    let drop_stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        drop_stderr.contains("dropped --allow-agentdocker-tools"),
+        "non-person drop must say so on stderr: {drop_stderr}"
+    );
 
     // 3. Unsupported runtime refuses naming tool & alternatives with zero board card keys.
     let socket_oc = root.path().join("d-oc.sock");
@@ -407,7 +462,7 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     };
     oc_spec.labels.insert("session_id".into(), "oc-conv".into());
     let mut oc = AgentRecord::new(oc_spec, false, now - chrono::Duration::minutes(10));
-    oc.project = Some(project);
+    oc.project = Some(project.clone());
     oc.status = AgentStatus::Exited { code: Some(0) };
     let worker = serve(&socket_oc, oc, 1);
     let output = cli(root.path(), &socket_oc, &["reconnect", "oc-1"]);
@@ -420,6 +475,104 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     assert!(
         !err.contains("AD-"),
         "no card keys in binary refusal: {err}"
+    );
+    assert_eq!(requests.len(), 1);
+
+    // 4. Cross-project reconnect names the target project's folder before starting.
+    let other_dir = root.path().join("other-project");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_project = agentdocker_core::ProjectRef::directory(&other_dir);
+    let mut other_spec = AgentSpec {
+        name: "carbon".into(),
+        runtime: "codex".into(),
+        command: vec!["/opt/codex".into()],
+        workdir: Some(other_dir.clone()),
+        ..Default::default()
+    };
+    other_spec
+        .labels
+        .insert("session_id".into(), new_uuid.into());
+    let mut other_carbon = AgentRecord::new(other_spec, false, now - chrono::Duration::minutes(15));
+    other_carbon.project = Some(other_project);
+    other_carbon.status = AgentStatus::Exited { code: Some(0) };
+    other_carbon.finished_at = Some(now - chrono::Duration::minutes(2));
+    let socket_cross = root.path().join("d-cross.sock");
+    let worker = serve(&socket_cross, other_carbon.clone(), 2);
+    let output = cli(
+        root.path(),
+        &socket_cross,
+        &["reconnect", "carbon", "--detach"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = worker.join().unwrap();
+    let cross_stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        cross_stderr.contains(&format!(
+            "Bringing back carbon ({}, in {},",
+            other_carbon.id.short(),
+            other_dir.display()
+        )),
+        "cross-project reconnect must name the other project folder: {cross_stderr}"
+    );
+
+    // 5. `reconnect <name>` when a different conversation of that name is live must not claim
+    //    "this conversation is already live", and must point to the ended namesake's short id.
+    let mut live_carbon_spec = AgentSpec {
+        name: "carbon".into(),
+        runtime: "codex".into(),
+        command: vec!["/opt/codex".into()],
+        workdir: Some(root.path().to_path_buf()),
+        ..Default::default()
+    };
+    live_carbon_spec
+        .labels
+        .insert("session_id".into(), old_uuid.into());
+    let mut live_carbon =
+        AgentRecord::new(live_carbon_spec, false, now - chrono::Duration::minutes(10));
+    live_carbon.project = Some(project.clone());
+    live_carbon.status = AgentStatus::Running;
+    live_carbon.pid = Some(4242);
+
+    let mut ended_carbon_spec = AgentSpec {
+        name: "carbon".into(),
+        runtime: "codex".into(),
+        command: vec!["/opt/codex".into()],
+        workdir: Some(root.path().to_path_buf()),
+        ..Default::default()
+    };
+    ended_carbon_spec
+        .labels
+        .insert("session_id".into(), new_uuid.into());
+    let mut ended_carbon = AgentRecord::new(
+        ended_carbon_spec,
+        false,
+        now - chrono::Duration::minutes(40),
+    );
+    ended_carbon.project = Some(project);
+    ended_carbon.status = AgentStatus::Exited { code: Some(0) };
+    ended_carbon.finished_at = Some(now - chrono::Duration::minutes(20));
+
+    let socket_live_dup = root.path().join("d-live-dup.sock");
+    let worker = serve_many(&socket_live_dup, vec![live_carbon, ended_carbon.clone()], 1);
+    let output = cli(root.path(), &socket_live_dup, &["reconnect", "carbon"]);
+    let requests = worker.join().unwrap();
+    assert!(!output.status.success());
+    let live_err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !live_err.contains("this conversation is already live"),
+        "different-conversation live namesake must not misread as same conversation: {live_err}"
+    );
+    assert!(live_err.contains("carbon is already live"), "{live_err}");
+    assert!(
+        live_err.contains(&format!(
+            "agentdocker reconnect {}",
+            ended_carbon.id.short()
+        )),
+        "refusal must include ended namesake reconnect command: {live_err}"
     );
     assert_eq!(requests.len(), 1);
 }
