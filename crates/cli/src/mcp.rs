@@ -6693,10 +6693,16 @@ mod tests {
             let detail = &text["recipient_readiness"]["details"][0];
             assert_eq!(detail["fix"], json!(decision.fix), "{}", agent.spec.name);
             assert_eq!(detail["guidance"], guidance);
-            // An agent inspecting it is told the same fix.
+            // An agent inspecting it (with the record list) is told the same fix
+            // as `decide_among` / `RecipientReadiness::for_agent_among`.
             let brief = brief_agent(&agent, std::slice::from_ref(&agent));
             if block.is_none() {
-                let expected = match decision.fix {
+                let among = agentdocker_core::readiness::decide_among(
+                    &agent,
+                    std::slice::from_ref(&agent),
+                    now,
+                );
+                let expected = match among.fix {
                     agentdocker_core::readiness::Fix::None => Value::Null,
                     ref fix => json!(fix),
                 };
