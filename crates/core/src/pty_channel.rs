@@ -164,6 +164,8 @@ pub enum PtyScreenObservation {
     DraftPresent,
     /// Screen does not match the composer allow-list.
     Unrecognised,
+    /// The receiver is live, but has no settled frame to classify.
+    Unsettled,
     #[serde(other)]
     Unknown,
 }
@@ -235,6 +237,99 @@ pub enum PtyChannelReport {
         /// pauses with `ComposerUnrecognised` and never sends another `^U`.
         cleared_to_idle: bool,
     },
+}
+
+/// The last state the PTY owner sent. Output can keep arriving faster than
+/// the composer settles, so the receiver's clock runs independently of it.
+#[derive(Default)]
+pub struct PtyReportClock {
+    last_report_at: Option<DateTime<Utc>>,
+    screen: Option<PtyScreenObservation>,
+    typing_until: Option<DateTime<Utc>>,
+    idle_since: Option<DateTime<Utc>>,
+}
+
+impl PtyReportClock {
+    /// Record only reports the owner could actually enqueue.
+    pub fn sent(&mut self, report: &PtyChannelReport, now: DateTime<Utc>) {
+        self.last_report_at = Some(now);
+        if let PtyChannelReport::State {
+            screen,
+            typing_until,
+            idle_since,
+            ..
+        } = report
+        {
+            self.screen = Some(*screen);
+            self.typing_until = *typing_until;
+            self.idle_since = *idle_since;
+        }
+    }
+
+    fn due(&self, now: DateTime<Utc>) -> bool {
+        self.last_report_at
+            .is_none_or(|at| now - at >= Duration::seconds(30))
+    }
+
+    /// Also called just after feeding a batch of output. Never consult the
+    /// previous composer or infer a turn end from a frame still being drawn.
+    pub fn unsettled(
+        &self,
+        surface: PtyChannelSurface,
+        last_typed_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<PtyChannelReport> {
+        self.due(now).then(|| PtyChannelReport::State {
+            surface,
+            screen: PtyScreenObservation::Unsettled,
+            typing_until: typing_until(last_typed_at, now),
+            idle_since: None,
+        })
+    }
+
+    /// On a timer tick, report changes immediately and repeat stable states
+    /// often enough for both freshness and the recognition grace period.
+    pub fn on_tick(
+        &self,
+        surface: PtyChannelSurface,
+        tracker: &ComposerTracker,
+        last_typed_at: Option<DateTime<Utc>>,
+        lifecycle_allows_wake: bool,
+        paused: bool,
+        now: DateTime<Utc>,
+    ) -> Option<PtyChannelReport> {
+        let Some(screen) = tracker.observation_at(now) else {
+            return self.unsettled(surface, last_typed_at, now);
+        };
+        let typing_until = typing_until(last_typed_at, now);
+        let idle_since = tracker.idle_since(now);
+        // A freshly drawn idle composer during a turn can be the only
+        // evidence of a cancellation that ran no hook.
+        let stood_anew =
+            !lifecycle_allows_wake && idle_since.is_some() && idle_since != self.idle_since;
+        let retry = screen == PtyScreenObservation::Unrecognised
+            && !paused
+            && lifecycle_allows_wake
+            && unrecognised_report_due(self.last_report_at, now);
+        (self.screen != Some(screen)
+            || self.typing_until != typing_until
+            || stood_anew
+            || retry
+            || self.due(now))
+        .then_some(PtyChannelReport::State {
+            surface,
+            screen,
+            typing_until,
+            idle_since,
+        })
+    }
+}
+
+fn typing_until(last_typed_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    match typing::decide(last_typed_at, now) {
+        Hold::Until(until) => Some(until),
+        Hold::Deliver => None,
+    }
 }
 
 /// Outcome of acknowledging messages on a turn when a PTY channel is present.
@@ -435,7 +530,9 @@ impl PtyChannelRecord {
                             self.unrecognised_since = None;
                         }
                     }
-                    PtyScreenObservation::Unseen | PtyScreenObservation::Unknown => {}
+                    PtyScreenObservation::Unseen
+                    | PtyScreenObservation::Unsettled
+                    | PtyScreenObservation::Unknown => {}
                 }
             }
             PtyChannelReport::WakeInjected { surface, messages } => {
@@ -1513,6 +1610,9 @@ pub fn should_clear_timed_out_wake(
         Some(ScreenMatch::OurUnsubmittedWakeLine { .. })
     )
 }
+
+#[cfg(test)]
+mod heartbeat_tests;
 
 #[cfg(test)]
 mod tests {

@@ -63,7 +63,7 @@ mod unix {
 
     use agentdocker_core::pty_channel::{
         ComposerTracker, PTY_CTRL_U, PTY_WAKE_BYTES, PtyChannelReport, PtyChannelSurface,
-        PtyLifecycle, PtyScreenObservation, PtyTurnEnd, ScreenMatch, WAKE_IN_FLIGHT_TIMEOUT,
+        PtyLifecycle, PtyReportClock, PtyTurnEnd, ScreenMatch, WAKE_IN_FLIGHT_TIMEOUT,
         WakeDecision, decide_wake, derive_hook_gates, should_clear_timed_out_wake,
     };
     use agentdocker_core::{
@@ -125,6 +125,31 @@ mod unix {
         /// answered `Ok`. A reading of `wake_in_flight_on_record` says nothing
         /// about a wake whose report the daemon has not taken yet.
         wake_reports_applied: u64,
+    }
+
+    struct TerminalReports {
+        tx: mpsc::Sender<(DateTime<Utc>, PtyChannelReport)>,
+        clock: PtyReportClock,
+    }
+
+    impl TerminalReports {
+        fn send(&mut self, now: DateTime<Utc>, report: PtyChannelReport) {
+            // Never block the relay. If the queue is full, the next batch or
+            // tick can still send the state that is due.
+            if let Ok(permit) = self.tx.try_reserve() {
+                self.clock.sent(&report, now);
+                permit.send((now, report));
+            }
+        }
+
+        fn after_output(&mut self, now: DateTime<Utc>, last_typed_at: Option<DateTime<Utc>>) {
+            if let Some(report) =
+                self.clock
+                    .unsettled(PtyChannelSurface::TerminalWrapper, last_typed_at, now)
+            {
+                self.send(now, report);
+            }
+        }
     }
 
     /// Whether a reading says a wake would go now: mail waits, the hooks'
@@ -366,12 +391,21 @@ mod unix {
         &bytes[written.min(bytes.len())..]
     }
 
+    // A writer can keep a PTY readable forever. Return to the relay after
+    // each batch without clearing readiness until we reach WouldBlock.
+    const OUTPUT_BATCH: usize = 64 * 1024;
+
     fn read_available_nonblocking(fd: RawFd, out: &mut Vec<u8>) -> io::Result<bool> {
+        read_nonblocking(fd, out, usize::MAX)
+    }
+
+    fn read_nonblocking(fd: RawFd, out: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
         let mut buf = [0u8; 8192];
         let mut eof = false;
-        loop {
-            // SAFETY: `buf` is valid writable stack memory.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        while out.len() < limit {
+            let len = buf.len().min(limit - out.len());
+            // SAFETY: len is at most the size of this writable stack buffer.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), len) };
             if n > 0 {
                 out.extend_from_slice(&buf[..n as usize]);
             } else if n == 0 {
@@ -636,10 +670,10 @@ mod unix {
 
         let mut tracker = ComposerTracker::new(initial_size.0, initial_size.1);
         let mut last_typed_at: Option<DateTime<Utc>> = None;
-        let mut last_reported_screen: Option<PtyScreenObservation> = None;
-        let mut last_reported_typing: Option<DateTime<Utc>> = None;
-        let mut last_reported_idle_since: Option<DateTime<Utc>> = None;
-        let mut last_report_at: Option<DateTime<Utc>> = None;
+        let mut reports = TerminalReports {
+            tx: report_tx,
+            clock: PtyReportClock::default(),
+        };
         let mut wake_in_flight: Option<LocalWake> = None;
         let mut wakes_injected: u64 = 0;
         let mut ctrl_u_sent_at: Option<DateTime<Utc>> = None;
@@ -727,21 +761,31 @@ mod unix {
                         }
                     }
                 }
+                // The poller runs in this same task. Let it drain reports
+                // and complete RPCs even if output is always ready.
+                () = &mut poller_fut, if !poller_done => {
+                    poller_done = true;
+                }
                 ready = master.readable() => {
                     let mut guard = ready?;
                     out_buf.clear();
-                    match read_available_nonblocking(master_raw, &mut out_buf) {
+                    match read_nonblocking(master_raw, &mut out_buf, OUTPUT_BATCH) {
                         Ok(eof) => {
                             if !out_buf.is_empty() {
                                 let now = Utc::now();
                                 tracker.feed(&out_buf, now);
+                                if status_rx.borrow().bound {
+                                    reports.after_output(now, last_typed_at);
+                                }
                                 write_all_resilient(&mut user_out_file, &out_buf)?;
                             }
                             if eof {
                                 let status = tokio::task::block_in_place(|| child.wait())?;
                                 break status;
                             }
-                            guard.clear_ready();
+                            if out_buf.len() < OUTPUT_BATCH {
+                                guard.clear_ready();
+                            }
                         }
                         Err(_) => {
                             guard.clear_ready();
@@ -855,14 +899,13 @@ mod unix {
                             injected_at: now,
                             seq: wakes_injected,
                         });
-                        last_report_at = Some(now);
-                        let _ = report_tx.try_send((
+                        reports.send(
                             now,
                             PtyChannelReport::WakeInjected {
                                 surface: PtyChannelSurface::TerminalWrapper,
                                 messages: verified.deliverable_messages,
                             },
-                        ));
+                        );
                     }
                 }
                 _ = tick.tick() => {
@@ -919,14 +962,13 @@ mod unix {
                             );
                             wake_in_flight = None;
                             ctrl_u_sent_at = None;
-                            last_report_at = Some(now);
-                            let _ = report_tx.try_send((
+                            reports.send(
                                 now,
                                 PtyChannelReport::WakeTimedOut {
                                     surface: PtyChannelSurface::TerminalWrapper,
                                     cleared_to_idle: cleared,
                                 },
-                            ));
+                            );
                         }
                         continue;
                     }
@@ -957,14 +999,13 @@ mod unix {
                                 Some(ScreenMatch::EmptyIdle { .. })
                             );
                             wake_in_flight = None;
-                            last_report_at = Some(now);
-                            let _ = report_tx.try_send((
+                            reports.send(
                                 now,
                                 PtyChannelReport::WakeTimedOut {
                                     surface: PtyChannelSurface::TerminalWrapper,
                                     cleared_to_idle: cleared,
                                 },
-                            ));
+                            );
                         }
                         continue;
                     }
@@ -976,8 +1017,7 @@ mod unix {
                         let since = *orphan_wake_since.get_or_insert(now);
                         if now - since >= WAKE_IN_FLIGHT_TIMEOUT {
                             orphan_wake_since = None;
-                            last_report_at = Some(now);
-                            let _ = report_tx.try_send((
+                            reports.send(
                                 now,
                                 PtyChannelReport::WakeTimedOut {
                                     surface: PtyChannelSurface::TerminalWrapper,
@@ -986,54 +1026,22 @@ mod unix {
                                         Some(ScreenMatch::EmptyIdle { .. })
                                     ),
                                 },
-                            ));
+                            );
                         }
                     } else {
                         orphan_wake_since = None;
                     }
 
                     if poller.bound {
-                        let typing_until = match agentdocker_core::typing::decide(last_typed_at, now) {
-                            agentdocker_core::typing::Hold::Until(until) => Some(until),
-                            agentdocker_core::typing::Hold::Deliver => None,
-                        };
-                        if let Some(screen) = tracker.observation_at(now) {
-                            let heartbeat_due = last_report_at
-                                .is_none_or(|at| now - at >= chrono::Duration::seconds(30));
-                            let unrecognised_tick = screen == PtyScreenObservation::Unrecognised
-                                && !poller.paused
-                                && poller.lifecycle_allows_wake
-                                && agentdocker_core::pty_channel::unrecognised_report_due(
-                                    last_report_at,
-                                    now,
-                                );
-                            // While the hooks say a turn runs, an idle composer
-                            // drawn anew is news: it is how a cancelled turn,
-                            // which ends with no hook, is known.
-                            let idle_since = tracker.idle_since(now);
-                            let stood_anew = !poller.lifecycle_allows_wake
-                                && idle_since.is_some()
-                                && idle_since != last_reported_idle_since;
-                            if last_reported_screen != Some(screen)
-                                || last_reported_typing != typing_until
-                                || unrecognised_tick
-                                || stood_anew
-                                || heartbeat_due
-                            {
-                                last_reported_screen = Some(screen);
-                                last_reported_typing = typing_until;
-                                last_reported_idle_since = idle_since;
-                                last_report_at = Some(now);
-                                let _ = report_tx.try_send((
-                                    now,
-                                    PtyChannelReport::State {
-                                        surface: PtyChannelSurface::TerminalWrapper,
-                                        screen,
-                                        typing_until,
-                                        idle_since,
-                                    },
-                                ));
-                            }
+                        if let Some(report) = reports.clock.on_tick(
+                            PtyChannelSurface::TerminalWrapper,
+                            &tracker,
+                            last_typed_at,
+                            poller.lifecycle_allows_wake,
+                            poller.paused,
+                            now,
+                        ) {
+                            reports.send(now, report);
                         }
 
                         // Ask the poller for a fresh reading only when its last
@@ -1041,7 +1049,10 @@ mod unix {
                         if owes_wake_check(
                             poller.wake_ready,
                             wake_in_flight.is_some(),
-                            typing_until.is_none(),
+                            matches!(
+                                agentdocker_core::typing::decide(last_typed_at, now),
+                                agentdocker_core::typing::Hold::Deliver
+                            ),
                             matches!(
                                 tracker.settled_match(now),
                                 Some(ScreenMatch::EmptyIdle { .. })
@@ -1050,9 +1061,6 @@ mod unix {
                             let _ = check_req_tx.try_send(());
                         }
                     }
-                }
-                () = &mut poller_fut, if !poller_done => {
-                    poller_done = true;
                 }
             }
         };
@@ -1407,6 +1415,47 @@ mod unix {
             }
         }
 
+        #[test]
+        fn continuously_readable_output_is_batched_and_a_full_queue_does_not_lose_the_deadline() {
+            use agentdocker_core::PtyScreenObservation;
+            use std::os::unix::net::UnixStream;
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            writer.write_all(&[b'x'; 3001]).unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut reports = TerminalReports {
+                tx,
+                clock: PtyReportClock::default(),
+            };
+            let start = Utc::now();
+            let mut batch = Vec::new();
+            // No timer ticks. A single-byte limit stands in for OUTPUT_BATCH.
+            for i in 0..=3000 {
+                batch.clear();
+                assert!(!read_nonblocking(reader.as_raw_fd(), &mut batch, 1).unwrap());
+                assert_eq!(batch, b"x");
+                let now = start + chrono::Duration::milliseconds(i * 100);
+                reports.after_output(now, None);
+                if i % 300 == 0 {
+                    assert!(matches!(rx.try_recv(), Ok((at, PtyChannelReport::State {
+                        surface: PtyChannelSurface::TerminalWrapper,
+                        screen: PtyScreenObservation::Unsettled, idle_since: None, ..
+                    })) if at == now));
+                } else {
+                    assert!(rx.try_recv().is_err());
+                }
+            }
+
+            let due = start + chrono::Duration::seconds(330);
+            let permit = reports.tx.clone().try_reserve_owned().unwrap();
+            reports.after_output(due, None);
+            drop(permit);
+            reports.after_output(due, Some(due));
+            assert!(matches!(rx.try_recv(), Ok((at, PtyChannelReport::State {
+                typing_until: Some(until), ..
+            })) if at == due && until == due + agentdocker_core::typing::QUIET));
+        }
+
         fn termios_of(fd: RawFd) -> libc::termios {
             unsafe {
                 let mut t: libc::termios = std::mem::zeroed();
@@ -1440,6 +1489,7 @@ mod unix {
             record: agentdocker_core::AgentRecord,
             waiting: Vec<agentdocker_core::Envelope>,
             queue_reads: Arc<Mutex<usize>>,
+            unsettled: Arc<Mutex<usize>>,
             requests: Arc<Mutex<usize>>,
         }
 
@@ -1472,6 +1522,7 @@ mod unix {
                     record,
                     waiting: Vec::new(),
                     queue_reads: Arc::default(),
+                    unsettled: Arc::default(),
                     requests: Arc::default(),
                 }
             }
@@ -1507,6 +1558,17 @@ mod unix {
                     Request::Inspect { .. } => Response::Agent {
                         agent: self.record.clone(),
                     },
+                    Request::ReportPtyChannel {
+                        report:
+                            PtyChannelReport::State {
+                                screen: agentdocker_core::PtyScreenObservation::Unsettled,
+                                ..
+                            },
+                        ..
+                    } => {
+                        *self.unsettled.lock().unwrap() += 1;
+                        Response::Ok
+                    }
                     Request::ProviderInbox { .. } => {
                         *self.queue_reads.lock().unwrap() += 1;
                         Response::InputBatch {
@@ -1778,6 +1840,59 @@ mod unix {
                 after.c_lflag & !libc::PENDIN,
                 before.c_lflag & !libc::PENDIN
             );
+        }
+
+        // The last complete picture is a real empty composer. An unfinished
+        // escape after it must keep the gate shut even with mail and a
+        // successful heartbeat. The child checks its entire first input line.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unsettled_heartbeat_never_types_a_wake_into_the_pty() {
+            let mut outer = Pty::open().unwrap();
+            let slave = outer.take_slave().unwrap();
+            let guard = SuspendableRawMode::enter(slave.as_raw_fd()).unwrap();
+            let mut input = NonblockingInput::open(slave.as_fd()).unwrap();
+            let mut user = File::from(outer.into_master());
+            let (inner, mut child, pid, born) = spawn_pty_child(
+                r#"stty -opost && cat ../core/tests/fixtures/agy_1_5_21/idle_100x28.bin &&
+                printf '\033[' && IFS= read -r line && test "$line" = finish"#,
+            );
+            let master = inner.into_master();
+            set_nonblocking(master.as_raw_fd()).unwrap();
+            let mut daemon = CountingDaemon::idle(pid, born);
+            daemon.waiting.push(agentdocker_core::Envelope::new(
+                "peer",
+                agentdocker_core::Destination::Agent(daemon.record.id.clone()),
+                "chat",
+                serde_json::json!({"text":"hello"}),
+                None,
+                born,
+            ));
+            let relay = run_supervised_relay(
+                daemon.clone(),
+                &mut child,
+                pid,
+                born,
+                PathBuf::from("profile"),
+                guard,
+                slave.as_raw_fd(),
+                input.take_file(),
+                File::options().write(true).open("/dev/null").unwrap(),
+                File::from(master),
+                (100, 28),
+            );
+            let finish = async {
+                while *daemon.queue_reads.lock().unwrap() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                user.write_all(b"finish\n").unwrap();
+            };
+            let (exit, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(relay, finish)
+            })
+            .await
+            .unwrap();
+            assert_eq!(exit.unwrap(), 0, "the person supplied the only input");
+            assert_eq!(*daemon.unsettled.lock().unwrap(), 1);
         }
 
         /// A wrapper told to end passes the word to the CLI, waits for it to
