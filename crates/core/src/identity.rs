@@ -1629,34 +1629,34 @@ mod tests {
             }
         }
 
-        // 2. Two projects sharing a name (`carbon` in project A and project B):
-        // neither row may print bare `carbon` because running it from the other
+        // 2. Two projects sharing a name (`zindle` in project A and project B):
+        // neither row may print bare `zindle` because running it from the other
         // project or an unrelated checkout would hit the wrong session. Both
         // emit their short id, which brings back that exact row everywhere.
-        let mut carbon_a = record("cccccccccccccccc1111111111111111", Some("conv-a"));
-        carbon_a.spec.name = "carbon".into();
-        carbon_a.status = crate::AgentStatus::Exited { code: Some(0) };
-        carbon_a.finished_at = Some(older.created_at + chrono::Duration::minutes(10));
+        let mut zindle_a = record("cccccccccccccccc1111111111111111", Some("conv-a"));
+        zindle_a.spec.name = "zindle".into();
+        zindle_a.status = crate::AgentStatus::Exited { code: Some(0) };
+        zindle_a.finished_at = Some(older.created_at + chrono::Duration::minutes(10));
 
-        let mut carbon_b = record("dddddddddddddddd2222222222222222", Some("conv-b"));
-        carbon_b.spec.name = "carbon".into();
-        carbon_b.status = crate::AgentStatus::Exited { code: Some(0) };
-        carbon_b.project = Some(ProjectRef::directory("/fixture/other"));
-        carbon_b.spec.workdir = Some("/fixture/other".into());
-        carbon_b.finished_at = Some(older.created_at + chrono::Duration::minutes(30));
+        let mut zindle_b = record("dddddddddddddddd2222222222222222", Some("conv-b"));
+        zindle_b.spec.name = "zindle".into();
+        zindle_b.status = crate::AgentStatus::Exited { code: Some(0) };
+        zindle_b.project = Some(ProjectRef::directory("/fixture/other"));
+        zindle_b.spec.workdir = Some("/fixture/other".into());
+        zindle_b.finished_at = Some(older.created_at + chrono::Duration::minutes(30));
 
-        let two_project_agents = vec![carbon_a.clone(), carbon_b.clone()];
-        let ref_a = reconnect_reference(&carbon_a, &two_project_agents, false);
-        let ref_b = reconnect_reference(&carbon_b, &two_project_agents, false);
-        assert_eq!(ref_a, carbon_a.id.short());
-        assert_eq!(ref_b, carbon_b.id.short());
+        let two_project_agents = vec![zindle_a.clone(), zindle_b.clone()];
+        let ref_a = reconnect_reference(&zindle_a, &two_project_agents, false);
+        let ref_b = reconnect_reference(&zindle_b, &two_project_agents, false);
+        assert_eq!(ref_a, zindle_a.id.short());
+        assert_eq!(ref_b, zindle_b.id.short());
         for caller in [
             project_a.as_ref(),
             project_b.as_ref(),
             project_c.as_ref(),
             None,
         ] {
-            for (row, reference) in [(&carbon_a, &ref_a), (&carbon_b, &ref_b)] {
+            for (row, reference) in [(&zindle_a, &ref_a), (&zindle_b, &ref_b)] {
                 assert_eq!(
                     resolve_reconnect_target(
                         &two_project_agents,

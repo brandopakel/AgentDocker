@@ -9310,23 +9310,23 @@ mod ps_table_tests {
             },
         );
 
-        let mut carbon_a = make(
+        let mut zindle_a = make(
             "2222aaaa3333bbbb4444cccc5555dddd",
-            "carbon",
+            "zindle",
             "codex",
             Some("33333333-3333-4333-8333-333333333333"),
             Some(now - 70),
         );
-        carbon_a.project = Some(project.clone());
-        let mut carbon_b = make(
+        zindle_a.project = Some(project.clone());
+        let mut zindle_b = make(
             "3333aaaa4444bbbb5555cccc6666eeee",
-            "carbon",
+            "zindle",
             "codex",
             Some("44444444-4444-4444-8444-444444444444"),
             Some(now - 30),
         );
-        carbon_b.project = Some(ProjectRef::directory("/work/other"));
-        carbon_b.spec.workdir = Some(PathBuf::from("/work/other"));
+        zindle_b.project = Some(ProjectRef::directory("/work/other"));
+        zindle_b.spec.workdir = Some(PathBuf::from("/work/other"));
 
         let agents = vec![
             older_neon,
@@ -9336,8 +9336,8 @@ mod ps_table_tests {
             unsupported_opencode,
             sessionless_agy,
             live_plain_claude,
-            carbon_a,
-            carbon_b,
+            zindle_a,
+            zindle_b,
         ];
         let restarts = BTreeMap::new();
         let made = agent_table(
@@ -9386,23 +9386,23 @@ mod ps_table_tests {
             "cross-project namesake in project B must emit short id"
         );
         let details = readiness_details(&agents, &made.decisions);
-        let carbon_a_fix = details
+        let zindle_a_fix = details
             .iter()
             .find(|r| r.agent.as_str() == "2222aaaa3333bbbb4444cccc5555dddd")
             .and_then(|r| r.fix.as_ref());
-        let carbon_b_fix = details
+        let zindle_b_fix = details
             .iter()
             .find(|r| r.agent.as_str() == "3333aaaa4444bbbb5555cccc6666eeee")
             .and_then(|r| r.fix.as_ref());
         assert_eq!(
-            carbon_a_fix,
+            zindle_a_fix,
             Some(&agentdocker_core::readiness::Fix::Reconnect {
                 via_daemon: true,
                 command: "agentdocker reconnect 2222aaaa3333".to_owned()
             })
         );
         assert_eq!(
-            carbon_b_fix,
+            zindle_b_fix,
             Some(&agentdocker_core::readiness::Fix::Reconnect {
                 via_daemon: true,
                 command: "agentdocker reconnect 3333aaaa4444".to_owned()
