@@ -10719,7 +10719,7 @@ async fn send_readiness_reports_only_queued_recipients_and_never_receipts() {
         // to show as it is.
         assert!(matches!(
             &report.details[0].fix,
-            Some(agentdocker_core::readiness::Fix::Reconnect { command })
+            Some(agentdocker_core::readiness::Fix::Reconnect { command, .. })
                 if command.contains("claude --resume resume-session")
         ));
         assert!(
@@ -10794,6 +10794,51 @@ async fn send_readiness_reports_only_queued_recipients_and_never_receipts() {
             .cloned()
             .collect::<Vec<_>>(),
         queued
+    );
+}
+
+/// Even when the provider block index is empty, a reference in a
+/// recipient's repair must resolve against the whole registry.
+#[cfg(unix)]
+#[tokio::test]
+async fn send_readiness_standby_target_cannot_name_an_unrelated_record() {
+    let dir = TempDir::new().unwrap();
+    let daemon = open(&dir);
+    let sender = register_in(&daemon, "sender", dir.path()).await;
+    let target = register_in(&daemon, "listener", dir.path()).await;
+    let other = register_in(&daemon, "unrelated", dir.path()).await;
+    {
+        let mut state = lock(&daemon.state);
+        let a = state.registry.get_mut(&target.id).unwrap();
+        a.spec.name = other.id.to_string();
+        a.spec.runtime = "antigravity".into();
+        a.spec.labels.clear();
+        let birth = Utc::now();
+        a.process_started_at = Some(birth);
+        a.adapter_contacts.insert(
+            agentdocker_core::AdapterKind::Hooks,
+            agentdocker_core::AdapterContact {
+                process_started_at: birth,
+                observed_at: birth,
+            },
+        );
+    }
+    let Response::Sent {
+        recipient_readiness: Some(report),
+        ..
+    } = send(&daemon, sender.id.as_str(), target.id.as_str()).await
+    else {
+        panic!("send failed")
+    };
+    assert_eq!(
+        report.details[0].issue,
+        agentdocker_core::SendIssue::NoReceiver
+    );
+    assert_eq!(
+        report.details[0].fix,
+        Some(agentdocker_core::readiness::Fix::ArmStandby {
+            command: format!("agentdocker standby {} 8h", target.id.short())
+        })
     );
 }
 
@@ -19874,27 +19919,27 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
     let other_repo = dir.path().join("other-repo");
     std::fs::create_dir_all(&other_repo).unwrap();
     let canonical_other = std::fs::canonicalize(&other_repo).unwrap();
-    let mut carbon_a_spec = AgentSpec {
-        name: "carbon".into(),
+    let mut zindle_a_spec = AgentSpec {
+        name: "zindle".into(),
         runtime: "codex".into(),
         workdir: Some(canonical_repo.clone()),
         ..AgentSpec::default()
     };
-    carbon_a_spec.labels.insert(
+    zindle_a_spec.labels.insert(
         "session_id".into(),
         "aaaa1111-2222-4333-8444-555566667777".into(),
     );
-    let Response::Agent { agent: carbon_a } = daemon
+    let Response::Agent { agent: zindle_a } = daemon
         .handle(Request::Register {
-            spec: carbon_a_spec,
+            spec: zindle_a_spec,
             pid: None,
             session: None,
         })
         .await
     else {
-        panic!("register carbon_a");
+        panic!("register zindle_a");
     };
-    daemon.mark_exited(&carbon_a.id, AgentStatus::Exited { code: Some(0) });
+    daemon.mark_exited(&zindle_a.id, AgentStatus::Exited { code: Some(0) });
 
     // Alone across all projects: send readiness suggests bare name.
     let Response::Sent {
@@ -19903,7 +19948,7 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
     } = daemon
         .handle(Request::Send {
             from: agentdocker_core::HUMAN.into(),
-            to: carbon_a.id.to_string(),
+            to: zindle_a.id.to_string(),
             kind: "chat".into(),
             payload: serde_json::json!({"text": "ping unique"}),
             reply_to: None,
@@ -19912,37 +19957,38 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
         })
         .await
     else {
-        panic!("send to unique carbon");
+        panic!("send to unique zindle");
     };
     assert_eq!(
         unique_readiness.details[0].fix,
         Some(agentdocker_core::readiness::Fix::Reconnect {
-            command: "agentdocker reconnect carbon".into()
+            via_daemon: true,
+            command: "agentdocker reconnect zindle".into()
         })
     );
 
-    // Once another project also has a `carbon`, send readiness switches to short id.
-    let mut carbon_b_spec = AgentSpec {
-        name: "carbon".into(),
+    // Once another project also has a `zindle`, send readiness switches to short id.
+    let mut zindle_b_spec = AgentSpec {
+        name: "zindle".into(),
         runtime: "codex".into(),
         workdir: Some(canonical_other),
         ..AgentSpec::default()
     };
-    carbon_b_spec.labels.insert(
+    zindle_b_spec.labels.insert(
         "session_id".into(),
         "bbbb1111-2222-4333-8444-555566667777".into(),
     );
-    let Response::Agent { agent: carbon_b } = daemon
+    let Response::Agent { agent: zindle_b } = daemon
         .handle(Request::Register {
-            spec: carbon_b_spec,
+            spec: zindle_b_spec,
             pid: None,
             session: None,
         })
         .await
     else {
-        panic!("register carbon_b");
+        panic!("register zindle_b");
     };
-    daemon.mark_exited(&carbon_b.id, AgentStatus::Exited { code: Some(0) });
+    daemon.mark_exited(&zindle_b.id, AgentStatus::Exited { code: Some(0) });
 
     let Response::Sent {
         recipient_readiness: Some(colliding_readiness),
@@ -19950,7 +19996,7 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
     } = daemon
         .handle(Request::Send {
             from: agentdocker_core::HUMAN.into(),
-            to: carbon_a.id.to_string(),
+            to: zindle_a.id.to_string(),
             kind: "chat".into(),
             payload: serde_json::json!({"text": "ping colliding"}),
             reply_to: None,
@@ -19959,12 +20005,13 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
         })
         .await
     else {
-        panic!("send to colliding carbon");
+        panic!("send to colliding zindle");
     };
     assert_eq!(
         colliding_readiness.details[0].fix,
         Some(agentdocker_core::readiness::Fix::Reconnect {
-            command: format!("agentdocker reconnect {}", carbon_a.id.short())
+            via_daemon: true,
+            command: format!("agentdocker reconnect {}", zindle_a.id.short())
         })
     );
 }

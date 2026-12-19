@@ -1443,11 +1443,11 @@ are never called unreachable. Verified requires a fresh receiver report and a pr
 the same process generation. It does not confirm a particular message or
 override provider limits. Hook/MCP contact alone cannot establish idle wake.
 
-**One readiness decision.** `readiness::decide(agent, now, provider_block)`
-is the one place the provider block, the receiver evidence and the kind of
-session are put together; the send snapshot, `delivery`'s waiting states,
-`ps` (its INPUT column and `--input-details`), the MCP projections and every
-desktop surface render its result rather than assembling their own. Its
+**One readiness decision.** Core readiness combines provider
+blocks, receiver evidence and the kind of session in `readiness::decide_with`.
+`decide_in` takes the full list and alias evidence for a view. The send
+snapshot uses the registry directly. Delivery, `ps` (INPUT, repair lines and
+`--input-details`), MCP and the desktop all render the same decision. Its
 states, first match wins: *ended*; *provider blocked* (a block takes
 precedence over current receiver evidence); *paused*; *silent* (a receiver
 that reported for this process and went quiet); *unreachable*; *awaits
@@ -1458,15 +1458,35 @@ runtime:
 
 | State | Claude Code | Codex | Antigravity | OpenCode | Other runtimes |
 |---|---|---|---|---|---|
-| ended | `reconnect`: its resume command when a resumed terminal comes back under its record, `agentdocker reconnect <id>` when only the daemon can bring it back, else `none` | `codex_resume` when a resumed terminal comes back under its record, else `none` | `none` | `none` | `none` |
+| ended | `reconnect` when eligible, else `none` | `reconnect` when eligible, else `none` | `reconnect` when eligible on Unix, else `none` | `none` | `none` |
 | provider blocked | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` | `wait_for_provider` |
 | paused | `review_delivery` | `review_delivery` | `review_delivery` | `review_delivery` | `review_delivery` |
-| silent, waits for prompt | `reconnect` as above, else `setup_then_reconnect` | `start_live_channel` (`agentdocker codex --resume <uuid>`) when a terminal-resumable UUID is known, else `launch_live` | `start_live_channel` (`agentdocker agy -- --conversation <id>`, plus optional `standby_bound_secs` when armed) on Unix when a terminal-resumable conversation is known, else `none` | `none` (its plugin wakes it) | `read_inbox` |
+| silent, waits for prompt | `reconnect` as above, else `setup_then_reconnect` | `start_live_channel` (`agentdocker codex --resume <uuid>`) when a terminal-resumable UUID is known, else `launch_live` | `start_live_channel` (`agentdocker agy -- --conversation <id>`, plus optional `standby_bound_secs` when armed) on Unix when a terminal-resumable conversation is known, else `arm_standby` only for eligible waits, else `none` | `none` (its plugin wakes it) | `read_inbox` |
 | unreachable | `setup_then_reconnect` | `codex_resume` as above, else `launch_live` | `setup_then_reconnect` | `setup_then_reconnect` | `read_inbox` |
 | awaits check-in | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` | `wait_for_check_in` |
 | awaits first prompt | — | — | `type_first_prompt` | — | — |
 | awaits channel consent | `attach` (`command`: `agentdocker attach <name-or-id>`) | — | — | — | — |
-| ready | `none` | `none` | `none` | `none` | `none` |
+| standby ended | — | — | `start_live_channel` if safe, otherwise `none` with an instruction to type a line | — | — |
+| ready, standing by, held for typing or a draft | `none` | `none` | `none` | `none` | `none` |
+
+`Decision::person_action` selects one instruction from the state and fix,
+including `review_retained` when a retained delivery takes priority over a
+provider limit. Human `ps` reuses the table's decisions and clock. It writes
+at most five live instructions before the discovery, role and shell notices.
+The lookup includes filtered records and aliases. A plain name must resolve
+to this record, otherwise the ID prefix grows from 12 characters until it
+does. Conversation IDs in resume commands remain whole.
+
+MCP uses the full list and its aliases to decide fixes, including for
+`whoami` and `inspect_agent`. A single-record reply without that context
+still reports input readiness but omits `fix`. This also applies if the
+list lookup fails or the inspected record has left the project.
+
+`arm_standby` requires a runtime with `RuntimeSpec.standby` and supported
+hooks, a local unwrapped process waiting for a prompt, hook evidence for its
+current generation and no safe same-record live restart. An owned PTY, a
+binding or any existing standby setting, including zero, excludes it. The
+suggestion changes no setting, receipt, wake condition or send issue.
 
 An unreachable Claude Code session is set up first: without
 `agentdocker setup claude-code` it has no AgentDocker MCP entry, and the
@@ -1477,8 +1497,8 @@ process running it — not supervised, contained, paned, restored or bound);
 for any other, a plain resume would register a fresh record beside the one
 holding the queue. A Claude Code session AgentDocker supervised comes back
 through the daemon instead (`identity::relaunches_here`, what `resume_session`
-accepts); Codex has no such relaunch, so a supervised or bound Codex record
-gets no command. A state's label, the short hint beside a command
+accepts). Ended records use `agentdocker reconnect <ref>` when
+`identity::can_bring_back_on` allows it. A state's label, the short hint beside a command
 or button, and the long guidance all say the one fix; a desktop readiness dot
 takes its tone from the state, never from its words.
 
@@ -1510,16 +1530,19 @@ control characters removed. Each detail carries the state as its `issue`
 check-in*, *awaits first prompt* and *awaits channel consent*, which the fix tells apart; `unknown_session` for a record that is
 gone) and an optional `fix`: `{"kind": …}` with `reconnect` (and the whole
 `command` to paste, which includes a session label only when it is a bounded
-ASCII identifier, never shell syntax), `attach` (and `command`, `agentdocker
+ASCII identifier, never shell syntax, and `via_daemon` when the daemon owns
+the relaunch), `attach` (and `command`, `agentdocker
 attach <name-or-id>`), `start_live_channel` (and `command`, a folder-prefixed
 `agentdocker agy -- --conversation <id>` or `agentdocker codex --resume <uuid>`,
 plus optional positive `standby_bound_secs` when an Antigravity session carries
-a standby bound), `setup_then_reconnect`, `codex_resume`
-(and its `session`), `launch_live`, `wait_for_provider`, `review_delivery`,
-`read_inbox`, `wait_for_check_in`, `type_first_prompt` or `none`. A kind a client does not know, or
-a command or session with control characters in it (or a non-positive/invalid `standby_bound_secs`), reads as unknown and the
-client points at `ps --input-details`; a detail without `fix`, from an older
-daemon, is said without one.
+a standby bound), `arm_standby` (with `command` in the form
+`agentdocker standby <plain-reference> 8h`), `setup_then_reconnect`, `codex_resume`
+(and its `session`), `launch_live`, `wait_for_provider`, `review_delivery`, `review_retained`,
+`read_inbox`, `wait_for_check_in`, `type_first_prompt` or `none`. An unknown kind, a
+command or session containing controls or direction marks, a missing or
+malformed standby command or an invalid `standby_bound_secs` all read as
+unknown. The client points at `ps --input-details`. Older daemons can omit
+`fix` entirely.
 
 The same readiness decision (`readiness::first_turn_notice` and
 `readiness::is_deaf_typed_launch`) also drives the one-line terminal notice

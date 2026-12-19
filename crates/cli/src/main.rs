@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 
 use agentdocker_core::contest::Direction;
 use agentdocker_core::multiplexer::Session;
+use agentdocker_core::readiness::{self, Decision};
 use agentdocker_core::{
     Activity, AgentActivity, AgentRecord, AgentSpec, Contest, ContestId, DiscoveredProcess, HUMAN,
     Lease, LeaseId, LeaseMode, Measure, MessageId, Metric, Request, Response, Standing, VcsState,
@@ -3103,7 +3104,11 @@ async fn run() -> Result<()> {
                 project: project.as_deref().map(project_selector),
                 labels: parse_pairs(&labels)?,
             };
-            let Response::Agents { agents, .. } = client.call(&request).await? else {
+            let Response::Agents {
+                agents,
+                mut aliases,
+            } = client.call(&request).await?
+            else {
                 return Ok(());
             };
             // A retained quota block can originate in an ended session or
@@ -3117,7 +3122,13 @@ async fn run() -> Result<()> {
                     })
                     .await?
                 {
-                    Response::Agents { agents, .. } => Some(agents),
+                    Response::Agents {
+                        agents,
+                        aliases: all_aliases,
+                    } => {
+                        aliases = all_aliases;
+                        Some(agents)
+                    }
                     other => anyhow::bail!("unexpected input-readiness response: {other:?}"),
                 }
             } else {
@@ -3180,12 +3191,13 @@ async fn run() -> Result<()> {
             // the same instant, so the detail cannot contradict a row
             // that was printed a moment before it.
             let now = chrono::Utc::now();
-            print_agents(
+            let decisions = print_agents(
                 &Fleet {
                     agents: &agents,
                     unadopted: &unadopted,
                     activity: &activity,
                     input_sources: sources,
+                    aliases: &aliases,
                     tokens: &tokens,
                     restarts: &restarts,
                 },
@@ -3196,7 +3208,7 @@ async fn run() -> Result<()> {
                 },
             )?;
             if input_details {
-                for issue in readiness_details(&agents, sources, now) {
+                for issue in readiness_details(&agents, &decisions) {
                     if caps.human {
                         // For a person: what is said of an agent cannot
                         // break the line it is said on.
@@ -3212,46 +3224,16 @@ async fn run() -> Result<()> {
                 .iter()
                 .filter(|p| duplicate_live_holder(p, sources).is_none())
                 .count();
-            if adoptable > 0 {
-                let note = format!(
-                    "{adoptable} running agent process(es) nobody registered; `agentdocker adopt <pid>` brings one in"
-                );
-                // The same words on stderr; set back where stderr itself
-                // is a terminal with colour, whatever stdout is.
-                let stderr = out::Caps::stderr(look);
+            let stderr = out::Caps::stderr(look);
+            for note in ps_notices(
+                &agents,
+                &decisions,
+                caps.human,
+                input_details,
+                adoptable,
+                || setup::guided::shell_status().ps_footer(),
+            ) {
                 if caps.human && stderr.color {
-                    eprintln!("{}", out::paint(&note, out::FAINT, stderr));
-                } else {
-                    eprintln!("{note}");
-                }
-            }
-            let roleless = agents
-                .iter()
-                .filter(|a| {
-                    a.status.is_live()
-                        && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME
-                        && a.roles().is_empty()
-                })
-                .count();
-            if roleless > 0 && caps.human && !input_details {
-                let note = if roleless == 1 {
-                    "1 live session holds no role; `agentdocker role` assigns one".to_owned()
-                } else {
-                    format!("{roleless} live sessions hold no role; `agentdocker role` assigns one")
-                };
-                let stderr = out::Caps::stderr(look);
-                if stderr.color {
-                    eprintln!("{}", out::paint(&note, out::FAINT, stderr));
-                } else {
-                    eprintln!("{note}");
-                }
-            }
-            if caps.human
-                && has_deaf_typed_launch(&agents, sources, now)
-                && let Some(note) = setup::guided::shell_status().ps_footer()
-            {
-                let stderr = out::Caps::stderr(look);
-                if stderr.color {
                     eprintln!("{}", out::paint(&note, out::FAINT, stderr));
                 } else {
                     eprintln!("{note}");
@@ -7070,6 +7052,7 @@ struct Fleet<'a> {
     unadopted: &'a [DiscoveredProcess],
     activity: &'a [AgentActivity],
     input_sources: &'a [AgentRecord],
+    aliases: &'a BTreeMap<agentdocker_core::AgentId, agentdocker_core::AgentId>,
     tokens: &'a HashMap<String, String>,
     restarts: &'a BTreeMap<agentdocker_core::AgentId, agentdocker_core::restart::Outlook>,
 }
@@ -7082,48 +7065,106 @@ struct AgentTable {
     rows: Vec<Vec<String>>,
     tones: Vec<agentdocker_core::Tone>,
     set_back: usize,
+    decisions: Vec<Decision>,
 }
 
 /// What `ps --input-details` says under its table: each agent that
 /// cannot be told something now, at the same `now` the table was made at.
 fn readiness_details(
     agents: &[AgentRecord],
-    input_sources: &[AgentRecord],
-    now: chrono::DateTime<chrono::Utc>,
+    decisions: &[Decision],
 ) -> Vec<agentdocker_core::RecipientReadiness> {
     agents
         .iter()
-        .filter_map(|agent| {
-            agentdocker_core::RecipientReadiness::for_agent_among(agent, input_sources, now)
+        .zip(decisions)
+        .filter_map(|(agent, decision)| {
+            agentdocker_core::RecipientReadiness::from_decision(agent, decision)
         })
         .collect()
 }
 
-/// Whether at least one listed live session reads "Messages may wait for its
-/// next prompt" because it was started outside AgentDocker's live channel.
-fn has_deaf_typed_launch(
+/// In row order, using the exact decisions the table printed. Only the
+/// discovery notice also goes to a script. The shell check can read files,
+/// so defer it until a listed session needs it.
+fn ps_notices(
     agents: &[AgentRecord],
-    input_sources: &[AgentRecord],
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    agents.iter().any(|agent| {
-        let decision = agentdocker_core::readiness::decide_among(agent, input_sources, now);
-        agentdocker_core::readiness::is_deaf_typed_launch(agent, &decision)
-    })
+    decisions: &[Decision],
+    human: bool,
+    details: bool,
+    adoptable: usize,
+    shell: impl FnOnce() -> Option<String>,
+) -> Vec<String> {
+    const LIMIT: usize = 5;
+    let mut lines = Vec::new();
+    let mut live = agents
+        .iter()
+        .zip(decisions)
+        .filter(|(a, _)| a.status.is_live() && a.spec.runtime != agentdocker_core::HUMAN_RUNTIME);
+    if human && !details {
+        let mut more = 0;
+        for (agent, decision) in live.clone() {
+            let name = &agent.spec.name;
+            if let Some(step) = decision.person_action(&agent.spec.runtime, name) {
+                if lines.len() < LIMIT {
+                    lines.push(
+                        out::text::shown(&format!("{name} ({}) · {step}", agent.id.short()))
+                            .into_owned(),
+                    );
+                } else {
+                    more += 1;
+                }
+            }
+        }
+        if more > 0 {
+            let tail = if more == 1 {
+                "session needs"
+            } else {
+                "sessions need"
+            };
+            lines.push(format!(
+                "{more} more {tail} attention. Run `agentdocker ps --input-details`."
+            ));
+        }
+    }
+    if adoptable > 0 {
+        lines.push(format!(
+            "{adoptable} running agent process(es) nobody registered; `agentdocker adopt <pid>` brings one in"
+        ));
+    }
+    if human && !details {
+        let roleless = live.clone().filter(|(a, _)| a.roles().is_empty()).count();
+        if roleless > 0 {
+            let tail = if roleless == 1 {
+                "session holds"
+            } else {
+                "sessions hold"
+            };
+            lines.push(format!(
+                "{roleless} live {tail} no role; `agentdocker role` assigns one"
+            ));
+        }
+    }
+    if human
+        && live.any(|(a, d)| readiness::is_deaf_typed_launch(a, d))
+        && let Some(note) = shell()
+    {
+        lines.push(note);
+    }
+    lines
 }
 
 fn print_agents(
     fleet: &Fleet<'_>,
     now: chrono::DateTime<chrono::Utc>,
     printed: Printed<'_>,
-) -> Result<()> {
+) -> Result<Vec<Decision>> {
     let Printed { caps, unread } = printed;
     let table = agent_table(fleet, now, caps.human);
     if !caps.human {
         // What a script reads: every column, nothing set back, the same
         // bytes at a terminal as in a pipe.
         format::table(&table.headers, &table.rows);
-        return Ok(());
+        return Ok(table.decisions);
     }
     out::print(&out::views::agents(
         &table.headers,
@@ -7133,7 +7174,7 @@ fn print_agents(
         unread,
         caps,
     ))?;
-    Ok(())
+    Ok(table.decisions)
 }
 
 /// `ps`'s table from what was read, against one clock: every cell that
@@ -7144,6 +7185,7 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
         unadopted,
         activity,
         input_sources,
+        aliases,
         tokens,
         restarts,
     } = *fleet;
@@ -7178,9 +7220,18 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
             .is_some_and(|t| t.role.is_some() || t.parent.is_some())
     });
     let thread_cell = |a: &AgentRecord| thread_cell(a, agents);
-    let mut rows: Vec<Vec<String>> = agents
+    let decisions: Vec<_> = agents
         .iter()
         .map(|a| {
+            readiness::decide_in(a, input_sources, now, |word| {
+                aliases.get(&word.into()).is_some_and(|id| id != &a.id)
+            })
+        })
+        .collect();
+    let mut rows: Vec<Vec<String>> = agents
+        .iter()
+        .zip(&decisions)
+        .map(|(a, decision)| {
             let mut row = vec![
                 a.id.short().to_owned(),
                 a.spec.name.clone(),
@@ -7210,12 +7261,15 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                 if a.spec.runtime == agentdocker_core::HUMAN_RUNTIME {
                     "App inbox".into()
                 } else {
-                    let decision = agentdocker_core::readiness::decide_among(a, input_sources, now);
                     match &decision.fix {
-                        agentdocker_core::readiness::Fix::Attach { command } => {
-                            format!("{} · {command}", decision.state.label())
+                        readiness::Fix::Attach { .. } if !human => {
+                            format!(
+                                "{} · {}",
+                                decision.state.label(),
+                                readiness::attach_command(a)
+                            )
                         }
-                        agentdocker_core::readiness::Fix::Reconnect { command }
+                        agentdocker_core::readiness::Fix::Reconnect { command, .. }
                             if decision.state == agentdocker_core::readiness::State::Ended =>
                         {
                             format!("{} · {command}", decision.state.label())
@@ -7317,6 +7371,7 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
         rows,
         tones,
         set_back: first_unadopted,
+        decisions,
     }
 }
 
@@ -8767,6 +8822,7 @@ mod ps_table_tests {
                 unadopted: &[],
                 activity: &[],
                 input_sources: agents,
+                aliases: &BTreeMap::new(),
                 tokens: &HashMap::new(),
                 restarts,
             },
@@ -8860,7 +8916,7 @@ mod ps_table_tests {
             let made = table(&agents, &BTreeMap::new(), now, true);
             (
                 cell(&made, 0, "INPUT").to_owned(),
-                readiness_details(&agents, &agents, at(now)),
+                readiness_details(&agents, &made.decisions),
             )
         };
         let (input, detail) = both("2026-01-02T03:00:30Z");
@@ -8993,6 +9049,7 @@ mod ps_table_tests {
                 unadopted: &unadopted,
                 activity: &[],
                 input_sources: &agents,
+                aliases: &BTreeMap::new(),
                 tokens: &HashMap::new(),
                 restarts: &restarts,
             },
@@ -9001,6 +9058,18 @@ mod ps_table_tests {
         );
         assert_eq!(
             cell(&made, 0, "INPUT"),
+            "Waiting for you to accept Claude's prompt"
+        );
+        let notes = ps_notices(&agents, &made.decisions, true, false, 0, || None);
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|s| s.contains("agentdocker attach claude-lead"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            cell(&table(&agents, &restarts, now, false), 0, "INPUT"),
             "Waiting for you to accept Claude's prompt · agentdocker attach claude-lead"
         );
         assert_eq!(cell(&made, 2, "STATUS"), "duplicate");
@@ -9046,6 +9115,15 @@ mod ps_table_tests {
 
     #[test]
     fn has_deaf_typed_launch_matches_only_unwrapped_waiting_sessions() {
+        let has_deaf_typed_launch = |agents: &[AgentRecord], sources: &[AgentRecord], now| {
+            let decisions: Vec<_> = agents
+                .iter()
+                .map(|a| readiness::decide_among(a, sources, now))
+                .collect();
+            ps_notices(agents, &decisions, true, false, 0, || Some("shell".into()))
+                .iter()
+                .any(|s| s == "shell")
+        };
         let now = at("2026-01-02T03:05:00Z");
         let birth = at("2026-01-02T03:00:00Z");
         let checkout = if cfg!(windows) {
@@ -9232,23 +9310,23 @@ mod ps_table_tests {
             },
         );
 
-        let mut carbon_a = make(
+        let mut zindle_a = make(
             "2222aaaa3333bbbb4444cccc5555dddd",
-            "carbon",
+            "zindle",
             "codex",
             Some("33333333-3333-4333-8333-333333333333"),
             Some(now - 70),
         );
-        carbon_a.project = Some(project.clone());
-        let mut carbon_b = make(
+        zindle_a.project = Some(project.clone());
+        let mut zindle_b = make(
             "3333aaaa4444bbbb5555cccc6666eeee",
-            "carbon",
+            "zindle",
             "codex",
             Some("44444444-4444-4444-8444-444444444444"),
             Some(now - 30),
         );
-        carbon_b.project = Some(ProjectRef::directory("/work/other"));
-        carbon_b.spec.workdir = Some(PathBuf::from("/work/other"));
+        zindle_b.project = Some(ProjectRef::directory("/work/other"));
+        zindle_b.spec.workdir = Some(PathBuf::from("/work/other"));
 
         let agents = vec![
             older_neon,
@@ -9258,8 +9336,8 @@ mod ps_table_tests {
             unsupported_opencode,
             sessionless_agy,
             live_plain_claude,
-            carbon_a,
-            carbon_b,
+            zindle_a,
+            zindle_b,
         ];
         let restarts = BTreeMap::new();
         let made = agent_table(
@@ -9268,6 +9346,7 @@ mod ps_table_tests {
                 unadopted: &[],
                 activity: &[],
                 input_sources: &agents,
+                aliases: &BTreeMap::new(),
                 tokens: &HashMap::new(),
                 restarts: &restarts,
             },
@@ -9293,6 +9372,9 @@ mod ps_table_tests {
             "Messages may wait for its next prompt",
             "live plain Claude must keep its status words without inline reconnect command"
         );
+        let notes = ps_notices(&agents, &made.decisions, true, false, 0, || None).join("\n");
+        assert!(notes.contains("claude --resume conv-live-plain"), "{notes}");
+        assert!(!notes.contains("agentdocker reconnect"), "{notes}");
         assert_eq!(
             cell(&made, 7, "INPUT"),
             "Session ended · agentdocker reconnect 2222aaaa3333",
@@ -9303,24 +9385,26 @@ mod ps_table_tests {
             "Session ended · agentdocker reconnect 3333aaaa4444",
             "cross-project namesake in project B must emit short id"
         );
-        let details = readiness_details(&agents, &agents, ts(now));
-        let carbon_a_fix = details
+        let details = readiness_details(&agents, &made.decisions);
+        let zindle_a_fix = details
             .iter()
             .find(|r| r.agent.as_str() == "2222aaaa3333bbbb4444cccc5555dddd")
             .and_then(|r| r.fix.as_ref());
-        let carbon_b_fix = details
+        let zindle_b_fix = details
             .iter()
             .find(|r| r.agent.as_str() == "3333aaaa4444bbbb5555cccc6666eeee")
             .and_then(|r| r.fix.as_ref());
         assert_eq!(
-            carbon_a_fix,
+            zindle_a_fix,
             Some(&agentdocker_core::readiness::Fix::Reconnect {
+                via_daemon: true,
                 command: "agentdocker reconnect 2222aaaa3333".to_owned()
             })
         );
         assert_eq!(
-            carbon_b_fix,
+            zindle_b_fix,
             Some(&agentdocker_core::readiness::Fix::Reconnect {
+                via_daemon: true,
                 command: "agentdocker reconnect 3333aaaa4444".to_owned()
             })
         );

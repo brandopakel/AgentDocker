@@ -392,9 +392,7 @@ where
                                 .is_some();
                         if in_agent {
                             allow_tools = false;
-                            eprintln!(
-                                "Note: dropped --allow-agentdocker-tools; only the person's own launch keeps AgentDocker's tools pre-allowed."
-                            );
+                            notice_tool_approval(&record.spec.name);
                         }
                     }
                     crate::agy::run_reconnect(
@@ -419,6 +417,13 @@ where
             }
         },
     }
+}
+
+fn notice_tool_approval(name: &str) {
+    eprintln!(
+        "Brought back without --allow-agentdocker-tools: only the person's own launch lets AgentDocker's tools run without asking, so {} will ask before it uses them.",
+        crate::out::text::shown(name)
+    );
 }
 
 async fn resume_supervised_with_attach<F, Fut>(
@@ -447,9 +452,7 @@ where
                 && record.spec.allow_agentdocker_tools
                 && !agent.spec.allow_agentdocker_tools
             {
-                eprintln!(
-                    "Note: dropped --allow-agentdocker-tools; only the person's own launch keeps AgentDocker's tools pre-allowed."
-                );
+                notice_tool_approval(&agent.spec.name);
             }
             match mode {
                 ReconnectMode::SupervisedAttach => attach(agent.id.to_string()).await,

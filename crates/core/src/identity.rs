@@ -762,6 +762,26 @@ pub fn resolve_reconnect_target<'a>(
     }
 }
 
+/// Whether a reconnect by name selects this record from any project.
+/// The name can itself be the short id, so comparing the printed words
+/// cannot distinguish a safe name from a fallback.
+pub(crate) fn reconnect_name_resolves<'a>(
+    agent: &AgentRecord,
+    agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
+    windows: bool,
+) -> bool {
+    let project = agent.project.as_ref().map(ProjectRef::id);
+    plain_session_id(&agent.spec.name)
+        && agents.clone().into_iter().all(|other| {
+            other.spec.name != agent.spec.name
+                || other.project.as_ref().map(ProjectRef::id) == project
+        })
+        && matches!(
+            resolve_reconnect_target(agents, &BTreeMap::new(), &agent.spec.name, None, windows),
+            ReconnectLookup::Found(found) if found.id == agent.id
+        )
+}
+
 /// The target word shown in `agentdocker reconnect <ref>` for `agent` within
 /// `agents`: its plain name only when `agents` is non-empty, every record of
 /// that name belongs to `agent`'s project, and [`resolve_reconnect_target`] on
@@ -774,26 +794,8 @@ pub fn reconnect_reference<'a>(
     agents: impl IntoIterator<Item = &'a AgentRecord> + Clone,
     windows: bool,
 ) -> String {
-    if plain_session_id(&agent.spec.name) && agents.clone().into_iter().next().is_some() {
-        let agent_project = agent.project.as_ref().map(ProjectRef::id);
-        let all_namesakes_in_same_project = agents.clone().into_iter().all(|other| {
-            other.spec.name != agent.spec.name
-                || other.project.as_ref().map(ProjectRef::id) == agent_project
-        });
-        if all_namesakes_in_same_project
-            && matches!(
-                resolve_reconnect_target(
-                    agents.clone(),
-                    &BTreeMap::new(),
-                    &agent.spec.name,
-                    None,
-                    windows,
-                ),
-                ReconnectLookup::Found(found) if found.id == agent.id
-            )
-        {
-            return agent.spec.name.clone();
-        }
+    if reconnect_name_resolves(agent, agents.clone(), windows) {
+        return agent.spec.name.clone();
     }
     let short = agent.id.short();
     let short_collides = agents
@@ -819,7 +821,7 @@ fn resumable_without_binding(record: &AgentRecord) -> bool {
 
 /// A record whose process is nobody else's to run: not supervised,
 /// restored, contained or paned, on this host, and not input-bound.
-fn resumable(record: &AgentRecord) -> bool {
+pub(crate) fn resumable(record: &AgentRecord) -> bool {
     resumable_without_binding(record) && record.input_binding.is_none()
 }
 
@@ -1627,34 +1629,34 @@ mod tests {
             }
         }
 
-        // 2. Two projects sharing a name (`carbon` in project A and project B):
-        // neither row may print bare `carbon` because running it from the other
+        // 2. Two projects sharing a name (`zindle` in project A and project B):
+        // neither row may print bare `zindle` because running it from the other
         // project or an unrelated checkout would hit the wrong session. Both
         // emit their short id, which brings back that exact row everywhere.
-        let mut carbon_a = record("cccccccccccccccc1111111111111111", Some("conv-a"));
-        carbon_a.spec.name = "carbon".into();
-        carbon_a.status = crate::AgentStatus::Exited { code: Some(0) };
-        carbon_a.finished_at = Some(older.created_at + chrono::Duration::minutes(10));
+        let mut zindle_a = record("cccccccccccccccc1111111111111111", Some("conv-a"));
+        zindle_a.spec.name = "zindle".into();
+        zindle_a.status = crate::AgentStatus::Exited { code: Some(0) };
+        zindle_a.finished_at = Some(older.created_at + chrono::Duration::minutes(10));
 
-        let mut carbon_b = record("dddddddddddddddd2222222222222222", Some("conv-b"));
-        carbon_b.spec.name = "carbon".into();
-        carbon_b.status = crate::AgentStatus::Exited { code: Some(0) };
-        carbon_b.project = Some(ProjectRef::directory("/fixture/other"));
-        carbon_b.spec.workdir = Some("/fixture/other".into());
-        carbon_b.finished_at = Some(older.created_at + chrono::Duration::minutes(30));
+        let mut zindle_b = record("dddddddddddddddd2222222222222222", Some("conv-b"));
+        zindle_b.spec.name = "zindle".into();
+        zindle_b.status = crate::AgentStatus::Exited { code: Some(0) };
+        zindle_b.project = Some(ProjectRef::directory("/fixture/other"));
+        zindle_b.spec.workdir = Some("/fixture/other".into());
+        zindle_b.finished_at = Some(older.created_at + chrono::Duration::minutes(30));
 
-        let two_project_agents = vec![carbon_a.clone(), carbon_b.clone()];
-        let ref_a = reconnect_reference(&carbon_a, &two_project_agents, false);
-        let ref_b = reconnect_reference(&carbon_b, &two_project_agents, false);
-        assert_eq!(ref_a, carbon_a.id.short());
-        assert_eq!(ref_b, carbon_b.id.short());
+        let two_project_agents = vec![zindle_a.clone(), zindle_b.clone()];
+        let ref_a = reconnect_reference(&zindle_a, &two_project_agents, false);
+        let ref_b = reconnect_reference(&zindle_b, &two_project_agents, false);
+        assert_eq!(ref_a, zindle_a.id.short());
+        assert_eq!(ref_b, zindle_b.id.short());
         for caller in [
             project_a.as_ref(),
             project_b.as_ref(),
             project_c.as_ref(),
             None,
         ] {
-            for (row, reference) in [(&carbon_a, &ref_a), (&carbon_b, &ref_b)] {
+            for (row, reference) in [(&zindle_a, &ref_a), (&zindle_b, &ref_b)] {
                 assert_eq!(
                     resolve_reconnect_target(
                         &two_project_agents,

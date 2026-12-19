@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use agentdocker_core::{
     AgentSpec, ErrorCode, LeaseId, LeaseMode, MessageId, Request, Response,
-    protocol::DEFAULT_LEASE_TTL_SECS,
+    protocol::DEFAULT_LEASE_TTL_SECS, readiness::Fix,
 };
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -2224,12 +2224,7 @@ impl<B: Backend> McpServer<B> {
                 let Response::Agent { agent } = response else {
                     return Ok(render(response, verbose));
                 };
-                let sources = self.decision_sources(&agent).await;
-                let mut record = if verbose {
-                    whole_agent(&agent, &sources)
-                } else {
-                    brief_agent(&agent, &sources)
-                };
+                let mut record = self.inspected_agent(&agent, verbose).await;
                 // Whether its project is paused, so an agent checking a
                 // lifecycle notice needs no shell: a sandboxed provider
                 // cannot reach the daemon for `agentdocker pause --list`
@@ -2281,7 +2276,8 @@ impl<B: Backend> McpServer<B> {
                     .await
                     .map_err(transport)?;
                 let Response::Agents {
-                    agents: everyone, ..
+                    agents: everyone,
+                    aliases,
                 } = response
                 else {
                     return Ok(render(response, verbose));
@@ -2293,13 +2289,7 @@ impl<B: Backend> McpServer<B> {
                             || a.project.as_ref().map(agentdocker_core::ProjectRef::id) == mine)
                 });
                 let agents: Vec<Value> = agents
-                    .map(|a| {
-                        if verbose {
-                            whole_agent(a, &everyone)
-                        } else {
-                            brief_agent(a, &everyone)
-                        }
-                    })
+                    .map(|a| project_agent(a, agent_fix(a, &everyone, &aliases), verbose))
                     .collect();
                 Ok(text_result(&json!({ "agents": agents }), false))
             }
@@ -2313,12 +2303,7 @@ impl<B: Backend> McpServer<B> {
                 let Response::Agent { agent } = response else {
                     return Ok(render(response, verbose));
                 };
-                let sources = self.decision_sources(&agent).await;
-                let record = if verbose {
-                    whole_agent(&agent, &sources)
-                } else {
-                    brief_agent(&agent, &sources)
-                };
+                let record = self.inspected_agent(&agent, verbose).await;
                 Ok(text_result(&record, false))
             }
             "send_message" => {
@@ -2795,16 +2780,10 @@ impl<B: Backend> McpServer<B> {
         Ok(render(Response::Questions { questions }, false))
     }
 
-    /// `verbose` returns whole records; the default is a projection of
-    /// what an agent actually reads.
-    /// Every record, the sources one agent's readiness fix is decided
-    /// among, as `list_agents`, `send` and `ps` decide it: a provider block
-    /// that holds it can come from another record, an ended session sharing
-    /// its quota. A daemon that cannot list leaves the agent's own record.
-    async fn decision_sources(
-        &self,
-        agent: &agentdocker_core::AgentRecord,
-    ) -> Vec<agentdocker_core::AgentRecord> {
+    /// An inspection alone cannot resolve a repair target or a shared
+    /// provider block. Use the matching row and aliases from one list.
+    /// A failed list or a vanished row leaves the inspection without a fix.
+    async fn inspected_agent(&self, agent: &agentdocker_core::AgentRecord, verbose: bool) -> Value {
         let listed = self
             .backend
             .call(Request::List {
@@ -2813,15 +2792,14 @@ impl<B: Backend> McpServer<B> {
                 labels: Default::default(),
             })
             .await;
-        match listed {
-            Ok(Response::Agents { mut agents, .. }) => {
-                if !agents.iter().any(|a| a.id == agent.id) {
-                    agents.push(agent.clone());
-                }
-                agents
-            }
-            _ => vec![agent.clone()],
+        if let Ok(Response::Agents { agents, aliases }) = listed
+            && let Some(current) = agents
+                .iter()
+                .find(|a| a.id == agent.id && a.project == agent.project)
+        {
+            return project_agent(current, agent_fix(current, &agents, &aliases), verbose);
         }
+        project_agent(agent, None, verbose)
     }
 
     async fn forward_as(&self, request: Request, verbose: bool) -> Result<Value, (i64, String)> {
@@ -3178,6 +3156,8 @@ fn tight(value: Value) -> Value {
     }
 }
 
+type SessionAliases = BTreeMap<agentdocker_core::AgentId, agentdocker_core::AgentId>;
+
 /// The one fix the readiness decision names for `agent`, its provider
 /// block looked up among `sources` (`agentdocker_core::readiness`), or
 /// nothing when there is nothing to do: an agent sees what the person's
@@ -3185,25 +3165,35 @@ fn tight(value: Value) -> Value {
 fn agent_fix(
     agent: &agentdocker_core::AgentRecord,
     sources: &[agentdocker_core::AgentRecord],
-) -> Option<agentdocker_core::readiness::Fix> {
-    let decision = agentdocker_core::readiness::decide_among(agent, sources, chrono::Utc::now());
-    (decision.fix != agentdocker_core::readiness::Fix::None).then_some(decision.fix)
+    aliases: &SessionAliases,
+) -> Option<Fix> {
+    let decision =
+        agentdocker_core::readiness::decide_in(agent, sources, chrono::Utc::now(), |word| {
+            aliases.get(&word.into()).is_some_and(|id| id != &agent.id)
+        });
+    (decision.fix != Fix::None).then_some(decision.fix)
+}
+
+/// Only callers with the full list can supply a checked fix. In particular
+/// a single record returned by a mutation carries no resolution context.
+fn project_agent(agent: &agentdocker_core::AgentRecord, fix: Option<Fix>, verbose: bool) -> Value {
+    if verbose {
+        whole_agent(agent, fix)
+    } else {
+        brief_agent(agent, fix)
+    }
 }
 
 /// What one agent needs to know about another. The whole record is most
 /// of a kilobyte of daemon bookkeeping — pids, timestamps, process
-/// groups — that no model reads. `sources` are the records a provider
-/// block may come from.
-fn brief_agent(
-    agent: &agentdocker_core::AgentRecord,
-    sources: &[agentdocker_core::AgentRecord],
-) -> Value {
+/// groups — that no model reads.
+fn brief_agent(agent: &agentdocker_core::AgentRecord, fix: Option<Fix>) -> Value {
     tight(json!({
         "id": agent.id,
         "name": agent.spec.name,
         "runtime": agent.spec.runtime,
         "input_readiness": agentdocker_core::InputReadiness::for_agent(agent, chrono::Utc::now()),
-        "fix": agent_fix(agent, sources),
+        "fix": fix,
         "provider_availability": agent.provider_availability,
         "status": agent.status.to_string(),
         "project": agent.project.as_ref().map(|p| p.name()),
@@ -3218,16 +3208,13 @@ fn brief_agent(
 }
 
 /// Verbose records keep derived readiness alongside the persisted evidence.
-fn whole_agent(
-    agent: &agentdocker_core::AgentRecord,
-    sources: &[agentdocker_core::AgentRecord],
-) -> Value {
+fn whole_agent(agent: &agentdocker_core::AgentRecord, fix: Option<Fix>) -> Value {
     let mut record = json!(agent);
     record["input_readiness"] = json!(agentdocker_core::InputReadiness::for_agent(
         agent,
         chrono::Utc::now()
     ));
-    if let Some(fix) = agent_fix(agent, sources) {
+    if let Some(fix) = fix {
         record["fix"] = json!(fix);
     }
     // What `run -e` set is the person's to see, not every model's that
@@ -3348,11 +3335,9 @@ fn render(response: Response, verbose: bool) -> Value {
             &json!({ "contests": contests.iter().map(brief_contest).collect::<Vec<_>>() }),
             false,
         ),
-        Response::Agent { agent } => {
-            text_result(&brief_agent(&agent, std::slice::from_ref(&agent)), false)
-        }
-        Response::Agents { agents, .. } => text_result(
-            &json!({ "agents": agents.iter().map(|a| brief_agent(a, &agents)).collect::<Vec<_>>() }),
+        Response::Agent { agent } => text_result(&brief_agent(&agent, None), false),
+        Response::Agents { agents, aliases } => text_result(
+            &json!({ "agents": agents.iter().map(|a| brief_agent(a, agent_fix(a, &agents, &aliases))).collect::<Vec<_>>() }),
             false,
         ),
         Response::Lease { lease } => text_result(&brief_lease(&lease), false),
@@ -3379,11 +3364,9 @@ fn render_whole(response: Response) -> Value {
             &json!({ "error": message, "code": code, "details": details }),
             true,
         ),
-        Response::Agent { agent } => {
-            text_result(&whole_agent(&agent, std::slice::from_ref(&agent)), false)
-        }
-        Response::Agents { agents, .. } => text_result(
-            &json!({ "agents": agents.iter().map(|a| whole_agent(a, &agents)).collect::<Vec<_>>() }),
+        Response::Agent { agent } => text_result(&whole_agent(&agent, None), false),
+        Response::Agents { agents, aliases } => text_result(
+            &json!({ "agents": agents.iter().map(|a| whole_agent(a, agent_fix(a, &agents, &aliases))).collect::<Vec<_>>() }),
             false,
         ),
         Response::Sent {
@@ -4473,7 +4456,7 @@ mod tests {
             chrono::Utc::now(),
         );
         agent.status = agentdocker_core::AgentStatus::Running;
-        let whole = whole_agent(&agent, std::slice::from_ref(&agent));
+        let whole = whole_agent(&agent, None);
         assert_eq!(whole["spec"]["env"]["API_TOKEN"], REDACTED);
         for rendered in [
             render(
@@ -6512,7 +6495,7 @@ mod tests {
             typing_until: None,
         };
         let mut cases = Vec::new();
-        for runtime in ["claude-code", "codex", "opencode", "custom"] {
+        for runtime in ["claude-code", "codex", "opencode", "antigravity", "custom"] {
             for state in [
                 "ended",
                 "blocked",
@@ -6567,6 +6550,55 @@ mod tests {
             }
         }
         cases
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_repairs_require_the_full_list_in_both_projections() {
+        let (mut agent, _) = readiness_cases()
+            .into_iter()
+            .find(|(a, _)| a.spec.name == "antigravity-waits")
+            .unwrap();
+        agent.id = "11111111111122223333444455556666".into();
+        let mut other = agent.clone();
+        other.id = "111111111111aaaa3333444455556666".into();
+        let everyone = Response::Agents {
+            agents: vec![agent.clone(), other.clone()],
+            aliases: [("1111111111112".into(), other.id.clone())].into(),
+        };
+        for verbose in [false, true] {
+            let bare = render(
+                Response::Agent {
+                    agent: agent.clone(),
+                },
+                verbose,
+            );
+            let record: Value =
+                serde_json::from_str(bare["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(record.get("fix").is_none(), "{record}");
+            assert!(record.get("input_readiness").is_some());
+            for incomplete in [
+                Response::error(ErrorCode::Unavailable, "no list"),
+                Response::Agents {
+                    agents: vec![other.clone()],
+                    aliases: Default::default(),
+                },
+            ] {
+                let s = server(vec![incomplete]);
+                let row = s.inspected_agent(&agent, verbose).await;
+                assert!(row.get("fix").is_none(), "{row}");
+            }
+            let s = server(vec![everyone.clone()]);
+            let row = s.inspected_agent(&agent, verbose).await;
+            assert_eq!(
+                row["fix"]["command"],
+                "agentdocker standby 11111111111122 8h"
+            );
+            let listed = render(everyone.clone(), verbose);
+            let rows: Value =
+                serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(rows["agents"][0]["fix"], row["fix"]);
+        }
     }
 
     /// `list_agents` decides each shown agent's fix among every record the
@@ -6693,9 +6725,31 @@ mod tests {
             let detail = &text["recipient_readiness"]["details"][0];
             assert_eq!(detail["fix"], json!(decision.fix), "{}", agent.spec.name);
             assert_eq!(detail["guidance"], guidance);
-            // An agent inspecting it (with the record list) is told the same fix
-            // as `decide_among` / `RecipientReadiness::for_agent_among`.
-            let brief = brief_agent(&agent, std::slice::from_ref(&agent));
+            // The table and the sender use the same step. Passive waits
+            // and ended rows never ask for a repair under the table.
+            let notes = crate::ps_notices(
+                std::slice::from_ref(&agent),
+                std::slice::from_ref(&decision),
+                true,
+                false,
+                0,
+                || None,
+            );
+            let repairs: Vec<_> = notes
+                .iter()
+                .filter(|s| s.starts_with(&agent.spec.name))
+                .collect();
+            if let Some(step) = decision.person_action(&agent.spec.runtime, &agent.spec.name) {
+                assert_eq!(repairs.len(), 1);
+                assert!(repairs[0].ends_with(&step) && guidance.contains(&step));
+            } else {
+                assert!(repairs.is_empty());
+            }
+            // An agent inspecting it is told the same fix.
+            let brief = brief_agent(
+                &agent,
+                agent_fix(&agent, std::slice::from_ref(&agent), &SessionAliases::new()),
+            );
             if block.is_none() {
                 let among = agentdocker_core::readiness::decide_among(
                     &agent,

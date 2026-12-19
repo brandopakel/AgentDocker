@@ -149,6 +149,81 @@ fn a_five_minute_redraw_preserves_the_receivers_word_but_never_wakes() {
 }
 
 #[test]
+fn five_minutes_of_redraws_before_the_first_match_never_imply_readiness_or_a_wake() {
+    for surface in [WRAPPER, PtyChannelSurface::Supervised] {
+        for had_turn in [false, true] {
+            let start = DateTime::UNIX_EPOCH;
+            let mut agent = session(start, surface);
+            agent.managed = surface == PtyChannelSurface::Supervised;
+            // Even a known conversation must not get plain-launch advice.
+            agent.spec.workdir = Some("/work/project".into());
+            agent.project = Some(crate::ProjectRef::directory("/work/project"));
+            agent
+                .spec
+                .labels
+                .insert("session_id".into(), "redraw".into());
+            if had_turn {
+                agent.adapter_contacts.insert(
+                    AdapterKind::Hooks,
+                    AdapterContact {
+                        process_started_at: start,
+                        observed_at: start,
+                    },
+                );
+            }
+            let (expected, words, fix) = if had_turn {
+                (
+                    State::WaitsForPrompt,
+                    "Messages may wait for its next prompt",
+                    readiness::Fix::None,
+                )
+            } else {
+                (
+                    State::AwaitsFirstPrompt,
+                    "Waiting for its first prompt · type \"ready\"",
+                    readiness::Fix::TypeFirstPrompt,
+                )
+            };
+            let mut clock = PtyReportClock::default();
+            let mut tracker = ComposerTracker::new(100, 28);
+            for tick in 0..=3000 {
+                let now = start + Duration::milliseconds(tick * 100);
+                tracker.feed(b"\x1b[?25h", now);
+                let report = clock.on_tick(surface, &tracker, None, true, false, now);
+                // The initial report and exactly ten renewals.
+                assert_eq!(report.is_some(), tick % 300 == 0);
+                let pty = agent.pty_channel.as_mut().unwrap();
+                if let Some(report) = report {
+                    assert_eq!(report, state(surface, PtyScreenObservation::Unsettled));
+                    clock.sent(&report, now);
+                    pty.apply_report(report, now, true, None);
+                }
+                assert!(pty.current_for(Some(start), now));
+                assert_eq!(
+                    pty.reported_at,
+                    now - Duration::milliseconds((tick % 300) * 100)
+                );
+                assert!(!pty.has_matched_idle);
+                assert!(pty.unrecognised_since.is_none() && pty.idle_since.is_none());
+                assert!(pty.received_at.is_none() && pty.paused.is_none());
+                assert_eq!(
+                    crate::InputReadiness::for_agent(&agent, now),
+                    crate::InputReadiness::Unverified
+                );
+                let d = readiness::decide(&agent, now, None);
+                assert_eq!(d.state, expected);
+                assert_eq!(d.state.words(&agent, now), words);
+                assert_eq!(d.fix, fix);
+                let sent = RecipientReadiness::from_decision(&agent, &d).unwrap();
+                assert_eq!(sent.issue, SendIssue::NoReceiver);
+                assert_eq!(sent.label(), words);
+                assert_eq!(wake(&tracker, now), WakeDecision::Hold);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_heartbeat_neither_starts_resets_nor_completes_the_recognition_clock() {
     let start = DateTime::UNIX_EPOCH;
     let mut pty = PtyChannelRecord::new(start, WRAPPER, start);

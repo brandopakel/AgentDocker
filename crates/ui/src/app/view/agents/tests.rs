@@ -49,6 +49,12 @@ fn check(app: &mut App, agent: &AgentRecord, state: State, lens: Lamp) -> Seen {
         agent.spec.runtime
     );
     assert_eq!(lamp(readiness, app.ended_with_undelivered(agent)), lens);
+    let decision = app.readiness_decision(agent);
+    let step = decision.person_action(&agent.spec.runtime, &agent.spec.name);
+    assert_eq!(
+        app.signal_tip(agent, &decision),
+        step.or_else(|| (decision.fix == Fix::WaitForCheckIn).then(|| decision.hint().to_owned()))
+    );
     let view = seen(app.session_rows(&[agent], Colors::new(false)));
     let name = &view.control(&format!("session-{}", agent.id)).unwrap().1;
     let words = state.words(agent, Utc::now());
@@ -96,7 +102,13 @@ fn every_runtime_says_its_own_tool_and_decision_without_guessing_a_model() {
 fn evidence_changes_the_lenses_and_words_on_the_same_runtime() {
     let mut app = window();
     let mut agent = session("antigravity");
-    check(&mut app, &agent, State::AwaitsFirstPrompt, Lamp::Amber);
+    let first = check(&mut app, &agent, State::AwaitsFirstPrompt, Lamp::Amber);
+    assert!(!first.reads("Copy command"));
+    assert!(
+        app.signal_tip(&agent, &app.readiness_decision(&agent))
+            .unwrap()
+            .contains("Type \"ready\"")
+    );
     let now = Utc::now();
     let born = agent.process_started_at.unwrap();
     agent.standby = Some(Standby {
@@ -119,7 +131,12 @@ fn evidence_changes_the_lenses_and_words_on_the_same_runtime() {
         at: now,
         reason: StandbyEnd::Closed,
     });
-    check(&mut app, &agent, State::StandbyEnded, Lamp::Red);
+    let expired = check(&mut app, &agent, State::StandbyEnded, Lamp::Red);
+    let step = app
+        .signal_tip(&agent, &app.readiness_decision(&agent))
+        .unwrap();
+    assert!(step.contains("Type a line in test-antigravity's terminal"));
+    assert!(!expired.reads("Copy command"));
     agent.standby = None;
     let mut pty = PtyChannelRecord::new(born, PtyChannelSurface::TerminalWrapper, now);
     pty.has_matched_idle = true;
@@ -323,4 +340,54 @@ fn task_events_queue_one_activity_refresh_and_a_change_after_dispatch_can_follow
         app.on_event(Event::new(event, now));
         assert_eq!(refreshes(), 1);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn standby_tip_and_copy_use_the_same_resolved_command_only_while_connected() {
+    let mut app = window();
+    let mut a = session("antigravity");
+    a.id = "0123456789abcdef0123456789abcdef".into();
+    let birth = a.process_started_at.unwrap();
+    a.adapter_contacts.insert(
+        agentdocker_core::AdapterKind::Hooks,
+        agentdocker_core::AdapterContact {
+            process_started_at: birth,
+            observed_at: birth,
+        },
+    );
+    app.aliases.insert(a.spec.name.clone(), "other".into());
+    let row = check(&mut app, &a, State::WaitsForPrompt, Lamp::Amber);
+    let d = app.readiness_decision(&a);
+    let command = "agentdocker standby 0123456789ab 8h";
+    let step = app.signal_tip(&a, &d).unwrap();
+    assert!(step.contains(command));
+    assert_eq!(d.command(&a.spec.runtime).as_deref(), Some(command));
+    assert_eq!(
+        row.texts
+            .iter()
+            .filter(|text| text.as_str() == "Copy command")
+            .count(),
+        1
+    );
+    assert!(
+        row.control(&format!("reconnect-copy-row-{}", a.id))
+            .unwrap()
+            .3
+    );
+    let details = seen(app.fix_view(&a, "details", Colors::new(false)).unwrap());
+    assert!(details.reads(command));
+    assert!(!row.reads(command));
+    for width in [980., 979., 580., 579.] {
+        let element = app.session_row(&a, Layout::for_width(width), Utc::now(), Colors::new(true));
+        let visible = crate::app::view::testing::seen_at(element, width);
+        let label = &visible.control(&format!("session-{}", a.id)).unwrap().1;
+        assert!(label.contains(d.state.label()));
+        assert!(visible.reads(d.state.label()) && visible.reads("Copy command"));
+    }
+    app.link.lost(link::Report::Stream, "gone".into());
+    assert!(app.signal_tip(&a, &d).is_none());
+    assert!(app.fix_view(&a, "details", Colors::new(false)).is_none());
+    let offline = seen(app.session_rows(&[&a], Colors::new(false)));
+    assert!(!offline.reads("Copy command"));
 }
