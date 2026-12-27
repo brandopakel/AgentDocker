@@ -48,6 +48,7 @@ mod standin {
     pub const DRIVER_ENV: &str = "AGENTDOCKER_TEST_STANDIN_DRIVER";
     pub const CODEX_MOCK_ENV: &str = "AGENTDOCKER_TEST_CODEX_MOCK";
     pub const LAUNCH_DIR_ENV: &str = "AGENTDOCKER_TEST_LAUNCH_DIR";
+    pub const HOOK_SOCKET: &str = "hook-driver.sock";
     pub const AGENTDOCKER_EXE_ENV: &str = "AGENTDOCKER_TEST_EXE";
     pub const AGY_TUI_SOCK_ENV: &str = "AGENTDOCKER_TEST_AGY_TUI_SOCK";
 
@@ -60,6 +61,12 @@ mod standin {
         if args.get(1).map(String::as_str) == Some("mcp") {
             return handle_claude_mcp(&args[2..]);
         }
+        // A managed launch owns stdin/stdout. Drive hooks over a private
+        // socket instead, from the actual supervised provider process.
+        if std::path::Path::new(HOOK_SOCKET).exists() {
+            let stream = std::os::unix::net::UnixStream::connect(HOOK_SOCKET).unwrap();
+            return run_driver(BufReader::new(stream.try_clone().unwrap()), stream);
+        }
         if args.get(1).map(String::as_str) == Some("app-server")
             && std::env::var_os(CODEX_MOCK_ENV).is_some()
         {
@@ -69,7 +76,7 @@ mod standin {
             return run_agy_tui();
         }
         if std::env::var_os(DRIVER_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
-            return run_driver();
+            return run_driver(std::io::stdin().lock(), std::io::stdout().lock());
         }
         if let Some(dir) = std::env::var_os(LAUNCH_DIR_ENV).map(PathBuf::from) {
             let record = json!({
@@ -88,11 +95,9 @@ mod standin {
         0
     }
 
-    fn run_driver() -> i32 {
+    fn run_driver(stdin: impl BufRead, mut stdout: impl Write) -> i32 {
         let exe =
             PathBuf::from(std::env::var_os(AGENTDOCKER_EXE_ENV).expect("AGENTDOCKER_TEST_EXE"));
-        let stdin = std::io::stdin();
-        let mut stdout = std::io::stdout().lock();
         writeln!(stdout, "{}", json!({"pid": std::process::id()})).unwrap();
         stdout.flush().unwrap();
         let mut active_channel: Option<(
@@ -102,7 +107,7 @@ mod standin {
         )> = None;
         let mut next_rpc_id: u64 = 10;
 
-        for line in stdin.lock().lines() {
+        for line in stdin.lines() {
             let Ok(line) = line else { break };
             if line.trim().is_empty() {
                 continue;
@@ -805,8 +810,8 @@ mod standin {
 #[cfg(unix)]
 mod unix_suite {
     use super::standin::{
-        AGENTDOCKER_EXE_ENV, AGY_TUI_SOCK_ENV, CODEX_MOCK_ENV, DRIVER_ENV, LAUNCH_DIR_ENV,
-        STANDIN_ENV,
+        AGENTDOCKER_EXE_ENV, AGY_TUI_SOCK_ENV, CODEX_MOCK_ENV, DRIVER_ENV, HOOK_SOCKET,
+        LAUNCH_DIR_ENV, STANDIN_ENV,
     };
     use agentdocker_core::agent::{Standby, StandbyEnd, StandbyEnded, StandingBy};
     use agentdocker_core::readiness::{self, Fix, State};
@@ -821,7 +826,7 @@ mod unix_suite {
     use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
     use std::time::{Duration, Instant};
@@ -2664,7 +2669,147 @@ mod unix_suite {
         (peer_id, lease_id)
     }
 
+    /// Exercise the launch wrapper and its inherited identity as well as
+    /// the plain driver. In particular, Codex hooks must run under the
+    /// supervised app-server for the bridge's ownership check to pass.
+    fn managed_edit_leases(env: &Env, runtime: &str) {
+        // A task in a Git repository starts in a new worktree. Use a plain
+        // directory so the peer and the launch edit the very same file.
+        let proj = env.tmp.path().join(env.next_id("managed-edit"));
+        std::fs::create_dir(&proj).unwrap();
+        let proj = proj.canonicalize().unwrap();
+        if runtime == "antigravity" {
+            trust_antigravity(env, &proj);
+        } else if runtime == "codex" {
+            std::fs::create_dir_all(env.machine_home.join(".codex")).unwrap();
+        }
+        let target = proj.join("README.md");
+        std::fs::write(&target, "fixture\n").unwrap();
+        let (peer, lease) = register_peer_holding(env, &proj, &target);
+        let holder = env.rpc(json!({"op":"inspect", "agent":peer}));
+        let listener = UnixListener::bind(proj.join(HOOK_SOCKET)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let card = create_ready_card(env, &proj, "Check a managed edit");
+        let started = env.rpc(json!({
+            "op":"task_start", "from":"user", "task":card, "runtime":runtime, "workdir":proj,
+        }));
+        assert_eq!(started["type"], "agent", "{started}");
+        let owner = &started["agent"]["id"];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(e) => {
+                    let log = env.rpc(json!({"op":"logs","agent":owner,"tail":8}));
+                    panic!("{runtime} managed provider did not connect: {e}: {log}")
+                }
+            }
+        };
+        // On macOS accept inherits the listener's nonblocking flag.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut driver = BufReader::new(stream);
+        let mut hello = String::new();
+        driver.read_line(&mut hello).unwrap();
+        let sid = env.next_id("managed-edit");
+        let event = match runtime {
+            "codex" => json!({
+                "hook_event_name":"PreToolUse", "session_id":sid, "cwd":proj,
+                "tool_name":"apply_patch",
+                "tool_input":{"command":"*** Begin Patch\n*** Update File: README.md\n@@\n-fixture\n+updated\n*** End Patch"}
+            }),
+            "claude-code" => json!({
+                "hook_event_name":"PreToolUse", "session_id":sid, "cwd":proj,
+                "tool_name":"Edit", "tool_input":{"file_path":target}
+            }),
+            "antigravity" => json!({
+                "hookEventName":"PreToolUse", "conversationId":sid, "cwd":proj,
+                "toolCall":{"name":"edit_file", "args":{"Path":target}}
+            }),
+            _ => unreachable!(),
+        };
+        let cmd = json!({"kind":"hook","runtime":runtime,"cwd":proj,"event":event});
+        let mut edit = || {
+            writeln!(driver.get_mut(), "{cmd}").unwrap();
+            let mut line = String::new();
+            driver.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["status"], 0, "{runtime}: {reply}");
+            let text = reply["stdout"].as_str().unwrap();
+            if text.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(text).unwrap_or_else(|e| panic!("{runtime}: {e}: {reply}"))
+            }
+        };
+        let denied = edit();
+        if runtime == "antigravity" {
+            assert_eq!(denied["decision"], "deny", "{denied}");
+        } else {
+            let out = &denied["hookSpecificOutput"];
+            assert_eq!(out["permissionDecision"], "deny", "{runtime}: {denied}");
+            let reason = out["permissionDecisionReason"].as_str().unwrap();
+            assert!(
+                reason.contains(holder["agent"]["spec"]["name"].as_str().unwrap()),
+                "{reason}"
+            );
+            assert!(reason.contains("peer editing target"), "{reason}");
+        }
+        let released = env.rpc(json!({"op":"release","agent":peer,"lease":lease}));
+        assert_eq!(released["type"], "lease", "{released}");
+        let allowed = edit();
+        assert_ne!(allowed["decision"], "deny", "{allowed}");
+        assert_ne!(
+            allowed["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{allowed}"
+        );
+        let leases = env.rpc(json!({"op":"leases","agent":owner}));
+        let resource = format!("path:{}", target.display());
+        let lease = leases["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["resource"] == resource)
+            .unwrap_or_else(|| panic!("{runtime} did not claim {resource}: {leases}"));
+        assert_eq!(lease["holder"], *owner);
+        assert_eq!(lease["automatic"], true);
+        assert_eq!(lease["mode"], "exclusive");
+        if runtime == "codex" {
+            let name = started["agent"]["spec"]["name"].as_str().unwrap();
+            assert_eq!(lease["note"], format!("editing in Codex session {name}"));
+            let lease: agentdocker_core::Lease = serde_json::from_value(lease.clone()).unwrap();
+            assert_eq!((lease.expires_at - lease.acquired_at).num_seconds(), 600);
+        }
+        drop(driver);
+        env.rpc(json!({"op":"stop","agent":owner,"force":true}));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let all = env.rpc(json!({"op":"leases"}));
+            if !all["leases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["holder"] == *owner)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lease survived {runtime} exit: {all}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn edit_leases_claude_code(env: &Env) {
+        managed_edit_leases(env, "claude-code");
         let proj = env.fresh_git_project("lease-claude");
         let target = proj.join("README.md").canonicalize().unwrap();
         let (peer, lease_id) = register_peer_holding(env, &proj, &target);
@@ -2713,6 +2858,7 @@ mod unix_suite {
     }
 
     fn edit_leases_codex(env: &Env) {
+        managed_edit_leases(env, "codex");
         let proj = env.fresh_git_project("lease-codex");
         let target = proj.join("README.md").canonicalize().unwrap();
         let (peer, lease_id) = register_peer_holding(env, &proj, &target);
@@ -2765,6 +2911,7 @@ mod unix_suite {
     }
 
     fn edit_leases_antigravity(env: &Env) {
+        managed_edit_leases(env, "antigravity");
         let proj = env.fresh_git_project("lease-agy");
         let target = proj.join("README.md").canonicalize().unwrap();
         let (peer, lease_id) = register_peer_holding(env, &proj, &target);
@@ -3810,13 +3957,11 @@ mod unix_suite {
         assert_eq!(task_detail["task"]["assignee"], started["agent"]["id"]);
     }
 
-    fn managed_launch_antigravity(env: &Env) {
-        assert!(agentdocker_core::crew::supported("antigravity"));
-        let proj = env.fresh_git_project("launch-agy");
+    fn trust_antigravity(env: &Env, proj: &Path) {
         let canon_proj = proj.canonicalize().unwrap();
 
         // Wire antigravity hooks + trust `canon_proj` in the daemon's `machine_home`.
-        let setup = env.cli_in(&env.machine_home, &proj, &["setup", "antigravity"]);
+        let setup = env.cli_in(&env.machine_home, proj, &["setup", "antigravity"]);
         assert!(
             setup.status.success(),
             "{}",
@@ -3829,7 +3974,12 @@ mod unix_suite {
             serde_json::to_vec(&json!({"trustedWorkspaces": [canon_proj]})).unwrap(),
         )
         .unwrap();
+    }
 
+    fn managed_launch_antigravity(env: &Env) {
+        assert!(agentdocker_core::crew::supported("antigravity"));
+        let proj = env.fresh_git_project("launch-agy");
+        trust_antigravity(env, &proj);
         let card = create_ready_card(env, &proj, "Managed launch antigravity card");
         let started = env.rpc(json!({
             "op": "task_start",
