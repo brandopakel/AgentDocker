@@ -733,9 +733,16 @@ async fn bridge_access<B: Backend>(
     };
     match tokio::time::timeout_at(deadline, access).await {
         Ok(Ok(action)) => Ok(action),
-        Ok(Err(error)) if write_paths.is_empty() => Err(error),
-        Err(_) if write_paths.is_empty() => bail!("coordination exceeded the hook budget"),
-        _ => Ok(ControlFlow::Break(super::deny_timeout_output(write_paths))),
+        Ok(Err(error)) if crate::client::is_start_timed_out(&error) && !write_paths.is_empty() => {
+            Ok(ControlFlow::Break(super::deny_timeout_output(write_paths)))
+        }
+        Err(_) if !write_paths.is_empty() => {
+            Ok(ControlFlow::Break(super::deny_timeout_output(write_paths)))
+        }
+        // As on the plain path, other errors are reported without issuing
+        // a permission decision. A nested Codex cannot claim as its parent.
+        Ok(Err(error)) => Err(error),
+        Err(_) => bail!("coordination exceeded the hook budget"),
     }
 }
 
@@ -930,14 +937,6 @@ pub(super) async fn claim_edits<B: Backend>(
         } = response
         {
             return Ok(Some(super::deny_output(&path, &message, details.as_ref())));
-        }
-        // A daemon refusal also comes back as a response on this transport.
-        // A managed write requires a positive claim for every path.
-        if agentdocker_host::provider_input::is_codex_input(agent) {
-            ensure!(
-                matches!(response, Response::Lease { .. }),
-                "Codex bridge edit lease unavailable"
-            );
         }
     }
     Ok(None)
@@ -2871,9 +2870,8 @@ mod tests {
             &codex_write_paths(&event),
             tokio::time::Instant::now() + std::time::Duration::from_secs(1),
         )
-        .await
-        .unwrap();
-        assert!(action.is_break());
+        .await;
+        assert!(action.unwrap_err().to_string().contains("does not belong"));
         assert!(matches!(
             backend.requests().as_slice(),
             [Request::Inspect { .. }]
@@ -2881,10 +2879,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn bridge_write_denies_when_inspect_or_claim_times_out_or_is_unavailable() {
+    async fn bridge_writes_deny_on_timeout_but_stay_open_when_unreachable() {
+        #[derive(Clone, Copy)]
+        enum Failure {
+            Elapsed,
+            Starting,
+            Unreachable,
+        }
+
         struct Failing {
             at_claim: bool,
-            slow: bool,
+            failure: Failure,
         }
         impl Backend for Failing {
             async fn call(&self, request: Request) -> Result<Response> {
@@ -2893,31 +2898,37 @@ mod tests {
                         agent: bridge_record(),
                     });
                 }
-                if self.slow {
-                    std::future::pending().await
-                } else {
-                    bail!("cannot reach agentd")
+                match self.failure {
+                    Failure::Elapsed => std::future::pending().await,
+                    Failure::Starting => {
+                        Err(crate::client::StartTimedOut("agentd is starting".into()).into())
+                    }
+                    Failure::Unreachable => bail!("cannot reach agentd"),
                 }
             }
         }
         let event = bridge_patch("apply_patch");
         let paths = codex_write_paths(&event);
         for at_claim in [false, true] {
-            for slow in [false, true] {
+            for failure in [Failure::Elapsed, Failure::Starting, Failure::Unreachable] {
                 let action = bridge_access(
-                    &Failing { at_claim, slow },
+                    &Failing { at_claim, failure },
                     &event,
                     Some("orchard".into()),
                     |_| true,
                     &paths,
                     tokio::time::Instant::now() + std::time::Duration::from_millis(20),
                 )
-                .await
-                .unwrap();
-                assert_eq!(
-                    action.break_value(),
-                    Some(super::super::deny_timeout_output(&paths))
-                );
+                .await;
+                match failure {
+                    Failure::Unreachable => {
+                        assert_eq!(action.unwrap_err().to_string(), "cannot reach agentd")
+                    }
+                    _ => assert_eq!(
+                        action.unwrap().break_value(),
+                        Some(super::super::deny_timeout_output(&paths))
+                    ),
+                }
             }
         }
         let refused = Mock::with(vec![
@@ -2936,10 +2947,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            action.break_value(),
-            Some(super::super::deny_timeout_output(&paths))
-        );
+        assert!(action.is_continue());
     }
 
     #[tokio::test]
