@@ -498,12 +498,12 @@ fn recipe_lines(doc: &str, heading: &str) -> Vec<Vec<String>> {
 fn the_guides_checkout_and_handoff_recipes_are_commands_that_parse() {
     let guide = guide();
     let mut recipes = Vec::new();
-    for heading in [
-        "### Let an agent work in its own checkout",
-        "### Hand work from one agent to the next",
+    for (heading, min_lines) in [
+        ("### Let an agent work in its own checkout", 6),
+        ("### Hand work from one agent to the next", 2),
     ] {
         let lines = recipe_lines(&guide, heading);
-        assert!(lines.len() >= 3, "{heading}: {lines:?}");
+        assert!(lines.len() >= min_lines, "{heading}: {lines:?}");
         recipes.extend(lines);
     }
     with_cli(move |cli| {

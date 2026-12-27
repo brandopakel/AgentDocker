@@ -197,6 +197,11 @@ pub struct Proposal {
 }
 
 /// Why no crew can be proposed.
+#[cfg(not(windows))]
+pub const NOTHING_TO_PROPOSE: &str = "no runtime that can be told what to do while idle is installed; install Claude Code, Codex, or Antigravity CLI";
+
+/// Why no crew can be proposed.
+#[cfg(windows)]
 pub const NOTHING_TO_PROPOSE: &str =
     "no runtime that can be told what to do while idle is installed; install Claude Code or Codex";
 
@@ -767,6 +772,20 @@ mod tests {
         ] {
             assert_eq!(propose(&installed(none)), Err(NOTHING_TO_PROPOSE));
         }
+    }
+
+    #[test]
+    fn nothing_to_propose_names_the_supported_runtimes_for_this_platform() {
+        #[cfg(not(windows))]
+        assert_eq!(
+            NOTHING_TO_PROPOSE,
+            "no runtime that can be told what to do while idle is installed; install Claude Code, Codex, or Antigravity CLI"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            NOTHING_TO_PROPOSE,
+            "no runtime that can be told what to do while idle is installed; install Claude Code or Codex"
+        );
     }
 
     /// A first save makes revision one with ids of the daemon's making;
