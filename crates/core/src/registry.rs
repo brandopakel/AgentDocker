@@ -384,7 +384,7 @@ impl Registry {
     }
 
     /// Every record, finished ones included, in no particular order.
-    pub fn all(&self) -> impl Iterator<Item = &AgentRecord> {
+    pub fn all(&self) -> impl Iterator<Item = &AgentRecord> + Clone {
         self.agents.values()
     }
 

@@ -587,3 +587,115 @@ fn interactive_ps_notes_roleless_live_sessions_on_stderr() {
     assert_eq!(piped.status, Some(0), "{}", piped.stderr);
     assert!(piped.stderr.is_empty(), "{:?}", piped.stderr);
 }
+
+/// Real stdout and stderr, including the shell setup notice. The command
+/// is longer than the terminal, and a hostile name cannot add another line.
+#[test]
+fn ps_repairs_are_bounded_in_order_and_leave_plain_output_alone() {
+    use agentdocker_core::{AdapterContact, AdapterKind, ProjectRef};
+    let folder = "/work/O'Brien/space here";
+    let mut records = Vec::new();
+    for n in 0..6 {
+        let mut a = agent(
+            &format!("{n:032x}"),
+            &format!("writer-{n}"),
+            "claude-code",
+            false,
+        );
+        if n == 0 {
+            a.spec.name.push_str("\n\u{1b}\u{202e}test");
+            a.spec.workdir = Some(folder.into());
+            a.project = Some(ProjectRef::directory(folder));
+            a.spec
+                .labels
+                .insert("session_id".into(), "the-entire-conversation-id".into());
+            let born = a.process_started_at.unwrap();
+            a.adapter_contacts.insert(
+                AdapterKind::Hooks,
+                AdapterContact {
+                    process_started_at: born,
+                    observed_at: born,
+                },
+            );
+        }
+        records.push(a);
+    }
+    let answers = |n| {
+        let mut replies = ps_with_discovery();
+        for reply in &mut replies[..2] {
+            reply["agents"] = json!(&records[..n]);
+        }
+        replies
+    };
+    for n in [0, 5, 6] {
+        let said = run(at_a_terminal(44), answers(n), &["ps"]);
+        assert_eq!(said.status, Some(0), "{}", said.stderr);
+        assert_eq!(
+            said.asked,
+            ["list", "list", "discover", "activity", "usage", "restarts"]
+        );
+        let lines: Vec<_> = said.stderr.lines().collect();
+        if n == 0 {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("agentdocker adopt"));
+            continue;
+        }
+        assert_eq!(lines.len(), n + 3, "{lines:?}");
+        for (i, line) in lines.iter().take(5).enumerate() {
+            assert!(line.starts_with(&format!("writer-{i}")), "{lines:?}");
+        }
+        let command =
+            agentdocker_core::send_readiness::claude_resume_command(&records[0], false).unwrap();
+        assert!(lines[0].contains(&command), "{lines:?}");
+        assert!(!lines[0].contains(['\u{1b}', '\u{202e}']));
+        assert_eq!(said.stderr.matches("A message cannot wake").count(), 1);
+        assert!(!said.text().contains(&command));
+        if n > 5 {
+            assert_eq!(
+                lines[5],
+                "1 more session needs attention. Run `agentdocker ps --input-details`."
+            );
+            assert!(!said.stderr.contains("writer-5"));
+        }
+        assert!(lines[n].contains("agentdocker adopt"));
+        assert!(lines[n + 1].contains("agentdocker role"));
+        assert!(lines[n + 2].starts_with("Typed `claude`"));
+    }
+    let details = run(at_a_terminal(44), answers(6), &["ps", "--input-details"]);
+    assert_eq!(details.stderr.matches("A message cannot wake").count(), 1);
+    assert!(details.stderr.contains("writer-5"));
+    assert!(!details.stderr.contains("more session"));
+    let plain = run(at_a_terminal(44), answers(6), &["ps", "--format", "plain"]);
+    let pipe = capture(answers(6), &["ps"]);
+    assert_eq!(plain.text(), pipe.text());
+    assert_eq!(plain.stderr, pipe.stderr);
+    assert_eq!(pipe.stderr.lines().count(), 1);
+    assert!(pipe.stderr.contains("agentdocker adopt"));
+}
+
+#[test]
+fn ps_repairs_resolve_hidden_names_and_aliases_before_printing_commands() {
+    use agentdocker_core::{AdapterContact, AdapterKind};
+    let mut visible = agent(WRITER, "worker", "antigravity", false);
+    let born = visible.process_started_at.unwrap();
+    visible.adapter_contacts.insert(
+        AdapterKind::Hooks,
+        AdapterContact {
+            process_started_at: born,
+            observed_at: born,
+        },
+    );
+    let hidden = agent(REVIEWER, "worker", "claude-code", false);
+    let mut replies = ps_answers(day());
+    replies[0]["agents"] = json!([visible]);
+    replies[1] =
+        json!({"type":"agents","agents":[visible,hidden],"aliases":{"aaaaaaaaaaaa":REVIEWER}});
+    let said = run(at_a_terminal(80), replies, &["ps", "--no-discover"]);
+    assert_eq!(said.asked, PS_ASKS);
+    assert!(
+        said.stderr.contains("agentdocker standby aaaaaaaaaaaa0 8h"),
+        "{}",
+        said.stderr
+    );
+    assert!(!said.stderr.contains("agentdocker standby worker"));
+}

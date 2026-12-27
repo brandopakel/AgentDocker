@@ -128,7 +128,7 @@ impl App {
             .words;
         if !agent.status.is_live()
             && self.reconnects_here(agent)
-            && let Fix::Reconnect { command } = &decision.fix
+            && let Fix::Reconnect { command, .. } = &decision.fix
         {
             words.push_str(&format!(" · {command}"));
         }
@@ -244,8 +244,14 @@ impl App {
         } else if let Some(chip) = self.pull_request_chip(agent, c) {
             state = state.push(chip);
         }
-        let fix = self.row_fix(agent, &name, &decision, c);
+        let fix = self.row_fix(agent, &name, &decision);
         let signal = signal(crate::app::signal::lamps(readiness, pending), words, fix, c);
+        // The whole signal carries one tip, including when the step is
+        // something to type in a terminal rather than another button.
+        let signal = match self.signal_tip(agent, &decision) {
+            Some(step) => tip(signal, step, c),
+            None => signal,
+        };
         let content = layout.arrange([
             named,
             role.into(),
@@ -272,6 +278,18 @@ impl App {
 }
 
 impl App {
+    fn signal_tip(&self, agent: &AgentRecord, decision: &Decision) -> Option<String> {
+        if !self.link.is_up()
+            || !agent.status.is_live()
+            || agent.spec.runtime == agentdocker_core::HUMAN_RUNTIME
+        {
+            return None;
+        }
+        decision
+            .person_action(&agent.spec.runtime, &agent.spec.name)
+            .or_else(|| (decision.fix == Fix::WaitForCheckIn).then(|| decision.hint().to_owned()))
+    }
+
     /// Only the action sits with the signal. The inspector keeps the
     /// full explanation and, for commands, the command well.
     fn row_fix(
@@ -279,7 +297,6 @@ impl App {
         agent: &AgentRecord,
         name: &str,
         decision: &Decision,
-        c: Colors,
     ) -> Option<Element<'static, Message>> {
         if agent.spec.runtime == agentdocker_core::HUMAN_RUNTIME {
             return None;
@@ -306,30 +323,20 @@ impl App {
         if !self.link.is_up() && agent.status.is_live() {
             return None;
         }
-        if let Fix::Attach { command } = &decision.fix {
-            return Some(tip(
-                action(
-                    format!("row-attach-{id}"),
-                    "Attach",
-                    self.link.is_up().then_some(Message::Attach(id)),
-                    false,
-                ),
-                agentdocker_core::readiness::claude_prompt_notice(command),
-                c,
+        if matches!(decision.fix, Fix::Attach { .. }) {
+            return Some(action(
+                format!("row-attach-{id}"),
+                "Attach",
+                Some(Message::Attach(id)),
+                false,
             ));
         }
         if let Some(command) = decision.command(&agent.spec.runtime) {
-            let tooltip = agentdocker_core::readiness::fix_notice(decision)
-                .unwrap_or_else(|| format!("{}\n{command}", decision.hint()));
-            return Some(tip(
-                action(
-                    format!("reconnect-copy-row-{id}"),
-                    "Copy command",
-                    Some(Message::CopyGuidance(command)),
-                    false,
-                ),
-                tooltip,
-                c,
+            return Some(action(
+                format!("reconnect-copy-row-{id}"),
+                "Copy command",
+                Some(Message::CopyGuidance(command)),
+                false,
             ));
         }
         match &decision.fix {

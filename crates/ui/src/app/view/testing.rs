@@ -55,13 +55,17 @@ impl Operation for Seen {
     }
 }
 
-pub(in crate::app) fn seen(mut element: Element<'_, Message>) -> Seen {
+pub(in crate::app) fn seen(element: Element<'_, Message>) -> Seen {
+    seen_at(element, 900.)
+}
+
+pub(in crate::app) fn seen_at(mut element: Element<'_, Message>, width: f32) -> Seen {
     let renderer = iced::Renderer::new(iced::Font::DEFAULT, 14.0.into());
     let mut tree = Tree::new(&element);
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 6000.0)),
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 6000.0)),
     );
     let mut seen = Seen::default();
     element

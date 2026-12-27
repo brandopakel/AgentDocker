@@ -246,7 +246,7 @@ impl App {
             return None;
         }
         let decision = self.readiness_decision(agent);
-        if !decision.state.needs_attention() {
+        if !decision.state.needs_attention() || (agent.status.is_live() && !self.link.is_up()) {
             return None;
         }
         if self.reconnects_here(agent) {

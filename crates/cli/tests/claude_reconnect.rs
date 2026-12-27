@@ -367,7 +367,7 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
     let fake_agy_str = fake_agy.to_string_lossy().into_owned();
     let mut agy_spec = AgentSpec {
-        name: "neon".into(),
+        name: "lumo".into(),
         runtime: "antigravity".into(),
         command: vec![
             fake_agy_str.clone(),
@@ -387,7 +387,7 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     agy.status = AgentStatus::Exited { code: Some(0) };
     agy.finished_at = Some(now - chrono::Duration::minutes(3));
     let worker = serve(&socket_agy, agy.clone(), 2);
-    let output = cli(root.path(), &socket_agy, &["reconnect", "neon", "--detach"]);
+    let output = cli(root.path(), &socket_agy, &["reconnect", "lumo", "--detach"]);
     assert!(
         output.status.success(),
         "{}",
@@ -400,7 +400,7 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     );
     let agy_stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !agy_stderr.contains("dropped --allow-agentdocker-tools"),
+        !agy_stderr.contains("--allow-agentdocker-tools"),
         "person-carried opt-in must not print drop note: {agy_stderr}"
     );
     assert_eq!(requests[1]["op"], "resume_session");
@@ -438,7 +438,7 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     let output = cli(
         root.path(),
         &socket_agy_drop,
-        &["reconnect", "neon", "--detach"],
+        &["reconnect", "lumo", "--detach"],
     );
     assert!(
         output.status.success(),
@@ -447,9 +447,15 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     );
     drop_worker.join().unwrap();
     let drop_stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        drop_stderr.contains("dropped --allow-agentdocker-tools"),
-        "non-person drop must say so on stderr: {drop_stderr}"
+    assert_eq!(
+        drop_stderr
+            .lines()
+            .filter(|line| line.contains("--allow-agentdocker-tools"))
+            .collect::<Vec<_>>(),
+        [
+            "Brought back without --allow-agentdocker-tools: only the person's own launch lets AgentDocker's tools run without asking, so lumo will ask before it uses them."
+        ],
+        "{drop_stderr}"
     );
 
     // 3. Unsupported runtime refuses naming tool & alternatives with zero board card keys.
@@ -483,7 +489,7 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     std::fs::create_dir_all(&other_dir).unwrap();
     let other_project = agentdocker_core::ProjectRef::directory(&other_dir);
     let mut other_spec = AgentSpec {
-        name: "carbon".into(),
+        name: "zindle".into(),
         runtime: "codex".into(),
         command: vec!["/opt/codex".into()],
         workdir: Some(other_dir.clone()),
@@ -492,16 +498,16 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     other_spec
         .labels
         .insert("session_id".into(), new_uuid.into());
-    let mut other_carbon = AgentRecord::new(other_spec, false, now - chrono::Duration::minutes(15));
-    other_carbon.project = Some(other_project);
-    other_carbon.status = AgentStatus::Exited { code: Some(0) };
-    other_carbon.finished_at = Some(now - chrono::Duration::minutes(2));
+    let mut other_zindle = AgentRecord::new(other_spec, false, now - chrono::Duration::minutes(15));
+    other_zindle.project = Some(other_project);
+    other_zindle.status = AgentStatus::Exited { code: Some(0) };
+    other_zindle.finished_at = Some(now - chrono::Duration::minutes(2));
     let socket_cross = root.path().join("d-cross.sock");
-    let worker = serve(&socket_cross, other_carbon.clone(), 2);
+    let worker = serve(&socket_cross, other_zindle.clone(), 2);
     let output = cli(
         root.path(),
         &socket_cross,
-        &["reconnect", "carbon", "--detach"],
+        &["reconnect", "zindle", "--detach"],
     );
     assert!(
         output.status.success(),
@@ -512,8 +518,8 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     let cross_stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         cross_stderr.contains(&format!(
-            "Bringing back carbon ({}, in {},",
-            other_carbon.id.short(),
+            "Bringing back zindle ({}, in {},",
+            other_zindle.id.short(),
             other_dir.display()
         )),
         "cross-project reconnect must name the other project folder: {cross_stderr}"
@@ -521,44 +527,44 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
 
     // 5. `reconnect <name>` when a different conversation of that name is live must not claim
     //    "this conversation is already live", and must point to the ended namesake's short id.
-    let mut live_carbon_spec = AgentSpec {
-        name: "carbon".into(),
+    let mut live_zindle_spec = AgentSpec {
+        name: "zindle".into(),
         runtime: "codex".into(),
         command: vec!["/opt/codex".into()],
         workdir: Some(root.path().to_path_buf()),
         ..Default::default()
     };
-    live_carbon_spec
+    live_zindle_spec
         .labels
         .insert("session_id".into(), old_uuid.into());
-    let mut live_carbon =
-        AgentRecord::new(live_carbon_spec, false, now - chrono::Duration::minutes(10));
-    live_carbon.project = Some(project.clone());
-    live_carbon.status = AgentStatus::Running;
-    live_carbon.pid = Some(4242);
+    let mut live_zindle =
+        AgentRecord::new(live_zindle_spec, false, now - chrono::Duration::minutes(10));
+    live_zindle.project = Some(project.clone());
+    live_zindle.status = AgentStatus::Running;
+    live_zindle.pid = Some(4242);
 
-    let mut ended_carbon_spec = AgentSpec {
-        name: "carbon".into(),
+    let mut ended_zindle_spec = AgentSpec {
+        name: "zindle".into(),
         runtime: "codex".into(),
         command: vec!["/opt/codex".into()],
         workdir: Some(root.path().to_path_buf()),
         ..Default::default()
     };
-    ended_carbon_spec
+    ended_zindle_spec
         .labels
         .insert("session_id".into(), new_uuid.into());
-    let mut ended_carbon = AgentRecord::new(
-        ended_carbon_spec,
+    let mut ended_zindle = AgentRecord::new(
+        ended_zindle_spec,
         false,
         now - chrono::Duration::minutes(40),
     );
-    ended_carbon.project = Some(project);
-    ended_carbon.status = AgentStatus::Exited { code: Some(0) };
-    ended_carbon.finished_at = Some(now - chrono::Duration::minutes(20));
+    ended_zindle.project = Some(project);
+    ended_zindle.status = AgentStatus::Exited { code: Some(0) };
+    ended_zindle.finished_at = Some(now - chrono::Duration::minutes(20));
 
     let socket_live_dup = root.path().join("d-live-dup.sock");
-    let worker = serve_many(&socket_live_dup, vec![live_carbon, ended_carbon.clone()], 1);
-    let output = cli(root.path(), &socket_live_dup, &["reconnect", "carbon"]);
+    let worker = serve_many(&socket_live_dup, vec![live_zindle, ended_zindle.clone()], 1);
+    let output = cli(root.path(), &socket_live_dup, &["reconnect", "zindle"]);
     let requests = worker.join().unwrap();
     assert!(!output.status.success());
     let live_err = String::from_utf8_lossy(&output.stderr);
@@ -566,11 +572,11 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
         !live_err.contains("this conversation is already live"),
         "different-conversation live namesake must not misread as same conversation: {live_err}"
     );
-    assert!(live_err.contains("carbon is already live"), "{live_err}");
+    assert!(live_err.contains("zindle is already live"), "{live_err}");
     assert!(
         live_err.contains(&format!(
             "agentdocker reconnect {}",
-            ended_carbon.id.short()
+            ended_zindle.id.short()
         )),
         "refusal must include ended namesake reconnect command: {live_err}"
     );

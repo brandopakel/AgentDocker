@@ -94,7 +94,11 @@ impl App {
         &self,
         agent: &AgentRecord,
     ) -> agentdocker_core::readiness::Decision {
-        agentdocker_core::readiness::decide_among(agent, &self.agents, Utc::now())
+        agentdocker_core::readiness::decide_in(agent, &self.agents, Utc::now(), |word| {
+            self.aliases
+                .get(word)
+                .is_some_and(|id| id != agent.id.as_str())
+        })
     }
 
     /// A live session whose delivery is held: its provider is blocked or
