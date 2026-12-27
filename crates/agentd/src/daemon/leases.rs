@@ -1,4 +1,5 @@
 use super::*;
+use agentdocker_core::config::BUILD_SLOT_RESOURCE;
 use agentdocker_core::wait::{self, Priority};
 use agentdocker_core::{Blocked, ClaimRequest, WaitOutcome};
 
@@ -84,7 +85,24 @@ impl Daemon {
         // claim left at the head of a queue would starve everyone
         // behind it.
         let mut waiting = waiting::Waiting::new(self, holder.clone(), resource.clone());
+        let is_build_slot = resource.as_str() == BUILD_SLOT_RESOURCE;
         loop {
+            // Read `[build] slots` from `agentd.toml` outside the state lock
+            // whenever claiming the build slot or entering a blocking wait
+            // (so multi-slot deadlock checks also see the live count).
+            let build_slots = if is_build_slot || wait_secs > 0 {
+                let home = self.home.clone();
+                tokio::task::spawn_blocking(move || crate::config::build_slots(&home))
+                    .await
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            let max_holders = if is_build_slot && mode == LeaseMode::Exclusive {
+                build_slots
+            } else {
+                1
+            };
             let attempt = {
                 let mut state = lock(&self.state);
                 // Another claim may have ended this wait to break a ring
@@ -178,7 +196,12 @@ impl Daemon {
                     // part of the lease's ownership, so two agents of one
                     // session are refused by each other as any two are.
                     let owner = state.owner_actor(&holder, actor.as_deref());
-                    let result = if state.may_attempt(waiting.ticket()) {
+                    let free_slots = if max_holders > 1 {
+                        max_holders.saturating_sub(state.leases.holders_of(&resource).len())
+                    } else {
+                        1
+                    };
+                    let result = if state.may_attempt(waiting.ticket(), free_slots) {
                         state.leases.clone().claim_as(
                             ClaimRequest {
                                 resource: resource.clone(),
@@ -196,6 +219,7 @@ impl Daemon {
                                 note: note.clone(),
                                 automatic,
                                 fresh,
+                                max_holders,
                             },
                             now,
                         )
@@ -252,14 +276,27 @@ impl Daemon {
                         Err(err) => match err {
                             // Said by whom, by name: the holder is somebody the
                             // person can go and talk to, and an id is not a name.
-                            // A fresh claim with a lease of the asker's own
-                            // in its way: another worker of the same agent
-                            // holds it. Answered at once, whatever wait was
-                            // asked and whoever else is in the way too: an
-                            // agent queued behind itself is a ring of one,
-                            // and the asker's client asks again instead.
+                            // A fresh claim blocked solely by the asker's own
+                            // hold(s) (every blocking slot at N > 1, or any own
+                            // blocking lease at N = 1) is answered at once,
+                            // whatever wait was asked: an agent queued behind
+                            // only itself is a ring of one, and the CLI asks
+                            // again instead. When another agent holds a slot at
+                            // N > 1, the claim queues cleanly behind that slot.
                             LeaseError::Conflict { held_by, .. }
-                                if fresh && held_by.iter().any(|l| l.holder == holder) =>
+                                if fresh
+                                    && !held_by.is_empty()
+                                    && if max_holders > 1 {
+                                        let own_shared_blocker = mode == LeaseMode::Exclusive
+                                            && held_by.iter().any(|l| {
+                                                l.holder == holder && l.mode == LeaseMode::Shared
+                                            });
+                                        own_shared_blocker
+                                            || (held_by.len() >= max_holders
+                                                && held_by.iter().all(|l| l.holder == holder))
+                                    } else {
+                                        held_by.iter().any(|l| l.holder == holder)
+                                    } =>
                             {
                                 // Its own leases are named; any of other
                                 // agents in the way too are in the details.
@@ -345,7 +382,9 @@ impl Daemon {
                     // all. An older wait chosen is ended and this claim waits;
                     // chosen itself, it is refused.
                     if wait_secs > 0 && waiting.ticket().is_none() {
-                        if let Some(cycle) = state.break_rings(&holder, &resource, priority) {
+                        if let Some(cycle) =
+                            state.break_rings(&holder, &resource, priority, build_slots)
+                        {
                             warn!(agent = %holder.short(), %resource, "claim would deadlock");
                             // A wait that never began still ended, and its
                             // outcome is one subscribers are told to expect.

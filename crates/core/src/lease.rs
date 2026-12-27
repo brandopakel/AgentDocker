@@ -366,14 +366,19 @@ pub struct ClaimRequest {
     pub note: Option<String>,
     /// An adapter's automatic lease, not one the agent asked for.
     pub automatic: bool,
-    /// Only a new lease will do: a lease the holder already has is in the
-    /// way exactly as anybody else's would be (the same resource, one
-    /// over or under it, in whichever mode makes the two conflict), and
-    /// nothing is renewed. For a resource one process at a time may use,
-    /// whoever its workers claim as: two of one agent's workers would
-    /// otherwise both be told they hold it, and the first to release
-    /// would end the other's hold.
+    /// Only a new lease will do: nothing is renewed. While fewer than
+    /// `max_holders` conflicting live leases stand on the resource (and no
+    /// shared lease blocks an exclusive claim), a fresh claim grants a new
+    /// lease with its own id, even when the holder already holds another
+    /// slot; once all `max_holders` slots are held, every conflicting lease
+    /// (the holder's own included) is in the way. At `max_holders == 1`,
+    /// this keeps two workers of one agent from sharing one hold.
     pub fresh: bool,
+    /// Maximum concurrent exclusive holders allowed on a non-hierarchical
+    /// resource (`1` for ordinary exclusive locks; `> 1` for a multi-slot
+    /// machine resource such as `task:local-cargo-campaign`). Values below
+    /// `1` are treated as `1`.
+    pub max_holders: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -408,6 +413,7 @@ impl LeaseTable {
                 note,
                 automatic: false,
                 fresh: false,
+                max_holders: 1,
             },
             now,
         )
@@ -429,25 +435,44 @@ impl LeaseTable {
             note,
             automatic,
             fresh,
+            max_holders,
         } = request;
         self.expire(now);
 
+        let slots = if !resource.is_hierarchical() && mode == LeaseMode::Exclusive {
+            max_holders.max(1)
+        } else {
+            1
+        };
+
         if fresh {
-            // Every lease in the way, the holder's own among them: what
-            // would stop another agent stops this claim.
+            // Every live lease in the way, the holder's own among them:
+            // with `slots > 1`, a fresh claim never renews and takes a
+            // separate lease while live leases are below `slots`.
             let mut held_by: Vec<Lease> = self
                 .leases
                 .values()
                 .filter(|l| l.conflicts(mode, &resource))
                 .cloned()
                 .collect();
-            if !held_by.is_empty() {
+            let shared_blocker =
+                mode == LeaseMode::Exclusive && held_by.iter().any(|l| l.mode == LeaseMode::Shared);
+            if shared_blocker || held_by.len() >= slots {
                 held_by.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
                 return Err(LeaseError::Conflict { resource, held_by });
             }
-        } else if let Some(existing) = self.leases.values_mut().find(|l| {
-            l.is_owned_by(&holder, actor.as_deref()) && l.resource == resource && l.mode == mode
-        }) {
+        } else if let Some(existing) = self
+            .leases
+            .values_mut()
+            .filter(|l| {
+                l.is_owned_by(&holder, actor.as_deref()) && l.resource == resource && l.mode == mode
+            })
+            .min_by(|a, b| {
+                a.acquired_at
+                    .cmp(&b.acquired_at)
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+            })
+        {
             existing.expires_at = now + ttl;
             if note.is_some() {
                 existing.note = note;
@@ -457,16 +482,31 @@ impl LeaseTable {
             // deliberate lease back from it.
             existing.automatic = existing.automatic && automatic;
             return Ok(Claimed::Renewed(existing.clone()));
-        }
-
-        let held_by: Vec<Lease> = self
-            .leases
-            .values()
-            .filter(|l| l.blocks(&holder, actor.as_deref(), mode, &resource))
-            .cloned()
-            .collect();
-        if !held_by.is_empty() {
-            return Err(LeaseError::Conflict { resource, held_by });
+        } else if slots > 1 {
+            // Non-fresh claim on a slotted exclusive resource where this
+            // owner does not already hold one: count every live lease on
+            // the resource.
+            let mut held_by: Vec<Lease> = self
+                .leases
+                .values()
+                .filter(|l| l.conflicts(mode, &resource))
+                .cloned()
+                .collect();
+            let shared_blocker = held_by.iter().any(|l| l.mode == LeaseMode::Shared);
+            if shared_blocker || held_by.len() >= slots {
+                held_by.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+                return Err(LeaseError::Conflict { resource, held_by });
+            }
+        } else {
+            let held_by: Vec<Lease> = self
+                .leases
+                .values()
+                .filter(|l| l.blocks(&holder, actor.as_deref(), mode, &resource))
+                .cloned()
+                .collect();
+            if !held_by.is_empty() {
+                return Err(LeaseError::Conflict { resource, held_by });
+            }
         }
 
         let lease = Lease {
@@ -679,6 +719,7 @@ mod tests {
                         note: None,
                         automatic,
                         fresh: false,
+                        max_holders: 1,
                     },
                     now,
                 )
@@ -714,6 +755,7 @@ mod tests {
                     note: None,
                     automatic: true,
                     fresh: false,
+                    max_holders: 1,
                 },
                 now,
             )
@@ -729,6 +771,7 @@ mod tests {
                     note: None,
                     automatic: false,
                     fresh: false,
+                    max_holders: 1,
                 },
                 now,
             )
@@ -745,6 +788,7 @@ mod tests {
                     note: None,
                     automatic: true,
                     fresh: false,
+                    max_holders: 1,
                 },
                 now,
             )
@@ -1062,6 +1106,7 @@ mod tests {
             note: Some(note.to_owned()),
             automatic: false,
             fresh: true,
+            max_holders: 1,
         };
         let Claimed::New(first) = t.claim_as(fresh("first worker"), now).unwrap() else {
             panic!("nothing held it")
@@ -1108,6 +1153,7 @@ mod tests {
             note: None,
             automatic: false,
             fresh,
+            max_holders: 1,
         };
         let refused = |held: (&str, LeaseMode), wanted: (&str, LeaseMode)| {
             let mut t = LeaseTable::new();
@@ -1149,6 +1195,81 @@ mod tests {
             .unwrap();
         assert!(matches!(
             t.claim_as(ask("path:/repo/src/main.rs", Exclusive, false), now),
+            Ok(Claimed::New(_))
+        ));
+    }
+
+    #[test]
+    fn slotted_claims_grant_up_to_max_holders_and_keep_fresh_holds_separate() {
+        let mut t = LeaseTable::new();
+        let now = Utc::now();
+        let req = |who: &str, fresh: bool, max_holders: usize| ClaimRequest {
+            actor: None,
+            resource: key("task:local-cargo-campaign"),
+            holder: agent(who),
+            mode: LeaseMode::Exclusive,
+            ttl: ttl(),
+            note: None,
+            automatic: false,
+            fresh,
+            max_holders,
+        };
+
+        // Two fresh claims by the same agent take two separate leases when N = 2.
+        let Claimed::New(a1) = t.claim_as(req("a", true, 2), now).unwrap() else {
+            panic!("slot 1")
+        };
+        let Claimed::New(a2) = t
+            .claim_as(req("a", true, 2), now + Duration::seconds(1))
+            .unwrap()
+        else {
+            panic!("slot 2")
+        };
+        assert_ne!(a1.id, a2.id);
+        assert_eq!(t.len(), 2);
+
+        // At capacity (2/2), another fresh claim by `a` or `b` conflicts naming both holds.
+        let Err(LeaseError::Conflict { held_by, .. }) = t.claim_as(req("a", true, 2), now) else {
+            panic!("full for a")
+        };
+        assert_eq!(held_by.len(), 2);
+        let Err(LeaseError::Conflict { held_by, .. }) = t.claim_as(req("b", true, 2), now) else {
+            panic!("full for b")
+        };
+        assert_eq!(held_by.len(), 2);
+
+        // Plain claim renews the oldest own lease deterministically without taking a third slot.
+        let Claimed::Renewed(renewed) = t
+            .claim_as(req("a", false, 2), now + Duration::seconds(5))
+            .unwrap()
+        else {
+            panic!("plain claim renews")
+        };
+        assert_eq!(renewed.id, a1.id);
+        assert_eq!(t.len(), 2);
+
+        // Releasing one leaves the other intact, and `b` can take the freed slot.
+        t.release(&a1.id, &agent("a")).unwrap();
+        assert!(t.get(&a2.id).is_some());
+        let Claimed::New(b1) = t.claim_as(req("b", true, 2), now).unwrap() else {
+            panic!("b takes freed slot")
+        };
+        assert_eq!(t.len(), 2);
+
+        // Lowering max_holders to 1 while 2 are live leaves live holds alone and blocks new claims
+        // until live count drops below 1.
+        assert!(matches!(
+            t.claim_as(req("c", true, 1), now),
+            Err(LeaseError::Conflict { held_by, .. }) if held_by.len() == 2
+        ));
+        t.release(&a2.id, &agent("a")).unwrap();
+        assert!(matches!(
+            t.claim_as(req("c", true, 1), now),
+            Err(LeaseError::Conflict { held_by, .. }) if held_by.len() == 1
+        ));
+        t.release(&b1.id, &agent("b")).unwrap();
+        assert!(matches!(
+            t.claim_as(req("c", true, 1), now),
             Ok(Claimed::New(_))
         ));
     }
@@ -1317,6 +1438,7 @@ mod tests {
                     note: None,
                     automatic: true,
                     fresh: false,
+                    max_holders: 1,
                 },
                 now,
             )
@@ -1421,6 +1543,7 @@ mod tests {
                 note: None,
                 automatic: true,
                 fresh: false,
+                max_holders: 1,
             },
             now,
         )

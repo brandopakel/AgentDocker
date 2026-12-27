@@ -4876,6 +4876,321 @@ async fn a_fresh_claim_keeps_two_workers_of_one_agent_apart() {
 }
 
 #[tokio::test]
+async fn build_slots_two_keeps_fresh_holds_separate_and_distinguishes_own_full_from_shared_full() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("agentd.toml"), "[build]\nslots = 2\n").unwrap();
+    let daemon = open(&dir);
+    let alpha = register(&daemon, "alpha", distinct_pid()).await;
+    let beta = register(&daemon, "beta", distinct_pid()).await;
+    let ask = |who: &AgentId, fresh: bool, wait_secs: u64| Request::Claim {
+        agent: who.to_string(),
+        resource: "task:local-cargo-campaign".to_owned(),
+        mode: LeaseMode::Exclusive,
+        amount: None,
+        ttl_secs: 300,
+        note: None,
+        wait_secs,
+        priority: 0,
+        automatic: false,
+        fresh,
+        actor: None,
+    };
+
+    // Same agent takes two separate fresh leases under slots = 2.
+    let Response::Lease { lease: a1 } = daemon.handle(ask(&alpha.id, true, 0)).await else {
+        panic!("alpha slot 1")
+    };
+    let Response::Lease { lease: a2 } = daemon.handle(ask(&alpha.id, true, 0)).await else {
+        panic!("alpha slot 2")
+    };
+    assert_ne!(a1.id, a2.id);
+
+    // Every N holder is alpha itself -> immediate details.own refusal even with wait_secs > 0.
+    let started = std::time::Instant::now();
+    let Response::Error {
+        code,
+        details: Some(details),
+        ..
+    } = daemon.handle(ask(&alpha.id, true, 30)).await
+    else {
+        panic!("3rd fresh claim when alpha holds both slots must conflict immediately")
+    };
+    assert_eq!(code, ErrorCode::Conflict);
+    assert_eq!(details["own"], true);
+    assert_eq!(details["held_by"].as_array().unwrap().len(), 2);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    // Releasing a1 leaves a2 live; beta takes the freed slot.
+    daemon
+        .handle(Request::Release {
+            agent: alpha.id.to_string(),
+            lease: a1.id.clone(),
+            summary: None,
+            summary_source: Default::default(),
+        })
+        .await;
+    let Response::Lease { lease: b1 } = daemon.handle(ask(&beta.id, true, 0)).await else {
+        panic!("beta takes freed slot")
+    };
+
+    // Now alpha holds 1 slot and beta holds 1 slot: alpha's fresh claim with wait_secs
+    // queues instead of returning details.own, and acquires once beta releases.
+    let waiting_alpha = {
+        let daemon = daemon.clone();
+        let id = alpha.id.clone();
+        tokio::spawn(async move { daemon.handle(ask(&id, true, 10)).await })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Response::Waiting { waiting } = daemon.handle(Request::Waiting).await
+            && waiting.iter().any(|w| w.agent == alpha.id)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "alpha did not queue"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    daemon
+        .handle(Request::Release {
+            agent: beta.id.to_string(),
+            lease: b1.id.clone(),
+            summary: None,
+            summary_source: Default::default(),
+        })
+        .await;
+    let Response::Lease { lease: a3 } = waiting_alpha.await.unwrap() else {
+        panic!("queued alpha must acquire once beta releases")
+    };
+    assert_ne!(a3.id, a2.id);
+}
+
+#[tokio::test]
+async fn build_slots_two_grants_fifo_up_to_free_count_without_overshoot() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("agentd.toml"), "[build]\nslots = 2\n").unwrap();
+    let daemon = open(&dir);
+    let h1 = register(&daemon, "h1", distinct_pid()).await;
+    let h2 = register(&daemon, "h2", distinct_pid()).await;
+    let w1 = register(&daemon, "w1", distinct_pid()).await;
+    let w2 = register(&daemon, "w2", distinct_pid()).await;
+    let w3 = register(&daemon, "w3", distinct_pid()).await;
+
+    let ask = |who: &AgentId, wait_secs: u64| Request::Claim {
+        agent: who.to_string(),
+        resource: "task:local-cargo-campaign".to_owned(),
+        mode: LeaseMode::Exclusive,
+        amount: None,
+        ttl_secs: 300,
+        note: None,
+        wait_secs,
+        priority: 0,
+        automatic: false,
+        fresh: true,
+        actor: None,
+    };
+
+    let Response::Lease { lease: l1 } = daemon.handle(ask(&h1.id, 0)).await else {
+        panic!("h1")
+    };
+    let Response::Lease { lease: l2 } = daemon.handle(ask(&h2.id, 0)).await else {
+        panic!("h2")
+    };
+
+    // Queue three waiters strictly in FIFO order: w1, then w2, then w3.
+    let mut handles = Vec::new();
+    for (idx, who) in [&w1.id, &w2.id, &w3.id].into_iter().enumerate() {
+        let d = daemon.clone();
+        let id = who.clone();
+        handles.push(tokio::spawn(async move { d.handle(ask(&id, 10)).await }));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Response::Waiting { waiting } = daemon.handle(Request::Waiting).await
+                && waiting.len() > idx
+                && waiting.iter().any(|w| w.agent == *who)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "waiter {idx} did not join queue"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    // Release both initial slots: exactly w1 and w2 must acquire (2 held), while w3 stays queued.
+    for (who, lease) in [(&h1.id, &l1.id), (&h2.id, &l2.id)] {
+        daemon
+            .handle(Request::Release {
+                agent: who.to_string(),
+                lease: lease.clone(),
+                summary: None,
+                summary_source: Default::default(),
+            })
+            .await;
+    }
+
+    let mut handles = handles.into_iter();
+    let Response::Lease { lease: w1_lease } = handles.next().unwrap().await.unwrap() else {
+        panic!("w1 must acquire")
+    };
+    let Response::Lease { lease: w2_lease } = handles.next().unwrap().await.unwrap() else {
+        panic!("w2 must acquire")
+    };
+    let w3_handle = handles.next().unwrap();
+
+    let Response::Leases { leases } = daemon
+        .handle(Request::Leases {
+            agent: None,
+            resource: Some("task:local-cargo-campaign".into()),
+        })
+        .await
+    else {
+        panic!("leases")
+    };
+    assert_eq!(leases.len(), 2, "must not overshoot slots = 2: {leases:?}");
+    let Response::Waiting { waiting } = daemon.handle(Request::Waiting).await else {
+        panic!("waiting")
+    };
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].agent, w3.id);
+
+    // Releasing w1's slot lets w3 proceed.
+    daemon
+        .handle(Request::Release {
+            agent: w1.id.to_string(),
+            lease: w1_lease.id,
+            summary: None,
+            summary_source: Default::default(),
+        })
+        .await;
+    let Response::Lease { lease: w3_lease } = w3_handle.await.unwrap() else {
+        panic!("w3 must acquire after w1 releases")
+    };
+    assert_ne!(w3_lease.id, w2_lease.id);
+}
+
+#[tokio::test]
+async fn build_slots_two_deadlock_refuses_only_when_every_holder_is_stuck() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("agentd.toml"), "[build]\nslots = 2\n").unwrap();
+    let daemon = open(&dir);
+    let a = register(&daemon, "alpha", distinct_pid()).await;
+    let b = register(&daemon, "beta", distinct_pid()).await;
+    let c = register(&daemon, "gamma", distinct_pid()).await;
+
+    // A holds task:x and task:y; B and C hold the 2 build slots.
+    assert!(matches!(
+        claim(&daemon, "alpha", "task:x").await,
+        Response::Lease { .. }
+    ));
+    assert!(matches!(
+        claim(&daemon, "alpha", "task:y").await,
+        Response::Lease { .. }
+    ));
+    let Response::Lease { lease: b_slot } =
+        claim(&daemon, "beta", "task:local-cargo-campaign").await
+    else {
+        panic!("beta slot")
+    };
+    let Response::Lease { lease: c_slot } =
+        claim(&daemon, "gamma", "task:local-cargo-campaign").await
+    else {
+        panic!("gamma slot")
+    };
+
+    // B waits on task:x (held by A), while C is unblocked.
+    let b_wait = {
+        let d = daemon.clone();
+        let id = b.id.to_string();
+        tokio::spawn(async move { claim_waiting(&d, &id, "task:x", 10).await })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Response::Waiting { waiting } = daemon.handle(Request::Waiting).await
+            && waiting.iter().any(|w| w.agent == b.id)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // A waits on the build slot while C is unblocked -> NO deadlock refusal; C releases and A wins.
+    let a_wait = {
+        let d = daemon.clone();
+        let id = a.id.to_string();
+        tokio::spawn(async move { claim_waiting(&d, &id, "task:local-cargo-campaign", 10).await })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Response::Waiting { waiting } = daemon.handle(Request::Waiting).await
+            && waiting.iter().any(|w| w.agent == a.id)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    daemon
+        .handle(Request::Release {
+            agent: c.id.to_string(),
+            lease: c_slot.id,
+            summary: None,
+            summary_source: Default::default(),
+        })
+        .await;
+    let Response::Lease { lease: a_slot } = a_wait.await.unwrap() else {
+        panic!("A must not be deadlocked when C is unblocked")
+    };
+    // Release A's slot and put C back in slot 2, now with C also waiting on task:y (held by A).
+    daemon
+        .handle(Request::Release {
+            agent: a.id.to_string(),
+            lease: a_slot.id,
+            summary: None,
+            summary_source: Default::default(),
+        })
+        .await;
+    assert!(matches!(
+        claim(&daemon, "gamma", "task:local-cargo-campaign").await,
+        Response::Lease { .. }
+    ));
+    let c_wait = {
+        let d = daemon.clone();
+        let id = c.id.to_string();
+        tokio::spawn(async move { claim_waiting(&d, &id, "task:y", 10).await })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Response::Waiting { waiting } = daemon.handle(Request::Waiting).await
+            && waiting.iter().any(|w| w.agent == c.id)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Now both holders (B and C) are stuck waiting on A -> A's wait MUST be refused as Deadlock.
+    let answer = claim_waiting(&daemon, &a.id.to_string(), "task:local-cargo-campaign", 5).await;
+    assert!(
+        matches!(
+            answer,
+            Response::Error {
+                code: ErrorCode::Deadlock,
+                ..
+            }
+        ),
+        "all holders stuck must refuse with Deadlock, got {answer:?}"
+    );
+    let _ = (b_slot, b_wait, c_wait);
+}
+
+#[tokio::test]
 async fn a_clean_shutdown_hands_the_leases_back_and_says_it_did() {
     let dir = TempDir::new().unwrap();
     let daemon = open(&dir);

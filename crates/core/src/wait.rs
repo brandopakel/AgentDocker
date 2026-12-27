@@ -228,14 +228,90 @@ pub fn deadlock(
     holders: &[(ResourceKey, AgentId)],
     waits: &[(AgentId, ResourceKey)],
 ) -> Option<Vec<Blocked>> {
-    let waiting: HashMap<&AgentId, &ResourceKey> = waits.iter().map(|(a, r)| (a, r)).collect();
+    deadlock_with_capacities(requester, resource, holders, waits, &HashMap::new())
+}
+
+/// [`deadlock`], aware of multi-holder slot capacities (`capacities`,
+/// mapping non-hierarchical slotted resources to their max concurrent
+/// holders; absent resources default to `1`).
+///
+/// A waiter on a resource with capacity `N > 1` is blocked only while at
+/// least `N` holders of that resource cannot finish: if enough holders are
+/// unblocked to bring active leases below `N`, no deadlock stands.
+pub fn deadlock_with_capacities(
+    requester: &AgentId,
+    resource: &ResourceKey,
+    holders: &[(ResourceKey, AgentId)],
+    waits: &[(AgentId, ResourceKey)],
+    capacities: &HashMap<ResourceKey, usize>,
+) -> Option<Vec<Blocked>> {
+    let mut waiting: HashMap<&AgentId, &ResourceKey> = waits.iter().map(|(a, r)| (a, r)).collect();
+    waiting.insert(requester, resource);
+
+    let mut finished: HashSet<&AgentId> = HashSet::new();
+    for (_, holder) in holders {
+        if !waiting.contains_key(holder) {
+            finished.insert(holder);
+        }
+    }
+    loop {
+        let mut progress = false;
+        for (&agent, &want) in &waiting {
+            if finished.contains(agent) {
+                continue;
+            }
+            let cap = if !want.is_hierarchical() {
+                capacities.get(want).copied().unwrap_or(1).max(1)
+            } else {
+                1
+            };
+            let unblocked = if cap == 1 {
+                !holders.iter().any(|(held, holder)| {
+                    held.overlaps(want) && holder != agent && !finished.contains(holder)
+                })
+            } else {
+                let active = holders
+                    .iter()
+                    .filter(|(held, holder)| held.overlaps(want) && !finished.contains(holder))
+                    .count();
+                active < cap
+            };
+            if unblocked {
+                finished.insert(agent);
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    if finished.contains(requester) {
+        return None;
+    }
+
+    let stuck_holders: Vec<(ResourceKey, AgentId)> = holders
+        .iter()
+        .filter(|(_, holder)| !finished.contains(holder))
+        .cloned()
+        .collect();
+    let stuck_waits: HashMap<&AgentId, &ResourceKey> = waits
+        .iter()
+        .filter(|(a, _)| !finished.contains(a))
+        .map(|(a, r)| (a, r))
+        .collect();
     // Depth-first from the requester, following "waiting for something
-    // this agent holds". A path back to the requester is the cycle.
+    // this stuck agent holds". A path back to the requester is the cycle.
     let mut path = Vec::new();
     let mut seen = HashSet::new();
     seen.insert(requester.clone());
     walk(
-        requester, resource, requester, holders, &waiting, &mut path, &mut seen,
+        requester,
+        resource,
+        requester,
+        &stuck_holders,
+        &stuck_waits,
+        &mut path,
+        &mut seen,
     )
     .then_some(path)
 }
@@ -1963,5 +2039,59 @@ mod tests {
         assert_eq!(waiter.priority, 0);
         assert!(valid_priority(MIN_PRIORITY) && valid_priority(MAX_PRIORITY));
         assert!(!valid_priority(MIN_PRIORITY - 1) && !valid_priority(MAX_PRIORITY + 1));
+    }
+
+    #[test]
+    fn multi_holder_deadlock_requires_every_slot_holder_to_be_stuck() {
+        let slot = key("task:local-cargo-campaign");
+        let x = key("path:/repo/x");
+        let y = key("path:/repo/y");
+        let capacities = HashMap::from([(slot.clone(), 2usize)]);
+
+        // A holds x; B and C hold the 2 build slots. B waits on x (A), C is free.
+        // A waiting on the build slot is NOT a deadlock because C can finish and free a slot.
+        let holders = vec![
+            (x.clone(), agent("a")),
+            (slot.clone(), agent("b")),
+            (slot.clone(), agent("c")),
+        ];
+        let waits_partial = vec![(agent("b"), x.clone())];
+        assert_eq!(
+            deadlock_with_capacities(&agent("a"), &slot, &holders, &waits_partial, &capacities),
+            None
+        );
+
+        // Once C is also stuck waiting on y (held by A), every holder of the 2-slot
+        // resource is in a cycle and A is refused.
+        let mut holders_both = holders.clone();
+        holders_both.push((y.clone(), agent("a")));
+        let waits_all = vec![(agent("b"), x.clone()), (agent("c"), y.clone())];
+        let cycle =
+            deadlock_with_capacities(&agent("a"), &slot, &holders_both, &waits_all, &capacities)
+                .expect("both slot holders are stuck on A");
+        assert_eq!(cycle[0].agent, agent("a"));
+        assert_eq!(cycle[0].resource, slot);
+        assert_eq!(cycle.last().unwrap().held_by, agent("a"));
+
+        // Self-holding 1 of 2 slots while B holds the 2nd slot:
+        // free when B is unblocked, deadlocked when B waits on A.
+        let self_holders = vec![
+            (x.clone(), agent("a")),
+            (slot.clone(), agent("a")),
+            (slot.clone(), agent("b")),
+        ];
+        assert_eq!(
+            deadlock_with_capacities(&agent("a"), &slot, &self_holders, &[], &capacities),
+            None
+        );
+        let self_cycle = deadlock_with_capacities(
+            &agent("a"),
+            &slot,
+            &self_holders,
+            &[(agent("b"), x)],
+            &capacities,
+        )
+        .expect("both A's own slot and B's slot are stuck");
+        assert_eq!(self_cycle[0].held_by, agent("b"));
     }
 }

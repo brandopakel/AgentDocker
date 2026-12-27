@@ -610,7 +610,7 @@ class PruneRun(unittest.TestCase):
     """main() with --prune: a dry run removes nothing and names sizes; a real
     run removes exactly the prunable caches."""
 
-    def run_main(self, argv, records, caches, leases, processes, state, leases_later=None, cli=None):
+    def run_main(self, argv, records, caches, leases, processes, state, leases_later=None, cli=None, build_lock_held=None):
         out, err = io.StringIO(), io.StringIO()
         self.calls = []
 
@@ -618,12 +618,13 @@ class PruneRun(unittest.TestCase):
             self.calls.append(list(args))
             return cli(*args) if cli else {"claim": "lease-known\n"}.get(args[0], "")
 
+        lock_check = build_lock_held if build_lock_held is not None else (lambda _cache: False)
         with patch.object(STORAGE.sys, "argv", ["build_storage.py", *argv]), \
                 patch.object(STORAGE, "measure", return_value=(Path("/nowhere/target"), records, caches)), \
                 patch.object(STORAGE, "lease_resources", side_effect=[leases, *(leases_later or [leases] * 8)]), \
                 patch.object(STORAGE, "process_table", return_value=processes), \
                 patch.object(STORAGE, "Branches", lambda: SimpleNamespace(state=lambda entry: state)), \
-                patch.object(STORAGE, "build_lock_held", return_value=False), \
+                patch.object(STORAGE, "build_lock_held", side_effect=lock_check), \
                 patch.object(STORAGE, "cli", fake_cli), \
                 patch.dict(os.environ, {"AGENTDOCKER_CAMPAIGN_WAIT": "1"}), \
                 redirect_stdout(out), redirect_stderr(err):
@@ -684,6 +685,76 @@ class PruneRun(unittest.TestCase):
             self.assertIn(f"skipped   1.00 GiB  {second}: lease path:{second} is live (changed since the plan)", out)
             self.assertIn("freed 1.0 GiB", out)
             self.assertIn(f"keeping        1.00 GiB  {second}", out)
+
+    def test_prune_holding_one_build_slot_skips_a_worktree_building_in_the_other_slot(self):
+        # Under [build] slots >= 2, prune holding one task:local-cargo-campaign
+        # slot no longer guarantees no other build runs on the machine. The
+        # active worktree's own path lease, Cargo .cargo-lock, or folder flock
+        # (and --seed-from's package lock + folder flock) must each keep prune
+        # out while an unrelated merged worktree is still cleaned.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            self.tree(base, ["idle", "leased-wt", "locked-wt", "flocked-wt"])
+            idle = base / "idle"
+            leased = base / "leased-wt"
+            locked = base / "locked-wt"
+            flocked = base / "flocked-wt"
+            records = [
+                record(base / "main", "main"),
+                record(idle, "feature/idle"),
+                record(leased, "feature/leased"),
+                record(locked, "feature/locked"),
+                record(flocked, "feature/flocked"),
+            ]
+            caches = {
+                idle / "target": STORAGE.GIB,
+                leased / "target": STORAGE.GIB,
+                locked / "target": STORAGE.GIB,
+                flocked / "target": STORAGE.GIB,
+            }
+            # Another campaign already holds slot 1 while prune claims slot 2;
+            # `leased` has a live path lease, `locked` holds Cargo's .cargo-lock,
+            # and `flocked` holds the checkout advisory flock in a child process
+            # (as a concurrent --seed-from or prune does).
+            leases = {"task:local-cargo-campaign", f"path:{leased}"}
+
+            holder = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import fcntl, os, sys, time; "
+                    "fd = os.open(sys.argv[1], os.O_RDONLY); "
+                    "fcntl.flock(fd, fcntl.LOCK_EX); "
+                    "print('held', flush=True); time.sleep(30)",
+                    str(flocked),
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "held")
+                code, out, err = self.run_main(
+                    ["--prune"],
+                    records,
+                    caches,
+                    leases,
+                    [],
+                    "merged",
+                    build_lock_held=lambda cache: cache == locked / "target",
+                )
+            finally:
+                holder.kill()
+                holder.wait()
+                holder.stdout.close()
+
+            self.assertEqual(code, 0, err)
+            self.assertFalse((idle / "target").exists(), "idle merged cache should be pruned")
+            self.assertTrue((leased / "target/debug/out").exists(), "leased building worktree skipped")
+            self.assertTrue((locked / "target/debug/out").exists(), "cargo-locked building worktree skipped")
+            self.assertTrue((flocked / "target/debug/out").exists(), "flocked worktree skipped")
+            self.assertIn(f"keeping        1.00 GiB  {leased}", out)
+            self.assertIn(f"keeping        1.00 GiB  {locked}", out)
+            self.assertIn(f"skipped   1.00 GiB  {flocked}", out)
 
     def test_an_unnamed_prune_registers_itself_for_the_slot_and_ends_its_agent(self):
         def daemon(*args):
