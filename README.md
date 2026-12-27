@@ -437,11 +437,11 @@ agentdocker stale --as reader src/lib.rs
 agentdocker reads --as reader
 ```
 
-`stale` exits unsuccessfully when recorded content changed, including uncommitted edits that leave HEAD unchanged. Observe and reread the reported paths before editing. The hooks and plugin adapters for Claude Code, Codex, Antigravity CLI, and OpenCode do this automatically; MCP-only clients use `observe_paths` and `check_stale` explicitly. Read sets persist across daemon restarts and stay specific to the agent's physical checkout.
+`stale` exits unsuccessfully when recorded content changed, including uncommitted edits that leave HEAD unchanged. Observe and reread the reported paths before editing. The Claude Code and Antigravity CLI hooks and the OpenCode plugin do this automatically. Codex's hook leases the files a patch touches but does not record reads or check for stale content, so a Codex session, like an MCP-only client, uses `observe_paths` and `check_stale` explicitly. Read sets persist across daemon restarts and stay specific to the agent's physical checkout.
 
 ### The journal
 
-Where the ledger records every file change, the journal records what happened and why, one line per release, note, commit, arrival, or handoff, per project. Every reader has a cursor, so `agentdocker journal --new` shows what you have not looked at yet, a starting session with hooks or the OpenCode plugin is handed what it missed, and a resumed session is not told everything twice.
+Where the ledger records every file change, the journal records what happened and why, one line per release, note, commit, arrival, or handoff, per project. Every reader has a cursor, so `agentdocker journal --new` shows what you have not looked at yet, a starting Claude Code, Antigravity CLI or OpenCode session is handed what it missed (a Codex session is told the project's memory and brief, not the journal), and a resumed session is not told everything twice.
 
 ### Worktrees and overlap
 
@@ -547,7 +547,7 @@ Five crates:
 - `crates/core` — `agentdocker-core`: the data model, the wire protocol, and the pure coordination logic (`LeaseTable`, `Registry`, topic matching, the journal, handoff bundles, the runtime table). Coordination operations are pure and take `now`; host environment defaults live in `agentdocker_host::dirs`.
 - `crates/host` — host filesystem, process, Git, runtime-inventory and container-engine inspection shared by the executables.
 - `crates/agentd` — the daemon: Unix-socket server, process supervisor with log capture, broadcast bus, inbox queues, lease reaper, project watcher, agent discovery, event stream, SQLite write-through store so state survives restarts.
-- `crates/cli` — `agentdocker`: a thin client over the same protocol, plus the adapters: `agentdocker mcp` (stdio MCP server) and `agentdocker hook` (Claude Code, Codex, Antigravity CLI, and git pre-commit hooks).
+- `crates/cli` — `agentdocker`: a thin client over the same protocol, plus the adapters: `agentdocker mcp` (stdio MCP server) and `agentdocker hook` (Claude Code, Codex, Antigravity CLI, OpenCode, and git pre-commit hooks).
 - `crates/ui` — `agentdocker-ui`: the native Iced desktop over the same socket. Projects combine discovered sessions with pinned folders and restore the last selection. Messages keeps archived conversations, questions, threads and separate drafts (Inbox when the daemon does not report conversations). Tools reviews integration setup; Settings holds appearance and installation. Each project includes sessions, channels, activity, coordination, a working VT terminal, and bundled CLI commands. `agentdocker ui` opens it.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) covers the protocol, lease semantics, delivery guarantees, and the engineering design.
