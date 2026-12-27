@@ -26,6 +26,8 @@ use agentdocker_host::target::{BaseConfig, Reader};
 use agentdocker_host::target::{GATE_CONFIG_PATH, parse_gate_config};
 use anyhow::{Context, Result, bail, ensure};
 
+pub(crate) mod review;
+
 /// How long a `git` or `gh` call may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The commit status context the gate sets.
@@ -41,7 +43,7 @@ pub struct VerdictArgs {
     /// The branch reviewed.
     #[arg(required_unless_present = "supersede")]
     branch: Option<String>,
-    /// The commit you read: a full id, or anything `git rev-parse` turns into one here.
+    /// A commit in the selected repository, by full ID or Git revision.
     #[arg(long, required_unless_present = "supersede")]
     head: Option<String>,
     /// The commit an earlier review read, when you read only what came after it.
@@ -70,7 +72,7 @@ pub struct VerdictArgs {
     /// When your review of this branch started (an RFC 3339 time, or a duration ago such as `90m` or `2h`): the window your model evidence is read in. Absent, the window is inferred and said so.
     #[arg(long, value_parser = parse_since)]
     since: Option<chrono::DateTime<chrono::Utc>>,
-    /// Project id, root or unique prefix (default: the reviewer's, or this checkout's).
+    /// Project ID, prefix or path. Defaults to this checkout, then the agent's project outside Git.
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// What you checked and what you found.
@@ -101,13 +103,13 @@ pub struct GateArgs {
     agent: Option<String>,
     /// A pull request (`#402` or `402`, read with `gh`) or a branch.
     target: String,
-    /// The commit to ask about (default: the pull request's head, or the branch's head on `origin` now).
+    /// A commit in the selected repository. Omit to read the pull request's head or the branch's head on `origin`.
     #[arg(long)]
     head: Option<String>,
     /// Whose approvals count, besides the person's (default: `reviewer`).
     #[arg(long)]
     role: Option<String>,
-    /// Project id, root or unique prefix (default: the asker's, or this checkout's).
+    /// Project ID, prefix or path. Defaults to this checkout, then the agent's project outside Git.
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// Additional GitHub Actions check run required on a pull request's head (repeatable; adds to `.config/agentdocker/gate.toml` on the base branch, never replaces or waives it).
@@ -250,50 +252,14 @@ fn holds(dir: &Path, fingerprint: Option<&str>) -> bool {
 /// Whether `project`'s root, as the daemon recorded it, still is its: a
 /// root of its own there, with the commit the project is known by.
 fn still_there(project: &agentdocker_core::ProjectRef) -> bool {
-    project.root.is_dir()
-        && agentdocker_host::project::discover(&project.root).root == project.root
+    let found = agentdocker_host::project::discover(&project.root);
+    found.source == agentdocker_core::ProjectSource::Git
+        && found.root == project.root
         && holds(&project.root, project.fingerprint.as_deref())
 }
 
-/// This checkout, when the daemon says the directory is project `id`'s and
-/// the repository in it still holds what the project is known by. It may be
-/// a clone no record names, and a repository that only took that history in
-/// is another project by the daemon's word, which is asked for.
-async fn own_checkout(
-    client: &Client,
-    id: &agentdocker_core::ProjectId,
-    named: &[agentdocker_core::ProjectRef],
-) -> Option<PathBuf> {
-    let here = checkout_root().ok()?;
-    let Response::Agents { agents, .. } = client
-        .call(&Request::List {
-            all: true,
-            project: Some(here.display().to_string()),
-            labels: Default::default(),
-        })
-        .await
-        .ok()?
-    else {
-        return None;
-    };
-    let project = agents
-        .into_iter()
-        .filter_map(|record| record.project)
-        .find(|project| project.id() == *id)?;
-    let root = agentdocker_host::project::discover(&here).root;
-    let is = match &project.fingerprint {
-        Some(commit) => holds(&here, Some(commit)),
-        None => named.iter().any(|project| project.root == root),
-    };
-    is.then_some(here)
-}
-
-/// The project to send: the one named, else none when an agent asks (the
-/// daemon takes its own), else this checkout's.
-/// The project a verdict or a gate names: the one given, else for the
-/// person (by the `user` name or by their record's id, as
-/// `AGENTDOCKER_AGENT_ID=$(agentdocker me)` sets it) this checkout's;
-/// an agent's own the daemon knows.
+/// Authorship and gate runs keep the agent's default. The person, by
+/// name or record ID, uses this checkout. Reviews use `review::select`.
 pub(crate) async fn project(
     client: &Client,
     named: Option<String>,
@@ -345,42 +311,11 @@ async fn pr_project(
     match named {
         Some(root) if Path::new(&root).is_absolute() => Ok((PathBuf::from(&root), root)),
         Some(selector) => {
-            let Response::Agents { agents, .. } = client
-                .call(&Request::List {
-                    all: true,
-                    project: Some(selector.clone()),
-                    labels: Default::default(),
-                })
-                .await?
-            else {
-                bail!("the daemon did not resolve project {selector}");
-            };
-            let named: Vec<agentdocker_core::ProjectRef> = agents
-                .into_iter()
-                .filter_map(|record| record.project)
-                .collect();
-            let id = named.first().with_context(|| unknown(&selector))?.id();
-            if let Some(here) = own_checkout(client, &id, &named).await {
-                return Ok((here, id.to_string()));
-            }
-            let mut roots: Vec<PathBuf> = named
-                .iter()
-                .filter(|project| still_there(project))
-                .map(|project| project.root.clone())
-                .collect();
-            roots.sort();
-            roots.dedup();
-            ensure!(
-                roots.len() < 2,
-                "project {id} has several repositories here, and a pull request number names another change in each: pass one as --project, run this from one, or name the branch ({})",
-                roots
-                    .iter()
-                    .map(|root| root.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            let root = roots.pop().with_context(|| unknown(&selector))?;
-            Ok((root, id.to_string()))
+            let here = checkout_root()
+                .ok()
+                .map(|p| agentdocker_host::project::discover(&p));
+            let target = review::named(client, &selector, here, true).await?;
+            Ok((target.dir().to_owned(), target.id().to_string()))
         }
         None => {
             let record = if agent == HUMAN {
@@ -454,10 +389,10 @@ async fn read_target(
 }
 
 /// The branch and commit a branch-target gate is asked about.
-fn branch_target_head(branch: &str, head: Option<&str>) -> Result<String> {
+fn branch_target_head(dir: &Path, branch: &str, head: Option<&str>) -> Result<String> {
     match head {
-        Some(head) => commit(head),
-        None => remote_head(branch),
+        Some(head) => commit_in(dir, head),
+        None => remote_head(dir, branch),
     }
 }
 
@@ -998,8 +933,16 @@ fn fetch_pr_snapshot(
     })
 }
 
+/// A supplied revision must resolve locally in the selected repository,
+/// even if it already looks like a full hash. Never lazily fetch an object.
 fn commit_in(dir: &Path, reference: &str) -> Result<String> {
-    tool_of(
+    use crate::out::text::shown;
+    let mut environment = outside();
+    environment.extend([
+        ("GIT_NO_LAZY_FETCH", Some(std::ffi::OsStr::new("1"))),
+        ("GIT_NO_REPLACE_OBJECTS", Some(std::ffi::OsStr::new("1"))),
+    ]);
+    let resolved = tool_with(
         dir,
         &[
             "git",
@@ -1008,8 +951,23 @@ fn commit_in(dir: &Path, reference: &str) -> Result<String> {
             "--end-of-options",
             &format!("{reference}^{{commit}}"),
         ],
-    )
-    .with_context(|| format!("{reference} is not a commit this checkout knows"))
+        &environment,
+    );
+    let Some(commit) = resolved
+        .ok()
+        .filter(|id| !agentdocker_core::gate::full_commit(reference) || id == reference)
+    else {
+        bail!(
+            "No such commit in {}: {}. Run `git fetch` or name a commit this repository has.",
+            shown(&agentdocker_host::project::discover(dir).name()),
+            shown(reference)
+        );
+    };
+    ensure!(
+        agentdocker_core::gate::full_commit(&commit),
+        "Git did not resolve a full commit id"
+    );
+    Ok(commit)
 }
 
 struct PrRead {
@@ -1028,13 +986,10 @@ fn evaluate_pr_github(
     head_override: Option<&str>,
     extra_checks: &[String],
 ) -> Result<PrRead> {
+    let supplied = head_override.map(|h| commit_in(dir, h)).transpose()?;
     let (owner, name) = repo_owner_name(gh, dir)?;
     let snapshot = fetch_pr_snapshot(gh, dir, &owner, &name, number)?;
-    let head = match head_override {
-        Some(h) if agentdocker_core::gate::full_commit(h) => h.to_owned(),
-        Some(h) => commit_in(dir, h)?,
-        None => snapshot.head.clone(),
-    };
+    let head = supplied.unwrap_or_else(|| snapshot.head.clone());
     let repo = format!("{owner}/{name}");
     let reader = Reader::new(gh, dir, &repo, TOOL_TIMEOUT, Duration::from_secs(90));
     let base_config = reader.config(&snapshot.base_oid);
@@ -1084,14 +1039,17 @@ fn evaluate_pr_github(
 /// than read from a tracking ref a fetch may not have updated. Not found
 /// is an error, never a commit taken from somewhere else: name one with
 /// `--head` to ask about a branch `origin` does not have.
-fn remote_head(branch: &str) -> Result<String> {
-    let listed = tool(&[
-        "git",
-        "ls-remote",
-        "--end-of-options",
-        "origin",
-        &format!("refs/heads/{branch}"),
-    ])
+fn remote_head(dir: &Path, branch: &str) -> Result<String> {
+    let listed = tool_of(
+        dir,
+        &[
+            "git",
+            "ls-remote",
+            "--end-of-options",
+            "origin",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
     .context("cannot ask origin for the branch's head; name the commit with --head")?;
     let head = listed
         .lines()
@@ -1219,9 +1177,17 @@ pub async fn verdict(client: &Client, args: VerdictArgs) -> Result<()> {
     let agent = sender::resolve(client, args.agent)
         .await?
         .unwrap_or_else(|| HUMAN.into());
+    let selected = review::select(
+        client,
+        &agent,
+        args.project.as_deref(),
+        review::Location::Cli(&std::env::current_dir()?),
+        args.supersede.is_none(),
+    )
+    .await?;
     if let Some(id) = args.supersede {
         let request = Request::SupersedeVerdict {
-            project: project(client, args.project, &agent).await?,
+            project: Some(selected.id.to_string()),
             agent,
             verdict: id,
             reason: args.reason,
@@ -1229,6 +1195,8 @@ pub async fn verdict(client: &Client, args: VerdictArgs) -> Result<()> {
         let Response::CodeVerdict { verdict } = client.call(&request).await? else {
             bail!("the daemon did not set the verdict aside");
         };
+        selected.answered(Some(verdict.project.clone()))?;
+        selected.announce();
         println!("{}", verdict.id);
         eprintln!(
             "superseded: {} {} at {} by {}; ask `agentdocker gate {}` for the gate now",
@@ -1251,11 +1219,15 @@ pub async fn verdict(client: &Client, args: VerdictArgs) -> Result<()> {
         "none"
     };
     let request = Request::CodeVerdict {
-        project: project(client, args.project, &agent).await?,
+        project: Some(selected.id.to_string()),
         agent,
         branch,
-        head: commit(&head)?,
-        from: args.from.as_deref().map(commit).transpose()?,
+        head: commit_in(&selected.dir, &head)?,
+        from: args
+            .from
+            .as_deref()
+            .map(|c| commit_in(&selected.dir, c))
+            .transpose()?,
         verdict: word.to_owned(),
         findings_stated: Some(args.findings.is_some()),
         findings: args.findings.unwrap_or_default(),
@@ -1265,6 +1237,8 @@ pub async fn verdict(client: &Client, args: VerdictArgs) -> Result<()> {
     let Response::CodeVerdict { verdict } = client.call(&request).await? else {
         bail!("the daemon did not record the verdict");
     };
+    selected.answered(Some(verdict.project.clone()))?;
+    selected.announce();
     // Its id, as every command that makes something says it; then the
     // line a job parses, for the person reading.
     println!("{}", verdict.id);
@@ -1279,7 +1253,7 @@ pub struct VerdictsArgs {
     agent: Option<String>,
     /// A pull request (`#402` or `402`, read with `gh`) or a branch.
     target: String,
-    /// Project id, root or unique prefix (default: the asker's, or this checkout's).
+    /// Project ID, prefix or path. Defaults to this checkout, then the agent's project outside Git.
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// Print the verdicts as JSON.
@@ -1291,16 +1265,26 @@ pub struct VerdictsArgs {
 /// kept of its reviewer's model.
 pub async fn verdicts(client: &Client, args: VerdictsArgs) -> Result<()> {
     let agent = sender::resolve(client, args.agent).await?;
-    let (branch, project) = read_target(
+    let number = pull_request(&args.target);
+    let selected = review::select(
         client,
-        &args.target,
-        args.project,
         agent.as_deref().unwrap_or(HUMAN),
+        args.project.as_deref(),
+        review::Location::Cli(&std::env::current_dir()?),
+        number.is_some(),
     )
     .await?;
-    let Response::Verdicts { verdicts, retained } = client
+    let branch = match number {
+        Some(n) => pr_branch("gh", &selected.dir, n)?,
+        None => args.target,
+    };
+    let Response::Verdicts {
+        project,
+        verdicts,
+        retained,
+    } = client
         .call(&Request::Verdicts {
-            project,
+            project: Some(selected.id.to_string()),
             agent,
             branch: branch.clone(),
         })
@@ -1308,15 +1292,17 @@ pub async fn verdicts(client: &Client, args: VerdictsArgs) -> Result<()> {
     else {
         bail!("the daemon did not list the verdicts");
     };
+    let project = selected.answered(project)?;
     if args.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "branch": branch, "verdicts": verdicts, "retained": retained,
+                "project": project, "branch": branch, "verdicts": verdicts, "retained": retained,
             }))?
         );
         return Ok(());
     }
+    selected.announce();
     if verdicts.is_empty() {
         eprintln!("no verdict retained on {branch} (a project keeps at most {retained})");
         return Ok(());
@@ -1654,9 +1640,16 @@ pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
         .filter(|r| !r.is_empty())
         .unwrap_or(GATE_ROLE)
         .to_owned();
+    let selected = review::select(
+        client,
+        agent.as_deref().unwrap_or(HUMAN),
+        args.project.as_deref(),
+        review::Location::Cli(&std::env::current_dir()?),
+        true,
+    )
+    .await?;
+    let dir = &selected.dir;
     if let Some(number) = pull_request(&args.target) {
-        let (dir, project_id) =
-            pr_project(client, args.project, agent.as_deref().unwrap_or(HUMAN)).await?;
         let PrRead {
             branch,
             head,
@@ -1664,19 +1657,25 @@ pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
             threads,
             ci,
             target,
-        } = evaluate_pr_github("gh", &dir, number, args.head.as_deref(), &extra_checks)?;
+        } = evaluate_pr_github("gh", dir, number, args.head.as_deref(), &extra_checks)?;
         let request = Request::ReviewGate {
-            project: Some(project_id),
+            project: Some(selected.id.to_string()),
             agent,
             branch: branch.clone(),
             head: head.clone(),
             role: args.role,
         };
-        let Response::ReviewGate { gate, superseded } = client.call(&request).await? else {
+        let Response::ReviewGate {
+            project,
+            gate,
+            superseded,
+        } = client.call(&request).await?
+        else {
             bail!("the daemon did not answer for the gate");
         };
+        let project = selected.answered(project)?;
         if args.publish {
-            publish(&dir, &gate, &head)?;
+            publish(dir, &gate, &head)?;
         }
         let merge = pr_merge_state(&gate, &threads, &ci, &target, &args.repair);
         let eval = PrGateEvaluation {
@@ -1692,6 +1691,7 @@ pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "project": project,
                     "pr": eval.pr,
                     "branch": branch,
                     "head": head,
@@ -1706,6 +1706,7 @@ pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
                 }))?
             );
         } else {
+            selected.announce();
             println!("{}", pr_human_line(&gate, &branch, &head, &eval));
             println!("{}", pr_machine_line(&gate, &branch, &head, &eval));
             for item in &eval.target.items {
@@ -1731,28 +1732,35 @@ pub async fn gate(client: &Client, args: GateArgs) -> Result<bool> {
         "--repair applies to a pull request only"
     );
     let branch = args.target;
-    let head = branch_target_head(&branch, args.head.as_deref())?;
+    let head = branch_target_head(dir, &branch, args.head.as_deref())?;
     let request = Request::ReviewGate {
-        project: project(client, args.project, agent.as_deref().unwrap_or(HUMAN)).await?,
+        project: Some(selected.id.to_string()),
         agent,
         branch: branch.clone(),
         head: head.clone(),
         role: args.role,
     };
-    let Response::ReviewGate { gate, superseded } = client.call(&request).await? else {
+    let Response::ReviewGate {
+        project,
+        gate,
+        superseded,
+    } = client.call(&request).await?
+    else {
         bail!("the daemon did not answer for the gate");
     };
+    let project = selected.answered(project)?;
     if args.publish {
-        publish(&std::env::current_dir()?, &gate, &head)?;
+        publish(dir, &gate, &head)?;
     }
     if args.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "branch": branch, "head": head, "gate": gate, "superseded": superseded,
+                "project": project, "branch": branch, "head": head, "gate": gate, "superseded": superseded,
             }))?
         );
     } else {
+        selected.announce();
         // What it said for the person, then the line a job gates on.
         println!("{}", said(&gate, &branch, &head));
         println!("{}", gate.line(&branch, &head));

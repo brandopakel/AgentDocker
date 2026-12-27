@@ -405,6 +405,7 @@ impl Daemon {
         };
         verdicts.sort_by_key(|v| v.seq);
         Response::Verdicts {
+            project: Some(project),
             verdicts,
             retained: VERDICTS_PER_PROJECT,
         }
@@ -485,9 +486,19 @@ impl Daemon {
             // An agent's word is its project's, given in a role the person
             // gave it, and never on its own branch.
             if actor.project.as_ref() != Some(&project) {
+                let state = lock(&self.state);
+                let label = |id: &ProjectId| format!("{} ({})", state.project_name(id), id.short());
+                let name = record.as_ref().map_or(agent, |r| r.spec.name.as_str());
+                let own = actor
+                    .project
+                    .as_ref()
+                    .map_or_else(|| "no project".into(), label);
                 return Response::error(
                     ErrorCode::Forbidden,
-                    "an agent gives verdicts in its own project",
+                    agentdocker_core::journal::escape_line(&format!(
+                        "No verdict recorded: you are {name} of {own}, and this checkout is {}. A verdict is given in your own project.",
+                        label(&project)
+                    )),
                 );
             }
             if roles.is_empty() {
@@ -788,6 +799,7 @@ impl Daemon {
                             return error;
                         }
                         return Response::ReviewGate {
+                            project: Some(project),
                             gate: gated.gate,
                             superseded: gated.superseded,
                         };
@@ -1685,7 +1697,11 @@ mod tests {
         assert!(person.human);
         assert_eq!(person.evidence, None);
         // The branch's rounds, in the order given.
-        let Response::Verdicts { verdicts, retained } = daemon
+        let Response::Verdicts {
+            project: listed,
+            verdicts,
+            retained,
+        } = daemon
             .handle(Request::Verdicts {
                 agent: Some(reviewer.to_string()),
                 project: None,
@@ -1695,6 +1711,7 @@ mod tests {
         else {
             panic!("listed")
         };
+        assert_eq!(listed.unwrap().as_str(), project);
         assert_eq!(retained, VERDICTS_PER_PROJECT);
         assert_eq!(
             verdicts.iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
@@ -2607,7 +2624,9 @@ mod tests {
         // The successor's pass of the fix lifts it, and the gate says which
         // verdict and by whom.
         let pass = give(&second, &fixed, "approve").await;
-        let Response::ReviewGate { gate, superseded } = daemon
+        let Response::ReviewGate {
+            gate, superseded, ..
+        } = daemon
             .handle(Request::ReviewGate {
                 agent: Some(author.clone()),
                 project: None,
@@ -2878,18 +2897,53 @@ mod tests {
         let elsewhere = register(&daemon, "elsewhere", &other).await;
         give_role(&daemon, &reviewer.id, "reviewer");
         let elsewhere_project = elsewhere.project.as_ref().unwrap().id().to_string();
-        assert!(refused(
-            daemon
-                .handle(verdict(
-                    reviewer.id.as_str(),
-                    Some(&elsewhere_project),
-                    "feature/x",
-                    A,
-                    "pass"
-                ))
-                .await,
-            ErrorCode::Forbidden
-        ));
+        let response = daemon
+            .handle(verdict(
+                reviewer.id.as_str(),
+                Some(&elsewhere_project),
+                "feature/x",
+                A,
+                "pass",
+            ))
+            .await;
+        let Response::Error {
+            code: ErrorCode::Forbidden,
+            message,
+            ..
+        } = response
+        else {
+            panic!("expected a cross-project refusal: {response:?}");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "No verdict recorded: you are reviewer of repo ({}), and this checkout is other ({}). A verdict is given in your own project.",
+                reviewer.project.as_ref().unwrap().id().short(),
+                elsewhere.project.as_ref().unwrap().id().short()
+            )
+        );
+        for project in [
+            reviewer.project.as_ref().unwrap(),
+            elsewhere.project.as_ref().unwrap(),
+        ] {
+            let Response::ReviewGate {
+                project: answered,
+                gate: gate::Gate::Missing,
+                ..
+            } = daemon
+                .handle(Request::ReviewGate {
+                    agent: Some(reviewer.id.to_string()),
+                    project: Some(project.id().to_string()),
+                    branch: "feature/x".into(),
+                    head: A.into(),
+                    role: None,
+                })
+                .await
+            else {
+                panic!("the refused verdict must leave both gates missing")
+            };
+            assert_eq!(answered, Some(project.id()));
+        }
         // Its checkout's branch as git says now, whatever was last
         // reported, and however the name is padded.
         lock(&daemon.state)

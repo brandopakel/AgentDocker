@@ -377,9 +377,14 @@ fn gate_ends_with_one_when_the_branch_is_not_approved() {
     .trim()
     .to_owned();
     assert_eq!(head.len(), 40, "this test runs in a checkout: {head:?}");
+    let mut writer = agent(WRITER, "writer", "claude-code", false);
+    writer.project = Some(agentdocker_host::project::discover(here));
     let captured = capture_in(
         Some(here),
-        vec![json!({"type":"review_gate", "gate": {"state": "missing"}})],
+        vec![
+            json!({"type":"agent", "agent":writer}),
+            json!({"type":"review_gate", "gate": {"state": "missing"}}),
+        ],
         &[
             "gate",
             "some-branch",
@@ -388,11 +393,11 @@ fn gate_ends_with_one_when_the_branch_is_not_approved() {
             "--as",
             WRITER,
             "--project",
-            "/work/app",
+            ".",
         ],
     );
     assert_eq!(captured.status, Some(1), "{}", captured.stderr);
-    assert_eq!(captured.asked, ["review_gate"]);
+    assert_eq!(captured.asked, ["inspect", "review_gate"]);
     assert_eq!(
         captured.text(),
         GATE.replace("<head>", &head),

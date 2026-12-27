@@ -1,4 +1,4 @@
-//! Where `agentdocker authorship` and `agentdocker verdicts` read a pull
+//! Where authorship and review commands read a branch or a pull
 //! request number: in the repository of the project read, as the daemon
 //! names that project, whatever the working directory, `GH_REPO` or Git's
 //! own variables say. The daemon here is a fake that records each request
@@ -188,7 +188,9 @@ fn setting() -> Setting {
         &gh,
         "#!/bin/sh\n\
          [ -n \"$GH_REPO\" ] && { echo '{\"headRefName\": \"from-gh-repo\"}'; exit 0; }\n\
-         [ -n \"$GIT_DIR$GIT_WORK_TREE\" ] && { echo '{\"headRefName\": \"from-git-env\"}'; exit 0; }\n\
+         [ -n \"$GIT_DIR$GIT_WORK_TREE$GIT_COMMON_DIR$GIT_INDEX_FILE\" ] && { echo '{\"headRefName\": \"from-git-env\"}'; exit 0; }\n\
+         echo \"$*\" >> gh.calls\n\
+         [ \"$1\" = api ] && exit 0\n\
          cat \"$PWD/pr.json\"\n",
     )
     .unwrap();
@@ -242,7 +244,13 @@ fn run(
         .current_dir(cwd)
         .env("PATH", path)
         .env("GH_REPO", "someone/elsewhere")
+        .env("GH_TOKEN", "fixture-api-token")
+        .env("GH_ENTERPRISE_TOKEN", "fixture-host-token")
+        .env("GH_HOST", "example.invalid")
         .env("GIT_DIR", elsewhere.join(".git"))
+        .env("GIT_WORK_TREE", elsewhere)
+        .env("GIT_COMMON_DIR", elsewhere.join(".git"))
+        .env("GIT_INDEX_FILE", elsewhere.join(".git/index"))
         .env("AGENTDOCKER_HOME", setting.sockets.join(name))
         .env("AGENTDOCKER_SOCKET", &socket)
         .env("AGENTDOCKER_NO_AUTOSTART", "1")
@@ -276,43 +284,406 @@ fn named(project: &str) -> [&str; 7] {
     ]
 }
 
-/// An agent of the other project, asking from this checkout with no
-/// project named: its own project's pull request and receipts, for both
-/// commands, never this checkout's, `GH_REPO`'s or `GIT_DIR`'s.
+fn asker(s: &Setting) -> Value {
+    answer(Response::Agent {
+        agent: record(&s.there, &s.there_id),
+    })
+}
+
+fn here(s: &Setting) -> Value {
+    agents(vec![record(&s.here, &s.here_id)])
+}
+
+fn missing() -> Value {
+    json!({"type":"review_gate", "gate":{"state":"missing"}})
+}
+
 #[test]
-fn an_agent_s_pull_request_is_read_in_its_own_project() {
+fn a_gate_in_another_checkout_names_both_projects_and_preserves_stdout() {
+    let s = setting();
+    let below = s.here.join("src");
+    std::fs::create_dir(&below).unwrap();
+    for (name, selector) in [
+        ("implicit", None),
+        ("dot", Some(".")),
+        ("path", s.here.to_str()),
+    ] {
+        let mut args = vec!["gate", "main", "--head", "HEAD", "--as", "agent-b"];
+        if let Some(selector) = selector {
+            args.extend(["--project", selector]);
+        }
+        let (out, requests) = run(
+            &s,
+            name,
+            &below,
+            &args,
+            vec![asker(&s), here(&s), missing()],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(requests[1]["project"], s.here.to_str().unwrap());
+        assert_eq!(requests[2]["op"], "review_gate");
+        assert_eq!(requests[2]["project"], s.here_id);
+        assert_eq!(requests[2]["head"], s.here_id);
+        assert_eq!(requests[2]["agent"], "agent-b");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "unreviewed: nobody who counts has passed main\ngate=missing branch=main head={}\n",
+                s.here_id
+            )
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!(
+                "Answering for here ({}), the project of this checkout; you are agent-b of there ({}).\n",
+                &s.here_id[..12],
+                &s.there_id[..12]
+            )
+        );
+    }
+    let (out, requests) = run(
+        &s,
+        "person",
+        &below,
+        &["gate", "main", "--as", "user", "--head", "HEAD", "--json"],
+        vec![here(&s), missing()],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(requests[1]["project"], s.here_id);
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["project"], s.here_id);
+    assert_eq!(result["head"], s.here_id);
+}
+
+#[test]
+fn linked_worktrees_use_their_own_head_and_nested_repositories_are_independent() {
+    let s = setting();
+    for (name, wt) in [
+        ("inside", s.here.join(".agentdocker/worktrees/review")),
+        ("outside", s.root.join("review")),
+    ] {
+        git(
+            &s.here,
+            &["worktree", "add", "--detach", "-q", wt.to_str().unwrap()],
+        );
+        git(&wt, &["commit", "--allow-empty", "-qm", name]);
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap();
+        assert_ne!(head.trim(), s.here_id);
+        let (out, requests) = run(
+            &s,
+            name,
+            &wt,
+            &[
+                "gate",
+                "main",
+                "--as",
+                "agent-b",
+                "--project",
+                ".",
+                "--head",
+                "HEAD",
+            ],
+            vec![asker(&s), here(&s), missing()],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(requests[1]["project"], wt.to_str().unwrap());
+        assert_eq!(requests[2]["project"], s.here_id);
+        assert_eq!(requests[2]["head"], head.trim());
+    }
+    let nested = s.there.join("nested");
+    let id = repository(&nested, "feature/nested");
+    let (out, requests) = run(
+        &s,
+        "nested",
+        &nested,
+        &["gate", "main", "--as", "agent-b", "--head", "HEAD"],
+        vec![asker(&s), agents(vec![record(&nested, &id)]), missing()],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(requests[1]["project"], nested.to_str().unwrap());
+    assert_eq!(requests[2]["project"], id);
+    assert_eq!(requests[2]["head"], id);
+}
+
+#[test]
+fn only_an_agent_outside_git_can_fall_back_to_its_own_project() {
+    let s = setting();
+    let (out, requests) = run(
+        &s,
+        "scratch",
+        &s.root,
+        &[
+            "gate",
+            "main",
+            "--as",
+            "agent-b",
+            "--head",
+            "HEAD",
+            "--publish",
+        ],
+        vec![asker(&s), missing()],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(requests[1]["project"], s.there_id);
+    assert_eq!(requests[1]["head"], s.there_id);
+    let calls = std::fs::read_to_string(s.there.join("gh.calls")).unwrap();
+    assert!(
+        calls.contains(&format!("/statuses/{}", s.there_id)),
+        "{calls}"
+    );
+    for (name, agent, args, answers) in [
+        ("dot", "agent-b", &["--project", "."][..], vec![asker(&s)]),
+        ("person", "user", &[][..], vec![]),
+    ] {
+        let mut command = vec!["gate", "main", "--as", agent, "--head", "HEAD"];
+        command.extend(args);
+        let (out, requests) = run(&s, name, &s.root, &command, answers);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--project"),
+            "{out:?}"
+        );
+        assert!(requests.iter().all(|r| r["op"] == "inspect"));
+    }
+    let (out, requests) = run(
+        &s,
+        "unknown",
+        &s.here,
+        &[
+            "gate",
+            "main",
+            "--as",
+            "agent-b",
+            "--head",
+            "HEAD",
+            "--publish",
+        ],
+        vec![asker(&s), agents(vec![]), missing()],
+    );
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && error.contains(s.here.to_str().unwrap())
+            && error.contains("agent-b of there")
+            && error.contains("--project"),
+        "{out:?}"
+    );
+    assert!(!s.here.join("gh.calls").exists());
+}
+
+#[test]
+fn a_missing_commit_stops_the_gate_and_verdict_before_review_or_publication() {
+    let s = setting();
+    for (name, args) in [
+        (
+            "gate",
+            vec!["gate", "main", "--head", &s.there_id, "--publish"],
+        ),
+        ("pr", vec!["gate", "7", "--head", &s.there_id, "--publish"]),
+        (
+            "verdict",
+            vec!["verdict", "main", "--none", "--head", &s.there_id],
+        ),
+        (
+            "from",
+            vec![
+                "verdict",
+                "main",
+                "--none",
+                "--head",
+                "HEAD",
+                "--from",
+                &s.there_id,
+            ],
+        ),
+    ] {
+        let mut command = args;
+        command.extend(["--as", "agent-b"]);
+        let (out, requests) = run(
+            &s,
+            name,
+            &s.here,
+            &command,
+            vec![asker(&s), here(&s), missing()],
+        );
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && error.contains(&format!("No such commit in here: {}.", s.there_id))
+                && error.contains("git fetch"),
+            "{out:?}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+    assert!(!s.here.join("gh.calls").exists() && !s.there.join("gh.calls").exists());
+}
+
+#[test]
+fn a_verdict_keeps_the_asker_and_sends_the_checkout_even_when_forbidden() {
+    let s = setting();
+    let reason = "No verdict recorded: you are agent-b of there, and this checkout is here. A verdict is given in your own project.";
+    let (out, requests) = run(
+        &s,
+        "refused",
+        &s.here,
+        &[
+            "verdict", "main", "--as", "agent-b", "--none", "--head", "HEAD",
+        ],
+        vec![
+            asker(&s),
+            here(&s),
+            json!({"type":"error","code":"forbidden","message":reason}),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(5), "forbidden: {out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(reason),
+        "{out:?}"
+    );
+    assert_eq!(requests[2]["op"], "code_verdict");
+    assert_eq!(requests[2]["agent"], "agent-b");
+    assert_eq!(requests[2]["project"], s.here_id);
+    assert_eq!(requests[2]["head"], s.here_id);
+    let given = json!({"type":"code_verdict","verdict":{
+        "id":"v1","project":s.here_id,"branch":"main","head":s.here_id,"by":"user",
+        "by_name":"user","verdict":"approve","note":"","at":chrono::Utc::now()
+    }});
+    let (out, requests) = run(
+        &s,
+        "given",
+        &s.here,
+        &[
+            "verdict", "main", "--as", "user", "--pass", "--head", "HEAD",
+        ],
+        vec![here(&s), given],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(requests[1]["project"], s.here_id);
+    assert_eq!(out.stdout, b"v1\n");
+}
+
+#[test]
+fn a_project_prefix_moves_git_and_publication_together_and_never_guesses_a_clone() {
+    let s = setting();
+    let args = [
+        "gate",
+        "main",
+        "--as",
+        "agent-b",
+        "--head",
+        "HEAD",
+        "--project",
+        &s.here_id[..8],
+        "--publish",
+    ];
+    let (out, requests) = run(
+        &s,
+        "prefix",
+        &s.there,
+        &args,
+        vec![
+            asker(&s),
+            here(&s),
+            agents(vec![record(&s.there, &s.there_id)]),
+            missing(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(requests[3]["project"], s.here_id);
+    assert_eq!(requests[3]["head"], s.here_id);
+    assert!(
+        std::fs::read_to_string(s.here.join("gh.calls"))
+            .unwrap()
+            .contains(&format!("/statuses/{}", s.here_id))
+    );
+    assert!(!s.there.join("gh.calls").exists());
+    let fork = s.root.join("fork");
+    clone(&s.here, &fork, "other");
+    let multiple = agents(vec![record(&s.here, &s.here_id), record(&fork, &s.here_id)]);
+    let (out, requests) = run(
+        &s,
+        "clones",
+        &s.there,
+        &args,
+        vec![
+            asker(&s),
+            multiple,
+            agents(vec![record(&s.there, &s.there_id)]),
+            missing(),
+        ],
+    );
+    assert_eq!(requests.len(), 3);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("several repositories"),
+        "{out:?}"
+    );
+    let ambiguous = json!({"type":"error","code":"ambiguous","message":"ambiguous project"});
+    let (out, requests) = run(
+        &s,
+        "refusal",
+        &s.there,
+        &args,
+        vec![asker(&s), ambiguous, missing()],
+    );
+    assert_eq!(requests.len(), 2);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ambiguous project"),
+        "{out:?}"
+    );
+}
+
+/// Authorship keeps its caller-first default. Review history takes the
+/// checkout's PR and project, even with the same number in both projects.
+#[test]
+fn review_history_follows_the_checkout_while_authorship_keeps_its_own_project() {
     let setting = setting();
     let agent = answer(Response::Agent {
         agent: record(&setting.there, &setting.there_id),
     });
-    for (command, read) in [
-        ("authorship", receipts(&setting.there_id)),
-        (
-            "verdicts",
-            answer(Response::Verdicts {
-                verdicts: Vec::new(),
-                retained: 2000,
-            }),
-        ),
-    ] {
-        let (output, requests) = run(
-            &setting,
-            command,
-            &setting.here,
-            &[command, "7", "--as", "agent-b", "--json"],
-            vec![agent.clone(), read],
-        );
-        assert!(output.status.success(), "{command}: {output:?}");
-        assert_eq!(requests.len(), 2, "{command}: {requests:?}");
-        assert_eq!(requests[0]["op"], "inspect", "{requests:?}");
-        assert_eq!(requests[1]["op"], command, "{requests:?}");
-        assert_eq!(requests[1]["branch"], "feature/b", "{command}");
-        assert_eq!(
-            requests[1]["project"],
-            setting.there_id.as_str(),
-            "{command}"
-        );
-    }
+    let (output, requests) = run(
+        &setting,
+        "authorship",
+        &setting.here,
+        &["authorship", "7", "--as", "agent-b", "--json"],
+        vec![agent.clone(), receipts(&setting.there_id)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["op"], "inspect");
+    assert_eq!(requests[1]["op"], "authorship");
+    assert_eq!(requests[1]["branch"], "feature/b");
+    assert_eq!(requests[1]["project"], setting.there_id);
+
+    let (output, requests) = run(
+        &setting,
+        "verdicts",
+        &setting.here,
+        &["verdicts", "7", "--as", "agent-b", "--json"],
+        vec![
+            agent,
+            agents(vec![record(&setting.here, &setting.here_id)]),
+            json!({"type": "verdicts", "verdicts": [], "retained": 2000}),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2]["op"], "verdicts");
+    assert_eq!(requests[2]["branch"], "feature/a");
+    assert_eq!(requests[2]["project"], setting.here_id);
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["project"], setting.here_id,
+        "older daemon, empty history"
+    );
     // Its root now holds another repository: nothing is read there.
     let moved = answer(Response::Agent {
         agent: record(&setting.here, &setting.there_id),
@@ -619,6 +990,7 @@ fn a_repository_stays_its_project_s_whatever_its_head_comes_to() {
         for command in ["authorship", "verdicts"] {
             let read = match command {
                 "verdicts" => answer(Response::Verdicts {
+                    project: Some(ProjectId::from(project.as_str())),
                     verdicts: Vec::new(),
                     retained: 2000,
                 }),
@@ -652,6 +1024,41 @@ fn a_repository_stays_its_project_s_whatever_its_head_comes_to() {
     }
 }
 
+#[test]
+fn an_implicit_branch_head_comes_from_the_selected_origin_without_fetching() {
+    let s = setting();
+    let remote = s.root.join("origin");
+    clone(&s.here, &remote, "remote");
+    git(
+        &remote,
+        &["commit", "--allow-empty", "-qm", "remote change"],
+    );
+    git(
+        &s.here,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let (out, requests) = run(
+        &s,
+        "remote",
+        &s.here,
+        &["gate", "main", "--as", "agent-b", "--json"],
+        vec![asker(&s), here(&s), missing()],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(requests[2]["project"], s.here_id);
+    let head = requests[2]["head"].as_str().unwrap();
+    assert_ne!(head, s.here_id);
+    assert!(
+        !Command::new("git")
+            .args(["cat-file", "-e", head])
+            .current_dir(&s.here)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
 /// Exercise the command through its real exit status, including a red
 /// schedule older than the default tip and a later manual run.
 #[test]
@@ -660,7 +1067,9 @@ fn target_health_is_distinct_from_head_checks_and_review() {
     let gh = setting.bin.join("gh");
     std::fs::write(&gh,r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
-assert not os.getenv("GH_REPO") and not os.getenv("GIT_DIR")
+assert not any(os.getenv(k) for k in ("GH_REPO","GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE"))
+assert os.getenv("GH_TOKEN")=="fixture-api-token" and os.getenv("GH_HOST")=="example.invalid"
+assert os.getenv("GH_ENTERPRISE_TOKEN")=="fixture-host-token"
 args=sys.argv[1:]
 mode=pathlib.Path("mode").read_text()
 base,head="a"*40,"b"*40
@@ -712,6 +1121,49 @@ emit(total_count=1,workflow_runs=[run])
         "id":"test","project":setting.here_id,"branch":"feature/a","head":"b".repeat(40),
         "by":"r","by_name":"reviewer-1","verdict":"approve","note":"","at":chrono::Utc::now()
     }}});
+    // From a scratch folder the agent still gets its own PR. From
+    // another project's checkout it gets that project's PR instead.
+    std::fs::write(setting.here.join("mode"), "fixed").unwrap();
+    for (name, cwd, mut answers) in [
+        (
+            "scratch",
+            &setting.root,
+            vec![answer(Response::Agent {
+                agent: record(&setting.here, &setting.here_id),
+            })],
+        ),
+        (
+            "cross",
+            &setting.here,
+            vec![asker(&setting), here(&setting)],
+        ),
+    ] {
+        answers.push(approved.clone());
+        let (out, requests) = run(
+            &setting,
+            name,
+            cwd,
+            &["gate", "7", "--as", "agent-b"],
+            answers,
+        );
+        assert!(out.status.success(), "{out:?}");
+        let review = requests.last().unwrap();
+        assert_eq!(review["project"], setting.here_id);
+        assert_eq!(review["head"], "b".repeat(40));
+        let lines = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            lines
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("gate=approved merge=ready "),
+            "{lines}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).starts_with("Answering for here ("),
+            name == "cross"
+        );
+    }
     let gate = |mode: &str, flags: &[&str], exit: i32| {
         std::fs::write(setting.here.join("mode"), mode).unwrap();
         let mut args = vec![
@@ -723,9 +1175,18 @@ emit(total_count=1,workflow_runs=[run])
             setting.here.to_str().unwrap(),
         ];
         args.extend_from_slice(flags);
-        let (out, requests) = run(&setting, mode, &setting.here, &args, vec![approved.clone()]);
+        let (out, requests) = run(
+            &setting,
+            mode,
+            &setting.here,
+            &args,
+            vec![
+                agents(vec![record(&setting.here, &setting.here_id)]),
+                approved.clone(),
+            ],
+        );
         assert_eq!(out.status.code(), Some(exit), "{mode}: {out:?}");
-        assert_eq!(requests[0]["op"], "review_gate");
+        assert_eq!(requests[1]["op"], "review_gate");
         String::from_utf8(out.stdout).unwrap()
     };
     let red = gate("red", &[], 1);
@@ -750,6 +1211,7 @@ emit(total_count=1,workflow_runs=[run])
             &["--json"]
         };
         let json: Value = serde_json::from_str(&gate(mode, flags, exit)).unwrap();
+        assert_eq!(json["project"], setting.here_id);
         assert_eq!(json["target"]["state"], state, "{mode}: {json}");
         assert_eq!(json["mergeable"], exit == 0);
         if mode == "moved" {
