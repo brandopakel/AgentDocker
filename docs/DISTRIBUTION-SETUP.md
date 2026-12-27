@@ -54,12 +54,12 @@ Until the first promotion, the channel URL returns 404.
 
 The `channel-preview` tag stays at its first promotion's commit; later
 promotions replace only the feed and its record. Use the feed's versioned URLs
-and source identities, not the channel tag's commit, to identify a build. The
-macOS/Linux feed keeps its four fixed targets. Windows installation uses the
-separate `channel-preview-windows` release and `updates-preview-windows.json`
-asset; a release that carries only the portable Windows ZIP cannot serve as an
-installed baseline. Neither Windows feed is added to the four-target feed or the
-stable update channel.
+and source identities, not the channel tag's commit, to identify a build.
+
+Stable releases and prereleases publish CLI and desktop packages for macOS
+and Linux on ARM64 and x86-64. The preview channel promotes only
+`updates-preview.json` from a verified prerelease. Local test packages and
+diagnostic artifacts stay out of release downloads.
 
 The publisher checks the actual versioned release, source commit, four target
 assets, sizes and available GitHub digests before copying the feed. Promotions
@@ -271,10 +271,7 @@ copy. The
 packager checks native-build hashes again after copying and the PE x64 executable
 headers before publishing the directory. The manifest and sidecar checksum
 identify the exact archive; the preview is unsigned, without Authenticode.
-Prerelease tags attach this Windows portable ZIP; stable tags and the
-four-target update feeds are macOS/Linux only. After installer lifecycle
-acceptance the release also publishes the installed-package manifest and the
-separate Windows update feed. Windows ARM64 is not supported.
+Windows ARM64 is not supported.
 
 On a native Windows build host, from the repository root in PowerShell:
 
@@ -294,25 +291,11 @@ extracted files. The smoke's executable hashes must match the archive's hashes.
 A checksum, runner trial and CI artifact do not establish publisher
 authentication or clean-machine or provider acceptance.
 
-Prerelease tags build the archive the same way. The Windows job extracts it
-outside the build directory and runs the native daemon/CLI/terminal/desktop
-trial before `release.py windows-preview` prepares assets. Promotion checks the
-clean tag/build provenance, exact archived EXE hashes, successful step results,
-GUI result and screenshot hash, and rechecks the staged ZIP before exposing the
-output directory. A failed Windows build or trial blocks the prerelease; stable
-tags skip this preview-only job. The Windows installed-package preview channel
-is published only when installation and installed-service acceptance pass on
-the exact archive.
-
-Windows assets have separate `windows-preview-manifest.json` and
-`windows-preview-acceptance.json` files and `WINDOWS-PREVIEW.txt` instructions.
-They are not inputs to the four-target update feed. Release notes identify the
-unsigned distribution. Optional per-user Task Scheduler startup is described in
+Optional per-user Task Scheduler startup is described in
 [the Windows port](WINDOWS-PORT.md#services). The package instructions require
 finishing managed work, quitting the app, uninstalling an enabled task with
 `daemon uninstall`, and stopping the daemon before moving or replacing its
-folder. Extraction alone does not install a startup task. The public upload
-selects only release assets, excluding diagnostic artifacts.
+folder. Extraction alone does not install a startup task.
 
 The native Windows workflow also accepts `hosted_tag` and `hosted_source` for an
 immutable published preview. `scripts/windows_hosted_smoke.py` verifies the tag,
@@ -340,10 +323,8 @@ compatibility for another release.
 Native Codex launch, managed secret input and live replacement are
 experimental.
 
-Before announcing a preview, download its actual hosted archives and sidecar
-checksums, verify package provenance, and exercise the explicit-version install
-route on macOS/Linux and ZIP extraction on Windows. Check that GitHub's stable
-latest release, the stable update feed and the Homebrew tap have not moved. Then
-record first-run provider and restart acceptance on each declared platform. A
-Windows portable trial gives early feedback; it does not complete the
-installer, service, update or native Codex input path.
+Before announcing a preview, download its macOS and Linux archives and
+checksums, verify their provenance and test the installer with the explicit
+release tag. Check that GitHub’s latest stable release, the stable update feed
+and the Homebrew tap have not changed. Record the first launch and restart
+results for each published platform.

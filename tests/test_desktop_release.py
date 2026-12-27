@@ -3,8 +3,10 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -111,6 +113,62 @@ class DesktopRelease(unittest.TestCase):
         self.assertTrue(RELEASE.publication("v0.1.0", {"status": "404"}))
         with self.assertRaises(ValueError):
             RELEASE.publication("v0.2.1", {"status": "403"})
+
+    def test_cli_targets_follow_the_non_pull_request_matrix(self):
+        workflow = (ROOT / ".github/workflows/cli-release.yml").read_text()
+        # The fallback of the matrix expression is what a tag builds.
+        matrix = re.search(r"\|\|\s*'(\[.*?\])'\s*\)", workflow)
+        self.assertIsNotNone(matrix)
+        self.assertCountEqual(RELEASE.CLI_TARGETS, [job["target"] for job in json.loads(matrix[1])])
+
+    def test_staged_files_and_draft_match_each_release_channel(self):
+        self.release_assets()
+        for target in RELEASE.CLI_TARGETS:
+            (self.root / f"agentdocker-{target}.tar.gz").touch()
+        for archive in [*self.root.glob("*.tar.gz"), *self.root.glob("*.zip")]:
+            (self.root / (archive.name + ".sha256")).touch()
+        for name in ("agentdocker.rb", "agentdocker-app.rb"):
+            (self.root / name).touch()
+        for tag, feed in (("v0.2.0", "updates.json"), ("v0.2.1-rc.1", "updates-preview.json")):
+            with self.subTest(tag=tag):
+                (self.root / feed).touch()
+                names = {path.name for path in self.root.iterdir()}
+                self.assertEqual(len(names), 23)
+                self.assertEqual(RELEASE.release_files(tag), names)
+                command = [sys.executable, RELEASE.__file__, "check-assets", "--tag", tag]
+                subprocess.run([*command, "--directory", self.root], check=True)
+                draft = self.root / "draft.json"
+                draft.write_text(json.dumps({"tagName": tag, "isDraft": True, "body": "Prepared notes",
+                                             "assets": [{"name": name} for name in names]}))
+                subprocess.run([*command, "--draft", draft], check=True)
+                draft.unlink()
+                (self.root / feed).unlink()
+
+    def test_staged_files_reject_missing_extra_and_wrong_channel(self):
+        tag = "v0.2.0"
+        for name in RELEASE.release_files(tag) - {"updates.json"}:
+            (self.root / name).touch()
+        with self.assertRaisesRegex(ValueError, "Release files"):
+            RELEASE.check_assets(tag, directory=self.root)
+        (self.root / "updates-preview.json").touch()
+        with self.assertRaisesRegex(ValueError, "Release files"):
+            RELEASE.check_assets(tag, directory=self.root)
+        (self.root / "updates.json").touch()
+        with self.assertRaisesRegex(ValueError, "Release files"):
+            RELEASE.check_assets(tag, directory=self.root)
+
+    def test_retry_refuses_stale_draft_assets_or_notes_before_publication(self):
+        tag = "v0.2.0-rc.1"
+        assets = [{"name": name} for name in RELEASE.release_files(tag)]
+        draft = self.root / "draft.json"
+        for change in ({"assets": assets[:-1]}, {"assets": assets + [{"name": "old.zip"}]},
+                       {"assets": assets + assets[:1]}, {"isDraft": False}, {"tagName": "v0.1.0"},
+                       {"body": "Prepared notes\n<!-- agentdocker-windows-preview -->"}):
+            with self.subTest(change=change):
+                draft.write_text(json.dumps({"tagName": tag, "isDraft": True, "body": "Prepared notes",
+                                             "assets": assets, **change}))
+                with self.assertRaisesRegex(ValueError, "Check the draft"):
+                    RELEASE.check_assets(tag, draft=draft)
 
     def test_signing_requires_complete_credentials_and_cleanup_on_package_failure(self):
         self.assertIsNone(RELEASE.signing_config({}, False))

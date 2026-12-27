@@ -32,9 +32,7 @@ agentdocker start --help
 agentdocker runtimes    # Claude Code, Codex and Antigravity CLI are the supported tools
 ```
 
-The installer selects the latest stable release. If `start` is unknown,
-check the [release notes](https://github.com/brandopakel/AgentDocker/releases)
-for a build with guided start before continuing.
+The installer selects the latest stable release for macOS or Linux.
 
 ### Your first review
 
@@ -87,9 +85,13 @@ the daemon inside it — through the app's own installer, so `agentdocker deskto
 update` and rollback work from the first install; on Linux, or with
 `AGENTDOCKER_INSTALL=cli`, it puts the two commands under `~/.local/bin`. A
 release that has no desktop archive falls back to the commands and says so.
-An app not signed with a Developer ID is quarantined by macOS when downloaded:
-right-click it and choose **Open** once, or
-`xattr -dr com.apple.quarantine ~/Applications/AgentDocker.app`.
+The stable macOS app is signed with a Developer ID and notarized by Apple.
+If macOS blocks a prerelease Mac app signed ad hoc, right-click it and choose
+**Open** once.
+
+To install the app and its commands with Homebrew, run
+`brew install --cask brandopakel/tap/agentdocker-app`. For the commands alone
+on macOS or Linux, run `brew install brandopakel/tap/agentdocker`.
 
 For source installs, the CLI and daemon declare Rust 1.87 as their minimum
 and the desktop app declares Rust 1.95. The checkout pins its build toolchain
@@ -123,7 +125,8 @@ distribution packages. Before launching an extracted archive, run `ldd` on its
 distribution. The CLI-only installer does not install the desktop or those
 libraries.
 
-Stable packages target macOS and Linux. For a local build of the
+Stable releases and prereleases provide packages for macOS and Linux.
+For a local build of the
 [Windows port](WINDOWS-PORT.md), the following commands apply to an extracted
 package. From PowerShell in its `AgentDocker` folder:
 

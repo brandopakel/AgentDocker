@@ -36,7 +36,7 @@ The CLI and desktop app talk to a local daemon over a Unix socket. Docker and th
 
 If you know [herdr](https://github.com/herdrdev/herdr), the two are complements rather than rivals: herdr owns the terminals agents live in, AgentDocker owns what they may touch, what they changed, and who else needs to know. See [Where AgentDocker sits](docs/ARCHITECTURE.md#where-agentdocker-sits). The same goes for [Dax](https://getdax.app/) (a macOS menu-bar companion whose Shepherd window embeds herdr) and [Paprika](https://paprika.ai/) (a hosted Kanban board where agents pull cards over MCP): they say what the work is and where it lives; AgentDocker helps agents coordinate their work, surfaces conflicts, and records what happened. A herdr, tmux, screen or zellij session is recognised and shown with the agent (an agent in a herdr pane with no hooks of its own shows herdr's working, waiting or idle), and a local board of cards with acceptance text, pulled once over a `task:<id>` lease, is in the app. There is no herdr prompt/focus bridge and no Paprika card-to-lease bridge.
 
-AgentDocker runs on **macOS and Linux**. Windows is not released yet.
+AgentDocker runs on **macOS and Linux**, on ARM64 and x86-64. The stable Mac app is signed with a Developer ID and notarized by Apple. Windows is not released yet.
 The app is described screen by screen in [Desktop UX](docs/DESKTOP-UX.md).
 
 ## The Docker analogy
@@ -61,8 +61,7 @@ Idle message delivery needs a provider input adapter or live channel as well. Cl
 
 ## Install
 
-On macOS or Linux, install the latest stable [release](https://github.com/brandopakel/AgentDocker/releases)
-and check that it includes the guided launcher.
+On macOS or Linux, install the latest stable [release](https://github.com/brandopakel/AgentDocker/releases).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/brandopakel/AgentDocker/main/install.sh | sh
@@ -71,12 +70,10 @@ agentdocker start --help
 agentdocker runtimes    # Claude Code, Codex and Antigravity CLI are the supported tools
 ```
 
-The installer checks the archive’s SHA-256 checksum. On macOS it installs
-the desktop app and its commands when a desktop archive is available.
-On Linux it installs the commands by default. The daemon starts on demand.
-If `start` is unknown, check the release notes for a build with guided start
-before continuing. [Other installation options](#other-installation-options)
-include prereleases and building from source.
+The installer checks the archive’s SHA-256 checksum. On macOS it installs the
+app and its commands. On Linux it installs the commands by default. The daemon
+starts on demand. See [other installation options](#other-installation-options)
+for Homebrew, prereleases and source builds.
 
 ## Quick start
 
@@ -159,9 +156,14 @@ and keep decisions for future sessions in [project memory](docs/ARCHITECTURE.md#
 
 ## Other installation options
 
-Stable packages target macOS and Linux on ARM64 and x86-64. Download a prerelease
-explicitly from the [releases page](https://github.com/brandopakel/AgentDocker/releases).
-Mac apps from a prerelease are ad-hoc signed.
+With Homebrew, use `brew install --cask brandopakel/tap/agentdocker-app` for the
+Mac app and its commands, or `brew install brandopakel/tap/agentdocker` for the
+commands alone on macOS or Linux.
+
+Stable releases and prereleases provide packages for macOS and Linux on ARM64
+and x86-64. Download a prerelease from the
+[releases page](https://github.com/brandopakel/AgentDocker/releases).
+A Mac prerelease may use an ad hoc signature.
 A prerelease refuses to roll back to an older one whose state schema differs, and
 preserves the installation when it refuses; never restore an older delivery
 ledger over already acknowledged input. Native Codex launch, managed secret

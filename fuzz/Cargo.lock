@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentd"
-version = "0.2.0-beta.14"
+version = "0.2.0"
 dependencies = [
  "agentdocker-core",
  "agentdocker-host",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "agentdocker-core"
-version = "0.2.0-beta.14"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "agentdocker-host"
-version = "0.2.0-beta.14"
+version = "0.2.0"
 dependencies = [
  "agentdocker-core",
  "chrono",
