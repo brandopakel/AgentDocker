@@ -1,13 +1,10 @@
 //! Codex lifecycle activity and bounded, at-least-once inbox delivery.
-//! No transcript and no provider permission decisions, except one: at
-//! PreToolUse the file paths an `apply_patch` names are read from the tool
-//! input and leased, and a patch on a file another agent holds is refused.
-//! Only those paths leave this process; the tool input itself never does.
+//! A verified root observes local read operands and successful patches.
+//! Before a patch, every path is checked for stale content and leased.
+//! Only file paths leave the hook. Tool input and results stay local.
 //!
-//! A root `SessionStart` answers with the project's memory as the developer
-//! context Codex takes from that hook, the block a Claude Code session is
-//! told. It reads nothing from the queue, so it never competes with a
-//! receiver for it.
+//! Startup and prompts carry a bounded journal digest after the memory
+//! and brief. Startup never reads a receiver's queue.
 //!
 //! A subagent's start and stop are its conversation's activity, never an
 //! agent of their own; `SessionEnd` ends a plain terminal session as Claude
@@ -18,6 +15,8 @@
 //! the same deadline (`report_model`): best effort, never failing the
 //! hook. A child's prompt, which carries its parent's `session_id`, is
 //! told apart by its `agent_id` and reports nothing.
+
+mod reads;
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -40,12 +39,14 @@ pub(super) struct Input {
     pub cwd: PathBuf,
     #[serde(default)]
     pub stop_hook_active: bool,
-    /// Read only at PreToolUse, and only for the file paths a patch names;
-    /// the input itself is never sent anywhere.
+    /// Read only to identify local paths. Never sent to the daemon.
     #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
     pub tool_input: Option<Value>,
+    pub tool_target_is_remote: Option<bool>,
+    pub review_only: Option<bool>,
+    pub tool_response: Option<Value>,
     // Codex deliberately gives child hooks the parent's session_id. A child
     // must not report activity, bootstrap a receiver or consume that queue.
     pub agent_id: Option<String>,
@@ -453,17 +454,24 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         .await;
         // The bridge reports activity and supplies the next ordinary input turn.
         // Running legacy stop continuations here would compete with that queue.
-        // The project's memory is no input, so its session start (or its first
-        // root prompt if SessionStart did not deliver) is told it.
+        // Orientation and the journal do not consume the bridge's queue.
         let home = agentdocker_host::dirs::home();
         let start = tokio::time::timeout_at(deadline, async {
             if input.hook_event_name == "SessionStart" {
                 session_start_with_channel(&client, &input, &agent, true).await
-            } else if input.is_root()
-                && input.hook_event_name == "UserPromptSubmit"
-                && needs_orientation(&home, &agent, &input.session_id)
-            {
-                session_start_for_event(&client, &input, &agent, "UserPromptSubmit", true).await
+            } else if input.is_root() && input.hook_event_name == "UserPromptSubmit" {
+                if needs_orientation(&home, &agent, &input.session_id) {
+                    session_start_for_event(&client, &input, &agent, "UserPromptSubmit", true).await
+                } else {
+                    with_journal(
+                        &client,
+                        &agent,
+                        Delivery::empty(),
+                        "UserPromptSubmit",
+                        false,
+                    )
+                    .await
+                }
             } else {
                 Delivery::empty()
             }
@@ -564,9 +572,8 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         let starting = agent
             .clone()
             .filter(|_| input.hook_event_name == "SessionStart");
-        if input.hook_event_name == "PreToolUse"
-            && let Some(agent) = &agent
-            && let Some(denied) = claim_edits(&client, &input, agent).await?
+        if let Some(agent) = &agent
+            && let Some(denied) = file_access(&client, &input, agent, &write_paths).await?
         {
             return Ok(Delivery {
                 output: denied,
@@ -724,9 +731,7 @@ async fn bridge_access<B: Backend>(
             owns(&agent),
             "Codex bridge hook does not belong to the managed provider"
         );
-        if !write_paths.is_empty()
-            && let Some(denied) = claim_edits(backend, input, &agent).await?
-        {
+        if let Some(denied) = file_access(backend, input, &agent, write_paths).await? {
             return Ok(ControlFlow::Break(denied));
         }
         Ok(ControlFlow::Continue(agent))
@@ -747,9 +752,13 @@ async fn bridge_access<B: Backend>(
 }
 
 fn codex_write_paths(input: &Input) -> Vec<PathBuf> {
-    if input.hook_event_name != "PreToolUse" {
+    if input.hook_event_name != "PreToolUse" || input.tool_target_is_remote == Some(true) {
         return Vec::new();
     }
+    patch_paths(input)
+}
+
+fn patch_paths(input: &Input) -> Vec<PathBuf> {
     let Some(tool_input) = input.tool_input.as_ref().filter(|_| {
         matches!(
             input.tool_name.as_deref(),
@@ -795,7 +804,8 @@ async fn bounded_claim_edits<B: Backend>(
     deadline: tokio::time::Instant,
 ) -> Result<Option<Value>> {
     let write_paths = codex_write_paths(input);
-    match tokio::time::timeout_at(deadline, claim_edits(backend, input, agent)).await {
+    match tokio::time::timeout_at(deadline, file_access(backend, input, agent, &write_paths)).await
+    {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(err)) if crate::client::is_start_timed_out(&err) && !write_paths.is_empty() => {
             Ok(Some(super::deny_timeout_output(&write_paths)))
@@ -893,52 +903,49 @@ async fn end_session<B: Backend>(
     }
 }
 
-/// Lease the files a Codex patch is about to change, as the Claude Code hook
-/// does for its edit tools: each path named by the patch is claimed for this
-/// session (automatically, so the turn's end gives it back), and the first
-/// one another agent holds refuses the tool call with the holder and its
-/// note. Only the paths reach the daemon; the tool input stays here.
-pub(super) async fn claim_edits<B: Backend>(
+/// Called only after verifying the provider, on both delivery paths.
+/// A failed observation must not keep a pending message from its recipient.
+async fn file_access<B: Backend>(
     backend: &B,
     input: &Input,
     agent: &AgentRecord,
+    writes: &[PathBuf],
 ) -> Result<Option<Value>> {
-    // apply_patch, or the Edit/Write names Codex also matches it by. A
-    // shell command or a script that writes a file some other way is not
-    // seen here.
-    let Some(tool_input) = input.tool_input.as_ref().filter(|_| {
-        matches!(
-            input.tool_name.as_deref(),
-            Some("apply_patch" | "Edit" | "Write")
-        )
-    }) else {
+    if !input.is_root() || input.tool_target_is_remote == Some(true) {
         return Ok(None);
-    };
-    for path in super::patch_paths(tool_input, Some(&input.cwd)) {
-        let response = backend
-            .call(Request::Claim {
-                agent: agent.id.to_string(),
-                resource: format!("path:{}", path.display()),
-                mode: agentdocker_core::LeaseMode::Exclusive,
-                amount: None,
-                ttl_secs: 600,
-                note: Some(format!("editing in Codex session {}", agent.spec.name)),
-                wait_secs: 0,
-                priority: 0,
-                automatic: true,
-                actor: None,
-                fresh: false,
-            })
-            .await?;
-        if let Response::Error {
-            code: agentdocker_core::ErrorCode::Conflict,
-            message,
-            details,
-        } = response
-        {
-            return Ok(Some(super::deny_output(&path, &message, details.as_ref())));
-        }
     }
+    if !writes.is_empty() {
+        return super::check_and_claim(backend, agent, writes, 600, None).await;
+    }
+    if input.review_only == Some(true) {
+        return Ok(None);
+    }
+    let paths = match (input.hook_event_name.as_str(), input.tool_name.as_deref()) {
+        ("PreToolUse", Some(tool @ ("Bash" | "view_image"))) => {
+            let Some(root) = agent
+                .project
+                .as_ref()
+                .map(|p| p.dir())
+                .or(agent.spec.workdir.as_deref())
+            else {
+                return Ok(None);
+            };
+            let Some(value) = input.tool_input.as_ref() else {
+                return Ok(None);
+            };
+            reads::paths(root, &input.cwd, tool, value)
+        }
+        // Codex constructs this payload only after the patch handler
+        // succeeds. A shell result, a denial or a missing response proves
+        // nothing about the current file, so keep the old mark in those cases.
+        ("PostToolUse", Some("apply_patch"))
+            if input.tool_response.as_ref().is_some_and(Value::is_string) =>
+        {
+            patch_paths(input)
+        }
+        _ => return Ok(None),
+    };
+    let _ = super::observe_paths(backend, agent, &paths).await;
     Ok(None)
 }
 
@@ -1104,12 +1111,60 @@ async fn session_start_for_event<B: Backend>(
     if let Some(message) = notice {
         output["systemMessage"] = json!(message);
     }
-    Delivery {
+    let delivery = Delivery {
         output,
         acknowledgement: None,
         continuation: None,
         told,
+    };
+    if input.source.as_deref() == Some("compact") {
+        return delivery;
     }
+    with_journal(backend, agent, delivery, event_name, true).await
+}
+
+/// A digest advances the reader. Ask last, only when the output can
+/// carry it, with the exact room left by the other blocks and separator.
+async fn with_journal<B: Backend>(
+    backend: &B,
+    agent: &AgentRecord,
+    mut delivery: Delivery,
+    event: &str,
+    start: bool,
+) -> Delivery {
+    use agentdocker_core::DigestBudget;
+    if agent.project.is_none() {
+        return delivery;
+    }
+    let context = match delivery
+        .output
+        .pointer("/hookSpecificOutput/additionalContext")
+    {
+        Some(Value::String(text)) => text.as_str(),
+        None if delivery
+            .output
+            .as_object()
+            .is_some_and(|obj| obj.keys().all(|k| k == "systemMessage")) =>
+        {
+            ""
+        }
+        _ => return delivery,
+    };
+    let (bytes, limit) = if start {
+        (super::CONTEXT_BYTES, DigestBudget::SESSION_START)
+    } else {
+        (CONTEXT_BYTES, DigestBudget::PROMPT)
+    };
+    let separator = if context.is_empty() { "" } else { "\n\n" };
+    let room = bytes.saturating_sub(context.len() + separator.len());
+    let text =
+        super::journal_within(backend, agent, limit.max_entries, limit.max_chars, room).await;
+    if !text.is_empty() {
+        let combined = format!("{context}{separator}{}", super::journal_text(&text));
+        delivery.output["hookSpecificOutput"]["hookEventName"] = json!(event);
+        delivery.output["hookSpecificOutput"]["additionalContext"] = json!(combined);
+    }
+    delivery
 }
 
 async fn session_start_parts<B: Backend>(
@@ -1209,10 +1264,10 @@ async fn prompt_delivery_with_channel<B: Backend>(
         {
             obj.insert("systemMessage".into(), json!(message));
         }
-        return delivery;
+        return with_journal(backend, agent, delivery, "UserPromptSubmit", true).await;
     }
     let Some(prompt) = input.prompt.as_deref() else {
-        return delivery;
+        return with_journal(backend, agent, delivery, "UserPromptSubmit", false).await;
     };
     let known = home
         .and_then(|h| super::told::Told::at(h, agent.id.as_str()))
@@ -1226,7 +1281,8 @@ async fn prompt_delivery_with_channel<B: Backend>(
         orientation: None,
         memories: said,
     };
-    with_memory(delivery, memory, telling)
+    let delivery = with_memory(delivery, memory, telling);
+    with_journal(backend, agent, delivery, "UserPromptSubmit", false).await
 }
 
 /// A prompt's delivery with the memories that bear on it after whatever it
@@ -1349,6 +1405,61 @@ fn read_input(fd: i32, timeout: std::time::Duration) -> Result<Input> {
 mod tests {
     use super::*;
 
+    mod files;
+
+    #[tokio::test]
+    async fn journal_fits_after_existing_context_or_does_not_advance() {
+        let agent = codex_in_project(chrono::Utc::now());
+        for (start, cap, entries, chars) in [
+            (true, super::super::CONTEXT_BYTES, 20, 2000),
+            (false, CONTEXT_BYTES, 5, 500),
+        ] {
+            // No byte support advertised. Even four-byte characters must fit.
+            let digest = "🍐".repeat(100);
+            let backend = Mock::with(vec![
+                Response::Ok,
+                Response::Digest {
+                    project: agent.project.as_ref().unwrap().id(),
+                    digest: agentdocker_core::Digest {
+                        text: digest.clone(),
+                        head_seq: 2,
+                        shown: 1,
+                        collapsed: 0,
+                        other_branches: 0,
+                    },
+                },
+            ]);
+            let existing = "x".repeat(cap - 2 - super::super::journal_text("").len() - 400);
+            let event = if start {
+                "SessionStart"
+            } else {
+                "UserPromptSubmit"
+            };
+            let delivery = Delivery {
+                output: json!({"hookSpecificOutput":{"hookEventName":event, "additionalContext":existing}}),
+                ..Delivery::empty()
+            };
+            let full = with_journal(&backend, &agent, delivery, event, start).await;
+            let text = full.output["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert_eq!(text.len(), cap);
+            assert!(text.starts_with(&existing) && text.ends_with(&digest));
+            assert!(matches!(backend.requests().as_slice(),[
+                Request::Ping,Request::Journal{digest:Some(d),..}
+            ] if d.max_entries==entries && d.max_chars==100 && d.max_bytes==Some(400) &&
+                d.advance && d.reader==agent.id.as_str()));
+            let backend = Mock::default();
+            let _ = with_journal(&backend, &agent, full, event, start).await;
+            assert!(backend.requests().is_empty());
+            let _ = with_journal(&backend, &agent, Delivery::empty(), event, start).await;
+            assert!(
+                matches!(backend.requests().as_slice(),[Request::Journal{digest:Some(d),..}]
+                if d.max_chars==chars && d.max_entries==entries)
+            );
+        }
+    }
+
     #[test]
     fn hook_ancestry_stops_at_hidden_sidecars_before_an_outer_codex_session() {
         use agentdocker_host::procinfo::Process;
@@ -1391,6 +1502,9 @@ mod tests {
 
             tool_name: None,
             tool_input: None,
+            tool_target_is_remote: None,
+            review_only: None,
+            tool_response: None,
             agent_id: None,
             agent_type: None,
             prompt: None,
@@ -1830,8 +1944,8 @@ mod tests {
         record
     }
 
-    /// Answers the memory profile and nothing else, so a test fails if a
-    /// session start reads the queue; and records what is counted.
+    /// Answers only orientation requests, so a test fails if a session
+    /// start reads the queue. Records what is counted.
     struct MemoryOnly {
         memories: Vec<agentdocker_core::memory::Memory>,
         requests: std::cell::RefCell<Vec<Request>>,
@@ -1870,6 +1984,10 @@ mod tests {
                         "malformed request: unknown variant `brief`",
                     ),
                 }),
+                Request::Ping
+                | Request::Journal {
+                    digest: Some(_), ..
+                } => Ok(Response::Ok),
                 other => panic!("a session start asked for {other:?}"),
             }
         }
@@ -1993,6 +2111,7 @@ mod tests {
             [
                 Request::MemoryProfile { from: Some(from), project: None, max_chars: Some(agentdocker_core::memory::SESSION_PROFILE_CHARS), as_of: None },
                 Request::Brief { from: reader, project: None },
+                Request::Journal { digest: Some(_), .. },
             ]
                 if from == record.id.as_str() && reader == record.id.as_str()
         ));
@@ -2025,9 +2144,9 @@ mod tests {
                 agentdocker_core::usage::emission::Channel::NativeHook
             );
             assert_eq!(emissions[0].1.bytes, written.len() as u64);
-            // The profile and the brief were read; nothing was acknowledged.
+            // The profile, brief and journal were read. The inbox stayed untouched.
             let requests = backend.requests.borrow();
-            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert_eq!(requests.len(), 3, "{requests:?}");
             assert!(
                 !requests
                     .iter()
@@ -2078,6 +2197,12 @@ mod tests {
             ..input("SessionStart")
         };
         let delivery = session_start(&backend, &compacted, &record).await;
+        assert!(
+            !backend
+                .requests()
+                .iter()
+                .any(|req| matches!(req, Request::Journal { .. }))
+        );
         let text = delivery.output["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
@@ -2287,6 +2412,9 @@ mod tests {
 
                     tool_name: None,
                     tool_input: None,
+                    tool_target_is_remote: None,
+                    review_only: None,
+                    tool_response: None,
                     agent_id: None,
                     agent_type: None,
                     prompt: None,
@@ -2349,6 +2477,9 @@ mod tests {
 
             tool_name: None,
             tool_input: None,
+            tool_target_is_remote: None,
+            review_only: None,
+            tool_response: None,
             agent_id: None,
             agent_type: None,
             prompt: None,
@@ -2648,6 +2779,9 @@ mod tests {
 
             tool_name: None,
             tool_input: None,
+            tool_target_is_remote: None,
+            review_only: None,
+            tool_response: None,
             agent_id: None,
             agent_type: None,
             prompt: None,
@@ -2729,6 +2863,9 @@ mod tests {
             stop_hook_active: false,
             tool_name: None,
             tool_input: None,
+            tool_target_is_remote: None,
+            review_only: None,
+            tool_response: None,
             agent_id: None,
             agent_type: None,
             prompt: Some("how do we verify before pushing?".into()),
@@ -2765,6 +2902,18 @@ mod tests {
         let text = first.output["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .expect("missed SessionStart delivered on UserPromptSubmit");
+        assert!(matches!(
+            backend.requests().last(),
+            Some(Request::Journal{digest:Some(d),..}) if d.max_entries == 20 && d.advance
+        ));
+        assert_eq!(
+            backend
+                .requests()
+                .iter()
+                .filter(|req| matches!(req, Request::Journal { .. }))
+                .count(),
+            1
+        );
         assert!(text.contains(kept.id.as_str()), "{text}");
         let telling = first.told.as_ref().expect("fallback carries start telling");
         assert!(telling.start);
@@ -2795,6 +2944,10 @@ mod tests {
                 .any(|req| matches!(req, Request::MemoryProfile { .. } | Request::Brief { .. })),
             "second prompt must not repeat SessionStart orientation"
         );
+        assert!(matches!(
+            second_backend.requests().last(),
+            Some(Request::Journal{digest:Some(d),..}) if d.max_entries == 5 && d.advance
+        ));
         assert_eq!(second.output, json!({}));
     }
 
@@ -2831,6 +2984,7 @@ mod tests {
                 Response::Agent {
                     agent: owner.clone(),
                 },
+                Response::Stale { stale: vec![] },
                 Response::Error {
                     code: agentdocker_core::ErrorCode::Conflict,
                     message: "held by gardener".into(),
@@ -2854,6 +3008,7 @@ mod tests {
             assert!(reason.contains("gardener") && reason.contains("pruning"));
             assert!(matches!(backend.requests().as_slice(), [
                 Request::Inspect { .. },
+                Request::Stale { .. },
                 Request::Claim { agent, automatic: true, ttl_secs: 600, fresh: false, .. }
             ] if agent == owner.id.as_str()));
         }
@@ -2898,6 +3053,9 @@ mod tests {
                         agent: bridge_record(),
                     });
                 }
+                if self.at_claim && matches!(request, Request::Stale { .. }) {
+                    return Ok(Response::Stale { stale: vec![] });
+                }
                 match self.failure {
                     Failure::Elapsed => std::future::pending().await,
                     Failure::Starting => {
@@ -2935,6 +3093,7 @@ mod tests {
             Response::Agent {
                 agent: bridge_record(),
             },
+            Response::Stale { stale: vec![] },
             Response::error(agentdocker_core::ErrorCode::Unavailable, "busy"),
         ]);
         let action = bridge_access(
@@ -2982,6 +3141,9 @@ mod tests {
             Utc::now(),
         );
         let write_input = Input {
+            tool_target_is_remote: None,
+            review_only: None,
+            tool_response: None,
             hook_event_name: "PreToolUse".into(),
             session_id: "thread-1".into(),
             cwd: dir.path().to_path_buf(),
@@ -3089,6 +3251,9 @@ mod tests {
             stop_hook_active: false,
             tool_name: None,
             tool_input: None,
+            tool_target_is_remote: None,
+            review_only: None,
+            tool_response: None,
             agent_id: None,
             agent_type: None,
             prompt: Some("ready".into()),

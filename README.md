@@ -437,11 +437,11 @@ agentdocker stale --as reader src/lib.rs
 agentdocker reads --as reader
 ```
 
-`stale` exits unsuccessfully when recorded content changed, including uncommitted edits that leave HEAD unchanged. Observe and reread the reported paths before editing. The Claude Code and Antigravity CLI hooks and the OpenCode plugin do this automatically. Codex's hook leases the files a patch touches but does not record reads or check for stale content, so a Codex session, like an MCP-only client, uses `observe_paths` and `check_stale` explicitly. Read sets persist across daemon restarts and stay specific to the agent's physical checkout.
+`stale` exits unsuccessfully when recorded content changed, including uncommitted edits that leave HEAD unchanged. Observe and reread the reported paths before editing. The Claude Code and Antigravity CLI hooks and the OpenCode plugin record each read and refuse an edit to a file that has changed since. Codex reads files through shell commands, so its hook records only the files named in common read commands (and images opened with `view_image`) and checks each patch against those; call `observe_paths` before a read made another way. A write made through the shell, or by a client with no hooks, calls `check_stale` first. Read sets persist across daemon restarts and stay specific to the agent's physical checkout.
 
 ### The journal
 
-Where the ledger records every file change, the journal records what happened and why, one line per release, note, commit, arrival, or handoff, per project. Every reader has a cursor, so `agentdocker journal --new` shows what you have not looked at yet, a starting Claude Code, Antigravity CLI or OpenCode session is handed what it missed (a Codex session is told the project's memory and brief, not the journal), and a resumed session is not told everything twice.
+Where the ledger records every file change, the journal records what happened and why, one line per release, note, commit, arrival, or handoff, per project. Every reader has a cursor. `agentdocker journal --new` shows what you have not seen yet. When a Claude Code, Codex, Antigravity CLI or OpenCode session starts or resumes, it gets a digest of what it missed.
 
 ### Worktrees and overlap
 

@@ -1998,12 +1998,7 @@ pub async fn claude_code<B: Backend>(
         "PreToolUse" => {
             if let Some(path) = read_path(input) {
                 let me = ensure_registered(backend, input).await?;
-                backend
-                    .call(Request::Observe {
-                        agent: me.id.to_string(),
-                        paths: vec![path.to_string_lossy().into_owned()],
-                    })
-                    .await?;
+                observe_paths(backend, &me, &[path]).await?;
                 return Ok(None);
             }
             let paths = edited_paths(input);
@@ -2011,74 +2006,7 @@ pub async fn claude_code<B: Backend>(
                 return Ok(None);
             }
             let me = ensure_registered(backend, input).await?;
-            // One edit can touch several files (a Codex patch names each);
-            // every one is checked and claimed, and the first conflict
-            // refuses the whole edit.
-            for path in &paths {
-                // A path that is not there is asked about too: the daemon
-                // knows whether this agent read a file there that has since
-                // been removed, which is stale, or never saw one, which is
-                // not.
-                let staleness = backend
-                    .call(Request::Stale {
-                        agent: me.id.to_string(),
-                        paths: vec![path.to_string_lossy().into_owned()],
-                    })
-                    .await?;
-                match staleness {
-                    Response::Stale { stale } if !stale.is_empty() => {
-                        return Ok(Some(json!({
-                            "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                "permissionDecisionReason": format!("AgentDocker: your context is stale. Read {} again before editing. {}", path.display(), stale.iter().map(|s| s.reason.as_str()).collect::<Vec<_>>().join("; ")) }
-                        })));
-                    }
-                    Response::Error { message, .. } => {
-                        eprintln!(
-                            "agentdocker hook: staleness check failed: {message}; continuing lease protection"
-                        );
-                    }
-                    _ => {}
-                }
-                let response = backend
-                    .call(Request::Claim {
-                        agent: me.id.to_string(),
-                        resource: format!("path:{}", path.display()),
-                        mode: LeaseMode::Exclusive,
-                        amount: None,
-                        ttl_secs: opts.ttl,
-                        note: Some(format!(
-                            "editing in {} session {}",
-                            runtime_word(&me.spec.runtime),
-                            me.spec.name
-                        )),
-                        wait_secs: 0,
-                        priority: 0,
-                        // Taken for this edit, not asked for: the turn's end
-                        // gives it back. What the agent claimed itself stays.
-                        automatic: true,
-                        // An in-process teammate edits under the lead's
-                        // session; the lease says which one, so a refusal
-                        // can name it as the team does.
-                        actor: input.agent_id.clone(),
-                        fresh: false,
-                    })
-                    .await?;
-                match response {
-                    Response::Error {
-                        code: ErrorCode::Conflict,
-                        message,
-                        details,
-                    } => return Ok(Some(deny_output(path, &message, details.as_ref()))),
-                    Response::Error { message, .. } => {
-                        eprintln!(
-                            "agentdocker hook: could not claim {}: {message}",
-                            path.display()
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            Ok(None)
+            check_and_claim(backend, &me, &paths, opts.ttl, input.agent_id.as_deref()).await
         }
         "Stop" => {
             let Some(me) = session_agent(backend, input).await? else {
@@ -2562,10 +2490,92 @@ async fn standby_stopped<B: Backend>(
     let _ = tokio::time::timeout_at(deadline, told).await;
 }
 
+/// All hook adapters use the record verified by their own launch path.
+/// An observation here would replace the baseline before it was checked.
+async fn check_and_claim<B: Backend>(
+    backend: &B,
+    me: &AgentRecord,
+    paths: &[PathBuf],
+    ttl: u64,
+    actor: Option<&str>,
+) -> Result<Option<Value>> {
+    // One edit can touch several files (a Codex patch names each);
+    // every one is checked and claimed, and the first conflict
+    // refuses the whole edit.
+    for path in paths {
+        // A path that is not there is asked about too: the daemon
+        // knows whether this agent read a file there that has since
+        // been removed, which is stale, or never saw one, which is
+        // not.
+        let staleness = backend
+            .call(Request::Stale {
+                agent: me.id.to_string(),
+                paths: vec![path.to_string_lossy().into_owned()],
+            })
+            .await?;
+        match staleness {
+            Response::Stale { stale } if !stale.is_empty() => {
+                return Ok(Some(json!({
+                    "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                        "permissionDecisionReason": format!("AgentDocker: your context is stale. Read {} again before editing. {}", path.display(), stale.iter().map(|s| s.reason.as_str()).collect::<Vec<_>>().join("; ")) }
+                })));
+            }
+            Response::Error { message, .. } => {
+                eprintln!(
+                    "agentdocker hook: staleness check failed: {message}; continuing lease protection"
+                );
+            }
+            _ => {}
+        }
+        let response = backend
+            .call(Request::Claim {
+                agent: me.id.to_string(),
+                resource: format!("path:{}", path.display()),
+                mode: LeaseMode::Exclusive,
+                amount: None,
+                ttl_secs: ttl,
+                note: Some(format!(
+                    "editing in {} session {}",
+                    runtime_word(&me.spec.runtime),
+                    me.spec.name
+                )),
+                wait_secs: 0,
+                priority: 0,
+                // Taken for this edit, not asked for: the turn's end
+                // gives it back. What the agent claimed itself stays.
+                automatic: true,
+                // An in-process teammate edits under the lead's
+                // session; the lease says which one, so a refusal
+                // can name it as the team does.
+                actor: actor.map(str::to_owned),
+                fresh: false,
+            })
+            .await?;
+        match response {
+            Response::Error {
+                code: ErrorCode::Conflict,
+                message,
+                details,
+            } => return Ok(Some(deny_output(path, &message, details.as_ref()))),
+            Response::Error { message, .. } => {
+                eprintln!(
+                    "agentdocker hook: could not claim {}: {message}",
+                    path.display()
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 /// What a tool just edited is observed as its session's: the session has
 /// seen the content it wrote.
 async fn observe_edits<B: Backend>(backend: &B, me: &AgentRecord, input: &HookInput) -> Result<()> {
-    let paths = edited_paths(input);
+    observe_paths(backend, me, &edited_paths(input)).await
+}
+
+async fn observe_paths<B: Backend>(backend: &B, me: &AgentRecord, paths: &[PathBuf]) -> Result<()> {
     if !paths.is_empty() {
         backend
             .call(Request::Observe {

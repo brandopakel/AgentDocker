@@ -2672,10 +2672,10 @@ mod unix_suite {
     /// Exercise the launch wrapper and its inherited identity as well as
     /// the plain driver. In particular, Codex hooks must run under the
     /// supervised app-server for the bridge's ownership check to pass.
-    fn managed_edit_leases(env: &Env, runtime: &str) {
+    fn launch_folder(env: &Env, runtime: &str) -> PathBuf {
         // A task in a Git repository starts in a new worktree. Use a plain
         // directory so the peer and the launch edit the very same file.
-        let proj = env.tmp.path().join(env.next_id("managed-edit"));
+        let proj = env.tmp.path().join(env.next_id("managed-hooks"));
         std::fs::create_dir(&proj).unwrap();
         let proj = proj.canonicalize().unwrap();
         if runtime == "antigravity" {
@@ -2683,13 +2683,20 @@ mod unix_suite {
         } else if runtime == "codex" {
             std::fs::create_dir_all(env.machine_home.join(".codex")).unwrap();
         }
-        let target = proj.join("README.md");
-        std::fs::write(&target, "fixture\n").unwrap();
-        let (peer, lease) = register_peer_holding(env, &proj, &target);
-        let holder = env.rpc(json!({"op":"inspect", "agent":peer}));
+        proj
+    }
+
+    type Hook<'a> = dyn FnMut(&Value) -> Value + 'a;
+
+    fn with_managed_hooks(
+        env: &Env,
+        runtime: &str,
+        proj: &Path,
+        check: impl FnOnce(&Value, &mut Hook<'_>),
+    ) {
         let listener = UnixListener::bind(proj.join(HOOK_SOCKET)).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let card = create_ready_card(env, &proj, "Check a managed edit");
+        let card = create_ready_card(env, proj, "Check managed hooks");
         let started = env.rpc(json!({
             "op":"task_start", "from":"user", "task":card, "runtime":runtime, "workdir":proj,
         }));
@@ -2718,75 +2725,15 @@ mod unix_suite {
         let mut driver = BufReader::new(stream);
         let mut hello = String::new();
         driver.read_line(&mut hello).unwrap();
-        let sid = env.next_id("managed-edit");
-        let event = match runtime {
-            "codex" => json!({
-                "hook_event_name":"PreToolUse", "session_id":sid, "cwd":proj,
-                "tool_name":"apply_patch",
-                "tool_input":{"command":"*** Begin Patch\n*** Update File: README.md\n@@\n-fixture\n+updated\n*** End Patch"}
-            }),
-            "claude-code" => json!({
-                "hook_event_name":"PreToolUse", "session_id":sid, "cwd":proj,
-                "tool_name":"Edit", "tool_input":{"file_path":target}
-            }),
-            "antigravity" => json!({
-                "hookEventName":"PreToolUse", "conversationId":sid, "cwd":proj,
-                "toolCall":{"name":"edit_file", "args":{"Path":target}}
-            }),
-            _ => unreachable!(),
-        };
-        let cmd = json!({"kind":"hook","runtime":runtime,"cwd":proj,"event":event});
-        let mut edit = || {
+        let mut hook = |event: &Value| {
+            let cmd = json!({"kind":"hook","runtime":runtime,"cwd":proj,"event":event});
             writeln!(driver.get_mut(), "{cmd}").unwrap();
             let mut line = String::new();
             driver.read_line(&mut line).unwrap();
             let reply: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(reply["status"], 0, "{runtime}: {reply}");
-            let text = reply["stdout"].as_str().unwrap();
-            if text.is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(text).unwrap_or_else(|e| panic!("{runtime}: {e}: {reply}"))
-            }
+            hook_output(runtime, &reply)
         };
-        let denied = edit();
-        if runtime == "antigravity" {
-            assert_eq!(denied["decision"], "deny", "{denied}");
-        } else {
-            let out = &denied["hookSpecificOutput"];
-            assert_eq!(out["permissionDecision"], "deny", "{runtime}: {denied}");
-            let reason = out["permissionDecisionReason"].as_str().unwrap();
-            assert!(
-                reason.contains(holder["agent"]["spec"]["name"].as_str().unwrap()),
-                "{reason}"
-            );
-            assert!(reason.contains("peer editing target"), "{reason}");
-        }
-        let released = env.rpc(json!({"op":"release","agent":peer,"lease":lease}));
-        assert_eq!(released["type"], "lease", "{released}");
-        let allowed = edit();
-        assert_ne!(allowed["decision"], "deny", "{allowed}");
-        assert_ne!(
-            allowed["hookSpecificOutput"]["permissionDecision"], "deny",
-            "{allowed}"
-        );
-        let leases = env.rpc(json!({"op":"leases","agent":owner}));
-        let resource = format!("path:{}", target.display());
-        let lease = leases["leases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|l| l["resource"] == resource)
-            .unwrap_or_else(|| panic!("{runtime} did not claim {resource}: {leases}"));
-        assert_eq!(lease["holder"], *owner);
-        assert_eq!(lease["automatic"], true);
-        assert_eq!(lease["mode"], "exclusive");
-        if runtime == "codex" {
-            let name = started["agent"]["spec"]["name"].as_str().unwrap();
-            assert_eq!(lease["note"], format!("editing in Codex session {name}"));
-            let lease: agentdocker_core::Lease = serde_json::from_value(lease.clone()).unwrap();
-            assert_eq!((lease.expires_at - lease.acquired_at).num_seconds(), 600);
-        }
+        check(&started["agent"], &mut hook);
         drop(driver);
         env.rpc(json!({"op":"stop","agent":owner,"force":true}));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2808,160 +2755,148 @@ mod unix_suite {
         }
     }
 
+    fn hook_output(runtime: &str, reply: &Value) -> Value {
+        assert_eq!(reply["status"], 0, "{runtime}: {reply}");
+        let text = reply["stdout"].as_str().unwrap();
+        if text.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{runtime}: {e}: {reply}"))
+        }
+    }
+
+    fn edit_lease_cases(env: &Env, runtime: &str, bin: &str) {
+        let managed = launch_folder(env, runtime);
+        std::fs::write(managed.join("README.md"), "fixture\n").unwrap();
+        with_managed_hooks(env, runtime, &managed, |agent, hook| {
+            check_edits(env, runtime, &managed, Some(agent), hook);
+        });
+        let proj = env.fresh_git_project("plain-edits");
+        let mut driver = env.spawn_driver(bin, &[], &proj);
+        check_edits(env, runtime, &proj, None, &mut |event| {
+            hook_output(
+                runtime,
+                &driver.ask(&json!({"kind":"hook","runtime":runtime,"cwd":proj,"event":event})),
+            )
+        });
+    }
+
+    fn check_edits(
+        env: &Env,
+        runtime: &str,
+        proj: &Path,
+        managed: Option<&Value>,
+        hook: &mut Hook<'_>,
+    ) {
+        let target = proj.join("README.md").canonicalize().unwrap();
+        let (peer, lease) = register_peer_holding(env, proj, &target);
+        let holder = env.rpc(json!({"op":"inspect","agent":peer}));
+        let sid = &env.next_id("hook-edit");
+        let event = match runtime {
+            "codex" => json!({
+                "hook_event_name":"PreToolUse", "session_id":sid, "cwd":proj,
+                "tool_name":"apply_patch",
+                "tool_input":{"command":"*** Begin Patch\n*** Update File: README.md\n@@\n-fixture\n+updated\n*** End Patch"}
+            }),
+            "claude-code" => json!({
+                "hook_event_name":"PreToolUse", "session_id":sid, "cwd":proj,
+                "tool_name":"Edit", "tool_input":{"file_path":target}
+            }),
+            "antigravity" => json!({
+                "hookEventName":"PreToolUse", "conversationId":sid, "cwd":proj,
+                "toolCall":{"name":"edit_file", "args":{"Path":target}}
+            }),
+            _ => unreachable!(),
+        };
+        let denied = hook(&event);
+        if runtime == "antigravity" {
+            assert_eq!(denied["decision"], "deny", "{denied}");
+        } else {
+            let out = &denied["hookSpecificOutput"];
+            assert_eq!(out["permissionDecision"], "deny", "{runtime}: {denied}");
+            let reason = out["permissionDecisionReason"].as_str().unwrap();
+            assert!(
+                reason.contains(holder["agent"]["spec"]["name"].as_str().unwrap()),
+                "{reason}"
+            );
+            assert!(reason.contains("peer editing target"), "{reason}");
+        }
+        let released = env.rpc(json!({"op":"release","agent":peer,"lease":lease}));
+        assert_eq!(released["type"], "lease", "{released}");
+        let read = match runtime {
+            "codex" => json!({"hook_event_name":"PreToolUse","session_id":sid,"cwd":proj,
+                "tool_name":"Bash","tool_input":{"command":"cat README.md"}}),
+            "claude-code" => json!({"hook_event_name":"PreToolUse","session_id":sid,"cwd":proj,
+                "tool_name":"Read","tool_input":{"file_path":target}}),
+            "antigravity" => json!({"hookEventName":"PreToolUse","conversationId":sid,"cwd":proj,
+                "toolCall":{"name":"view_file","args":{"AbsolutePath":target}}}),
+            _ => unreachable!(),
+        };
+        hook(&read);
+        std::fs::write(&target, "changed by a peer\n").unwrap();
+        let stale = hook(&event);
+        assert!(
+            stale.to_string().contains("your context is stale"),
+            "{runtime}: {stale}"
+        );
+        if runtime == "antigravity" {
+            assert_eq!(stale["decision"], "deny", "{stale}");
+        } else {
+            assert_eq!(
+                stale["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{stale}"
+            );
+        }
+        hook(&read);
+        let allowed = hook(&event);
+        assert_ne!(allowed["decision"], "deny", "{allowed}");
+        assert_ne!(
+            allowed["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{allowed}"
+        );
+        if runtime == "codex" {
+            // Only a successful PostToolUse refreshes our own read mark.
+            std::fs::write(&target, "changed by this session\n").unwrap();
+            let mut post = event.clone();
+            post["hook_event_name"] = json!("PostToolUse");
+            post["tool_response"] = json!("done");
+            hook(&post);
+            let again = hook(&event);
+            assert_ne!(
+                again["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{again}"
+            );
+        }
+        let agent = managed
+            .cloned()
+            .unwrap_or_else(|| find_live_agent(env, runtime, sid));
+        let owner = &agent["id"];
+        let leases = env.rpc(json!({"op":"leases","agent":owner}));
+        let resource = format!("path:{}", target.display());
+        let lease = leases["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["resource"] == resource)
+            .unwrap_or_else(|| panic!("{runtime} did not claim {resource}: {leases}"));
+        assert_eq!(lease["holder"], *owner);
+        assert_eq!(lease["automatic"], true);
+        assert_eq!(lease["mode"], "exclusive");
+        if runtime == "codex" {
+            let name = agent["spec"]["name"].as_str().unwrap();
+            assert_eq!(lease["note"], format!("editing in Codex session {name}"));
+            let lease: agentdocker_core::Lease = serde_json::from_value(lease.clone()).unwrap();
+            assert_eq!((lease.expires_at - lease.acquired_at).num_seconds(), 600);
+        }
+    }
     fn edit_leases_claude_code(env: &Env) {
-        managed_edit_leases(env, "claude-code");
-        let proj = env.fresh_git_project("lease-claude");
-        let target = proj.join("README.md").canonicalize().unwrap();
-        let (peer, lease_id) = register_peer_holding(env, &proj, &target);
-
-        let mut drv = env.spawn_driver("claude", &[], &proj);
-        let sid = env.next_id("claude-lease");
-        let denied = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "claude-code",
-            "cwd": proj,
-            "event": {
-                "hook_event_name": "PreToolUse",
-                "session_id": sid,
-                "cwd": proj,
-                "tool_name": "Edit",
-                "tool_input": {"file_path": target},
-            }
-        }));
-        let out: Value = serde_json::from_str(denied["stdout"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            out["hookSpecificOutput"]["permissionDecision"], "deny",
-            "{out}"
-        );
-
-        let rel = env.rpc(json!({"op": "release", "agent": peer, "lease": lease_id}));
-        assert_eq!(rel["type"], "lease", "{rel}");
-        let allowed = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "claude-code",
-            "cwd": proj,
-            "event": {
-                "hook_event_name": "PreToolUse",
-                "session_id": sid,
-                "cwd": proj,
-                "tool_name": "Edit",
-                "tool_input": {"file_path": target},
-            }
-        }));
-        assert_eq!(allowed["status"], 0, "{allowed}");
-        let agent = find_live_agent(env, "claude-code", &sid);
-        let leases = env.rpc(json!({"op": "leases", "agent": agent["id"]}));
-        assert!(
-            !leases["leases"].as_array().unwrap().is_empty(),
-            "claude-code PreToolUse must acquire path lease: {leases}"
-        );
+        edit_lease_cases(env, "claude-code", "claude");
     }
-
     fn edit_leases_codex(env: &Env) {
-        managed_edit_leases(env, "codex");
-        let proj = env.fresh_git_project("lease-codex");
-        let target = proj.join("README.md").canonicalize().unwrap();
-        let (peer, lease_id) = register_peer_holding(env, &proj, &target);
-
-        let mut drv = env.spawn_driver("codex", &[], &proj);
-        let sid = env.next_id("codex-lease");
-        let patch = format!(
-            "*** Begin Patch\n*** Update File: {}\n@@\n-fixture\n+updated\n*** End Patch",
-            target.display()
-        );
-        let denied = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "codex",
-            "cwd": proj,
-            "event": {
-                "hook_event_name": "PreToolUse",
-                "session_id": sid,
-                "cwd": proj,
-                "tool_name": "apply_patch",
-                "tool_input": {"command": patch},
-            }
-        }));
-        let out: Value = serde_json::from_str(denied["stdout"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            out["hookSpecificOutput"]["permissionDecision"], "deny",
-            "{out}"
-        );
-
-        let rel = env.rpc(json!({"op": "release", "agent": peer, "lease": lease_id}));
-        assert_eq!(rel["type"], "lease", "{rel}");
-        let allowed = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "codex",
-            "cwd": proj,
-            "event": {
-                "hook_event_name": "PreToolUse",
-                "session_id": sid,
-                "cwd": proj,
-                "tool_name": "apply_patch",
-                "tool_input": {"command": patch},
-            }
-        }));
-        assert_eq!(allowed["status"], 0, "{allowed}");
-        let agent = find_live_agent(env, "codex", &sid);
-        let leases = env.rpc(json!({"op": "leases", "agent": agent["id"]}));
-        assert!(
-            !leases["leases"].as_array().unwrap().is_empty(),
-            "codex PreToolUse must acquire path lease: {leases}"
-        );
+        edit_lease_cases(env, "codex", "codex");
     }
-
     fn edit_leases_antigravity(env: &Env) {
-        managed_edit_leases(env, "antigravity");
-        let proj = env.fresh_git_project("lease-agy");
-        let target = proj.join("README.md").canonicalize().unwrap();
-        let (peer, lease_id) = register_peer_holding(env, &proj, &target);
-
-        let mut drv = env.spawn_driver("agy", &[], &proj);
-        let cid = env.next_id("agy-lease");
-        let denied = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "antigravity",
-            "cwd": proj,
-            "event": {
-                "hookEventName": "PreToolUse",
-                "conversationId": cid,
-                "cwd": proj,
-                "toolCall": {
-                    "name": "edit_file",
-                    "args": {"Path": target},
-                }
-            }
-        }));
-        let out: Value = serde_json::from_str(denied["stdout"].as_str().unwrap()).unwrap();
-        assert_eq!(out["decision"], "deny", "{out}");
-
-        let rel = env.rpc(json!({"op": "release", "agent": peer, "lease": lease_id}));
-        assert_eq!(rel["type"], "lease", "{rel}");
-        let allowed = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "antigravity",
-            "cwd": proj,
-            "event": {
-                "hookEventName": "PreToolUse",
-                "conversationId": cid,
-                "cwd": proj,
-                "toolCall": {
-                    "name": "edit_file",
-                    "args": {"Path": target},
-                }
-            }
-        }));
-        assert_eq!(
-            allowed["stdout"].as_str().unwrap(),
-            "",
-            "Antigravity passes a tool by printing zero bytes: {allowed}"
-        );
-        let agent = find_live_agent(env, "antigravity", &cid);
-        let leases = env.rpc(json!({"op": "leases", "agent": agent["id"]}));
-        assert!(
-            !leases["leases"].as_array().unwrap().is_empty(),
-            "antigravity PreToolUse must acquire path lease: {leases}"
-        );
+        edit_lease_cases(env, "antigravity", "agy");
     }
 
     fn edit_leases_opencode(env: &Env) {
@@ -2991,6 +2926,14 @@ mod unix_suite {
               refused = String(err.message || err);
             }}
             const rel = await rpc({{ op: "release", agent: {peer}, lease: {lease_id} }});
+            const before = (tool) => hooks["tool.execute.before"](
+              {{ sessionID: {sid}, tool }}, {{ args: {{ filePath: {target} }} }}
+            );
+            await before("read");
+            (await import("node:fs")).writeFileSync({target}, "changed by a peer\n");
+            let stale = null;
+            try {{ await before("edit"); }} catch (err) {{ stale = String(err.message || err); }}
+            await before("read");
             await hooks["tool.execute.before"](
               {{ sessionID: {sid}, tool: "edit" }},
               {{ args: {{ filePath: {target} }} }}
@@ -3000,7 +2943,7 @@ mod unix_suite {
             const leases = await rpc({{ op: "leases", agent: me.id }});
             console.log(JSON.stringify({{
               ok: true,
-              refused,
+              refused, stale,
               released: rel.type,
               pidMatches: me?.pid === process.pid,
               leases: leases.leases
@@ -3018,6 +2961,10 @@ mod unix_suite {
                 .as_str()
                 .is_some_and(|msg| msg.contains("peer editing target")),
             "opencode JS plugin must throw on held lease: {first}"
+        );
+        assert!(
+            first["stale"].to_string().contains("your context is stale"),
+            "{first}"
         );
         assert_eq!(first["released"], "lease", "{first}");
         assert_eq!(first["pidMatches"], true, "{first}");
@@ -3080,16 +3027,75 @@ mod unix_suite {
         assert_eq!(sent["type"], "sent", "{sent}");
     }
 
+    fn add_note(env: &Env, peer: &str, text: &str) {
+        let note = env.rpc(json!({"op":"journal_add", "agent":peer, "summary":text}));
+        assert_eq!(note["type"], "journal_entry", "{note}");
+    }
+
+    fn check_journal(env: &Env, runtime: &str, proj: &Path, sid: &str, hook: &mut Hook<'_>) {
+        let peer = env.rpc(json!({"op":"register","spec":{
+            "name":env.next_id("writer"),"runtime":"custom","workdir":proj
+        }}));
+        let id = peer["agent"]["id"].as_str().unwrap();
+        let (start, prompt) = if runtime == "antigravity" {
+            (
+                json!({"hookEventName":"SessionStart","conversationId":sid,"cwd":proj}),
+                json!({"hookEventName":"PreInvocation","invocationNum":0,"conversationId":sid,"cwd":proj,"lastUserInput":"continue"}),
+            )
+        } else {
+            (
+                json!({"hook_event_name":"SessionStart","session_id":sid,"cwd":proj,"source":"startup"}),
+                json!({"hook_event_name":"UserPromptSubmit","session_id":sid,"cwd":proj,"prompt":"continue"}),
+            )
+        };
+        // Two fixtures can have the same Git root commit, hence a shared journal.
+        let initial = format!("at-start-{sid}");
+        let resumed = format!("at-resume-{sid}");
+        let later = format!("new-turn-{sid}");
+        add_note(env, id, &initial);
+        let first = hook(&start);
+        assert!(first.to_string().contains(&initial), "{runtime}: {first}");
+        let mut resume = start;
+        resume["source"] = json!("resume");
+        add_note(env, id, &resumed);
+        let second = hook(&resume);
+        assert!(
+            second.to_string().contains(&resumed) && !second.to_string().contains(&initial),
+            "{runtime}: {second}"
+        );
+        add_note(env, id, &later);
+        let turn = hook(&prompt);
+        assert!(
+            turn.to_string().contains(&later) && !turn.to_string().contains(&resumed),
+            "{runtime}: {turn}"
+        );
+        assert!(!hook(&prompt).to_string().contains(&later));
+    }
+
+    fn journal_cases(env: &Env, runtime: &str, proj: &Path, sid: &str, driver: &mut Driver) {
+        let managed = launch_folder(env, runtime);
+        with_managed_hooks(env, runtime, &managed, |_, hook| {
+            check_journal(
+                env,
+                runtime,
+                &managed,
+                &env.next_id("managed-journal"),
+                hook,
+            );
+        });
+        check_journal(env, runtime, proj, sid, &mut |event| {
+            hook_output(
+                runtime,
+                &driver.ask(&json!({"kind":"hook","runtime":runtime,"cwd":proj,"event":event})),
+            )
+        });
+    }
+
     fn mid_turn_claude_code(env: &Env) {
         let proj = env.fresh_git_project("mid-claude");
         let mut drv = env.spawn_driver("claude", &[], &proj);
         let sid = env.next_id("claude-mid");
-        drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "claude-code",
-            "cwd": proj,
-            "event": {"hook_event_name": "SessionStart", "session_id": sid, "cwd": proj}
-        }));
+        journal_cases(env, "claude-code", &proj, &sid, &mut drv);
         let agent = find_live_agent(env, "claude-code", &sid);
         let id = agent["id"].as_str().unwrap();
         send_peer_message(env, &proj, id, "mid-turn-for-claude");
@@ -3119,12 +3125,7 @@ mod unix_suite {
         let proj = env.fresh_git_project("mid-codex");
         let mut drv = env.spawn_driver("codex", &[], &proj);
         let sid = env.next_id("codex-mid");
-        drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "codex",
-            "cwd": proj,
-            "event": {"hook_event_name": "SessionStart", "session_id": sid, "cwd": proj}
-        }));
+        journal_cases(env, "codex", &proj, &sid, &mut drv);
         let agent = find_live_agent(env, "codex", &sid);
         let id = agent["id"].as_str().unwrap();
         send_peer_message(env, &proj, id, "mid-turn-for-codex");
@@ -3154,12 +3155,7 @@ mod unix_suite {
         let proj = env.fresh_git_project("mid-agy");
         let mut drv = env.spawn_driver("agy", &[], &proj);
         let cid = env.next_id("agy-mid");
-        drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "antigravity",
-            "cwd": proj,
-            "event": {"hookEventName": "SessionStart", "conversationId": cid, "cwd": proj}
-        }));
+        journal_cases(env, "antigravity", &proj, &cid, &mut drv);
         let agent = find_live_agent(env, "antigravity", &cid);
         let id = agent["id"].as_str().unwrap();
         send_peer_message(env, &proj, id, "mid-turn-for-agy");
@@ -3192,17 +3188,35 @@ mod unix_suite {
         }));
         let sender_id = sender["agent"]["id"].as_str().unwrap().to_owned();
 
+        add_note(env, &sender_id, "plugin-at-start");
         // Inside one live OpenCode plugin session, register via SessionStart,
         // look up this live process's agent id over the daemon socket, send a
         // peer message mid-turn, and verify `tool.execute.after` +
         // `experimental.chat.system.transform` injects it into `next.system`.
         let script = format!(
             r#"
-            const hooks = await AgentDocker({{
+            const open = () => AgentDocker({{
               directory: {dir},
               client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
             }});
-            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, {{ system: [] }});
+            const first = {{ system: [] }};
+            const original = await open();
+            await original["experimental.chat.system.transform"]({{ sessionID: {sid} }}, first);
+            // A fresh plugin instance has no cached orientation. The cursor
+            // belongs to the same session on the daemon.
+            await rpc({{ op: "journal_add", agent: {sender}, summary: "plugin-at-resume" }});
+            const hooks = await open();
+            const resumed = {{ system: [] }};
+            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, resumed);
+            await rpc({{ op: "journal_add", agent: {sender}, summary: "plugin-new-turn" }});
+            const prompt = async () => {{
+              await hooks["chat.message"]({{ sessionID: {sid} }}, {{parts: []}});
+              const out = {{system: []}};
+              await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, out);
+              return out.system;
+            }};
+            const turn = await prompt();
+            const again = await prompt();
             const listed = await rpc({{ op: "list", all: false }});
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
             await rpc({{
@@ -3221,7 +3235,7 @@ mod unix_suite {
             await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, next);
             await hooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: {sid} }} }} }});
             await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
-            console.log(JSON.stringify({{ system: next.system }}));
+            console.log(JSON.stringify({{ first, resumed, turn, again, system: next.system }}));
             "#,
             dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
             sid = serde_json::to_string(&sid).unwrap(),
@@ -3229,6 +3243,15 @@ mod unix_suite {
             readme = serde_json::to_string(&proj.join("README.md").to_string_lossy()).unwrap(),
         );
         let res = run_opencode_js(env, &proj, &script);
+        assert!(
+            res["first"].to_string().contains("plugin-at-start"),
+            "{res}"
+        );
+        assert!(res["turn"].to_string().contains("plugin-new-turn"), "{res}");
+        assert!(
+            !res["again"].to_string().contains("plugin-new-turn"),
+            "{res}"
+        );
         assert!(
             res["system"].to_string().contains("mid-turn-for-opencode"),
             "{res}"

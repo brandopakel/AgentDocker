@@ -1260,6 +1260,10 @@ Pass `verbose: true` for the whole record.
 
 A runtime is listed as `supported` in `agentdocker runtimes` and on the desktop app's Tools page only when it passes every capability in the conformance list: discovery, setup and exact removal, self-registration, model report, roles, edit leases, mid-turn messages, idle wake (woken while idle with no typed line and no time or wake-count limit to mind), managed launch with an initial prompt, truthful status in `ps` and the app, and resume own record (resuming an ended conversation returns to the same agent record). A tool with a partial integration is listed as `partial` together with the exact capabilities it lacks; tools AgentDocker only inventories on the machine read `none`.
 
+Queued messages reach a running session between tools or turns. A starting or resumed session gets the journal since its cursor.
+
+Check two things for each runtime. Under messages mid-turn, start or resume a session and check that it gets the journal since its cursor once. Under edit leases, have the session read a file, change it from another session without committing, and check that the first session is told to read it again before it can edit. Record which reads and edits the tool exposes to its hooks.
+
 | Runtime | Support tier | Missing capabilities |
 |---|---|---|
 | `claude-code`, `codex`, `antigravity` (`agy`, macOS and Linux) | `supported` | none (`antigravity` on Windows has no hooks or Unix PTY channel, so on Windows it reads `partial` lacking `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch`, `resume own record`) |
@@ -1307,9 +1311,10 @@ taken for its edits: a teammate's own turn end only that teammate's, the
 session's own turn end every one of the session's. They are what let the daemon see an agent's session
 begin and end, what it is about to edit, what it changed, and what it
 should be told before it starts — the journal since it last looked, the
-project's memory, and anything it read that has gone stale. Codex's
-`SessionStart` hook, Antigravity CLI's hooks, and the OpenCode plugin tell a new session the
-project's memory too. Before an edit, `PreToolUse` refuses
+project's memory, and anything it read that has gone stale.
+Codex, Antigravity CLI and OpenCode also give a starting or resumed session the
+project's memory and a digest of the journal since its last look.
+Before an edit, `PreToolUse` refuses
 one to a file changed since the session read it, and claims an exclusive edit lease
 for the session (`Stop` gives those edit leases back when the turn ends; a lease the
 session claimed itself — a worktree, a branch, the build campaign — is not touched
@@ -1332,6 +1337,15 @@ Unknown or expired evidence requires a reread; a watcher flush alone cannot
 prove that all operating-system events arrived. In a folder removed from the desktop's project list the
 hooks do nothing at all until it is listed again: added back, or one of its
 sessions opened in the desktop.
+
+Codex's hook records up to 16 files per tool call in the session's checkout. It
+recognises `view_image` and common forms of `cat`, `nl`, `head`, `tail`,
+`sed -n` with print ranges, `rg` and `grep`. Use literal file names. For example,
+`nl -ba README.md | sed -n '1,20p'` counts as a read. A directory search, a command
+with a wildcard or a variable, anything after `&&`, or a pipeline ending in `wc`
+does not. If in doubt, call `observe_paths` before reading. The hook checks each
+path in `apply_patch`. Before writing through the shell, call `check_stale`
+yourself.
 
 For the Antigravity CLI (`agy`), `agentdocker setup antigravity` adds one
 named hook, `agentdocker`, to `~/.gemini/config/hooks.json`, and leaves every

@@ -276,8 +276,8 @@ pub enum Capability {
     /// File edits acquire path leases beforehand and refuse paths held by
     /// another agent.
     EditLeases,
-    /// Queued messages reach a running session between tool calls or model
-    /// turns without waiting for the person's next prompt.
+    /// Queued messages reach a running session between tools or turns. A
+    /// starting or resumed session gets the journal since its cursor.
     MidTurnMessages,
     /// An idle session is woken by an arriving message with no typed line
     /// and no time or wake-count limit a person must mind.
