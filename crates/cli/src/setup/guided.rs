@@ -2055,7 +2055,7 @@ fn prepare_antigravity_hooks(plan: &mut Plan, roots: &Roots, executable: &Path) 
             restored_mode: None,
         });
     }
-    plan.notes.push("Antigravity CLI: its hooks register each session, hand it waiting messages at its start, at each prompt, between tools and when a turn ends, and lease its edits. The hooks file is read by every Antigravity surface on this machine; the adapter answers only for the CLI and does nothing under the others. Sessions already open load it when they start again. An idle session is not woken: it reads its queue at its next prompt.".into());
+    plan.notes.push("Antigravity CLI: its hooks register each session, hand it waiting messages at its start, at each prompt, between tools and when a turn ends, lease its edits, and report its model. The hooks file is read by every Antigravity surface on this machine; the adapter answers only for the CLI and does nothing under the others. Sessions already open load it when they start again. A session started with `agentdocker agy` or `agentdocker start`, or launched by AgentDocker, is woken while idle on macOS and Linux through its live terminal channel, with turn-end standby as the fallback. A plain `agy` started outside AgentDocker reads its queue at its next prompt unless `agentdocker standby` is armed for it.".into());
     Ok(())
 }
 
@@ -5005,12 +5005,20 @@ path.write_text(json.dumps(value))
             channels,
             vec![("hooks", hooks.clone()), ("mcp", mcp.clone())]
         );
+        let agy_note = plan
+            .notes
+            .iter()
+            .find(|note| note.contains("every Antigravity surface"))
+            .unwrap_or_else(|| panic!("missing Antigravity setup note: {:?}", plan.notes));
         assert!(
-            plan.notes
-                .iter()
-                .any(|note| note.contains("every Antigravity surface")),
-            "{:?}",
-            plan.notes
+            agy_note.contains("live terminal channel")
+                && agy_note.contains("turn-end standby as the fallback")
+                && agy_note.contains("unless `agentdocker standby` is armed for it"),
+            "Antigravity setup note must describe live terminal wake and plain-session standby: {agy_note}"
+        );
+        assert!(
+            !agy_note.contains("An idle session is not woken"),
+            "Antigravity setup note must not claim idle sessions are never woken: {agy_note}"
         );
         for change in &plan.changes {
             std::fs::write(&change.path, change.after.as_deref().unwrap()).unwrap();

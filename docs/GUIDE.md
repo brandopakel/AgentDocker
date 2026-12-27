@@ -1119,7 +1119,7 @@ AgentDocker.
 | Command | What it does |
 |---|---|
 | `runtimes [--json]` | Agent tools installed here, each tool's conformance tier (`SUPPORT`: `supported`, `partial: lacks …`, or `none`; `--json` includes `support_tier` and `missing_capabilities`), and whether we are wired in; UNREGISTERED counts that tool's processes nobody registered (what `discover` lists), not its sessions — `ps` shows those; browser extensions per profile, with the note that their sessions never appear; any unfinished setup attempt (`never written`, `partly written`, or `partly undone`) is noted beneath the table with the receipt ID and recovery command (`unfinished_setup` in `--json`); anything the inventory could not read within its bounds is listed as `inventory incomplete` rather than passed off as absent, and so is a browser whose data the system will not let it list (macOS asks the person before a program reads another app's data); the rest of the table is still shown |
-| `setup` | Wire us in: MCP registration, and hooks for Claude Code. Plain `agentdocker setup` that stops before saving a plan records a `refused` receipt shown by `setup --list` and `setup --show` with the reason it stopped and the command that continues from there, and `setup --health` surfaces unfinished attempts even while the daemon is down. Docker Agent keeps its MCP servers in each agent's YAML, so `setup docker-agent --agent <file>` adds the toolset to that file's default agent (`root`, else the first) and `setup --remove docker-agent --agent <file>` takes it out; `--git-hook` plans the pre-commit backstop for this repository (below) |
+| `setup` | Wire us in: MCP registration, hooks for Claude Code, Codex and Antigravity CLI (macOS and Linux), the OpenCode plugin, and the portable coordination skill. Plain `agentdocker setup` that stops before saving a plan records a `refused` receipt shown by `setup --list` and `setup --show` with the reason it stopped and the command that continues from there, and `setup --health` surfaces unfinished attempts even while the daemon is down. Docker Agent keeps its MCP servers in each agent's YAML, so `setup docker-agent --agent <file>` adds the toolset to that file's default agent (`root`, else the first) and `setup --remove docker-agent --agent <file>` takes it out; `--git-hook` plans the pre-commit backstop for this repository (below) |
 | `skill` | Print the portable coordination `SKILL.md`, the one `setup` installs for the providers that take one, without connecting to a daemon |
 | `ui` | Open the desktop app |
 | `attach <agent>` | Connect this terminal to an agent's; Ctrl-] detaches. Only the agent's own output is shown while attached; dropped output or a replaced daemon is said once you detach or it ends |
@@ -1308,7 +1308,7 @@ session's own turn end every one of the session's. They are what let the daemon 
 begin and end, what it is about to edit, what it changed, and what it
 should be told before it starts — the journal since it last looked, the
 project's memory, and anything it read that has gone stale. Codex's
-`SessionStart` hook and the OpenCode plugin tell a new session the
+`SessionStart` hook, Antigravity CLI's hooks, and the OpenCode plugin tell a new session the
 project's memory too. Before an edit, `PreToolUse` refuses
 one to a file changed since the session read it, and claims an exclusive edit lease
 for the session (`Stop` gives those edit leases back when the turn ends; a lease the
@@ -1519,7 +1519,7 @@ The second agent to want that path is told who holds it and waits, rather
 than editing underneath the first. `agentdocker waiting` shows the queue;
 `agentdocker leases` shows who holds what. When they turn out to be
 changing the same files anyway, a channel opens by itself and both are in
-it — `agentdocker channels`.
+it: `agentdocker channels --project .`.
 
 `--wait 120` waits up to two minutes for a held resource instead of failing
 at once, and `--priority N` (from -9 to 9, 0 by default) says where that wait
@@ -1537,26 +1537,39 @@ again. The MCP `claim` tool takes the same `wait_secs` and `priority`.
 ```sh
 agentdocker run --isolate --name reviewer -- claude
 agentdocker worktree-diff --as reviewer
+agentdocker commit --as reviewer --all -m "review fixes"
 agentdocker validate --as reviewer -- cargo test
-agentdocker integrate --as reviewer <worktree> --validation <id>
+agentdocker integrate --as agent-1 <worktree> --validation <id>
+agentdocker integrate --as agent-1 <worktree> --validation <id> --apply
 ```
 
-`integrate` refuses without a passing validation from that checkout, run
-against the content that is actually there. The merge it prepares is left
-uncommitted for you to read.
+`run --isolate` gives the agent a checkout of its own, by default
+`.agentdocker/worktrees/<name>` inside the project; `agentdocker inspect
+reviewer` shows its path, which is `<worktree>` here. `validate` prints the
+id of the run it kept. `integrate` is asked by an agent of the checkout that
+receives the work (`agent-1`, in the project's main folder) and names the
+worktree the work comes from. It refuses unless that work is committed and a
+validation of that commit passed, run against the content that is actually
+there. Without `--apply` it shows what the merge would bring; with `--apply`
+it prepares the merge and leaves it uncommitted for you to read.
 
 ### Hand work from one agent to the next
 
 ```sh
-agentdocker checkpoint --as agent-1 router --task "router rewrite" \
-  --next "finish the error mapping"
-agentdocker handoff --as agent-1 agent-2
-agentdocker resume --as agent-2 <checkpoint>   # inspect, then --acknowledge
+agentdocker handoff --as agent-1 agent-2 --task "router rewrite" \
+  --note "finish the error mapping"
+agentdocker resume --as agent-2 <handoff>   # inspect, then --acknowledge
 ```
 
 The receiving agent gets the checkpoint, the leases, what was read, what
 changed since, the diff, unread messages and the journal — not just a
 sentence about where things stand.
+
+`handoff` prints the handoff's id; `agentdocker handoffs --as agent-2` lists
+the ones addressed to it. To save the same context with no recipient, for a
+session that replaces this one, use `agentdocker checkpoint --as agent-1
+<key> --task … --next …`; the replacement reads it with `agentdocker resume
+--as <its own name> <the id checkpoint printed>`.
 
 ### Commit an agent's work so the journal knows whose it was
 
@@ -2622,7 +2635,7 @@ Current behaviour that the sections above do not already state, by area.
 
 - **Project memory.** Agents and you can keep short facts for a project —
   a convention, a decision, where something lives — with `add_memory` or
-  `agentdocker memory add`. Every new Claude Code, Codex and OpenCode
+  `agentdocker memory add`. Every new Claude Code, Codex, Antigravity CLI and OpenCode
   session in the project is told them as it starts, the standing ones
   first and then the newest, as context for the model, never typed into
   its terminal; a standing one there is no room to tell in full is named
@@ -2634,8 +2647,8 @@ Current behaviour that the sections above do not already state, by area.
   replaced (`--supersedes`), retired (`memory retire`, `retire_memory`:
   any agent of the project may, so tidying memory does not wait for
   whoever wrote it, or for you) or forgotten. Each prompt you type is also told
-  the few memories that answer it: each once a session in Claude Code and
-  Codex, and in OpenCode again with each prompt it answers, since OpenCode
+  the few memories that answer it: each once a session in Claude Code, Codex and
+  Antigravity CLI, and in OpenCode again with each prompt it answers, since OpenCode
   keeps a prompt's context only for that prompt's turn. After a session is
   compacted it is told again the memories that answer what you last asked.
   One kept for some roles only
