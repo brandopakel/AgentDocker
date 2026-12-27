@@ -19,6 +19,7 @@
 //! hook. A child's prompt, which carries its parent's `session_id`, is
 //! told apart by its `agent_id` and reports nothing.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use agentdocker_core::{
@@ -423,24 +424,26 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     let parent = agentdocker_host::procinfo::parent_id();
     let pid = nearest_codex_host(&table, parent).context("hook has no Codex CLI ancestor")?;
     if std::env::var(agentdocker_host::provider_input::CODEX_INPUT_ENV).as_deref() == Ok("1") {
-        let id = std::env::var("AGENTDOCKER_AGENT_ID").context("Codex bridge hook has no owner")?;
         let deadline = tokio::time::Instant::now() + budget;
-        let response =
-            tokio::time::timeout_at(deadline, client.call(&Request::Inspect { agent: id }))
-                .await
-                .with_context(|| {
-                    format!(
-                        "coordination exceeded the {} hook budget",
-                        super::format_budget(budget)
-                    )
-                })??;
-        let Response::Agent { agent } = response else {
-            bail!("Codex bridge owner is unavailable");
+        let agent = match bridge_access(
+            &client,
+            &input,
+            std::env::var("AGENTDOCKER_AGENT_ID").ok(),
+            |agent| agentdocker_host::provider_input::owns_codex_process(agent, pid, &table),
+            &write_paths,
+            deadline,
+        )
+        .await?
+        {
+            ControlFlow::Continue(agent) => agent,
+            ControlFlow::Break(output) => {
+                let denied = Delivery {
+                    output,
+                    ..Delivery::empty()
+                };
+                return deliver(&client, None, denied, 1, budgets.stdout_deadline(deadline)).await;
+            }
         };
-        ensure!(
-            agentdocker_host::provider_input::owns_codex_process(&agent, pid, &table),
-            "Codex bridge hook does not belong to the managed provider"
-        );
         crate::input_status::adapter_contact(
             &client,
             agent.id.as_str(),
@@ -701,6 +704,41 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     delivered
 }
 
+/// The bridge owns input delivery, but the hook still owns edit protection.
+/// Verify the app-server before claiming anything. Inspect and all claims
+/// share a deadline, leaving the stdout reserve for a refusal even on timeout.
+async fn bridge_access<B: Backend>(
+    backend: &B,
+    input: &Input,
+    owner: Option<String>,
+    owns: impl FnOnce(&AgentRecord) -> bool,
+    write_paths: &[PathBuf],
+    deadline: tokio::time::Instant,
+) -> Result<ControlFlow<Value, AgentRecord>> {
+    let access = async {
+        let id = owner.context("Codex bridge hook has no owner")?;
+        let Response::Agent { agent } = backend.call(Request::Inspect { agent: id }).await? else {
+            bail!("Codex bridge owner is unavailable");
+        };
+        ensure!(
+            owns(&agent),
+            "Codex bridge hook does not belong to the managed provider"
+        );
+        if !write_paths.is_empty()
+            && let Some(denied) = claim_edits(backend, input, &agent).await?
+        {
+            return Ok(ControlFlow::Break(denied));
+        }
+        Ok(ControlFlow::Continue(agent))
+    };
+    match tokio::time::timeout_at(deadline, access).await {
+        Ok(Ok(action)) => Ok(action),
+        Ok(Err(error)) if write_paths.is_empty() => Err(error),
+        Err(_) if write_paths.is_empty() => bail!("coordination exceeded the hook budget"),
+        _ => Ok(ControlFlow::Break(super::deny_timeout_output(write_paths))),
+    }
+}
+
 fn codex_write_paths(input: &Input) -> Vec<PathBuf> {
     if input.hook_event_name != "PreToolUse" {
         return Vec::new();
@@ -892,6 +930,14 @@ pub(super) async fn claim_edits<B: Backend>(
         } = response
         {
             return Ok(Some(super::deny_output(&path, &message, details.as_ref())));
+        }
+        // A daemon refusal also comes back as a response on this transport.
+        // A managed write requires a positive claim for every path.
+        if agentdocker_host::provider_input::is_codex_input(agent) {
+            ensure!(
+                matches!(response, Response::Lease { .. }),
+                "Codex bridge edit lease unavailable"
+            );
         }
     }
     Ok(None)
@@ -2751,6 +2797,149 @@ mod tests {
             "second prompt must not repeat SessionStart orientation"
         );
         assert_eq!(second.output, json!({}));
+    }
+
+    fn bridge_record() -> AgentRecord {
+        let mut spec = AgentSpec {
+            name: "orchard".into(),
+            runtime: "codex".into(),
+            ..AgentSpec::default()
+        };
+        spec.env.insert(
+            agentdocker_host::provider_input::CODEX_INPUT_ENV.into(),
+            "1".into(),
+        );
+        AgentRecord::new(spec, true, Utc::now())
+    }
+
+    fn bridge_patch(tool: &str) -> Input {
+        Input {
+            tool_name: Some(tool.into()),
+            tool_input: Some(json!({
+                "command": "*** Begin Patch\n*** Update File: a.rs\n@@\n-a\n+b\n*** End Patch"
+            })),
+            ..input("PreToolUse")
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_edits_use_only_the_verified_owner_and_share_the_plain_conflict() {
+        let owner = bridge_record();
+        for tool in ["apply_patch", "Edit", "Write"] {
+            let event = bridge_patch(tool);
+            let paths = codex_write_paths(&event);
+            let backend = Mock::with(vec![
+                Response::Agent {
+                    agent: owner.clone(),
+                },
+                Response::Error {
+                    code: agentdocker_core::ErrorCode::Conflict,
+                    message: "held by gardener".into(),
+                    details: Some(json!({"held_by":[{"note":"pruning"}]})),
+                },
+            ]);
+            let action = bridge_access(
+                &backend,
+                &event,
+                Some(owner.id.to_string()),
+                |record| record.id == owner.id,
+                &paths,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let denial = action.break_value().expect("held file");
+            let reason = denial["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap();
+            assert!(reason.contains("gardener") && reason.contains("pruning"));
+            assert!(matches!(backend.requests().as_slice(), [
+                Request::Inspect { .. },
+                Request::Claim { agent, automatic: true, ttl_secs: 600, fresh: false, .. }
+            ] if agent == owner.id.as_str()));
+        }
+        // A nested Codex can inherit the environment without owning the bridge.
+        let backend = Mock::with(vec![Response::Agent {
+            agent: owner.clone(),
+        }]);
+        let event = bridge_patch("apply_patch");
+        let action = bridge_access(
+            &backend,
+            &event,
+            Some(owner.id.to_string()),
+            |_| false,
+            &codex_write_paths(&event),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(action.is_break());
+        assert!(matches!(
+            backend.requests().as_slice(),
+            [Request::Inspect { .. }]
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_write_denies_when_inspect_or_claim_times_out_or_is_unavailable() {
+        struct Failing {
+            at_claim: bool,
+            slow: bool,
+        }
+        impl Backend for Failing {
+            async fn call(&self, request: Request) -> Result<Response> {
+                if self.at_claim && matches!(request, Request::Inspect { .. }) {
+                    return Ok(Response::Agent {
+                        agent: bridge_record(),
+                    });
+                }
+                if self.slow {
+                    std::future::pending().await
+                } else {
+                    bail!("cannot reach agentd")
+                }
+            }
+        }
+        let event = bridge_patch("apply_patch");
+        let paths = codex_write_paths(&event);
+        for at_claim in [false, true] {
+            for slow in [false, true] {
+                let action = bridge_access(
+                    &Failing { at_claim, slow },
+                    &event,
+                    Some("orchard".into()),
+                    |_| true,
+                    &paths,
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(20),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    action.break_value(),
+                    Some(super::super::deny_timeout_output(&paths))
+                );
+            }
+        }
+        let refused = Mock::with(vec![
+            Response::Agent {
+                agent: bridge_record(),
+            },
+            Response::error(agentdocker_core::ErrorCode::Unavailable, "busy"),
+        ]);
+        let action = bridge_access(
+            &refused,
+            &event,
+            Some("orchard".into()),
+            |_| true,
+            &paths,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            action.break_value(),
+            Some(super::super::deny_timeout_output(&paths))
+        );
     }
 
     #[tokio::test]
