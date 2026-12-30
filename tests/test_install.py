@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # Stands in for the download: serves the checksum file and the archive
 # from whatever the environment points at.
 CURL_STUB = """#!/bin/sh
+if [ -n "${TEST_REQUESTS:-}" ]; then
+  printf '%s\\n' "$*" >> "$TEST_REQUESTS"
+fi
 # Serves the fixture for any URL; with -w it also prints an HTTP status the
 # way curl does, and a failing status writes no file.
 wants_status=""
@@ -315,6 +318,27 @@ class InstallerTests(unittest.TestCase):
                 if daemon == "separate":
                     self.assertIn(b"older daemon", (install / "agentd").read_bytes())
 
+    def test_truncated_script_never_starts_the_installer(self):
+        lines = (ROOT / "install.sh").read_text().splitlines(keepends=True)
+        self.assertEqual(lines[-1].strip(), 'main "$@"')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env, install, home = self._valid_fixture(root, carries_bundle=False)
+            requests = root / "requests"
+            env["TEST_REQUESTS"] = str(requests)
+            previous = install / "agentdocker"
+            previous.write_text("existing install")
+            for cut in range(len(lines)):
+                with self.subTest(lines=cut):
+                    # A partial function may be a syntax error. Neither that
+                    # nor a complete definition should execute the body.
+                    subprocess.run(["sh"], env=env, input="".join(lines[:cut]),
+                                   capture_output=True, text=True, timeout=5)
+                    self.assertFalse(requests.exists())
+                    self.assertEqual(list(install.iterdir()), [previous])
+                    self.assertEqual(previous.read_text(), "existing install")
+                    self.assertEqual(list(home.iterdir()), [])
+
     def test_desktop_route_falls_back_to_the_commands_when_a_release_has_none(self):
         """v0.1.0 predates the desktop archives. The default Mac route must
         still install something useful from it, and say why."""
@@ -323,11 +347,21 @@ class InstallerTests(unittest.TestCase):
             env, install, home = self._valid_fixture(root, carries_bundle=False)
             env["AGENTDOCKER_INSTALL"] = "desktop"
             env["TEST_MODE"] = "nodesktop"
+            requests = root / "requests"
+            env["TEST_REQUESTS"] = str(requests)
             result = subprocess.run(
                 ["sh", str(ROOT / "install.sh")], env=env, capture_output=True, text=True
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("no desktop archive", result.stdout)
+            # Desktop archive, commands fallback and its checksum.
+            calls = requests.read_text().splitlines()
+            self.assertEqual(len(calls), 3)
+            for call in calls:
+                self.assertEqual(call.split()[:7], [
+                    "--proto", "=https", "--proto-redir", "=https",
+                    "--tlsv1.2", "--max-redirs", "5",
+                ])
             self.assertEqual((install / "agentd").read_text(), "#!/bin/sh\nexit 0\n")
             # A pinned version is not second-guessed.
             env["AGENTDOCKER_VERSION"] = "v0.9.9"
