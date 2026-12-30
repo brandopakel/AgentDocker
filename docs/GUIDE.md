@@ -98,6 +98,14 @@ Privacy & Security → Open Anyway**, following
 [Apple's instructions](https://support.apple.com/102445). Company policy may
 prevent that exception. The installer and Homebrew are not affected.
 
+The release workflow attaches a build provenance attestation to every archive it
+publishes.
+`gh attestation verify <archive> --repo brandopakel/AgentDocker --signer-workflow brandopakel/AgentDocker/.github/workflows/release.yml`
+confirms that an archive was built from this repository by that workflow; an
+older archive without one fails the check. The SHA-256 file beside an archive is
+published from the same place as the archive, so it catches a damaged download,
+not a replaced one.
+
 For source installs, the CLI and daemon declare Rust 1.87 as their minimum
 and the desktop app declares Rust 1.95. The checkout pins its build toolchain
 in `rust-toolchain.toml`. To install the commands from a release, replace
