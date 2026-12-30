@@ -11,9 +11,10 @@ pub(super) struct Input(AsyncFd<std::fs::File>);
 
 impl Input {
     pub(super) fn open(fd: BorrowedFd<'_>) -> io::Result<Self> {
-        Ok(Self(AsyncFd::new(
-            agentdocker_host::pty::nonblocking_input(fd)?,
-        )?))
+        let file = agentdocker_host::pty::nonblocking_input(fd)?;
+        // SAFETY: AsyncFd owns the open File. Input only borrows it to read
+        // and never closes or replaces its descriptor while registered.
+        Ok(Self(unsafe { AsyncFd::register(file)? }))
     }
 }
 

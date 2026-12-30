@@ -178,7 +178,7 @@ fn interrupted(error: &anyhow::Error, deadline: std::time::Instant) -> bool {
 /// handler, the transaction (only if this read opened it), and the lock
 /// wait.
 struct Hold<'c> {
-    conn: &'c Connection,
+    store: &'c mut Store,
     began: bool,
     released: bool,
 }
@@ -186,13 +186,14 @@ struct Hold<'c> {
 impl Hold<'_> {
     fn release(&mut self) -> rusqlite::Result<()> {
         self.released = true;
-        let handler = self.conn.progress_handler(0, None::<fn() -> bool>);
-        let ended = if self.began && !self.conn.is_autocommit() {
-            self.conn.execute_batch("ROLLBACK")
+        let conn = &mut self.store.conn;
+        let handler = conn.progress_handler(0, None::<fn() -> bool>);
+        let ended = if self.began && !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK")
         } else {
             Ok(())
         };
-        let restored = self.conn.busy_timeout(super::BUSY_TIMEOUT);
+        let restored = conn.busy_timeout(super::BUSY_TIMEOUT);
         handler.and(ended).and(restored)
     }
 }
@@ -215,6 +216,10 @@ pub(crate) struct Snapshot<'s> {
 }
 
 impl Snapshot<'_> {
+    pub(crate) fn unreceipted(&self, project: &ProjectId, branch: &str, limit: u64) -> Result<u64> {
+        self.store.unreceipted(project, branch, limit)
+    }
+
     fn stage(&self) -> Result<()> {
         let left = self
             .deadline
@@ -457,27 +462,27 @@ impl Store {
     /// transaction end with the read, so nothing reaches a later statement.
     /// A store fault is an error, as any read's is.
     pub(crate) fn bounded_snapshot<T>(
-        &self,
+        &mut self,
         deadline: std::time::Instant,
         read: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<std::result::Result<T, Interrupted>> {
-        let snapshot = Snapshot {
-            store: self,
-            deadline,
-            stages: std::cell::Cell::new(0),
-        };
         self.conn.progress_handler(
             DEADLINE_STEPS,
             Some(move || std::time::Instant::now() >= deadline),
         )?;
         let mut hold = Hold {
-            conn: &self.conn,
+            store: self,
             began: false,
             released: false,
         };
         let answer = (|| -> Result<T> {
+            let snapshot = Snapshot {
+                store: hold.store,
+                deadline,
+                stages: std::cell::Cell::new(0),
+            };
             snapshot.stage()?;
-            self.conn.execute_batch("BEGIN DEFERRED")?;
+            snapshot.store.conn.execute_batch("BEGIN DEFERRED")?;
             hold.began = true;
             let value = read(&snapshot)?;
             snapshot.stage()?;
@@ -1667,7 +1672,7 @@ mod observed_tests {
 
     /// `own`'s usage, read in a snapshot bounded by `budget`.
     fn observed(
-        store: &Store,
+        store: &mut Store,
         own: &OwnSession<'_>,
         budget: Budget,
     ) -> std::result::Result<agentdocker_core::evidence::Found, Interrupted> {
@@ -1701,7 +1706,7 @@ mod observed_tests {
     /// the window.
     #[test]
     fn only_the_reviewers_own_session_in_the_window_is_observed() {
-        let (_dir, store) = fresh();
+        let (_dir, mut store) = fresh();
         let sample = |id: &str, minute, session, provider, model| {
             store
                 .insert_test_sample(
@@ -1726,7 +1731,7 @@ mod observed_tests {
         // and a sample at its end is the next round's.
         sample("7", 200, "s1", Some("google"), Some("model-c"));
         sample("8", 100, "s1", Some("google"), Some("model-c"));
-        let found = observed(&store, &own(), Budget::from_secs(2)).unwrap();
+        let found = observed(&mut store, &own(), Budget::from_secs(2)).unwrap();
         assert_eq!(found.samples, 4);
         let providers: Vec<_> = found
             .providers
@@ -1740,11 +1745,11 @@ mod observed_tests {
         assert_eq!(found.pairs.len(), 3);
         assert!(!found.pairs_truncated);
         // Only provider-less samples: found, never none found.
-        let (_dir, alone) = fresh();
+        let (_dir, mut alone) = fresh();
         alone
             .insert_test_sample("1", at(10), "reviewer", "codex", "s1", None, None)
             .unwrap();
-        let found = observed(&alone, &own(), Budget::from_secs(2)).unwrap();
+        let found = observed(&mut alone, &own(), Budget::from_secs(2)).unwrap();
         assert_eq!((found.samples, found.unknown_provider), (1, 1));
         assert!(found.providers.is_empty());
     }
@@ -1754,7 +1759,7 @@ mod observed_tests {
     /// says it is truncated.
     #[test]
     fn the_comparison_facts_are_kept_whole_past_the_display_cap() {
-        let (_dir, store) = fresh();
+        let (_dir, mut store) = fresh();
         for index in 0..8 {
             let model = format!("model-{index}");
             store
@@ -1780,7 +1785,7 @@ mod observed_tests {
                 Some("model-z"),
             )
             .unwrap();
-        let found = observed(&store, &own(), Budget::from_secs(2)).unwrap();
+        let found = observed(&mut store, &own(), Budget::from_secs(2)).unwrap();
         assert_eq!(found.pairs.len(), 8);
         assert!(found.pairs_truncated);
         let providers: Vec<_> = found
@@ -1790,7 +1795,7 @@ mod observed_tests {
             .collect();
         assert_eq!(providers, vec!["anthropic", "openai"]);
         assert!(!found.providers_truncated);
-        let (_dir, many) = fresh();
+        let (_dir, mut many) = fresh();
         for index in 0..65 {
             let provider = format!("provider-{index:02}");
             many.insert_test_sample(
@@ -1804,7 +1809,7 @@ mod observed_tests {
             )
             .unwrap();
         }
-        let found = observed(&many, &own(), Budget::from_secs(2)).unwrap();
+        let found = observed(&mut many, &own(), Budget::from_secs(2)).unwrap();
         assert_eq!(found.providers.len(), 64);
         assert!(found.providers_truncated);
         assert_eq!(found.samples, 65);
@@ -1816,7 +1821,7 @@ mod observed_tests {
     /// transaction, so the next read sees it.
     #[test]
     fn a_bounded_read_is_one_snapshot() {
-        let (dir, store) = fresh();
+        let (dir, mut store) = fresh();
         store
             .insert_test_sample(
                 "1",
@@ -1846,7 +1851,7 @@ mod observed_tests {
         assert_eq!(found.samples, 1, "committed after the read began");
         assert!(store.conn.is_autocommit(), "the read's transaction ended");
         assert_eq!(
-            observed(&store, &own(), Budget::from_secs(5))
+            observed(&mut store, &own(), Budget::from_secs(5))
                 .unwrap()
                 .samples,
             2
@@ -1857,7 +1862,7 @@ mod observed_tests {
     /// is the predecessor, and never a store fault.
     #[test]
     fn a_predecessor_is_found_among_verdicts_kept_before_seq() {
-        let (_dir, store) = fresh();
+        let (_dir, mut store) = fresh();
         for (id, at) in [("old-1", at(10)), ("old-2", at(20))] {
             store
                 .put_document(
@@ -1886,7 +1891,7 @@ mod observed_tests {
     /// let go the next read and write are served.
     #[test]
     fn a_lock_held_to_the_deadline_is_the_bound_not_a_fault() {
-        let (dir, store) = fresh();
+        let (dir, mut store) = fresh();
         // A rollback journal, so another connection's write keeps a reader
         // out (a WAL reader is kept out only by recovery or a connection
         // in exclusive locking mode).
@@ -1899,12 +1904,12 @@ mod observed_tests {
             .execute_batch("BEGIN EXCLUSIVE; INSERT INTO meta(key, value) VALUES('held', '1');")
             .unwrap();
         assert_eq!(
-            observed(&store, &own(), Budget::from_millis(50)),
+            observed(&mut store, &own(), Budget::from_millis(50)),
             Err(Interrupted)
         );
         other.execute_batch("COMMIT").unwrap();
         assert_eq!(
-            observed(&store, &own(), Budget::from_secs(5))
+            observed(&mut store, &own(), Budget::from_secs(5))
                 .unwrap()
                 .samples,
             0
@@ -1917,7 +1922,7 @@ mod observed_tests {
             .execute_batch("BEGIN EXCLUSIVE; INSERT INTO meta(key, value) VALUES('again', '1');")
             .unwrap();
         let spare = store.bounded_snapshot(Instant::now() + Budget::from_secs(60), |snapshot| {
-            store.conn.busy_timeout(Budget::from_millis(10))?;
+            snapshot.store.conn.busy_timeout(Budget::from_millis(10))?;
             snapshot
                 .store
                 .conn
@@ -1935,7 +1940,7 @@ mod observed_tests {
     /// open is not its to end.
     #[test]
     fn a_bounded_read_leaves_the_connection_clean_however_it_ends() {
-        let (_dir, store) = fresh();
+        let (_dir, mut store) = fresh();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = store.bounded_snapshot(Instant::now() + Budget::from_millis(20), |snapshot| {
                 snapshot.collection()?;
@@ -1979,7 +1984,7 @@ mod observed_tests {
     /// connection serves the next read.
     #[test]
     fn a_read_past_its_budget_is_interrupted() {
-        let (_dir, store) = fresh();
+        let (_dir, mut store) = fresh();
         store
             .conn
             .execute_batch(
@@ -1996,10 +2001,10 @@ mod observed_tests {
             ..own()
         };
         assert_eq!(
-            observed(&store, &wide, Budget::from_millis(1)),
+            observed(&mut store, &wide, Budget::from_millis(1)),
             Err(Interrupted)
         );
-        let found = observed(&store, &wide, Budget::from_secs(60)).unwrap();
+        let found = observed(&mut store, &wide, Budget::from_secs(60)).unwrap();
         assert_eq!(found.samples, 300_000);
     }
 }

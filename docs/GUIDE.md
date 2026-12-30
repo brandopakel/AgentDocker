@@ -91,7 +91,7 @@ An app not signed with a Developer ID is quarantined by macOS when downloaded:
 right-click it and choose **Open** once, or
 `xattr -dr com.apple.quarantine ~/Applications/AgentDocker.app`.
 
-For source installs, the CLI and daemon declare Rust 1.87 as their minimum
+For source installs, the CLI and daemon declare Rust 1.89 as their minimum
 and the desktop app declares Rust 1.95. The checkout pins its build toolchain
 in `rust-toolchain.toml`. To install the commands from a release, replace
 `<release-tag>` with its Git tag. Use `--rev <reviewed-commit>` in place of

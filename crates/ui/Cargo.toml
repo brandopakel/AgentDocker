@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 # The desktop toolkit needs a newer compiler than the CLI.
-# Kept here so `cargo install --path crates/cli` still builds on 1.87.
+# Kept here so `cargo install --path crates/cli` still builds on 1.89.
 rust-version = "1.95"
 
 [[bin]]

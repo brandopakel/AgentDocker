@@ -67,13 +67,16 @@ def run(args):
     os.umask(0o077)
     output = args.output.resolve()
     output.mkdir(mode=0o700)
-    current = output / "agentd-current"
+    # The executable dispatches on argv[0]. Retain the daemon name on both copies.
+    current = output / "current" / "agentd"
+    current.parent.mkdir()
     report = {"result": "failed", "steps": [], "driver_sha256": digest(Path(__file__)),
               "current": snapshot(args.binary.resolve(), current),
               "scope": "externally owned processes, durable coordination and actual daemon crashes"}
     previous = current
     if args.previous_binary:
-        previous = output / "agentd-previous"
+        previous = output / "previous" / "agentd"
+        previous.parent.mkdir()
         report["previous"] = snapshot(args.previous_binary.resolve(), previous)
     daemon, children = None, []
     logs = []
