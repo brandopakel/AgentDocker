@@ -465,6 +465,7 @@ impl State {
             == Persisted::Committed
         {
             *self.registry.get_mut(id).expect("resolved agent") = record;
+            self.clear_settled_missed_delivery(id, now);
         }
     }
 

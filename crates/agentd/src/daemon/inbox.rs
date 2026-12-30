@@ -127,6 +127,7 @@ impl State {
         );
         if committed == Persisted::Committed {
             self.settle_pty_wake_ack(&id, &messages, now);
+            self.clear_settled_missed_delivery(&id, now);
         }
         self.write_failure().unwrap_or(Response::Ok)
     }

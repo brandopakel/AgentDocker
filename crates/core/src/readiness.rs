@@ -59,6 +59,13 @@ pub enum State {
     /// begun since ([`crate::agent::standby_clock`]): it no longer
     /// listens, whatever its last words on its own screen say.
     StandbyEnded,
+    /// A committed `pause` notice missed at least one mid-turn tool boundary.
+    PauseUnreached,
+    /// A committed `resume` notice missed at least one mid-turn tool boundary.
+    ResumeUnreached,
+    /// An ordinary message has waited at least 30 seconds and missed at least
+    /// three consecutive mid-turn tool boundaries.
+    WaitingTurnEnd,
 }
 
 impl State {
@@ -80,6 +87,9 @@ impl State {
             Self::HeldForDraft => "Waiting for an unsent draft in its composer",
             Self::StandingBy => "Standing by for messages",
             Self::StandbyEnded => "Standby ended: not listening",
+            Self::PauseUnreached => "Pause did not reach this session",
+            Self::ResumeUnreached => "Resume did not reach this session",
+            Self::WaitingTurnEnd => "Messages waiting until its turn ends",
         }
     }
 
@@ -666,6 +676,24 @@ fn antigravity_awaits_first_prompt(agent: &AgentRecord) -> bool {
         })
 }
 
+fn missed_delivery_state(agent: &AgentRecord, now: DateTime<Utc>) -> Option<State> {
+    let missed = agent.missed_delivery.as_ref()?;
+    if !missed.current_for(agent, now) {
+        return None;
+    }
+    match missed.kind.as_str() {
+        "pause" if missed.consecutive >= 1 => Some(State::PauseUnreached),
+        "resume" if missed.consecutive >= 1 => Some(State::ResumeUnreached),
+        _ if missed.consecutive >= crate::agent::MISSED_BOUNDARY_THRESHOLD
+            && (now - missed.oldest_waiting_at).num_seconds()
+                >= crate::agent::MISSED_BOUNDARY_MIN_AGE_SECS =>
+        {
+            Some(State::WaitingTurnEnd)
+        }
+        _ => None,
+    }
+}
+
 fn state(
     agent: &AgentRecord,
     now: DateTime<Utc>,
@@ -713,7 +741,9 @@ fn state(
         InputReadiness::Unverified if claude_awaits_channel_consent(agent) => {
             State::AwaitsChannelConsent
         }
-        InputReadiness::Unverified => State::WaitsForPrompt,
+        InputReadiness::Unverified => {
+            missed_delivery_state(agent, now).unwrap_or(State::WaitsForPrompt)
+        }
         // A ready receiver that is holding its input for the person's
         // typing says so: what was sent waits on them, not on it.
         InputReadiness::AwaitingFirstReceipt | InputReadiness::Verified
@@ -735,6 +765,11 @@ fn state(
             }) =>
         {
             State::HeldForDraft
+        }
+        InputReadiness::AwaitingFirstReceipt | InputReadiness::Verified
+            if missed_delivery_state(agent, now).is_some() =>
+        {
+            missed_delivery_state(agent, now).expect("checked")
         }
         InputReadiness::AwaitingFirstReceipt => State::Ready { receiving: false },
         InputReadiness::Verified => State::Ready { receiving: true },
@@ -807,6 +842,9 @@ fn fix_among<'a>(
     match state {
         State::Ready { .. } | State::HeldForTyping | State::HeldForDraft | State::StandingBy => {
             Fix::None
+        }
+        State::PauseUnreached | State::ResumeUnreached | State::WaitingTurnEnd => {
+            interrupt_turn_fix(agent)
         }
         State::StandbyEnded => repairs::live_channel(agent).unwrap_or(Fix::None),
         // A simultaneous provider limit keeps its label. Waiting for
@@ -917,7 +955,7 @@ impl Decision {
                     ..
                 },
                 _,
-            ) => "Press Esc in its terminal: its turn ends and the message arrives.",
+            ) => "Press Esc in its terminal to end its turn.",
             (
                 Fix::StartLiveChannel {
                     standby_bound_secs: Some(_),
@@ -1086,6 +1124,9 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
         ),
         State::HeldForTyping => "The person is typing in its terminal; what was sent waits until they stop, then goes in.".into(),
         State::HeldForDraft => "An unsent draft stands in its terminal composer, so AgentDocker holds wake injection rather than typing over it; its messages are kept until the draft is sent or cleared.".into(),
+        State::PauseUnreached => "Pause did not reach this session.".into(),
+        State::ResumeUnreached => "Resume did not reach this session.".into(),
+        State::WaitingTurnEnd => "Messages waiting until its turn ends.".into(),
     }
 }
 

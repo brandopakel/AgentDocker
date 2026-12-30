@@ -595,6 +595,43 @@ pub struct AgentRecord {
     /// supervised on a PTY or wrapped by `agentdocker agy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty_channel: Option<crate::pty_channel::PtyChannelRecord>,
+    /// Consecutive mid-turn tool boundaries reported while the front unoffered
+    /// message in this agent's delivery queue stayed waiting; absent when the
+    /// queue is clear or no boundary has missed since the message arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_delivery: Option<MissedDelivery>,
+}
+
+/// Minimum consecutive missed mid-turn boundaries before an ordinary queued
+/// message changes the session's reading out of `"Receiving messages"`.
+pub const MISSED_BOUNDARY_THRESHOLD: u32 = 3;
+
+/// Minimum age in seconds of the oldest waiting message before consecutive
+/// missed mid-turn boundaries change an ordinary message's reading.
+pub const MISSED_BOUNDARY_MIN_AGE_SECS: i64 = 30;
+
+/// Consecutive mid-turn `ReportActivity(Working)` observations recorded while
+/// `message` stood unoffered at the front of the session's delivery queue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissedDelivery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_at: Option<DateTime<Utc>>,
+    pub message: crate::MessageId,
+    pub kind: String,
+    pub oldest_waiting_at: DateTime<Utc>,
+    pub consecutive: u32,
+    pub last_missed_at: DateTime<Utc>,
+}
+
+impl MissedDelivery {
+    /// Whether this record belongs to `agent`'s current live generation and is
+    /// still recent enough (`ActivityObservation::current` 5-minute window).
+    pub fn current_for(&self, agent: &AgentRecord, now: DateTime<Utc>) -> bool {
+        self.process_started_at == agent.process_started_at
+            && self.consecutive > 0
+            && now >= self.last_missed_at
+            && (now - self.last_missed_at) < chrono::Duration::minutes(5)
+    }
 }
 
 /// A session's standby at the end of each turn the model finished: its
@@ -1351,6 +1388,7 @@ impl AgentRecord {
         self.model_of_run = true;
         self.reported_model = None;
         self.pty_channel = None;
+        self.missed_delivery = None;
     }
 
     /// Its current run states this provider and model, replacing both: one
@@ -1507,6 +1545,7 @@ impl AgentRecord {
             conversation: None,
             trust_worktree: false,
             pty_channel: None,
+            missed_delivery: None,
         }
     }
 }

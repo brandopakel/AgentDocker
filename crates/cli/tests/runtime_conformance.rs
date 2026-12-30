@@ -394,6 +394,9 @@ mod standin {
         let cwd = std::env::current_dir().unwrap().display().to_string();
         let mut turns: Vec<String> = Vec::new();
         let mut items: Vec<Value> = Vec::new();
+        let mut queued: Vec<Value> = Vec::new();
+        let mut queued_seq: usize = 0;
+        let in_progress = std::env::var_os("AGENTDOCKER_TEST_CODEX_IN_PROGRESS").is_some();
         let stdin = std::io::stdin();
         let mut out = std::io::stdout().lock();
 
@@ -436,10 +439,35 @@ mod standin {
                     "id": id,
                     "result": {"thread": {"id": "thread-conf-1", "cwd": params["cwd"]}}
                 })),
-                "thread/resume" | "thread/read" => frames.push(json!({
-                    "id": id,
-                    "result": {"thread": {"id": params["threadId"], "cwd": cwd}}
-                })),
+                "thread/resume" | "thread/read" => {
+                    let codex_home = PathBuf::from(
+                        std::env::var("CODEX_HOME").unwrap_or_else(|_| cwd.clone()),
+                    );
+                    let sessions = codex_home.join("sessions");
+                    let _ = std::fs::create_dir_all(&sessions);
+                    let rollout = sessions.join(format!(
+                        "rollout-{}.jsonl",
+                        params["threadId"].as_str().unwrap_or("thread-conf-1")
+                    ));
+                    if !rollout.exists() {
+                        let meta = json!({
+                            "type": "session_meta",
+                            "payload": {
+                                "id": params["threadId"].as_str().unwrap_or("thread-conf-1"),
+                                "cwd": cwd,
+                            }
+                        });
+                        let _ = std::fs::write(&rollout, format!("{meta}\n"));
+                    }
+                    frames.push(json!({
+                        "id": id,
+                        "result": {"thread": {
+                            "id": params["threadId"],
+                            "cwd": cwd,
+                            "path": rollout,
+                        }}
+                    }));
+                }
                 "thread/items/list" => {
                     let wanted = params["turnId"].as_str();
                     let data: Vec<Value> = items
@@ -451,38 +479,69 @@ mod standin {
                     frames.push(json!({"id": id, "result": {"data": data}}));
                 }
                 "thread/turns/list" => {
-                    let data: Vec<Value> = turns
+                    let mut data: Vec<Value> = turns
                         .iter()
                         .rev()
                         .map(|t| json!({"id": t, "status": "completed"}))
                         .collect();
+                    if in_progress {
+                        data.insert(0, json!({"id": "turn-active", "status": "inProgress"}));
+                    }
                     frames.push(json!({"id": id, "result": {"data": data}}));
                 }
-                "thread/queue/list" => frames.push(json!({"id": id, "result": {"data": []}})),
+                "thread/queue/list" => frames.push(json!({
+                    "id": id,
+                    "result": {"data": if in_progress { queued.clone() } else { Vec::new() }}
+                })),
+                "thread/queue/delete" => {
+                    let deleted = if in_progress {
+                        let target = params["queuedSubmissionId"].as_str();
+                        let before = queued.len();
+                        queued.retain(|q| q["id"].as_str() != target);
+                        queued.len() < before
+                    } else {
+                        true
+                    };
+                    frames.push(json!({"id": id, "result": {"deleted": deleted}}));
+                }
                 "thread/queue/add" => {
-                    let text = params["input"][0]["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let turn = format!("turn-{}", turns.len() + 1);
-                    let item = format!("item-{}", turns.len() + 1);
-                    turns.push(turn.clone());
-                    items.push(json!({
-                        "turnId": turn,
-                        "item": {
-                            "type": "userMessage",
-                            "id": item,
-                            "content": [{"type": "text", "text": text, "text_elements": []}],
-                        }
-                    }));
-                    frames.push(json!({
-                        "id": id,
-                        "result": {"queuedSubmission": {
-                            "id": format!("queued-{}", turns.len()),
+                    if in_progress {
+                        queued_seq += 1;
+                        let submission = json!({
+                            "id": format!("queued-{queued_seq}"),
                             "clientUserMessageId": params["clientUserMessageId"],
                             "input": params["input"],
-                        }}
-                    }));
+                        });
+                        queued.push(submission.clone());
+                        frames.push(json!({
+                            "id": id,
+                            "result": {"queuedSubmission": submission}
+                        }));
+                    } else {
+                        let text = params["input"][0]["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let turn = format!("turn-{}", turns.len() + 1);
+                        let item = format!("item-{}", turns.len() + 1);
+                        turns.push(turn.clone());
+                        items.push(json!({
+                            "turnId": turn,
+                            "item": {
+                                "type": "userMessage",
+                                "id": item,
+                                "content": [{"type": "text", "text": text, "text_elements": []}],
+                            }
+                        }));
+                        frames.push(json!({
+                            "id": id,
+                            "result": {"queuedSubmission": {
+                                "id": format!("queued-{}", turns.len()),
+                                "clientUserMessageId": params["clientUserMessageId"],
+                                "input": params["input"],
+                            }}
+                        }));
+                    }
                 }
                 "turn/start" => {
                     let text = params["input"][0]["text"]
@@ -1763,6 +1822,43 @@ mod unix_suite {
             rpc(&self.socket, req).unwrap()
         }
 
+        fn event_cursor(&self) -> Value {
+            let first = self.rpc(json!({"op": "resume_events"}));
+            assert_eq!(first["type"], "events_ready_at", "{first}");
+            first["cursor"].clone()
+        }
+
+        fn replay_events_after(&self, cursor: &Value) -> Vec<Value> {
+            let mut stream = UnixStream::connect(&self.socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({"op": "resume_events", "after": cursor})
+            )
+            .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut events = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "event stream closed before events_caught_up");
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                match frame["type"].as_str() {
+                    Some("events_ready_at") => continue,
+                    Some("event_at") => events.push(frame["event"].clone()),
+                    Some("events_caught_up") => break,
+                    other => panic!("unexpected resume_events frame {other:?}: {frame}"),
+                }
+            }
+            events
+        }
+
         fn cli_in(&self, home: &Path, cwd: &Path, args: &[&str]) -> Output {
             let path_env = format!(
                 "{}:{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
@@ -1785,14 +1881,24 @@ mod unix_suite {
         }
 
         fn spawn_driver(&self, bin_name: &str, extra_args: &[&str], cwd: &Path) -> Driver {
+            self.spawn_driver_with_env(bin_name, extra_args, &[], cwd)
+        }
+
+        fn spawn_driver_with_env(
+            &self,
+            bin_name: &str,
+            extra_args: &[&str],
+            extra_env: &[(&str, &str)],
+            cwd: &Path,
+        ) -> Driver {
             let bin = self.bin_dir.join(bin_name);
             let path_env = format!(
                 "{}:{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
                 self.bin_dir.display(),
                 self.daemon_bin_dir.display()
             );
-            let mut child = Command::new(&bin)
-                .args(extra_args)
+            let mut cmd = Command::new(&bin);
+            cmd.args(extra_args)
                 .current_dir(cwd)
                 .env_clear()
                 .env("HOME", &self.machine_home)
@@ -1806,9 +1912,11 @@ mod unix_suite {
                 .env(AGENTDOCKER_EXE_ENV, &self.agentdocker_exe)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::piped());
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let mut child = cmd.spawn().unwrap();
             let stdin = child.stdin.take().unwrap();
             let mut stdout = BufReader::new(child.stdout.take().unwrap());
             let mut hello = String::new();
@@ -3080,6 +3188,207 @@ mod unix_suite {
         assert_eq!(sent["type"], "sent", "{sent}");
     }
 
+    /// Exercise all three shared mid-turn contract checks beyond plain single-message
+    /// delivery on `runtime`:
+    /// - Check 2: `pause` is delivered ahead of an older queued ordinary message on
+    ///   `deliver_once`'s own runtime hook path, and a `pause` or `resume` that misses
+    ///   one mid-turn boundary surfaces immediately as `PauseUnreached` /
+    ///   `ResumeUnreached` with `Fix::InterruptTurn` (`Esc`), recovering on delivery.
+    /// - Check 3: three consecutive missed mid-turn `working` boundaries keep the
+    ///   session out of `WaitingTurnEnd` while the oldest waiting message is under
+    ///   30 seconds old, transition to `WaitingTurnEnd` (`"Messages waiting until its
+    ///   turn ends"`) with `Fix::InterruptTurn` (`Esc`) once at least 30 seconds old
+    ///   (emitting `input_boundary_missed`), and clear (`input_boundary_cleared`) as
+    ///   soon as `deliver_once` delivers on the runtime's own mid-turn path.
+    fn assert_mid_turn_priority_and_missed_boundaries(
+        env: &Env,
+        proj: &Path,
+        agent_id: &str,
+        mut deliver_once: impl FnMut() -> String,
+    ) {
+        let _ = env.rpc(json!({"op": "me", "workdir": proj}));
+
+        // Check 2a: `pause` jumps ahead of an older queued ordinary message on the
+        // runtime's own mid-turn hook path.
+        send_peer_message(env, proj, agent_id, "older-before-pause");
+        let paused = env.rpc(json!({
+            "op": "pause",
+            "from": "user",
+            "project": proj,
+            "reason": "hold for priority check",
+        }));
+        assert_eq!(paused["type"], "pause", "{paused}");
+        let out = deliver_once();
+        let pause_pos = out
+            .find("Pause: hold for priority check")
+            .unwrap_or_else(|| panic!("pause missing from mid-turn delivery: {out}"));
+        if let Some(older_pos) = out.find("older-before-pause") {
+            assert!(
+                pause_pos < older_pos,
+                "pause must precede older ordinary message: {out}"
+            );
+        } else {
+            // Single-message-per-boundary runtimes deliver the remaining older
+            // message on the next boundary.
+            let second = deliver_once();
+            assert!(
+                second.contains("older-before-pause"),
+                "older message must remain queued behind pause: {second}"
+            );
+        }
+        let resumed = env.rpc(json!({
+            "op": "resume_project",
+            "from": "user",
+            "project": proj,
+        }));
+        assert_eq!(resumed["type"], "ok", "{resumed}");
+        let resume_out = deliver_once();
+        assert!(
+            resume_out.contains("Resume: carry on."),
+            "resume must deliver mid-turn: {resume_out}"
+        );
+
+        // Check 2b: A `pause` (and `resume`) missing 1 boundary immediately reads
+        // `"Pause did not reach this session"` / `"Resume did not reach this session"`
+        // with `Fix::InterruptTurn` naming `Esc`, and clears on delivery.
+        let paused_again = env.rpc(json!({
+            "op": "pause",
+            "from": "user",
+            "project": proj,
+            "reason": "missed boundary pause",
+        }));
+        assert_eq!(paused_again["type"], "pause", "{paused_again}");
+        std::thread::sleep(Duration::from_millis(5));
+        let t_pause = Utc::now();
+        let rep = env.rpc(json!({
+            "op": "report_activity",
+            "agent": agent_id,
+            "observation": {
+                "activity": "working",
+                "observed_at": t_pause.to_rfc3339(),
+            }
+        }));
+        assert_eq!(rep["type"], "ok", "{rep}");
+        let rec: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": agent_id}))["agent"].clone(),
+        )
+        .unwrap();
+        let pause_dec = readiness::decide(&rec, t_pause, None);
+        assert_eq!(pause_dec.state, State::PauseUnreached);
+        assert_eq!(pause_dec.state.label(), "Pause did not reach this session");
+        assert_eq!(
+            pause_dec
+                .person_action(&rec.spec.runtime, &rec.spec.name)
+                .as_deref(),
+            Some(
+                format!(
+                    "Press Esc in {}'s terminal: its turn ends and the message arrives",
+                    rec.spec.name
+                )
+                .as_str()
+            )
+        );
+        let cleared_pause = deliver_once();
+        assert!(cleared_pause.contains("Pause: missed boundary pause"));
+
+        let lifted_again = env.rpc(json!({
+            "op": "resume_project",
+            "from": "user",
+            "project": proj,
+        }));
+        assert_eq!(lifted_again["type"], "ok", "{lifted_again}");
+        std::thread::sleep(Duration::from_millis(5));
+        let t_resume = Utc::now();
+        let rep = env.rpc(json!({
+            "op": "report_activity",
+            "agent": agent_id,
+            "observation": {
+                "activity": "working",
+                "observed_at": t_resume.to_rfc3339(),
+            }
+        }));
+        assert_eq!(rep["type"], "ok", "{rep}");
+        let rec: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": agent_id}))["agent"].clone(),
+        )
+        .unwrap();
+        let resume_dec = readiness::decide(&rec, t_resume, None);
+        assert_eq!(resume_dec.state, State::ResumeUnreached);
+        assert_eq!(
+            resume_dec.state.label(),
+            "Resume did not reach this session"
+        );
+        let cleared_resume = deliver_once();
+        assert!(cleared_resume.contains("Resume: carry on."));
+
+        // Check 3: N = 3 missed boundaries + >= 30 s oldest-waiting-message floor
+        // transitions to `State::WaitingTurnEnd` (`"Messages waiting until its turn ends"`)
+        // with `Fix::InterruptTurn`, emitting `input_boundary_missed`, and clears
+        // (`input_boundary_cleared`) when delivered.
+        let before_check3 = env.event_cursor();
+        send_peer_message(env, proj, agent_id, "delayed-across-three-boundaries");
+        let sent_base = Utc::now();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(5));
+            let at = Utc::now();
+            let rep = env.rpc(json!({
+                "op": "report_activity",
+                "agent": agent_id,
+                "observation": {
+                    "activity": "working",
+                    "observed_at": at.to_rfc3339(),
+                }
+            }));
+            assert_eq!(rep["type"], "ok", "{rep}");
+        }
+        let rec: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": agent_id}))["agent"].clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            rec.missed_delivery.as_ref().map(|m| m.consecutive),
+            Some(3),
+            "{rec:?}"
+        );
+        // Under 30 seconds old: does NOT flag WaitingTurnEnd yet.
+        let under_floor = readiness::decide(&rec, sent_base + ChronoDuration::seconds(10), None);
+        assert_ne!(under_floor.state, State::WaitingTurnEnd);
+        // At >= 30 seconds old: transitions to `"Messages waiting until its turn ends"`.
+        let past_floor = readiness::decide(&rec, sent_base + ChronoDuration::seconds(31), None);
+        assert_eq!(past_floor.state, State::WaitingTurnEnd);
+        assert_eq!(
+            past_floor.state.label(),
+            "Messages waiting until its turn ends"
+        );
+        assert!(matches!(
+            past_floor.fix,
+            readiness::Fix::InterruptTurn { ref key, .. } if key == "Esc"
+        ));
+        let delivered = deliver_once();
+        assert!(
+            delivered.contains("delayed-across-three-boundaries"),
+            "{delivered}"
+        );
+        let after_rec: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": agent_id}))["agent"].clone(),
+        )
+        .unwrap();
+        assert!(
+            after_rec.missed_delivery.is_none(),
+            "delivery must clear missed_delivery: {after_rec:?}"
+        );
+        let events = env.replay_events_after(&before_check3);
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter(|e| e["kind"]["agent"] == agent_id)
+            .filter_map(|e| e["kind"]["event"].as_str())
+            .collect();
+        assert!(
+            kinds.contains(&"input_boundary_missed") && kinds.contains(&"input_boundary_cleared"),
+            "expected input_boundary_missed and input_boundary_cleared events for {agent_id}: {kinds:?}"
+        );
+    }
+
     fn mid_turn_claude_code(env: &Env) {
         let proj = env.fresh_git_project("mid-claude");
         let mut drv = env.spawn_driver("claude", &[], &proj);
@@ -3091,31 +3400,32 @@ mod unix_suite {
             "event": {"hook_event_name": "SessionStart", "session_id": sid, "cwd": proj}
         }));
         let agent = find_live_agent(env, "claude-code", &sid);
-        let id = agent["id"].as_str().unwrap();
-        send_peer_message(env, &proj, id, "mid-turn-for-claude");
+        let id = agent["id"].as_str().unwrap().to_owned();
+        send_peer_message(env, &proj, &id, "mid-turn-for-claude");
 
-        let mid = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "claude-code",
-            "cwd": proj,
-            "event": {
-                "hook_event_name": "PostToolUse",
-                "session_id": sid,
+        let mut boundary = || {
+            let mid = drv.ask(&json!({
+                "kind": "hook",
+                "runtime": "claude-code",
                 "cwd": proj,
-                "tool_name": "Read",
-                "tool_input": {"file_path": proj.join("README.md")},
-            }
-        }));
-        assert!(
-            mid["stdout"]
-                .as_str()
-                .unwrap()
-                .contains("mid-turn-for-claude"),
-            "{mid}"
-        );
+                "event": {
+                    "hook_event_name": "PostToolUse",
+                    "session_id": sid,
+                    "cwd": proj,
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": proj.join("README.md")},
+                }
+            }));
+            mid["stdout"].as_str().unwrap().to_owned()
+        };
+        let first = boundary();
+        assert!(first.contains("mid-turn-for-claude"), "{first}");
+        assert_mid_turn_priority_and_missed_boundaries(env, &proj, &id, boundary);
     }
 
     fn mid_turn_codex(env: &Env) {
+        // 1. Plain Codex hook path (`PostToolUse` Read under 1 s Observe ceiling)
+        //    plus shared priority and missed-boundary checks.
         let proj = env.fresh_git_project("mid-codex");
         let mut drv = env.spawn_driver("codex", &[], &proj);
         let sid = env.next_id("codex-mid");
@@ -3126,28 +3436,172 @@ mod unix_suite {
             "event": {"hook_event_name": "SessionStart", "session_id": sid, "cwd": proj}
         }));
         let agent = find_live_agent(env, "codex", &sid);
-        let id = agent["id"].as_str().unwrap();
-        send_peer_message(env, &proj, id, "mid-turn-for-codex");
+        let id = agent["id"].as_str().unwrap().to_owned();
+        send_peer_message(env, &proj, &id, "mid-turn-for-codex");
 
-        let mid = drv.ask(&json!({
+        let mut boundary = || {
+            let mid = drv.ask(&json!({
+                "kind": "hook",
+                "runtime": "codex",
+                "cwd": proj,
+                "event": {
+                    "hook_event_name": "PostToolUse",
+                    "session_id": sid,
+                    "cwd": proj,
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": proj.join("README.md")},
+                }
+            }));
+            mid["stdout"].as_str().unwrap().to_owned()
+        };
+        let first = boundary();
+        assert!(first.contains("mid-turn-for-codex"), "{first}");
+        assert_mid_turn_priority_and_missed_boundaries(env, &proj, &id, boundary);
+
+        // 2. Bound external native receiver (`codex-queue`) path on a non-write
+        //    `PostToolUse` Read hook: verifies two-stage peek -> delivery budget
+        //    extension clears `handoff::offer`'s 1,000 ms post-probe reserve!
+        let native_proj = env.fresh_git_project("mid-codex-native");
+        let codex_home = env.tmp.path().join(env.next_id("codex-native-home"));
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let mock_log = env.tmp.path().join(env.next_id("codex-native-log"));
+        std::fs::write(&mock_log, "").unwrap();
+        let native_sid = "019b0000-1111-7000-8000-000000000099";
+        let sessions = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join(format!("rollout-{native_sid}.jsonl"));
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {"id": native_sid, "cwd": native_proj.canonicalize().unwrap()}
+                })
+            ),
+        )
+        .unwrap();
+
+        let mut native_drv = env.spawn_driver_with_env(
+            "codex",
+            &[],
+            &[
+                ("CODEX_HOME", codex_home.to_str().unwrap()),
+                (CODEX_MOCK_ENV, mock_log.to_str().unwrap()),
+                ("AGENTDOCKER_TEST_CODEX_IN_PROGRESS", "1"),
+            ],
+            &native_proj,
+        );
+        native_drv.ask(&json!({
             "kind": "hook",
             "runtime": "codex",
-            "cwd": proj,
+            "cwd": native_proj,
+            "event": {"hook_event_name": "SessionStart", "session_id": native_sid, "cwd": native_proj}
+        }));
+        let native_agent = find_live_agent(env, "codex", native_sid);
+        let native_id = native_agent["id"].as_str().unwrap().to_owned();
+        let native_pid = native_agent["pid"].as_u64().unwrap();
+        let native_born = native_agent["process_started_at"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let hook_sock = env
+            .state_home
+            .join(agentdocker_core::paths::CODEX_QUEUE_DIR)
+            .join(&native_id)
+            .join("hook.sock");
+        let receiver_ready = || {
+            let inspected = env.rpc(json!({"op": "inspect", "agent": native_id}));
+            let agent = &inspected["agent"];
+            agent["input_binding"].is_object()
+                && agent["input_delivery"]["paused"] == false
+                && hook_sock.exists()
+        };
+
+        let auto_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < auto_deadline && !receiver_ready() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let mut receiver = if receiver_ready() {
+            None
+        } else {
+            Some(
+                Command::new(&env.agentdocker_exe)
+                    .args([
+                        "--socket",
+                        env.socket.to_str().unwrap(),
+                        "codex-queue",
+                        "--agent",
+                        &native_id,
+                        "--pid",
+                        &native_pid.to_string(),
+                        "--started-at",
+                        &native_born,
+                        "--thread",
+                        native_sid,
+                        "--profile",
+                        codex_home.to_str().unwrap(),
+                        "--cwd",
+                        native_proj.canonicalize().unwrap().to_str().unwrap(),
+                        "--program",
+                        env.bin_dir.join("codex").to_str().unwrap(),
+                    ])
+                    .env("HOME", &env.machine_home)
+                    .env("AGENTDOCKER_HOME", &env.state_home)
+                    .env("AGENTDOCKER_SOCKET", &env.socket)
+                    .env("CODEX_HOME", &codex_home)
+                    .env(STANDIN_ENV, "1")
+                    .env(CODEX_MOCK_ENV, &mock_log)
+                    .env("AGENTDOCKER_TEST_CODEX_IN_PROGRESS", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+
+        let bind_deadline = Instant::now() + Duration::from_secs(10);
+        while !receiver_ready() {
+            assert!(
+                Instant::now() < bind_deadline,
+                "codex-queue did not bind healthy native receiver: {}",
+                env.rpc(json!({"op": "inspect", "agent": native_id}))
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        send_peer_message(
+            env,
+            &native_proj,
+            &native_id,
+            "native-read-boundary-delivery",
+        );
+        let native_mid = native_drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "codex",
+            "cwd": native_proj,
             "event": {
                 "hook_event_name": "PostToolUse",
-                "session_id": sid,
-                "cwd": proj,
+                "session_id": native_sid,
+                "cwd": native_proj,
                 "tool_name": "Read",
-                "tool_input": {"file_path": proj.join("README.md")},
+                "tool_input": {"file_path": native_proj.join("README.md")},
             }
         }));
         assert!(
-            mid["stdout"]
+            native_mid["stdout"]
                 .as_str()
                 .unwrap()
-                .contains("mid-turn-for-codex"),
-            "{mid}"
+                .contains("native-read-boundary-delivery"),
+            "non-write PostToolUse Read must extend past 1 s peek ceiling and deliver via native receiver: {native_mid}"
         );
+        if let Some(mut child) = receiver.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     fn mid_turn_antigravity(env: &Env) {
@@ -3161,26 +3615,29 @@ mod unix_suite {
             "event": {"hookEventName": "SessionStart", "conversationId": cid, "cwd": proj}
         }));
         let agent = find_live_agent(env, "antigravity", &cid);
-        let id = agent["id"].as_str().unwrap();
-        send_peer_message(env, &proj, id, "mid-turn-for-agy");
+        let id = agent["id"].as_str().unwrap().to_owned();
+        send_peer_message(env, &proj, &id, "mid-turn-for-agy");
 
-        // Between tools Antigravity fires PreInvocation with invocationNum >= 1.
-        let mid = drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "antigravity",
-            "cwd": proj,
-            "event": {
-                "hookEventName": "PreInvocation",
-                "conversationId": cid,
+        let mut step = 1_u64;
+        let mut boundary = || {
+            let mid = drv.ask(&json!({
+                "kind": "hook",
+                "runtime": "antigravity",
                 "cwd": proj,
-                "invocationNum": 1,
-            }
-        }));
-        let out: Value = serde_json::from_str(mid["stdout"].as_str().unwrap()).unwrap();
-        assert!(
-            out["injectSteps"].to_string().contains("mid-turn-for-agy"),
-            "{out}"
-        );
+                "event": {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": cid,
+                    "cwd": proj,
+                    "invocationNum": step,
+                }
+            }));
+            step += 1;
+            let out: Value = serde_json::from_str(mid["stdout"].as_str().unwrap()).unwrap();
+            out["injectSteps"].to_string()
+        };
+        let first = boundary();
+        assert!(first.contains("mid-turn-for-agy"), "{first}");
+        assert_mid_turn_priority_and_missed_boundaries(env, &proj, &id, boundary);
     }
 
     fn mid_turn_opencode(env: &Env) {
@@ -3192,10 +3649,9 @@ mod unix_suite {
         }));
         let sender_id = sender["agent"]["id"].as_str().unwrap().to_owned();
 
-        // Inside one live OpenCode plugin session, register via SessionStart,
-        // look up this live process's agent id over the daemon socket, send a
-        // peer message mid-turn, and verify `tool.execute.after` +
-        // `experimental.chat.system.transform` injects it into `next.system`.
+        // Check 1: Inside a live OpenCode plugin session, verify `tool.execute.after` +
+        // `experimental.chat.system.transform` injects a mid-turn message into `next.system`,
+        // AND `pause` precedes an older queued ordinary message on OpenCode's own plugin path.
         let script = format!(
             r#"
             const hooks = await AgentDocker({{
@@ -3219,9 +3675,7 @@ mod unix_suite {
             }});
             const next = {{ system: [] }};
             await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, next);
-            await hooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: {sid} }} }} }});
-            await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
-            console.log(JSON.stringify({{ system: next.system }}));
+            console.log(JSON.stringify({{ id: me.id, system: next.system }}));
             "#,
             dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
             sid = serde_json::to_string(&sid).unwrap(),
@@ -3233,6 +3687,64 @@ mod unix_suite {
             res["system"].to_string().contains("mid-turn-for-opencode"),
             "{res}"
         );
+
+        // Checks 2 & 3 on an OpenCode session through its own `hook opencode` `PostToolUse`
+        // + `Delivered` turn-completion cycle (verifying `legacy_offers` clears
+        // `missed_delivery` at `PostToolUse` before `session.idle` acknowledges!).
+        let mut drv = env.spawn_driver("opencode", &[], &proj);
+        let sid2 = env.next_id("oc-mid-2");
+        drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "opencode",
+            "cwd": proj,
+            "event": {"hook_event_name": "SessionStart", "session_id": sid2, "cwd": proj}
+        }));
+        let oc_agent = find_live_agent(env, "opencode", &sid2);
+        let oc_id = oc_agent["id"].as_str().unwrap().to_owned();
+        let boundary = || {
+            let mid = drv.ask(&json!({
+                "kind": "hook",
+                "runtime": "opencode",
+                "cwd": proj,
+                "event": {
+                    "hook_event_name": "PostToolUse",
+                    "session_id": sid2,
+                    "cwd": proj,
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": proj.join("README.md")},
+                }
+            }));
+            let out = mid["stdout"].as_str().unwrap().to_owned();
+            if let Ok(parsed) = serde_json::from_str::<Value>(&out)
+                && let Some(delivered) = parsed["agentdocker"]["delivered"].as_array()
+                && !delivered.is_empty()
+            {
+                // Complete the OpenCode plugin's `Delivered` callback for clean next checks,
+                // AFTER inspecting right at PostToolUse that legacy_offers already cleared
+                // missed_delivery mid-turn!
+                let mid_rec: AgentRecord = serde_json::from_value(
+                    env.rpc(json!({"op": "inspect", "agent": oc_id}))["agent"].clone(),
+                )
+                .unwrap();
+                assert!(
+                    mid_rec.missed_delivery.is_none(),
+                    "OpenCode PostToolUse legacy_offers must clear missed_delivery before session.idle: {mid_rec:?}"
+                );
+                drv.ask(&json!({
+                    "kind": "hook",
+                    "runtime": "opencode",
+                    "cwd": proj,
+                    "event": {
+                        "hook_event_name": "Delivered",
+                        "session_id": sid2,
+                        "cwd": proj,
+                        "delivered": delivered,
+                    }
+                }));
+            }
+            out
+        };
+        assert_mid_turn_priority_and_missed_boundaries(env, &proj, &oc_id, boundary);
     }
 
     // --- Row 8: IdleWake ---

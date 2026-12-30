@@ -691,6 +691,7 @@ impl State {
         if let Some(error) = self.write_failure() {
             return error;
         }
+        self.clear_settled_missed_delivery(&id, now);
         if changed {
             if let Some(head) = &previous {
                 self.retained_notices(&record, head, Some(received));
@@ -700,6 +701,73 @@ impl State {
             }
         }
         Response::Ok
+    }
+
+    /// Front unoffered waiting message in `record`'s ordered delivery queue
+    /// whose `sent_at <= as_of`, together with the earliest `sent_at` among
+    /// all currently unoffered waiting messages.
+    pub(super) fn unoffered_waiting_head(
+        &self,
+        record: &AgentRecord,
+        as_of: DateTime<Utc>,
+    ) -> Option<(Envelope, DateTime<Utc>)> {
+        let queue = self.inboxes.get(&record.id)?;
+        let ordered = agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
+            self.held_answers.contains_key(msg_id)
+        });
+        let received_for_run = |msg_id: &MessageId| {
+            record.input_delivery.as_ref().is_some_and(|d| {
+                Some(d.process_started_at) == record.process_started_at
+                    && d.received
+                        .as_ref()
+                        .is_some_and(|r| r.messages.contains(msg_id))
+            })
+        };
+        let offered_to_opencode = |msg_id: &MessageId| {
+            record.spec.runtime == "opencode" && record.legacy_offers.contains_key(msg_id)
+        };
+        let mut head: Option<Envelope> = None;
+        let mut oldest: Option<DateTime<Utc>> = None;
+        for envelope in ordered {
+            if envelope.sent_at > as_of
+                || received_for_run(&envelope.id)
+                || offered_to_opencode(&envelope.id)
+            {
+                continue;
+            }
+            oldest = Some(oldest.map_or(envelope.sent_at, |prev| prev.min(envelope.sent_at)));
+            if head.is_none() {
+                head = Some(envelope);
+            }
+        }
+        Some((head?, oldest?))
+    }
+
+    /// Clear `record.missed_delivery` and emit `InputBoundaryCleared` once its
+    /// tracked message has been acknowledged, received, or handed to OpenCode.
+    pub(super) fn clear_settled_missed_delivery(&mut self, id: &AgentId, now: DateTime<Utc>) {
+        let Some(mut record) = self.registry.get(id).cloned() else {
+            return;
+        };
+        let Some(missed) = &record.missed_delivery else {
+            return;
+        };
+        let still_waiting = self
+            .unoffered_waiting_head(&record, now)
+            .is_some_and(|(head, _)| head.id == missed.message);
+        if still_waiting {
+            return;
+        }
+        record.missed_delivery = None;
+        let event = Event::new(EventKind::InputBoundaryCleared { agent: id.clone() }, now);
+        let _ = self.transition(
+            "clear missed boundary",
+            event,
+            |store, event| store.agent_transition(&record, event),
+            |state| {
+                *state.registry.get_mut(id).expect("resolved agent") = record.clone();
+            },
+        );
     }
 
     pub(super) fn report_activity(
@@ -792,6 +860,46 @@ impl State {
             record.judged = None;
         }
         record.reported_activity = Some(observation.clone());
+        let mut boundary_event = None;
+        if observation.source.is_none() && record.spec.runtime != agentdocker_core::HUMAN_RUNTIME {
+            let blocked = agentdocker_core::provider_block(&record, self.registry.all()).is_some();
+            if observation.activity != agentdocker_core::ReportedActivity::Working
+                || observation.turn_end.is_some()
+                || blocked
+            {
+                if record.missed_delivery.take().is_some() {
+                    boundary_event = Some(EventKind::InputBoundaryCleared { agent: id.clone() });
+                }
+            } else if let Some((head, oldest_waiting_at)) =
+                self.unoffered_waiting_head(&record, observation.observed_at)
+            {
+                let consecutive = match &record.missed_delivery {
+                    Some(prev)
+                        if prev.process_started_at == record.process_started_at
+                            && prev.message == head.id =>
+                    {
+                        prev.consecutive.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                record.missed_delivery = Some(agentdocker_core::agent::MissedDelivery {
+                    process_started_at: record.process_started_at,
+                    message: head.id.clone(),
+                    kind: head.kind.clone(),
+                    oldest_waiting_at,
+                    consecutive,
+                    last_missed_at: observation.observed_at,
+                });
+                boundary_event = Some(EventKind::InputBoundaryMissed {
+                    agent: id.clone(),
+                    message: head.id,
+                    kind: head.kind,
+                    consecutive,
+                });
+            } else if record.missed_delivery.take().is_some() {
+                boundary_event = Some(EventKind::InputBoundaryCleared { agent: id.clone() });
+            }
+        }
         let mut events = vec![Event::new(
             EventKind::AgentActivityReported {
                 agent: id.clone(),
@@ -809,6 +917,9 @@ impl State {
                 },
                 now,
             ));
+        }
+        if let Some(kind) = boundary_event {
+            events.push(Event::new(kind, now));
         }
         let _ = self.commit(
             "activity report",
