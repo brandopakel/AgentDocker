@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate a download feed from verified native desktop package artifacts.
 
-Public feeds require clean source and notarized Developer ID Mac packages.
+Stable Mac builds require clean source and an explicit signing policy.
 Preview feeds are explicitly labelled and never advertise automatic activation.
 This generator does not publish files or change a running installation.
 """
@@ -44,8 +44,12 @@ def generate(manifests, preview=False):
         if type(value.get("state_schema")) is not int or not 1 <= value["state_schema"] <= 0xFFFFFFFF:
             raise ValueError("invalid state schema")
         mac = target.endswith("apple-darwin")
-        if not preview and mac and (value.get("signing") != "developer-id" or value.get("notarized") is not True):
-            raise ValueError("public Mac feed requires notarized Developer ID packages")
+        if not preview and mac:
+            signing = value.get("signing")
+            notarized = value.get("notarized")
+            if not ((signing == "ad-hoc" and notarized is False)
+                    or (signing == "developer-id" and notarized is True)):
+                raise ValueError("stable Mac feed requires an ad hoc or notarized Developer ID package")
         name = "agentdocker-desktop-" + target + (".zip" if mac else ".tar.gz")
         archive = path.parent / name
         if archive.is_symlink() or not archive.is_file():

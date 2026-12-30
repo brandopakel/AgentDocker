@@ -1,7 +1,7 @@
 # Setting up distribution
 
-The release workflow generates the Homebrew formula and optional desktop cask.
-Apple signing and notarization need a private developer identity.
+The release publishes the Homebrew formula for the commands. It does not
+publish a cask. Use the installer for the Mac app.
 
 ## Release workflow and retry policy
 
@@ -23,11 +23,16 @@ forward. `agentdocker desktop update` without `--feed` reads the stable feed,
 plus that one on a prerelease installation or with `--local-preview`, and takes
 the newer. A prerelease installation takes the next preview without new
 consent; a stable one downloads a preview build only with `--local-preview`,
-and `file://` sources always need that flag. Staying on the preview channel
-skips Gatekeeper's policy assessment only for a build the feed marks
-`local-preview` (ad-hoc, which Gatekeeper would refuse); a Developer-ID-signed
-preview is still assessed. Only `--local-preview` itself skips it for any
-build. A channel with nothing published (404) is reported as `published: false`, not
+and `file://` sources always need that flag. On the preview channel, Gatekeeper
+assesses a build signed with a Developer ID. An app marked `local-preview`
+has an ad hoc signature and skips that assessment.
+
+On a Mac, the updater checks the app’s signature. For a stable app with an ad
+hoc signature it skips Gatekeeper only when the official stable feed names the
+matching GitHub release archive and the size and checksum agree. A custom feed
+installs such an app only with `--local-preview`.
+
+A channel with nothing published (404) is reported as `published: false`, not
 as a failure. Prereleases leave the stable latest-release endpoint and Homebrew
 tap unchanged; older maintenance releases cannot move either backwards.
 
@@ -109,12 +114,9 @@ brew tap brandopakel/tap
 brew install agentdocker
 ```
 
-Every protected tagged release generates and validates the formula/cask,
-publishes the download assets, then attempts to push the formula to
-`Formula/agentdocker.rb` and the cask to `Casks/agentdocker-app.rb`. The tap job
-depends on successful asset publication, preventing an upload failure from
-advancing the tap to unavailable downloads. If the tap token is revoked the
-job warns; the formula and cask remain attached to the run for manual recovery.
+The workflow validates the formula and publishes the download assets before
+updating `Formula/agentdocker.rb` on the tap for a new stable release. If the
+tap update fails, the job warns and leaves the formula attached to the run.
 
 Replacing the token, when it expires: make a *fine-grained* personal
 access token at
@@ -130,53 +132,20 @@ Typed at the prompt, or piped. Not `--body "<the token>"`: an argument
 is visible to every process on the machine while the command runs, and
 it stays in the shell history afterwards.
 
-## The cask
-
-Homebrew has two kinds of thing and we need both. A **formula** installs
-commands — `agentdocker` and `agentd`, plus the daemon as a Homebrew service.
-CLI archives contain only the two commands, which are one executable: `agentd`
-is a hard link to `agentdocker`, the daemon when invoked by that name
-([one executable](ARCHITECTURE.md#one-executable)), and the archive holds it
-once. A **cask** installs an
-application, which is what `AgentDocker.app` is: Homebrew puts it in
-`/Applications` and knows how to take it away again.
-
-`packaging/homebrew/agentdocker-app.rb.in` and the same generator
-produce it, from the SHA-256 of the desktop archives the desktop
-workflow builds. The release publishes both, and the cask is skipped —
-loudly, not silently — when a release has no packaged app, because a
-cask pointing at a download that is not there is worse than no cask. The
-install command is available once a release publishes the app cask:
-
-```sh
-brew install --cask brandopakel/tap/agentdocker-app
-```
-
-The cask keeps the same one-copy contract as the app's own installer: the
-application carries `agentdocker` and `agentd` inside its bundle, and the cask
-links those into Homebrew's bin as `binary` stanzas. It therefore
-`conflicts_with` the formula rather than depending on it — the formula is the
-commands-only route, the cask is the app route, and nobody ends up with two
-copies of the commands. Uninstalling the cask stops both the `dev.agentdocker.agentd` and
-`dev.agentdocker.connector` login services first; `zap` removes both default
-state homes (`~/.agentdocker` and `~/.local/share/agentdocker`), both
-LaunchAgent plists and the app's saved state. Caveats note running
-`agentdocker connector uninstall` first if Tailscale Funnel was configured, and
-removing any custom `AGENTDOCKER_HOME` separately. Homebrew owns that
-copy: `agentdocker desktop update` reports a Homebrew installation and points
-at `brew upgrade --cask agentdocker-app` rather than installing a second copy
-beside it.
-
-Stable tagged releases require Developer ID signing and notarization before
-publishing a cask. Unsigned prereleases leave the stable tap unchanged.
-
 ## Every route, one installation
+
+Mac builds are ad hoc signed and not notarized by Apple.
+
+**macOS:** a copy of the app downloaded in a browser is marked by macOS as
+downloaded and will not open until you allow it once in **System Settings →
+Privacy & Security → Open Anyway**, following
+[Apple's instructions](https://support.apple.com/102445). Company policy may
+prevent that exception. The installer and Homebrew are not affected.
 
 | Route | Command | What it installs | Updated by |
 | --- | --- | --- | --- |
 | Desktop, direct download | `curl -fsSL …/install.sh \| sh` (default on macOS; `AGENTDOCKER_INSTALL=desktop` on Linux) | Downloads the verified desktop archive and runs the app's own installer from inside it: retained versions with rollback, launchers in `~/.local/bin`, the app in Applications | `agentdocker desktop update` |
 | Commands, direct download | `AGENTDOCKER_INSTALL=cli` with the same script (default on Linux) | The two commands into `~/.local/bin`, `agentd` a hard link to `agentdocker`; refuses to write over links a managed installation owns | Run the script again |
-| Homebrew cask | `brew install --cask brandopakel/tap/agentdocker-app` | The app in `/Applications` with its commands linked into Homebrew's bin | `brew upgrade --cask agentdocker-app` |
 | Homebrew formula | `brew install brandopakel/tap/agentdocker` | The two commands and an optional `brew services` daemon | `brew upgrade agentdocker` |
 | Local build | `make install` / `agentdocker desktop install --from` | The same managed installation as the desktop route | `agentdocker desktop update` or another local install |
 
@@ -208,7 +177,7 @@ unregistered and any failure, which never undoes the change; the calls share
 one minute, so a stalled Launch Services cannot hold the installation for
 longer. A trial `--prefix` leaves Launch Services alone.
 
-## Apple Developer ID and notification acceptance
+## Optional Apple Developer ID and notification acceptance
 
 The app has its icon and native notification-routing implementation. A failed
 notification post retains its inbox message; it does not prove the user saw a
@@ -219,9 +188,9 @@ the right destination while the app is active, backgrounded or closed, including
 retained drafts and expired targets.
 
 The packaging pipeline accepts `--identity` and `--notary-profile` through
-`packaging/desktop/package.py`. Stable Mac releases require a Developer ID
-Application identity and successful notarization. Configure these repository or
-organization secrets for the protected-tag workflow:
+`packaging/desktop/package.py`. Leave all six variables unset for an ad hoc
+signature. To sign with a Developer ID and notarize the app, set all six.
+An empty certificate password is allowed. A partial configuration stops the build.
 
 | Secret | Content |
 | --- | --- |
@@ -232,20 +201,23 @@ organization secrets for the protected-tag workflow:
 | `MACOS_NOTARY_KEY_ID` | API key ID |
 | `MACOS_NOTARY_ISSUER` | Team API issuer ID |
 
-The Mac job checks this configuration before its native build. Unsigned
-prereleases can use ad-hoc signing with no signing secrets; partial signing
-configuration is an error. Stable publication requires complete credentials
-and successful notarization. An empty certificate password is valid, but its
-environment variable must still be supplied.
+The Mac job checks the configuration before building. With a Developer ID,
+the certificate password variable must be present even if its value is empty.
 
-Packaging creates a temporary private keychain and notarization profile,
-imports the certificate, then signs and notarizes the package. It restores the
+With all six variables set, packaging creates a temporary private keychain and
+notarization profile, imports the certificate, then signs and notarizes the
+package. It restores the
 original keychain settings and removes the temporary keychain even if packaging
 fails. Credential files are private and are never release artifacts. The jobs
 use ephemeral GitHub-hosted Mac runners.
 
-Verify signing, notarization, stapling and Gatekeeper against the final app/DMG
-on an independent Mac before publication.
+For a Developer ID build, verify signing, notarization, stapling and Gatekeeper
+on the app unpacked from the release ZIP on an independent Mac.
+
+To test the stable ad hoc path before tagging, run **Native desktop** manually
+on a branch with a stable version and select `stable_mac_check`. The read-only
+jobs package both Mac targets with no credentials and print the manifests.
+They do not publish files.
 
 Disk-image creation allows at most three attempts when `hdiutil` exits 1 with
 the exact `create failed - Resource busy` diagnostic, waiting two then four

@@ -1282,8 +1282,8 @@ remain explicit actions. A check reads the stable channel and, on a preview
 (beta) installation or once **Allow preview builds** is on, the preview channel
 too, and offers the newer: a beta user is offered the final release. A beta
 installation moves from one preview build to the next without asking again
-(an ad-hoc-signed preview is not checked by Gatekeeper, as it could not pass;
-a signed one still is);
+(a preview with an ad hoc signature is not checked by Gatekeeper, as it could not pass;
+one signed with a Developer ID still is);
 on a stable installation a newer preview build is shown with its version and
 downloads only after **Allow preview builds**. The installation screen's update
 card is the state's icon on a disc, the version, and the state as a chip —
@@ -1338,8 +1338,12 @@ version store; when another release's service answers, as after a reload that
 was refused, it says that service runs until it is restarted; and when a
 service answers without its release being known, the stage is marked as one to
 look at and points to `agentdocker daemon status`. Running versions and agents remain protected by
-the existing installer rules. Public macOS downloads require Developer ID signing
-and notarization; locally signed builds are explicit previews.
+the existing installer rules.
+
+On a Mac, the updater checks the app’s signature. For a stable app with an ad
+hoc signature it skips Gatekeeper only when the official stable feed names the
+matching GitHub release archive and the size and checksum agree. A custom feed
+installs such an app only with `--local-preview`.
 
 ## Keyboard and terminal
 
