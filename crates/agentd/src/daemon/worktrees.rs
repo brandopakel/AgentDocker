@@ -1824,20 +1824,50 @@ impl Daemon {
 }
 
 #[cfg(test)]
+fn isolated_test_git(dir: &Path, args: &[&str]) -> std::process::Output {
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let invoke = |extra: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(extra)
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let output = invoke(args);
+    if output.status.success() && args.first() == Some(&"init") && !args.contains(&"--bare") {
+        let _ = invoke(&["config", "commit.gpgsign", "false"]);
+        let _ = invoke(&["config", "tag.gpgsign", "false"]);
+    }
+    output
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn commit_finishes_history_only_merges_but_refuses_ordinary_empty_commits() {
         async fn run(root: &Path, args: &[&str]) -> String {
-            let result = git(
-                root.to_owned(),
-                args.iter().map(|s| (*s).to_owned()).collect(),
+            let output = isolated_test_git(root, args);
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             )
-            .await
-            .unwrap();
-            assert!(result.success, "git {args:?}: {}", result.text);
-            result.text.trim().to_owned()
+            .trim()
+            .to_owned()
         }
         // Cover a normal checkout and a linked checkout with an octopus merge,
         // and both forms of the explicit commit command.
@@ -1961,32 +1991,18 @@ mod tests {
         let root = tmp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
         for args in [
-            vec!["init", "-q"],
-            vec!["config", "user.email", "test@example.com"],
-            vec!["config", "user.name", "Test"],
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test"],
         ] {
-            assert!(
-                git(root.clone(), args.into_iter().map(String::from).collect())
-                    .await
-                    .unwrap()
-                    .success
-            );
+            assert!(isolated_test_git(&root, args).status.success());
         }
         std::fs::write(root.join("file"), "one").unwrap();
+        assert!(isolated_test_git(&root, &["add", "file"]).status.success());
         assert!(
-            git(root.clone(), vec!["add".into(), "file".into()])
-                .await
-                .unwrap()
-                .success
-        );
-        assert!(
-            git(
-                root.clone(),
-                vec!["commit".into(), "-qm".into(), "initial".into()]
-            )
-            .await
-            .unwrap()
-            .success
+            isolated_test_git(&root, &["commit", "-qm", "initial"])
+                .status
+                .success()
         );
         let daemon =
             Arc::new(Daemon::open(tmp.path().join("state"), tmp.path().join("sock")).unwrap());
@@ -2027,13 +2043,9 @@ mod tests {
             .await;
         std::fs::write(branch.join("file"), "two").unwrap();
         assert!(
-            git(
-                branch.clone(),
-                vec!["commit".into(), "-qam".into(), "change".into()]
-            )
-            .await
-            .unwrap()
-            .success
+            isolated_test_git(&branch, &["commit", "-qam", "change"])
+                .status
+                .success()
         );
         daemon.refresh_vcs(None).await;
         let Response::Validation {
@@ -2158,23 +2170,26 @@ mod lifecycle_tests {
     use super::*;
 
     async fn run(dir: &Path, args: &[&str]) {
-        let output = git(
-            dir.to_path_buf(),
-            args.iter().map(|a| (*a).to_owned()).collect(),
-        )
-        .await
-        .unwrap();
-        assert!(output.success, "git {args:?}: {}", output.text);
+        let output = isolated_test_git(dir, args);
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]
     async fn removal_reports_current_branch_and_full_tip_when_upstream_allows_squash_deletion() {
         async fn output(root: &Path, args: &[&str]) -> String {
-            let result = git(root.to_owned(), args.iter().map(|a| (*a).into()).collect())
-                .await
-                .unwrap();
-            assert!(result.success, "git {args:?}: {}", result.text);
-            result.stdout.trim().to_owned()
+            let result = isolated_test_git(root, args);
+            assert!(
+                result.status.success(),
+                "git {args:?}: {}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8_lossy(&result.stdout).trim().to_owned()
         }
         for tracked in [false, true] {
             let temporary = tempfile::tempdir().unwrap();

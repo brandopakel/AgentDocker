@@ -7395,6 +7395,7 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
             std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
@@ -7403,11 +7404,16 @@ mod tests {
                     "-c",
                     "commit.gpgsign=false",
                     "-c",
+                    "tag.gpgsign=false",
+                    "-c",
                     "init.defaultBranch=main",
                 ])
                 .args(args)
                 .env("HOME", dir.path())
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()

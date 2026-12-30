@@ -397,22 +397,7 @@ mod tests {
     /// says of a checkout it did not reach in time is the next test's.
     #[tokio::test]
     async fn a_brief_reads_the_checkouts_nothing_has_read_yet() {
-        let git = |dir: &std::path::Path, args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args([
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "init.defaultBranch=main",
-                ])
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        };
+        let git = |dir: &std::path::Path, args: &[&str]| git_ok(dir, args);
         let dir = TempDir::new().unwrap();
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -483,6 +468,7 @@ mod tests {
 
     /// `git` in `dir` with a fixed identity; whether it succeeded.
     fn git_ok(dir: &std::path::Path, args: &[&str]) -> bool {
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -491,10 +477,15 @@ mod tests {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
+                "tag.gpgsign=false",
+                "-c",
                 "init.defaultBranch=main",
             ])
             .args(args)
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
             .output()
             .is_ok_and(|o| o.status.success())
     }

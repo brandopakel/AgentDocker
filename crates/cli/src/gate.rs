@@ -2120,11 +2120,16 @@ mod tests {
     fn a_report_names_head_and_its_full_ref() {
         let tmp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
             let output = std::process::Command::new("git")
                 .args(["-c", "user.email=t@example.invalid", "-c", "user.name=T"])
                 .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
                 .args(args)
                 .current_dir(tmp.path())
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
             assert!(output.status.success(), "git {args:?}: {output:?}");

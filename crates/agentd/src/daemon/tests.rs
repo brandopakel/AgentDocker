@@ -10491,23 +10491,39 @@ fn drain_discovered(events: &mut broadcast::Receiver<Event>) -> Vec<PathBuf> {
 }
 
 fn git(home: &Path, dir: &Path, args: &[&str]) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let run = |extra: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(extra)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let ok = run(args);
+    if ok && args.first() == Some(&"init") {
+        let _ = run(&["config", "user.name", "t"]);
+        let _ = run(&["config", "user.email", "t@example.com"]);
+        let _ = run(&["config", "commit.gpgsign", "false"]);
+        let _ = run(&["config", "tag.gpgsign", "false"]);
+    }
+    ok
 }
 
 fn have_git() -> bool {
@@ -17556,24 +17572,12 @@ async fn folded_session_resolves_aliases_across_verdicts_memory_comments_files_g
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "user.name=Test",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-    };
-    git(&["init", "-q", "-b", "main"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+    assert!(git(tmp.path(), &repo, &["init", "-q", "-b", "main"]));
+    assert!(git(
+        tmp.path(),
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "initial"]
+    ));
 
     let daemon = open(&tmp);
     let role_label = agentdocker_core::agent::ROLE_LABEL;
@@ -18073,41 +18077,12 @@ async fn antigravity_resume_clears_dead_pty_binding_preserves_role_path_and_swit
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let out = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "commit.gpgsign=false",
-            "init",
-            "-q",
-            "-b",
-            "main",
-        ])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let out = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    assert!(git(tmp.path(), &repo, &["init", "-q", "-b", "main"]));
+    assert!(git(
+        tmp.path(),
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "initial"]
+    ));
 
     let daemon = open(&tmp);
     let mut child1 = std::process::Command::new("sleep")
@@ -18549,30 +18524,12 @@ async fn repeat_resume_while_awaiting_claude_prompt_and_live_session_duplicate_g
     let repo = tmp.path().join("repo");
     let subdir = repo.join("sub");
     std::fs::create_dir_all(&subdir).unwrap();
-    let out = std::process::Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let out = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    assert!(git(tmp.path(), &repo, &["init", "-q", "-b", "main"]));
+    assert!(git(
+        tmp.path(),
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "initial"]
+    ));
     let repo = repo.canonicalize().unwrap();
     let subdir = subdir.canonicalize().unwrap();
 
@@ -18947,21 +18904,7 @@ async fn antigravity_resume_carries_armed_standby_without_launch_authority() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let out = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "commit.gpgsign=false",
-            "init",
-            "-q",
-        ])
-        .current_dir(&repo)
-        .status()
-        .unwrap();
-    assert!(out.success());
+    assert!(git(tmp.path(), &repo, &["init", "-q"]));
     let daemon = open(&tmp);
 
     // 1. Prior Antigravity session armed via PrepareLaunch (8h, launched: true)

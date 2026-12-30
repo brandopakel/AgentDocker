@@ -28,10 +28,11 @@ checkout = root / 'checkout'
 checkout.mkdir()
 (checkout / 'source').write_text('original')
 # A tracked fixture keeps ephemeral response files out of content fingerprints.
-subprocess.run(['git','init','-q',str(checkout)],check=True)
+git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+subprocess.run(['git','-c','commit.gpgsign=false','-c','tag.gpgsign=false','init','-q',str(checkout)],env=git_env,stdin=subprocess.DEVNULL,check=True)
 (checkout / '.gitignore').write_text('response.json\nrequest.json\nheartbeat\n')
-subprocess.run(['git','-C',str(checkout),'add','.'],check=True)
-subprocess.run(['git','-C',str(checkout),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture'],check=True)
+subprocess.run(['git','-C',str(checkout),'-c','commit.gpgsign=false','-c','tag.gpgsign=false','add','.'],env=git_env,stdin=subprocess.DEVNULL,check=True)
+subprocess.run(['git','-C',str(checkout),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','-c','tag.gpgsign=false','commit','-qm','fixture'],env=git_env,stdin=subprocess.DEVNULL,check=True)
 home = root/('state-'+80*'x')
 host = root/'host.sock'
 log = (root/'daemon.log').open('ab')

@@ -513,6 +513,7 @@ mod tests {
     use super::*;
 
     fn git(home: &Path, dir: &Path, args: &[&str]) -> String {
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let output = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -521,11 +522,16 @@ mod tests {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
+                "tag.gpgsign=false",
+                "-c",
                 "init.defaultBranch=main",
             ])
             .args(args)
             .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .unwrap();
