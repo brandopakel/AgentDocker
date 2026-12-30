@@ -381,13 +381,31 @@ mod tests {
     }
 
     async fn run(dir: &Path, args: &[&str]) {
-        let output = git(
-            dir.to_path_buf(),
-            args.iter().map(|a| (*a).to_owned()).collect(),
-        )
-        .await
-        .unwrap();
-        assert!(output.success, "git {args:?}: {}", output.text);
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let invoke = |extra: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(extra)
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let output = invoke(args);
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if args.first() == Some(&"init") && !args.contains(&"--bare") {
+            let _ = invoke(&["config", "commit.gpgsign", "false"]);
+            let _ = invoke(&["config", "tag.gpgsign", "false"]);
+        }
     }
 
     async fn head_of(dir: &Path) -> String {

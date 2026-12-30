@@ -1804,9 +1804,23 @@ mod tests {
     use agentdocker_core::repo::{LEDGER_FORMAT, WorktreeRecord};
 
     fn git_ok(dir: &Path, args: &[&str]) -> String {
-        let out = run_git(dir, args).expect("run git");
-        assert!(out.success, "git {args:?} failed: {}", out.text);
-        out.stdout.trim().to_owned()
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let out = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     fn init_repo(dir: &Path) {

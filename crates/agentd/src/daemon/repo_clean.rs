@@ -489,14 +489,29 @@ mod tests {
     use std::collections::BTreeMap;
 
     async fn git_ok(dir: &Path, args: &[&str]) -> String {
-        let out = worktrees::git(
-            dir.to_path_buf(),
-            args.iter().map(|s| (*s).to_owned()).collect(),
-        )
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let dir = dir.to_path_buf();
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(&owned)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        })
         .await
         .unwrap();
-        assert!(out.success, "git {args:?}: {}", out.text);
-        out.stdout.trim().to_owned()
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     async fn init_repo(dir: &Path) {

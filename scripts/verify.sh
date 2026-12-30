@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+exec </dev/null
+export GIT_TERMINAL_PROMPT=0
 cd "$(dirname "$0")/.."
-python3 scripts/build_storage.py
+python3 scripts/build_storage.py </dev/null
 
 # One local build campaign at a time. The agents on a shared machine hold
 # the exclusive lease `task:local-cargo-campaign` while their cargo runs;
@@ -65,9 +67,9 @@ campaign_ran=""
 unset AGENTDOCKER_AGENT_ID AGENTDOCKER_AGENT_NAME AGENTDOCKER_SOCKET AGENTDOCKER_CLAUDE_CHANNEL_INPUT AGENTDOCKER_HOME
 campaign_cli() {
   if [ -n "$campaign_socket" ]; then
-    AGENTDOCKER_NO_AUTOSTART=1 agentdocker "$@" --socket "$campaign_socket"
+    AGENTDOCKER_NO_AUTOSTART=1 agentdocker "$@" --socket "$campaign_socket" </dev/null
   else
-    AGENTDOCKER_NO_AUTOSTART=1 agentdocker "$@"
+    AGENTDOCKER_NO_AUTOSTART=1 agentdocker "$@" </dev/null
   fi
 }
 campaign_holders() {
@@ -235,7 +237,7 @@ campaign_start() {
 # What the caches weigh after a run, and which inactive worktrees' caches
 # could go (`build_storage.py --prune` removes them; this never does).
 storage_report() {
-  python3 scripts/build_storage.py --prune --dry-run >&2 \
+  python3 scripts/build_storage.py --prune --dry-run </dev/null >&2 \
     || echo "verify.sh: the cache report is unavailable; python3 scripts/build_storage.py --prune --dry-run says why" >&2
 }
 campaign_end() {
@@ -292,10 +294,12 @@ campaign_kill_tree() {
   done
   for pid in $alive; do kill -KILL "$pid" 2>/dev/null || true; done
 }
-# One step of the run. A lost slot is a failure here — before the step,
-# so nothing starts on another's campaign, and after it, so a step the
-# helper ended reads as the loss it was — with the step's pid on record
-# meanwhile for the helper to end.
+# One step of the run. Standard input is closed (`</dev/null`) so any
+# unexpected prompt fails at once with its text in the log rather than
+# waiting on a terminal nobody watches. A lost slot is a failure here —
+# before the step, so nothing starts on another's campaign, and after it,
+# so a step the helper ended reads as the loss it was — with the step's
+# pid on record meanwhile for the helper to end.
 step() {
   if [ -e "$campaign_dir/lost" ]; then
     echo "verify.sh: the build slot was lost; not starting: $*" >&2
@@ -303,7 +307,7 @@ step() {
   fi
   campaign_ran=1
   record_step_start "$@"
-  "$@" &
+  "$@" </dev/null &
   local child=$! status=0
   echo "$child" > "$campaign_dir/step"
   # A loss that landed between the check above and the pid going on

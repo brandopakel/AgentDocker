@@ -3217,6 +3217,7 @@ async fn an_antigravity_git_card_start_checks_trust_on_the_project_root_not_the_
     std::fs::create_dir_all(&svc).unwrap();
     std::fs::write(svc.join("a.txt"), "a\n").unwrap();
     let run_git = |args: &[&str]| {
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let ok = std::process::Command::new("git")
             .arg("-C")
             .arg(&mono)
@@ -3225,11 +3226,16 @@ async fn an_antigravity_git_card_start_checks_trust_on_the_project_root_not_the_
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
+                "tag.gpgsign=false",
+                "-c",
                 "init.defaultBranch=main",
             ])
             .args(args)
             .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
