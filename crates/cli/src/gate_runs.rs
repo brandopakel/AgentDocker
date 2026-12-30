@@ -10,14 +10,18 @@ use std::path::PathBuf;
 #[derive(clap::Subcommand)]
 pub enum GateRunCommand {
     /// Record a local gate run from the report scripts/verify.sh wrote. Its exit says only whether the daemon kept it.
+    #[command(about = "Record the report from a local verification run", long_about)]
     Record {
         /// The caller the run was started for, as verify.sh captured it; absent, the run's caller is unstated.
+        #[arg(help = "Agent the check ran for", long_help)]
         #[arg(long = "as")]
         agent: Option<String>,
         /// The temporary agent verify.sh registered to hold the build slot, kept apart from the caller.
+        #[arg(help = "Temporary agent that held the build slot", long_help)]
         #[arg(long)]
         runner: Option<String>,
         /// With no --as, infer the caller from this process's ancestry as a claim does; unstated when that finds nobody.
+        #[arg(help = "Identify the caller from this process", long_help)]
         #[arg(long, conflicts_with = "agent")]
         infer_caller: bool,
         /// The run's report, as JSON.
@@ -29,7 +33,8 @@ pub enum GateRunCommand {
 #[derive(clap::Args)]
 pub struct GateRunsArgs {
     /// Asker; defaults to this agent's identity, or `user` in a human terminal.
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent asking for the result", long_help)]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     agent: Option<String>,
     /// Only the runs on this branch.
     branch: Option<String>,
@@ -37,6 +42,7 @@ pub struct GateRunsArgs {
     #[arg(long)]
     head: Option<String>,
     /// Project id, root or unique prefix (default: the asker's, or this checkout's).
+    #[arg(help = "Project ID, root or unique prefix", long_help)]
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// At most this many, newest first.

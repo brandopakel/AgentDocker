@@ -46,10 +46,12 @@ pub struct Args {
     /// How long the session listens for a message after each turn (`8h`,
     /// `30m`, `90s`; at most 24h), or `off` to start the CLI without a
     /// standby.
+    #[arg(help = "How long to listen after each turn", long_help)]
     #[arg(long, value_name = "DURATION|off", default_value = STANDBY_DEFAULT, value_parser = crate::parse_standby)]
     standby: u64,
     /// Start the CLI at an empty prompt instead of giving it AgentDocker's
     /// first prompt; nothing reaches it until a line is typed there.
+    #[arg(help = "Wait for a typed line before listening", long_help)]
     #[arg(long)]
     no_prompt: bool,
     /// Let AgentDocker's own MCP tools run without agy asking each time,
@@ -57,6 +59,7 @@ pub struct Args {
     /// session-only settings. Off unless you give it; never shell commands
     /// or another server, and none of agy's files written. Only from your
     /// own terminal: an agent cannot give it.
+    #[arg(help = "Allow AgentDocker tools for this session", long_help)]
     #[arg(long)]
     allow_agentdocker_tools: bool,
     /// Internal managed reconnect wrapper: inspect the live managed record,

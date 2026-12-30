@@ -2751,6 +2751,9 @@ Current behaviour that the sections above do not already state, by area.
   are hidden from the list and still work by name; each one's own help
   describes it, and the guide's reference still names them.
 
+- Use `agentdocker <command> --help` for the full description and `-h` for a
+  short list of options.
+
 - The ledger entries for one batch of file changes are written in one
   transaction, so a branch switch does not stall claims and releases.
 

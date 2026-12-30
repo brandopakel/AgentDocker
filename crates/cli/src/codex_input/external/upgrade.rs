@@ -10,7 +10,8 @@ use std::time::Duration;
 #[derive(clap::Args)]
 pub struct Args {
     /// Existing external Codex agent whose receiver should use this CLI release.
-    #[arg(long, env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Codex agent whose receiver to upgrade", long_help)]
+    #[arg(long, env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     pub agent: String,
 }
 

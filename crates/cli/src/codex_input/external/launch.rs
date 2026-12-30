@@ -27,18 +27,23 @@ use tokio::io::AsyncReadExt;
 #[derive(clap::Args)]
 pub struct Args {
     /// Actual native Codex executable, not an npm or shell wrapper.
-    #[arg(long)]
+    #[arg(help = "Path to the native Codex executable", long_help)]
+    #[arg(long, value_name = "PATH")]
     program: PathBuf,
     /// Provider profile; defaults to CODEX_HOME or ~/.codex. Not rewritten by the launcher.
+    #[arg(help = "Path to the provider profile", long_help)]
     #[arg(long)]
     profile: Option<PathBuf>,
     /// Checkout for both children; defaults to the current directory and is canonicalized.
+    #[arg(help = "Checkout for both processes", long_help)]
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// Agent name to register; defaults to codex-<terminal pid>.
+    #[arg(help = "Agent name to register", long_help)]
     #[arg(long)]
     name: Option<String>,
     /// Reopen this exact persisted root conversation UUID without a new prompt.
+    #[arg(help = "UUID of the root conversation to reopen", long_help)]
     #[arg(long)]
     resume: Option<uuid::Uuid>,
     /// Optional role assigned right after Register from the person's launcher
@@ -49,6 +54,7 @@ pub struct Args {
     #[arg(long, hide = true)]
     replace_role: Vec<String>,
     /// Provider configuration flags; --resume preserves saved permissions. No initial prompt.
+    #[arg(help = "Provider configuration flags", long_help)]
     #[arg(last = true, allow_hyphen_values = true)]
     arguments: Vec<String>,
     /// The program was resolved by the front end (`agentdocker codex`):

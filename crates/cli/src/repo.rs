@@ -35,6 +35,7 @@ pub struct RepoArgs {
     /// Repository path (default: current directory).
     pub path: Option<PathBuf>,
     /// Exit 1 when anything removable of AgentDocker's is present in the repository.
+    #[arg(help = "Exit with 1 if removable items remain", long_help)]
     #[arg(long)]
     pub leftovers: bool,
     /// Print JSON output.
@@ -45,6 +46,7 @@ pub struct RepoArgs {
 #[derive(Subcommand)]
 pub enum RepoCommand {
     /// Take out what AgentDocker put in a git repository (person-only).
+    #[command(about = "Remove AgentDocker changes from the repository", long_about)]
     Clean(RepoCleanArgs),
 }
 
@@ -53,25 +55,31 @@ pub struct RepoCleanArgs {
     /// Repository path (default: current directory).
     pub path: Option<PathBuf>,
     /// Preview what clean would remove and keep, saving a prepared receipt without changing the repository.
+    #[arg(help = "Save a plan without removing anything", long_help)]
     #[arg(long, conflicts_with_all = ["apply", "show", "list"])]
     pub preview: bool,
     /// Apply a previously prepared repository clean receipt by id.
+    #[arg(help = "Apply a saved cleanup plan", long_help)]
     #[arg(long, value_name = "ID", conflicts_with_all = ["preview", "show", "list", "path"])]
     pub apply: Option<String>,
     /// Show the redacted summary of a saved repository clean receipt by id.
+    #[arg(help = "Show a saved plan with private details removed", long_help)]
     #[arg(long, value_name = "ID", conflicts_with_all = ["preview", "apply", "list", "path", "include_setup"])]
     pub show: Option<String>,
     /// List saved repository clean receipts (newest first).
+    #[arg(help = "List the repository's saved cleanup receipts", long_help)]
     #[arg(long, conflicts_with_all = ["preview", "apply", "show", "path", "include_setup"])]
     pub list: bool,
     /// Also remove repo-local setup entries (--git-hook, repo-local hooks files) through `setup`'s own removal plan.
+    #[arg(help = "Also remove repository setup entries", long_help)]
     #[arg(long)]
     pub include_setup: bool,
     /// Print JSON output.
     #[arg(long)]
     pub json: bool,
     /// Caller identity (defaults to this session / person).
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent or person making the request", long_help)]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     pub from: Option<String>,
 }
 

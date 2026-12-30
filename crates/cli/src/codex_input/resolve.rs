@@ -20,13 +20,16 @@ use std::path::PathBuf;
 #[derive(clap::Args)]
 pub struct Args {
     /// The managed Codex agent whose retained questions to review.
+    #[arg(help = "Managed Codex agent to inspect", long_help)]
     #[arg(long)]
     pub agent: String,
     /// The request to close, by its ID as the preview prints it (JSON: a
     /// number, or a quoted string). Leave out for a read-only preview.
+    #[arg(help = "ID of the request to close", long_help)]
     #[arg(long, requires_all = ["confirm", "note"])]
     pub request: Option<String>,
     /// The confirmation the preview printed for that request.
+    #[arg(help = "Confirmation from the preview", long_help)]
     #[arg(long, requires = "request")]
     pub confirm: Option<String>,
     /// Why it is closed, written to the journal.

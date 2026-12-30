@@ -16,13 +16,17 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 enum Command {
     /// List only metadata for the person's pending temporary reviews.
+    #[command(about = "List pending reviews without showing answers", long_about)]
     List,
     /// Cancel one temporary review without submitting an answer.
+    #[command(about = "Cancel a review without answering", long_about)]
     Cancel { review: String },
     /// Submit a complete JSON answer object from a pipe; values are never arguments.
+    #[command(about = "Read the complete JSON answer from a pipe", long_about)]
     Answer {
         review: String,
         /// Codex/model may retain or repeat the answers, including in ordinary output.
+        #[arg(help = "Codex may retain or repeat these answers", long_help)]
         #[arg(long)]
         acknowledge_provider_retention: bool,
     },
