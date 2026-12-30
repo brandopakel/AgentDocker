@@ -499,7 +499,10 @@ enum Msg {
     Pauses(Vec<agentdocker_core::Pause>),
     /// The pause or resume the person asked for a project, done or
     /// refused; the project says which form or control it answers.
-    Paused(PauseRequest, Result<(), String>),
+    Paused(
+        PauseRequest,
+        Result<Option<agentdocker_core::SendReadiness>, String>,
+    ),
     SessionLog(String, remote::Ask, Result<String, String>),
     Questions(Vec<Question>),
     SecretReviews(Vec<agentdocker_core::secret::SecretReview>),
@@ -1399,9 +1402,50 @@ impl App {
         self.say(reason);
     }
 
+    fn pause_readiness_notice(report: &agentdocker_core::SendReadiness) -> Option<String> {
+        if report.needs_attention == 0 {
+            return None;
+        }
+        if let [recipient] = report.details.as_slice()
+            && report.omitted() == 0
+        {
+            let action = recipient
+                .decision()
+                .and_then(|d| d.person_action(&recipient.runtime, &recipient.name))
+                .unwrap_or_else(|| recipient.hint().to_owned());
+            return Some(format!(
+                "Paused · {} ({}) — {}",
+                recipient.name,
+                recipient.label(),
+                action
+            ));
+        }
+        let names: Vec<String> = report
+            .details
+            .iter()
+            .take(3)
+            .map(|r| format!("{} ({})", r.name, r.label()))
+            .collect();
+        if names.is_empty() {
+            return Some(format!(
+                "Paused · {} sessions need input attention.",
+                report.needs_attention
+            ));
+        }
+        Some(format!(
+            "Paused · {} sessions need input attention: {}.",
+            report.needs_attention,
+            names.join(", ")
+        ))
+    }
+
     /// Responses identify the exact operation, not just the selected project.
     /// A delayed pause/resume completion must not consume a later draft or request.
-    fn complete_pause(&mut self, request: PauseRequest, result: Result<(), String>) {
+    fn complete_pause(
+        &mut self,
+        request: PauseRequest,
+        result: Result<Option<agentdocker_core::SendReadiness>, String>,
+    ) {
         let Some(control) = self.pause_states.get_mut(&request.project) else {
             return;
         };
@@ -1410,13 +1454,16 @@ impl App {
         }
         control.pending = None;
         match result {
-            Ok(()) => {
+            Ok(readiness) => {
                 control.error = None;
                 if request.action == PauseAction::Pause {
                     control.draft = None;
                 }
                 if control.draft.is_none() {
                     self.pause_states.remove(&request.project);
+                }
+                if let Some(notice) = readiness.as_ref().and_then(Self::pause_readiness_notice) {
+                    self.say(notice);
                 }
                 self.send(Cmd::Pauses);
             }
@@ -4554,7 +4601,7 @@ fn run(client: &Client, cmd: Cmd, asked: link::Connection) -> anyhow::Result<Opt
                 project: Some(request.project.clone()),
                 reason,
             }) {
-                Ok(Response::Pause { .. }) => Ok(()),
+                Ok(Response::Pause { readiness, .. }) => Ok(readiness),
                 Ok(other) => anyhow::bail!("{}", unexpected_reply(&other)),
                 Err(error) if error.downcast_ref::<RemoteError>().is_some() => {
                     Err(format!("{error:#}"))
@@ -4568,7 +4615,7 @@ fn run(client: &Client, cmd: Cmd, asked: link::Connection) -> anyhow::Result<Opt
                 from: agentdocker_core::HUMAN.into(),
                 project: Some(request.project.clone()),
             }) {
-                Ok(Response::Ok) => Ok(()),
+                Ok(Response::Ok) => Ok(None),
                 Ok(other) => anyhow::bail!("{}", unexpected_reply(&other)),
                 Err(error) if error.downcast_ref::<RemoteError>().is_some() => {
                     Err(format!("{error:#}"))
@@ -8110,16 +8157,16 @@ pub(crate) mod tests {
         let second = app.pause_states[&a].pending.clone().unwrap();
         assert_ne!(first.id, second.id);
         requests.try_iter().for_each(drop);
-        for result in [Ok(()), Err("late refusal".into())] {
+        for result in [Ok(None), Err("late refusal".into())] {
             app.complete_pause(first.clone(), result);
             assert_eq!(app.pause_states[&a].pending.as_ref(), Some(&second));
             assert!(app.pause_states[&a].error.is_none());
         }
         let mut wrong_action = second.clone();
         wrong_action.action = PauseAction::Resume;
-        app.complete_pause(wrong_action, Ok(()));
+        app.complete_pause(wrong_action, Ok(None));
         assert_eq!(app.pause_states[&a].pending.as_ref(), Some(&second));
-        app.complete_pause(second, Ok(()));
+        app.complete_pause(second, Ok(None));
         assert!(!app.pause_states.contains_key(&a));
         assert_eq!(
             app.pause_states[&b].draft.as_deref(),
@@ -8129,13 +8176,13 @@ pub(crate) mod tests {
         let _ = app.update(Message::ResumeProject(a.clone()));
         let resume = app.pause_states[&a].pending.clone().unwrap();
         requests.try_iter().for_each(drop);
-        app.complete_pause(resume.clone(), Ok(()));
+        app.complete_pause(resume.clone(), Ok(None));
         requests.try_iter().for_each(drop);
         let _ = app.update(Message::PauseStart(a.clone()));
         let _ = app.update(Message::PauseDraft(a.clone(), "new hold".into()));
         let _ = app.update(Message::PauseSubmit(a.clone()));
         let current = app.pause_states[&a].pending.clone();
-        app.complete_pause(resume, Ok(()));
+        app.complete_pause(resume, Ok(None));
         assert_eq!(app.pause_states[&a].pending, current);
         assert_eq!(app.pause_states[&a].draft.as_deref(), Some("new hold"));
     }

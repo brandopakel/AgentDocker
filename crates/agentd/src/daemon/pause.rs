@@ -10,7 +10,7 @@ const DOCUMENT: &str = "pause";
 /// Lifecycle notices accompany a committed project transition, never a generic
 /// send whose caller chose a control-looking message kind.
 pub(super) fn reserved_message_kind(kind: &str) -> bool {
-    matches!(kind, "pause" | "resume")
+    agentdocker_core::message::is_lifecycle_notice_kind(kind)
 }
 
 /// What a reason may be: enough to say why, not a document.
@@ -73,9 +73,15 @@ impl Daemon {
             closes: None,
         };
         match state.publish_with_channel(envelope, None, None, Some(transition)) {
-            Response::Sent { .. } => {
+            Response::Sent {
+                recipient_readiness,
+                ..
+            } => {
                 state.pauses.insert(project, pause.clone());
-                Response::Pause { pause }
+                Response::Pause {
+                    pause,
+                    readiness: recipient_readiness,
+                }
             }
             other => other,
         }
@@ -368,7 +374,7 @@ mod tests {
         })
         .await
         .expect("Bob entered the claim queue before the pause");
-        let Response::Pause { pause } = daemon
+        let Response::Pause { pause, .. } = daemon
             .handle(Request::Pause {
                 from: HUMAN.to_owned(),
                 project: Some(here.display().to_string()),
@@ -529,5 +535,93 @@ mod tests {
                 EventKind::ProjectResumed { project: p, .. } if *p == project)),
             "both announced"
         );
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_jump_ahead_of_queued_messages_and_report_recipient_readiness() {
+        let dir = TempDir::new().unwrap();
+        let here = dir.path().join("project");
+        std::fs::create_dir(&here).unwrap();
+        std::fs::write(here.join("Agentfile.toml"), "[project]\nname = \"App\"\n").unwrap();
+        let daemon =
+            Arc::new(Daemon::open(dir.path().join("state"), dir.path().join("sock")).unwrap());
+        let Response::Agent { .. } = daemon
+            .handle(Request::Me {
+                workdir: Some(here.clone()),
+            })
+            .await
+        else {
+            panic!("me")
+        };
+        let Response::Agent { agent: codex } = daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "codex".into(),
+                    runtime: "codex".into(),
+                    workdir: Some(here.clone()),
+                    ..Default::default()
+                },
+                pid: None,
+                session: None,
+            })
+            .await
+        else {
+            panic!("register codex")
+        };
+
+        for text in ["older-1", "older-2"] {
+            assert!(matches!(
+                daemon
+                    .handle(Request::Send {
+                        from: HUMAN.into(),
+                        to: codex.id.to_string(),
+                        kind: "chat".into(),
+                        payload: serde_json::json!({"text": text}),
+                        reply_to: None,
+                        links: Vec::new(),
+                        idempotency_key: None,
+                    })
+                    .await,
+                Response::Sent { .. }
+            ));
+        }
+
+        let Response::Pause { pause, readiness } = daemon
+            .handle(Request::Pause {
+                from: HUMAN.into(),
+                project: Some(here.display().to_string()),
+                reason: "stop right now".into(),
+            })
+            .await
+        else {
+            panic!("pause")
+        };
+        assert_eq!(pause.reason, "stop right now");
+        let readiness = readiness.expect("pause carries recipient readiness");
+        assert_eq!(readiness.recipients, 1);
+        assert_eq!(readiness.needs_attention, 1);
+        assert_eq!(readiness.details[0].agent, codex.id);
+
+        for response in [
+            daemon
+                .handle(Request::Inbox {
+                    agent: codex.id.to_string(),
+                    drain: false,
+                })
+                .await,
+            daemon
+                .handle(Request::DeliveryQueue {
+                    agent: codex.id.to_string(),
+                })
+                .await,
+        ] {
+            let Response::Messages { messages } = response else {
+                panic!("expected messages: {response:?}")
+            };
+            let kinds: Vec<&str> = messages.iter().map(|m| m.kind.as_str()).collect();
+            assert_eq!(kinds, vec!["pause", "chat", "chat"]);
+            assert_eq!(messages[1].payload["text"], "older-1");
+            assert_eq!(messages[2].payload["text"], "older-2");
+        }
     }
 }

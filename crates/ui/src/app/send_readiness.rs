@@ -282,6 +282,36 @@ impl App {
                 .into(),
             );
         }
+        if let Fix::InterruptTurn {
+            key: interrupt_key,
+            attach_command,
+        } = &decision.fix
+        {
+            let notice = agentdocker_core::readiness::interrupt_turn_notice(
+                interrupt_key,
+                attach_command.as_deref(),
+                &agent.spec.name,
+            );
+            if attach_command.is_some() {
+                return Some(
+                    row![
+                        small(notice, c).width(Fill),
+                        action(
+                            format!("interrupt-attach-{key}-{}", agent.id),
+                            "Attach",
+                            self.link
+                                .is_up()
+                                .then(|| Message::Attach(agent.id.to_string())),
+                            false,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                    .into(),
+                );
+            }
+            return Some(small(notice, c).into());
+        }
         let hint = small(
             agentdocker_core::readiness::fix_notice(&decision)
                 .unwrap_or_else(|| decision.hint().to_owned()),
