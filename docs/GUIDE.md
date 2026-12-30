@@ -1260,9 +1260,9 @@ Pass `verbose: true` for the whole record.
 
 A runtime is listed as `supported` in `agentdocker runtimes` and on the desktop app's Tools page only when it passes every capability in the conformance list: discovery, setup and exact removal, self-registration, model report, roles, edit leases, mid-turn messages, idle wake (woken while idle with no typed line and no time or wake-count limit to mind), managed launch with an initial prompt, truthful status in `ps` and the app, and resume own record (resuming an ended conversation returns to the same agent record). A tool with a partial integration is listed as `partial` together with the exact capabilities it lacks; tools AgentDocker only inventories on the machine read `none`.
 
-Queued messages reach a running session between tools or turns. A starting or resumed session gets the journal since its cursor.
+Mid-turn messages means that queued messages reach a running session between tools or turns without waiting for the person's next prompt, and that a starting or resumed session gets the journal since its cursor.
 
-Check two things for each runtime. Under messages mid-turn, start or resume a session and check that it gets the journal since its cursor once. Under edit leases, have the session read a file, change it from another session without committing, and check that the first session is told to read it again before it can edit. Record which reads and edits the tool exposes to its hooks.
+Check two things for each runtime. Under mid-turn messages, start or resume a session and check that it gets the journal since its cursor once. Under edit leases, have the session read a file, change it from another session without committing, and check that the first session is told to read it again before it can edit. Record which reads and edits the tool exposes to its hooks.
 
 | Runtime | Support tier | Missing capabilities |
 |---|---|---|
