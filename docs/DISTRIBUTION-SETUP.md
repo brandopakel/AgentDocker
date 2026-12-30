@@ -219,6 +219,15 @@ on a branch with a stable version and select `stable_mac_check`. The read-only
 jobs package both Mac targets with no credentials and print the manifests.
 They do not publish files.
 
+Run **Clean Mac install** from main with the latest prerelease tag before
+tagging a stable release. After publishing and updating the tap, run it again
+with the stable tag and `formula` selected. Both Mac jobs require Gatekeeper
+assessments to be enabled. They check for quarantine marks on the installed
+files and links, verify the version, and capture the app window after 15
+seconds. A separate copy marked as a browser download must be rejected.
+If a runner cannot show a window, the check fails and the launch needs a
+manual check on a Mac.
+
 Disk-image creation allows at most three attempts when `hdiutil` exits 1 with
 the exact `create failed - Resource busy` diagnostic, waiting two then four
 seconds. Each creation attempt and final image verification has a 180-second

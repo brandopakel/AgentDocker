@@ -937,7 +937,7 @@ fn run_with_home(
     let official = official_ad_hoc(&feed_url, &release);
     ensure!(
         release.signing != "ad-hoc" || options.local_preview || official,
-        "an ad hoc Mac app outside the official stable feed requires --local-preview"
+        "an ad hoc Mac app outside the official stable feed requires --local-preview; nothing installed"
     );
     // Download once per version; a complete, matching archive is reused.
     layout.ensure_root()?;

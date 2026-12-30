@@ -1447,7 +1447,7 @@ fn inspect_with_signing(
     if let Some(signing) = expected_signing {
         ensure!(
             value["signing"] == signing,
-            "the Mac app's signing policy does not match the feed"
+            "the Mac app's signing policy does not match the feed; nothing installed"
         );
     }
     let target = value["target"].as_str().context("missing desktop target")?;
