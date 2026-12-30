@@ -497,7 +497,10 @@ pub(super) async fn run(client: &Client) -> Result<()> {
             })??;
         return Ok(());
     }
-    let deadline = tokio::time::Instant::now() + budget;
+    let start = tokio::time::Instant::now();
+    let deadline = start + budget;
+    let delivery_deadline = deadline.max(start + budgets.pre_tool_write);
+    let mut final_deadline = deadline;
     let mut emission_agent = None;
     // A terminal conversation's hooks deliver through its queue directly: the
     // native receiver proves its hooks descend from the terminal, and these
@@ -509,9 +512,14 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     let mut shared = None;
     // The record a root prompt's model is reported for, once delivered.
     let mut reporting = None;
+    // Populated when a bound native receiver is ready on a root Pre/PostToolUse,
+    // so coordination and the receiver's queue peek stay inside the 1 s ceiling
+    // and extend to `delivery_deadline` only once a candidate message exists.
+    let mut native_hook_agent = None;
     let ran = tokio::time::timeout_at(deadline, async {
         let checkout = input.cwd.canonicalize()?;
-        let native = crate::mcp::native_identity::Context::from_host(pid, checkout.clone(), &table)?;
+        let native =
+            crate::mcp::native_identity::Context::from_host(pid, checkout.clone(), &table)?;
         let agent = if let Some(context) = native {
             shared = context.shared_profile().map(std::path::Path::to_path_buf);
             let meta = json!({"threadId":input.session_id, "sessionId":input.session_id});
@@ -540,14 +548,19 @@ pub(super) async fn run(client: &Client) -> Result<()> {
             if keyed && agent.keyed_only() {
                 report_keyed(&client, &input, agent, observed_at).await?
             } else {
-                let owner = agent.pid.context("native hook binding lacks a terminal PID")?;
-                let birth = agent.process_started_at.context("native hook binding lacks a process birth")?;
+                let owner = agent
+                    .pid
+                    .context("native hook binding lacks a terminal PID")?;
+                let birth = agent
+                    .process_started_at
+                    .context("native hook binding lacks a process birth")?;
                 finish_report(&client, &input, agent, &checkout, owner, birth, observed_at).await?
             }
         } else {
             ensure!(
-                table.iter().find(|p| p.pid == pid).is_some_and(|p|
-                    agentdocker_host::procinfo::runtime_of(&p.argv) == Some("codex")),
+                table.iter().find(|p| p.pid == pid).is_some_and(|p| {
+                    agentdocker_host::procinfo::runtime_of(&p.argv) == Some("codex")
+                }),
                 "Codex hook host has no supported native binding"
             );
             report(&client, &input, pid, started_at, observed_at).await?
@@ -611,20 +624,21 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                     (prepare(&client, &input, agent.id.to_string()).await, false)
                 }
             }
-            Some(agent) => match crate::codex_input::external::ensure_started(&client, &agent).await
-            {
-                Ok(true) => {
-                    let context = crate::codex_input::external::hooks::context(&agent, &input.hook_event_name, &input.session_id, deadline).await?;
-                    (Ok(Delivery { output: context.map_or_else(|| json!({}), |text| json!({"hookSpecificOutput": {
-                        "hookEventName": input.hook_event_name, "additionalContext": text
-                    }})), acknowledgement: None, continuation: None, told: None }), true)
-                },
-                Ok(false) => (prepare(&client, &input, agent.id.to_string()).await, false),
-                Err(error) => {
-                    eprintln!("Native Codex input could not start: {error}");
-                    (prepare(&client, &input, agent.id.to_string()).await, false)
+            Some(agent) => {
+                match crate::codex_input::external::ensure_started(&client, &agent).await {
+                    Ok(true) => {
+                        if matches!(input.hook_event_name.as_str(), "PreToolUse" | "PostToolUse") {
+                            native_hook_agent = Some(agent);
+                        }
+                        (Ok(Delivery::empty()), true)
+                    }
+                    Ok(false) => (prepare(&client, &input, agent.id.to_string()).await, false),
+                    Err(error) => {
+                        eprintln!("Native Codex input could not start: {error}");
+                        (prepare(&client, &input, agent.id.to_string()).await, false)
+                    }
                 }
-            },
+            }
             None => (Ok(Delivery::empty()), false),
         };
         let delivery = delivery?;
@@ -645,19 +659,17 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         };
         match starting {
             // No path answers a session start with anything of its own.
-            Some(agent) if delivery.is_empty() => Ok(session_start_with_channel(
-                &client,
-                &input,
-                &agent,
-                has_unreported_channel,
-            )
-            .await),
+            Some(agent) if delivery.is_empty() => {
+                Ok(
+                    session_start_with_channel(&client, &input, &agent, has_unreported_channel)
+                        .await,
+                )
+            }
             _ => Ok(delivery),
         }
     })
     .await;
-    let flush_deadline = budgets.stdout_deadline(deadline);
-    let delivery = match ran {
+    let mut delivery = match ran {
         Ok(Ok(delivery)) => delivery,
         Ok(Err(err)) if crate::client::is_start_timed_out(&err) && !write_paths.is_empty() => {
             eprintln!("agentdocker hook codex (PreToolUse): {err:#}; denying write for retry");
@@ -667,7 +679,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                 continuation: None,
                 told: None,
             };
-            return deliver(&client, None, denied, 1, flush_deadline).await;
+            return deliver(&client, None, denied, 1, budgets.stdout_deadline(deadline)).await;
         }
         Err(_) if !write_paths.is_empty() => {
             eprintln!(
@@ -680,7 +692,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                 continuation: None,
                 told: None,
             };
-            return deliver(&client, None, denied, 1, flush_deadline).await;
+            return deliver(&client, None, denied, 1, budgets.stdout_deadline(deadline)).await;
         }
         Ok(Err(err)) => return Err(err),
         Err(_) => {
@@ -690,6 +702,26 @@ pub(super) async fn run(client: &Client) -> Result<()> {
             ));
         }
     };
+    if let Some(agent) = native_hook_agent {
+        let context = crate::codex_input::external::hooks::context(
+            &agent,
+            &input.hook_event_name,
+            &input.session_id,
+            deadline,
+            delivery_deadline,
+        )
+        .await?;
+        if let Some(text) = context {
+            final_deadline = delivery_deadline;
+            delivery.output = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": input.hook_event_name,
+                    "additionalContext": text
+                }
+            });
+        }
+    }
+    let flush_deadline = budgets.stdout_deadline(final_deadline);
     let delivered = deliver(
         &client,
         emission_agent.as_deref(),

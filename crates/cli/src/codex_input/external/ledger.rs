@@ -562,6 +562,32 @@ impl Ledger {
         self.save(next)
     }
 
+    /// Clear an idle native-queue attempt (`Phase::Queued`) only after
+    /// `thread/queue/delete` confirmed the provider removed `queued_id` before
+    /// any turn consumed it, while the message remains in `agentd`'s inbox.
+    pub fn clear_preempted_queued_attempt(&mut self, queued_id: &str) -> Result<()> {
+        ensure!(
+            self.phase() == Phase::Queued,
+            "only an unconsumed native-queue attempt can be preempted"
+        );
+        let attempt = self
+            .record
+            .attempt
+            .as_ref()
+            .context("no native-queue attempt to preempt")?;
+        ensure!(
+            attempt.queued.as_deref() == Some(queued_id)
+                && attempt.hook.is_none()
+                && attempt.receipt.is_none()
+                && attempt.start.is_none()
+                && attempt.steer.is_none(),
+            "native-queue attempt changed before preemption completed"
+        );
+        let mut next = self.record.clone();
+        next.attempt = None;
+        self.save(next)
+    }
+
     /// Reserve a single hook offer before removing native input or writing output.
     /// Even a lost response is retained for receipt lookup, never blindly repeated.
     pub fn offer_hook(

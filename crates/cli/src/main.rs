@@ -6323,7 +6323,7 @@ async fn run() -> Result<()> {
                 let Some(reason) = args.reason else {
                     bail!("give a reason, or --lift or --list");
                 };
-                if let Response::Pause { pause } = client
+                if let Response::Pause { pause, readiness } = client
                     .call(&Request::Pause {
                         from,
                         project,
@@ -6336,6 +6336,9 @@ async fn run() -> Result<()> {
                         "Paused: {}. Agents take no new leases until `agentdocker pause --project {} --lift`.",
                         pause.reason, pause.project
                     );
+                    if let Some(readiness) = &readiness {
+                        format::send_readiness(readiness);
+                    }
                 }
             }
         }

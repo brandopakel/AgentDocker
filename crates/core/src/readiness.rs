@@ -177,6 +177,13 @@ pub enum Fix {
     },
     /// A person can arm the current session's turn-end hook without a restart.
     ArmStandby { command: String },
+    /// Interrupt the session's active turn in its terminal so queued messages
+    /// or a pause/resume notice arrive right away.
+    InterruptTurn {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach_command: Option<String>,
+    },
     /// Nothing to do, or nothing here can do it.
     None,
     /// A fix from a newer daemon.
@@ -238,6 +245,19 @@ impl<'de> Deserialize<'de> for Fix {
                 Some("arm_standby") => field("command")
                     .filter(|command| repairs::valid_standby_command(command))
                     .map_or(Self::Other, |command| Self::ArmStandby { command }),
+                Some("interrupt_turn") => {
+                    let attach_command = match value.get("attach_command") {
+                        None | Some(serde_json::Value::Null) => Some(None),
+                        Some(_) => field("attach_command").map(Some),
+                    };
+                    match (field("key"), attach_command) {
+                        (Some(key), Some(attach_command)) => Self::InterruptTurn {
+                            key,
+                            attach_command,
+                        },
+                        _ => Self::Other,
+                    }
+                }
                 Some("none") => Self::None,
                 _ => Self::Other,
             },
@@ -392,6 +412,26 @@ pub fn claude_prompt_notice(attach_command: &str) -> String {
     format!(
         "The session is waiting for you to accept Claude's prompt; {attach_command} takes you to it; Ctrl-] leaves it running."
     )
+}
+
+/// The `Fix::InterruptTurn` for `agent`, naming `Esc` and carrying
+/// `agentdocker attach <name>` when the session runs on an attachable
+/// daemon-owned PTY.
+pub fn interrupt_turn_fix(agent: &AgentRecord) -> Fix {
+    Fix::InterruptTurn {
+        key: "Esc".to_owned(),
+        attach_command: can_attach(agent).then(|| attach_command(agent)),
+    }
+}
+
+/// The single instruction for ending a running turn so queued messages or a
+/// lifecycle notice arrive at once, shared across `ps`, the desktop app and
+/// `agentdocker pause`.
+pub fn interrupt_turn_notice(key: &str, attach_command: Option<&str>, name: &str) -> String {
+    match attach_command {
+        Some(command) => format!("{command}, then press {key}"),
+        None => format!("Press {key} in {name}'s terminal: its turn ends and the message arrives"),
+    }
 }
 
 /// The one-line message shown when another live process attempts to resume a
@@ -865,6 +905,20 @@ impl Decision {
                 "Attach to accept Claude's prompt; Ctrl-] leaves it running."
             }
             (
+                Fix::InterruptTurn {
+                    attach_command: Some(_),
+                    ..
+                },
+                _,
+            ) => "Attach, then press Esc to end its turn.",
+            (
+                Fix::InterruptTurn {
+                    attach_command: None,
+                    ..
+                },
+                _,
+            ) => "Press Esc in its terminal: its turn ends and the message arrives.",
+            (
                 Fix::StartLiveChannel {
                     standby_bound_secs: Some(_),
                     ..
@@ -931,6 +985,10 @@ impl Decision {
             Fix::ReviewDelivery => "Review its delivery in AgentDocker before reconnecting it.".into(),
             Fix::TypeFirstPrompt => "Type \"ready\" in its terminal to run its first turn so its hooks register and its standby can listen.".into(),
             Fix::Attach { command } => claude_prompt_notice(command),
+            Fix::InterruptTurn {
+                key,
+                attach_command,
+            } => interrupt_turn_notice(key, attach_command.as_deref(), name),
             Fix::StartLiveChannel { command, .. } => format!(
                 "After saving work and exiting it, run this in a terminal: {command}."
             ),
@@ -2323,5 +2381,66 @@ mod tests {
         ended.status = AgentStatus::Exited { code: Some(0) };
         assert_eq!(first_turn_notice(&ended, now, false), None);
         assert!(!is_deaf_typed_launch(&ended, &decide(&ended, now, None)));
+    }
+
+    #[test]
+    fn interrupt_turn_fix_renders_approved_managed_and_terminal_words_and_roundtrips() {
+        let now = born();
+        let mut managed = AgentRecord::new(
+            AgentSpec {
+                name: "codex-1".into(),
+                runtime: "codex".into(),
+                tty: true,
+                ..Default::default()
+            },
+            true,
+            now,
+        );
+        managed.status = AgentStatus::Running;
+        let managed_fix = interrupt_turn_fix(&managed);
+        assert_eq!(
+            managed_fix,
+            Fix::InterruptTurn {
+                key: "Esc".into(),
+                attach_command: Some("agentdocker attach codex-1".into()),
+            }
+        );
+        let managed_decision = Decision {
+            state: State::WaitsForPrompt,
+            fix: managed_fix.clone(),
+        };
+        assert_eq!(
+            managed_decision
+                .person_action("codex", "codex-1")
+                .as_deref(),
+            Some("agentdocker attach codex-1, then press Esc")
+        );
+        let encoded = serde_json::to_value(&managed_fix).unwrap();
+        assert_eq!(encoded["kind"], "interrupt_turn");
+        assert_eq!(serde_json::from_value::<Fix>(encoded).unwrap(), managed_fix);
+
+        let mut terminal = managed.clone();
+        terminal.managed = false;
+        let terminal_fix = interrupt_turn_fix(&terminal);
+        let terminal_decision = Decision {
+            state: State::WaitsForPrompt,
+            fix: terminal_fix.clone(),
+        };
+        assert_eq!(
+            terminal_decision
+                .person_action("codex", "codex-1")
+                .as_deref(),
+            Some("Press Esc in codex-1's terminal: its turn ends and the message arrives")
+        );
+        assert_eq!(
+            serde_json::from_value::<Fix>(serde_json::to_value(&terminal_fix).unwrap()).unwrap(),
+            terminal_fix
+        );
+        // Malformed or unknown payloads fall back to Fix::Other without failing decode.
+        assert_eq!(
+            serde_json::from_value::<Fix>(serde_json::json!({"kind": "interrupt_turn", "key": ""}))
+                .unwrap(),
+            Fix::Other
+        );
     }
 }

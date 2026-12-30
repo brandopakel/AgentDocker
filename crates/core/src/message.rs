@@ -129,6 +129,44 @@ impl Envelope {
             links: Vec::new(),
         }
     }
+
+    /// Whether this envelope is a committed project lifecycle notice (`pause`
+    /// or `resume`), reserved for the daemon's own transitions.
+    pub fn is_lifecycle_notice(&self) -> bool {
+        is_lifecycle_notice_kind(&self.kind)
+    }
+}
+
+/// Whether `kind` is one of the reserved project lifecycle message kinds.
+pub fn is_lifecycle_notice_kind(kind: &str) -> bool {
+    matches!(kind, "pause" | "resume")
+}
+
+/// Order an agent's queued messages for delivery or reading: committed project
+/// lifecycle notices (`pause`, `resume`) come first in their own arrival order
+/// and are never gated behind an answer held for a waiting `ask`, followed by
+/// ordinary messages in arrival order up to (and excluding) the first held
+/// answer and everything queued behind it.
+pub fn order_inbox_for_read<'a>(
+    queue: impl IntoIterator<Item = &'a Envelope>,
+    mut is_held_answer: impl FnMut(&MessageId) -> bool,
+) -> Vec<Envelope> {
+    let mut lifecycle = Vec::new();
+    let mut ordinary = Vec::new();
+    let mut blocked_by_held = false;
+    for envelope in queue {
+        if envelope.is_lifecycle_notice() {
+            lifecycle.push(envelope.clone());
+        } else if !blocked_by_held {
+            if is_held_answer(&envelope.id) {
+                blocked_by_held = true;
+            } else {
+                ordinary.push(envelope.clone());
+            }
+        }
+    }
+    lifecycle.extend(ordinary);
+    lifecycle
 }
 
 /// The runtime of the agent that is a person rather than a program, and
@@ -2185,6 +2223,64 @@ mod form_tests {
             }
             .to_string(),
             "answer:Deny"
+        );
+    }
+
+    #[test]
+    fn lifecycle_notices_precede_ordinary_messages_and_pass_held_answers() {
+        let now = Utc::now();
+        let make = |kind: &str, text: &str| {
+            Envelope::new(
+                "user",
+                Destination::parse("codex"),
+                kind,
+                serde_json::json!({"text": text}),
+                None,
+                now,
+            )
+        };
+        let first_chat = make("chat", "first");
+        let held_answer = make("answer", "held");
+        let later_chat = make("chat", "behind-held");
+        let pause = make("pause", "Pause: stop");
+        let resume = make("resume", "Resume: carry on.");
+
+        let queue = [
+            first_chat.clone(),
+            held_answer.clone(),
+            later_chat.clone(),
+            pause.clone(),
+            resume.clone(),
+        ];
+
+        // With `held_answer` held for a waiting `ask`, `pause` and `resume`
+        // come first in their own arrival order and pass the held answer,
+        // `first_chat` stays ahead of the held answer, and `held_answer` plus
+        // `later_chat` behind it wait until the `ask` settles.
+        let ordered = order_inbox_for_read(&queue, |id| id == &held_answer.id);
+        let ids: Vec<&str> = ordered.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                pause.id.as_str(),
+                resume.id.as_str(),
+                first_chat.id.as_str(),
+            ]
+        );
+
+        // Once the held answer is released, ordinary messages keep their exact
+        // FIFO order behind the lifecycle notices.
+        let released = order_inbox_for_read(&queue, |_| false);
+        let released_ids: Vec<&str> = released.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            released_ids,
+            vec![
+                pause.id.as_str(),
+                resume.id.as_str(),
+                first_chat.id.as_str(),
+                held_answer.id.as_str(),
+                later_chat.id.as_str(),
+            ]
         );
     }
 }

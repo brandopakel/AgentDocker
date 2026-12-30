@@ -3197,6 +3197,211 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_retained_lifecycle_pause_behind_older_chats_is_accepted_as_the_pending_head() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let Response::Agent { agent: person } = daemon
+            .handle(Request::Me {
+                workdir: Some(project.clone()),
+            })
+            .await
+        else {
+            panic!("me")
+        };
+        let mut spec = AgentSpec {
+            name: "receiver".into(),
+            runtime: "codex".into(),
+            workdir: Some(project.clone()),
+            ..Default::default()
+        };
+        spec.labels.insert("session_id".into(), "sess-pause".into());
+        let Response::Agent { agent: receiver } = daemon
+            .handle(Request::Register {
+                spec,
+                pid: Some(std::process::id()),
+                session: None,
+            })
+            .await
+        else {
+            panic!("register receiver")
+        };
+        let first = peer(&daemon, "first").await;
+        let second = peer(&daemon, "second").await;
+        assert!(matches!(
+            daemon
+                .handle(bind(&receiver, "sess-pause", me(), TOKEN))
+                .await,
+            Response::InputBound { .. }
+        ));
+
+        let chat_one = send(&daemon, &first, &receiver, "chat one").await;
+        let chat_two = send(&daemon, &second, &receiver, "chat two").await;
+        let chat_three = send(&daemon, &second, &receiver, "chat three").await;
+        assert!(matches!(
+            daemon
+                .handle(Request::Pause {
+                    from: agentdocker_core::HUMAN.into(),
+                    project: Some(project.display().to_string()),
+                    reason: "hold work".into(),
+                })
+                .await,
+            Response::Pause { .. }
+        ));
+
+        let pause_id = {
+            let state = lock(&daemon.state);
+            let raw: Vec<_> = state.inboxes[&receiver.id]
+                .iter()
+                .map(|m| (m.kind.clone(), m.id.clone()))
+                .collect();
+            assert_eq!(raw.len(), 4);
+            assert_eq!(raw[0], ("chat".into(), chat_one.clone()));
+            assert_eq!(raw[1], ("chat".into(), chat_two.clone()));
+            assert_eq!(raw[2], ("chat".into(), chat_three.clone()));
+            assert_eq!(raw[3].0, "pause");
+            raw[3].1.clone()
+        };
+
+        let birth = receiver.process_started_at.unwrap();
+        let base_at = Utc::now() - chrono::Duration::seconds(5);
+        let mut step = 0_i64;
+        let mut report = |report| {
+            step += 1;
+            Request::ReportInput {
+                agent: receiver.id.to_string(),
+                process_started_at: birth,
+                observed_at: base_at + chrono::Duration::milliseconds(step),
+                report,
+                token: Some(TOKEN.into()),
+            }
+        };
+
+        // Neither the ordered head (`pause_id`) nor the first deliverable
+        // ordinary message (`chat_one`): must be refused as `Invalid`.
+        for non_head in [&chat_two, &chat_three] {
+            assert!(matches!(
+                daemon
+                    .handle(report(InputReport::Paused {
+                        reason: "provider unloaded".into(),
+                        retained: Some(non_head.clone()),
+                    }))
+                    .await,
+                Response::Error {
+                    code: ErrorCode::Invalid,
+                    ..
+                }
+            ));
+        }
+
+        // Reverse race: `chat_one` was already offered (`HookOffered`) before
+        // `pause` arrived and moved ahead of it in `order_inbox_for_read`.
+        // Reporting `Paused { retained: Some(chat_one) }` must still succeed.
+        let accepted_ordinary = daemon
+            .handle(report(InputReport::Paused {
+                reason: "provider unloaded after offering chat_one".into(),
+                retained: Some(chat_one.clone()),
+            }))
+            .await;
+        assert!(
+            matches!(accepted_ordinary, Response::Ok),
+            "{accepted_ordinary:?}"
+        );
+        {
+            let state = lock(&daemon.state);
+            let delivery = state
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .input_delivery
+                .as_ref()
+                .unwrap();
+            assert!(delivery.paused);
+            let retained = delivery.retained_for(Some(birth)).unwrap();
+            assert_eq!(retained.message, chat_one);
+            assert_eq!(retained.from, first.id.to_string());
+        }
+        assert!(matches!(
+            daemon
+                .handle(Request::ProviderInbox {
+                    agent: receiver.id.to_string(),
+                    acknowledge: vec![chat_one],
+                    token: Some(TOKEN.into()),
+                })
+                .await,
+            Response::InputBatch { .. }
+        ));
+        assert!(matches!(
+            daemon.handle(report(InputReport::Ready)).await,
+            Response::Ok
+        ));
+
+        // Now `[pause_id, chat_two, chat_three]` remain: `chat_three` is still
+        // rejected, while retaining the lifecycle-ordered `pause_id` head
+        // succeeds and records provider-paused delivery state.
+        assert!(matches!(
+            daemon
+                .handle(report(InputReport::Paused {
+                    reason: "provider unloaded".into(),
+                    retained: Some(chat_three),
+                }))
+                .await,
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
+        let accepted = daemon
+            .handle(report(InputReport::Paused {
+                reason: "provider unloaded".into(),
+                retained: Some(pause_id.clone()),
+            }))
+            .await;
+        assert!(matches!(accepted, Response::Ok), "{accepted:?}");
+        {
+            let state = lock(&daemon.state);
+            let delivery = state
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .input_delivery
+                .as_ref()
+                .unwrap();
+            assert!(delivery.paused);
+            let retained = delivery.retained_for(Some(birth)).unwrap();
+            assert_eq!(retained.message, pause_id);
+            assert_eq!(retained.from, person.id.to_string());
+        }
+
+        // After the retained `pause` is acknowledged and cleared, `chat_two`
+        // becomes the pending head again.
+        assert!(matches!(
+            daemon
+                .handle(Request::ProviderInbox {
+                    agent: receiver.id.to_string(),
+                    acknowledge: vec![pause_id],
+                    token: Some(TOKEN.into()),
+                })
+                .await,
+            Response::InputBatch { .. }
+        ));
+        assert!(matches!(
+            daemon.handle(report(InputReport::Ready)).await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            daemon
+                .handle(report(InputReport::Paused {
+                    reason: "provider unloaded again".into(),
+                    retained: Some(chat_two),
+                }))
+                .await,
+            Response::Ok
+        ));
+    }
+
     /// A controller binds once, binds again as a no-op, reads the queue
     /// with the messages a hook had already been offered flagged, and from
     /// then on legacy readers are told the input is owned, except for the
