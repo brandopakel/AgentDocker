@@ -195,6 +195,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     concurrency:
       group: release-publication
       cancel-in-progress: false
@@ -220,7 +222,8 @@ jobs:
         with:
           name: formula
           path: dist
-      - name: Publish verified artifacts
+      - name: Check staged files and refuse an already published release
+        id: staged
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -229,6 +232,20 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft > release.json; then
             python3 -c 'import json; assert json.load(open("release.json"))["isDraft"], "refusing to replace a published release"'
           else
+            echo "create_draft=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Attest the checked files before changing the draft
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+          create-storage-record: false
+      - name: Publish verified artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          CREATE_DRAFT: ${{ steps.staged.outputs.create_draft }}
+        run: |
+          if [[ "$CREATE_DRAFT" == true ]]; then
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --draft
           fi
           gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber

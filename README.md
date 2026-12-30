@@ -173,6 +173,14 @@ input and live daemon replacement are experimental.
 [The trial requirements](docs/LOCAL-TRIAL.md#stage-5--other-machines-and-systems)
 distinguish a preview from completed platform acceptance.
 
+The release workflow attaches a build provenance attestation to every archive it
+publishes.
+`gh attestation verify <archive> --repo brandopakel/AgentDocker --signer-workflow brandopakel/AgentDocker/.github/workflows/release.yml`
+confirms that an archive was built from this repository by that workflow; an
+older archive without one fails the check. The SHA-256 file beside an archive is
+published from the same place as the archive, so it catches a damaged download,
+not a replaced one.
+
 End users download native executables; Rust build caches are development files.
 CLI/daemon tarballs are separate from self-contained desktop archives, with no
 duplicate app copy in the CLI download. Packaging enforces a 100 MiB desktop

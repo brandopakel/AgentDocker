@@ -157,6 +157,26 @@ class DesktopRelease(unittest.TestCase):
         self.assertIsNotNone(matrix)
         self.assertCountEqual(RELEASE.CLI_TARGETS, [job["target"] for job in json.loads(matrix[1])])
 
+    def test_only_the_publisher_attests_the_checked_files_before_upload(self):
+        workflows = ROOT / ".github/workflows"
+        release = (workflows / "release.yml").read_text()
+        # Delimit the job by indentation, without adding a YAML dependency.
+        before, jobs = release.split("\n  publish:\n", 1)
+        publish, after = re.split(r"^  [\w-]+:\s*$", jobs, maxsplit=1, flags=re.MULTILINE)
+        restricted = ("id-token: write", "attestations: write", "actions/attest@")
+        for item in restricted:
+            self.assertEqual(publish.count(item), 1)
+            self.assertNotIn(item, before + after)
+            for manual in ("desktop.yml", "mac-install.yml"):
+                self.assertNotIn(item, (workflows / manual).read_text())
+        pin = "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
+        attest = publish.index(pin)
+        self.assertIn("subject-path: 'dist/*'", publish[attest:].split("      - name:", 1)[0])
+        self.assertNotIn("continue-on-error", publish)
+        self.assertLess(publish.index('check-assets --tag "$RELEASE_TAG" --directory dist'), attest)
+        for mutation in ("gh release create", "gh release upload", "gh release edit"):
+            self.assertLess(attest, publish.index(mutation))
+
     def test_staged_files_and_draft_match_each_release_channel(self):
         self.release_assets()
         for target in RELEASE.CLI_TARGETS:

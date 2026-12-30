@@ -36,6 +36,14 @@ A channel with nothing published (404) is reported as `published: false`, not
 as a failure. Prereleases leave the stable latest-release endpoint and Homebrew
 tap unchanged; older maintenance releases cannot move either backwards.
 
+The release workflow attaches a build provenance attestation to every archive it
+publishes.
+`gh attestation verify <archive> --repo brandopakel/AgentDocker --signer-workflow brandopakel/AgentDocker/.github/workflows/release.yml`
+confirms that an archive was built from this repository by that workflow; an
+older archive without one fails the check. The SHA-256 file beside an archive is
+published from the same place as the archive, so it catches a damaged download,
+not a replaced one.
+
 Assets are uploaded to a draft before publication. An upload failure leaves the
 draft for a retry; an already published release is refused. Create releases
 through the workflow, or leave a manually created release as a draft for it to
