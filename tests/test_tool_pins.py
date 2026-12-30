@@ -276,7 +276,12 @@ def pins():
     found = {}
     for line in (ROOT / "scripts/tool_pins.txt").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
-            tool, version = line.split()
+            tool, version, *digest = line.split()
+            if tool == "cargo-deny":
+                if len(digest) != 1 or not re.fullmatch(r"[0-9a-f]{64}", digest[0]):
+                    raise ValueError("cargo-deny needs the Linux release archive's SHA-256")
+            elif digest:
+                raise ValueError(f"unexpected pin fields for {tool}")
             found[tool] = version
     return found
 
@@ -296,6 +301,21 @@ class ToolPins(unittest.TestCase):
 
     def workflows(self):
         return {place.name: place.read_text() for place in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+
+    def test_dependency_policy_checks_the_pinned_archive_and_both_lockfiles(self):
+        workflow = self.workflows()["ci.yml"]
+        job, = (lines for name, _, _, lines in workflow_jobs(workflow) if name == "dependencies")
+        policy = tomllib.loads((ROOT / ".config/agentdocker/gate.toml").read_text())
+        name, = (line.removeprefix("name: ") for column, line, _ in rows(job)
+                 if column == 4 and line.startswith("name: "))
+        self.assertIn(name, policy["required_checks"])
+        self.assertIn('== "cargo-deny"', job)
+        self.assertIn("scripts/tool_pins.txt", job)
+        self.assertLess(job.index('echo "$digest  $archive" | sha256sum --check'), job.index("tar -xzf"))
+        self.assertIn("for manifest in Cargo.toml fuzz/Cargo.toml", job)
+        self.assertIn('--manifest-path "$manifest" --locked --all-features', job)
+        self.assertIn("--deny license-not-encountered advisories licenses", job)
+        self.assertRegex(job, r"uses: actions/dependency-review-action@[a-f0-9]{40}\b")
 
     def toolchain_file(self):
         pinned = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]

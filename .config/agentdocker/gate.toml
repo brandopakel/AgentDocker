@@ -3,6 +3,7 @@
 # so an unmerged pull request cannot waive its own checks.
 required_checks = [
   "documentation is current",
+  "dependency policy",
   "fmt + clippy + test (ubuntu-latest)",
   "fmt + clippy + test (macos-latest)",
 ]

@@ -100,6 +100,45 @@ read-only receipt queries: Python read-ahead must not hide a complete queued
 response from the next file-descriptor readiness check. Its model endpoint is a
 loopback fixture, so it does not establish real-account acceptance.
 
+## Dependency policy
+
+The `dependency policy` job in `ci.yml` checks the workspace and the separate
+fuzz workspace on pull requests and pushes to main or a batch branch.
+CI checks the Linux archive against the SHA-256 in `scripts/tool_pins.txt`
+before running cargo-deny. To reproduce the checks from source, run
+
+```sh
+cargo install --locked cargo-deny --version 0.22.3
+for manifest in Cargo.toml fuzz/Cargo.toml; do
+  cargo deny --manifest-path "$manifest" --locked --all-features \
+    --config "$(dirname "$manifest")/deny.toml" check --warn unmaintained \
+    --deny license-not-encountered advisories licenses || exit 1
+done
+```
+
+Each graph includes development dependencies and all target platforms.
+A vulnerability or soundness advisory fails the job. Unmaintained and
+yanked crates produce warnings. A missing advisory database or failed
+refresh stops the check. A new RustSec advisory can turn a previously
+green build red without a lockfile change. If a push check on main fails,
+fix it forward and use `agentdocker gate <PR> --repair <run-id>` for the
+pull request that fixes that failure.
+
+The dependency's licence expression must be satisfied by the allowlist in
+the adjacent `deny.toml`. An unlicensed crate, a required licence outside
+that list or an unused allowance fails the job. Only the person maintaining
+the project can approve adding a licence. On pull requests, GitHub's
+dependency review also checks changes against GitHub's advisory data for
+runtime, development and unknown scopes. It has read-only access and
+reports in the job summary.
+
+When the bundled SQLite version changes without a schema change, run
+`scripts/restart_smoke.py` in both directions with distinct output
+directories. Each run copies the two executables to separate directories
+under the name `agentd` so both start in daemon mode. The first run checks
+that the new build can read the old store. Exchanging the two paths checks
+that the old build can read a store written by the new one.
+
 ## Retaining failure diagnostics
 
 A managed-workspace launch failure keeps the original daemon response even when no agent record exists. The fixture attempts ownership collection for partially created containers separately; inspection or log-capture errors cannot replace the primary failure. Both workspace and relay runs write a failed result plus at most 2 MiB of daemon log beside the requested result path, where CI retains them. Authentication directories and databases are not copied.
@@ -169,7 +208,8 @@ approved pull requests merged in, which also runs the CI suite) and on demand,
 since macOS runners are few. A pull request needs approval at its head,
 zero open review threads and the required checks from the base branch's
 `.config/agentdocker/gate.toml`. The head must pass `documentation is current`,
-`fmt + clippy + test (ubuntu-latest)` and `fmt + clippy + test (macos-latest)`.
+`dependency policy`, `fmt + clippy + test (ubuntu-latest)` and
+`fmt + clippy + test (macos-latest)`.
 
 For a pull request into the default branch, the gate also checks the latest
 push attempts at its tip for CI, containers, desktop, CLI release and

@@ -271,7 +271,7 @@ impl Daemon {
             read_from: Option<DateTime<Utc>>,
             found: Option<agentdocker_core::evidence::Found>,
         }
-        let read = state.store_read("usage evidence", |store| {
+        let read = state.store_read_with_hooks("usage evidence", |store| {
             store.bounded_snapshot(deadline, |snapshot| {
                 let previous = match since {
                     Some(_) => None,

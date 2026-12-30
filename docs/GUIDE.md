@@ -106,7 +106,7 @@ older archive without one fails the check. The SHA-256 file beside an archive is
 published from the same place as the archive, so it catches a damaged download,
 not a replaced one.
 
-For source installs, the CLI and daemon declare Rust 1.87 as their minimum
+For source installs, the CLI and daemon declare Rust 1.89 as their minimum
 and the desktop app declares Rust 1.95. The checkout pins its build toolchain
 in `rust-toolchain.toml`. To install the commands from a release, replace
 `<release-tag>` with its Git tag. Use `--rev <reviewed-commit>` in place of
