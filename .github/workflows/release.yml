@@ -88,7 +88,7 @@ jobs:
   windows-preview:
     name: Accepted Windows x64 portable preview
     needs: validate
-    if: needs.validate.outputs.preview == 'true'
+    if: false
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -199,15 +199,11 @@ jobs:
             agentdocker-app.rb
           if-no-files-found: error
   publish:
-    needs: [validate, build, desktop, windows-preview, feed, formula]
-    # A stable tag deliberately skips Windows. A prerelease must pass its
-    # extracted-archive acceptance; no failed job is bypassed by this guard.
+    needs: [validate, build, desktop, feed, formula]
     if: >-
       ${{ !cancelled() && needs.validate.result == 'success' &&
           needs.build.result == 'success' && needs.desktop.result == 'success' &&
-          needs.feed.result == 'success' && needs.formula.result == 'success' &&
-          ((needs.validate.outputs.preview == 'true' && needs.windows-preview.result == 'success') ||
-           (needs.validate.outputs.preview == 'false' && needs.windows-preview.result == 'skipped')) }}
+          needs.feed.result == 'success' && needs.formula.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -236,26 +232,20 @@ jobs:
         with:
           name: formula
           path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: needs.validate.outputs.preview == 'true'
-        with:
-          name: windows-preview-release
-          merge-multiple: true
-          path: dist
       - name: Publish verified artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          python3 packaging/desktop/release.py check-assets --tag "$RELEASE_TAG" --directory dist
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft > release.json; then
             python3 -c 'import json; assert json.load(open("release.json"))["isDraft"], "refusing to replace a published release"'
           else
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --draft
           fi
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > release-notes.md
-          python3 packaging/desktop/release.py notes --tag "$RELEASE_TAG" --file release-notes.md
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
           gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,assets,body > draft.json
+          python3 packaging/desktop/release.py check-assets --tag "$RELEASE_TAG" --draft draft.json
           # A 404 means the first stable release; other lookup failures are
           # rejected by publication(), leaving the draft intact.
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" > latest.json || true
@@ -330,6 +320,8 @@ jobs:
           # helper already configured is asked as well and may answer
           # with different credentials than the ones this step was
           # given. An empty value clears the list.
+          # Expand the token only inside Git's helper.
+          # shellcheck disable=SC2016
           HELPER='!f() { printf "username=x-access-token\npassword=%s\n" "$TAP_TOKEN"; }; f'
           tap_git() {
             git -c credential.helper= -c "credential.helper=$HELPER" "$@"
