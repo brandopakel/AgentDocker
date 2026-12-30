@@ -46,6 +46,7 @@ pub enum DaemonCommand {
     /// Install agentd as a user service and start it.
     Install {
         /// Print the files and commands without touching anything.
+        #[arg(help = "Print files and commands without changes", long_help)]
         #[arg(long)]
         dry_run: bool,
     },
@@ -55,22 +56,27 @@ pub enum DaemonCommand {
         dry_run: bool,
     },
     /// Start the service, or the daemon itself when no service is installed.
+    #[command(about = "Start the service or daemon", long_about)]
     Start,
     /// Stop the service if installed, else ask a running daemon to exit.
+    #[command(about = "Stop the service or daemon", long_about)]
     Stop,
     /// Stop, then start.
     Restart,
     /// Request experimental live replacement; requires the daemon reload gate.
     /// Without AGENTDOCKER_EXPERIMENTAL_RELOAD=1 on the daemon, it is refused.
+    #[command(about = "Replace the running daemon (experimental)", long_about)]
     Reload,
     /// Reclaim disk freed by pruning: SQLite `VACUUM` on the state database.
     /// Refused while sessions are live, since nothing is answered meanwhile.
+    #[command(about = "Reclaim disk space after pruning", long_about)]
     Vacuum {
         /// Accept pausing live sessions for the rewrite.
         #[arg(long)]
         force: bool,
     },
     /// Show whether the service is installed and the daemon answering.
+    #[command(about = "Check the service and daemon", long_about)]
     Status {
         /// Print one JSON object instead of lines.
         #[arg(long)]
@@ -78,6 +84,7 @@ pub enum DaemonCommand {
     },
     /// Run the daemon in the foreground, as `agentd` does; the arguments
     /// after `run` are its own (`agentdocker daemon run --help` lists them).
+    #[command(about = "Run the daemon in the foreground", long_about)]
     #[command(disable_help_flag = true)]
     Run {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]

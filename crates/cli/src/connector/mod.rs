@@ -75,17 +75,21 @@ pub struct ConnectorArgs {
 #[derive(Subcommand, Debug)]
 pub enum ConnectorCommand {
     /// Serve the connector on loopback, behind a tunnel you run or one it starts for you.
+    #[command(about = "Run the connector locally behind a tunnel", long_about)]
     Serve(ServeArgs),
     /// Internal owned Windows login-task entry point.
     #[cfg(windows)]
     #[command(hide = true)]
     ServiceRun(service::windows::RunArgs),
     /// Whether a connector is serving here: its address, pairing code and tunnel.
+    #[command(about = "Check the connector and its pairing status", long_about)]
     Status,
     /// Run the connector as a login service with these serve arguments.
+    #[command(about = "Install the connector as a login service", long_about)]
     Install(InstallArgs),
     /// Install and start a new login service, or start its unchanged definition.
     /// Refuses to replace a differently configured service.
+    #[command(about = "Install or start the connector service", long_about)]
     Enable(InstallArgs),
     /// Remove the connector service.
     Uninstall {
@@ -94,10 +98,13 @@ pub enum ConnectorCommand {
         dry_run: bool,
     },
     /// The agents that have connected through this connector, what their clients said they were, and whether they still can.
+    #[command(about = "List agents connected through the connector", long_about)]
     Grants,
     /// End a connector agent's access: its tokens stop working and the agent is marked finished.
+    #[command(about = "Revoke a connector agent's access", long_about)]
     Revoke {
         /// The agent's name or id, or the grant id from `grants`.
+        #[arg(help = "Agent name, agent ID or grant ID", long_help)]
         agent: String,
     },
 }
@@ -107,6 +114,7 @@ pub struct InstallArgs {
     #[command(flatten)]
     pub serve: ServeArgs,
     /// Say what would be written and run without doing it.
+    #[arg(help = "Show what would be written and run", long_help)]
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -119,42 +127,54 @@ pub struct ServeArgs {
     /// The HTTPS address the tunnel publishes this connector at, without a
     /// trailing slash: the vendors add `/mcp` to it. Not needed with a
     /// quick tunnel, which chooses its own; required with a named one.
+    #[arg(help = "Public HTTPS address of the connector", long_help)]
     #[arg(long)]
     pub public_url: Option<String>,
     /// The address the person's browser opens for consent, when it is not
     /// --public-url: published as the OAuth authorization endpoint while the
     /// issuer, the token and registration endpoints and /mcp stay on
     /// --public-url. For a tunnel whose host a browser cannot load.
+    #[arg(help = "Address to open for consent", long_help)]
     #[arg(long)]
     pub authorize_url: Option<String>,
     /// The loopback address to listen on; port 0 picks a free one.
+    #[arg(help = "Loopback address to listen on", long_help)]
     #[arg(long, default_value = "127.0.0.1:0")]
     pub bind: String,
     /// The project the consent page proposes first; the person may pick any project on this machine there.
+    #[arg(help = "First project to offer for consent", long_help)]
     #[arg(long)]
     pub project: Option<PathBuf>,
     /// A callback URL to admit besides the vendors' own, for a hosted client of yours.
+    #[arg(help = "Additional callback URL to allow", long_help)]
     #[arg(long = "allow-callback")]
     pub allow_callbacks: Vec<String>,
     /// Start the tunnel too: `tailscale` (Funnel on this machine's own stable `*.ts.net` name) or `cloudflared` (a quick tunnel with a random hostname, or with --tunnel-name a named one you routed).
+    #[arg(help = "Start a tunnel with the connector", long_help)]
     #[arg(long, value_parser = ["tailscale", "cloudflared"])]
     pub tunnel: Option<String>,
     /// The named cloudflared tunnel to run (`cloudflared tunnel create <name>` and a DNS route first); needs --public-url.
+    #[arg(help = "Cloudflared tunnel name", long_help)]
     #[arg(long, requires = "tunnel")]
     pub tunnel_name: Option<String>,
     /// The public HTTPS port for Tailscale Funnel: 443, 8443 or 10000.
+    #[arg(help = "HTTPS port for Tailscale Funnel", long_help)]
     #[arg(long, default_value_t = 443, requires = "tunnel")]
     pub tunnel_port: u16,
     /// Where cloudflared is, when not on PATH or in the usual places.
+    #[arg(help = "Path to cloudflared", long_help)]
     #[arg(long, requires = "tunnel")]
     pub cloudflared: Option<PathBuf>,
     /// Where the tailscale CLI is, when not on PATH, in the usual places or in the macOS app.
+    #[arg(help = "Path to the tailscale command", long_help)]
     #[arg(long, requires = "tunnel")]
     pub tailscale: Option<PathBuf>,
     /// Only admit these addresses at /register, /token and /mcp: a CIDR, `anthropic`, `openai` (its HTTPS feed, refreshed hourly), or `@<file>` (local feed JSON or CIDRs, re-read when changed). Needs the tunnel's client-address header.
+    #[arg(help = "Limit access to these client addresses", long_help)]
     #[arg(long = "allow-from")]
     pub allow_from: Vec<String>,
     /// The header the tunnel writes the client address into (cloudflared: cf-connecting-ip, the default with --tunnel cloudflared).
+    #[arg(help = "Header carrying the client address", long_help)]
     #[arg(long)]
     pub client_ip_header: Option<String>,
 }

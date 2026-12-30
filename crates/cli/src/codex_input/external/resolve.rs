@@ -21,18 +21,23 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[derive(clap::Args)]
 pub struct Args {
     /// Exact Codex agent whose retained input should be reviewed.
-    #[arg(long, env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Codex agent whose input to review", long_help)]
+    #[arg(long, env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     pub agent: String,
     /// Message ID from the review. Omit action options for a read-only preview.
+    #[arg(help = "Message ID from the review", long_help)]
     #[arg(long, requires = "note")]
     pub message: Option<String>,
     /// Confirm you read the complete message. Give the preview digest or - to read it from stdin.
+    #[arg(help = "Confirm reading with the preview digest", long_help)]
     #[arg(long, requires_all = ["message", "note"], conflicts_with = "start_queued")]
     pub confirm_read: Option<String>,
     /// Explicitly start the existing queued entry using its preview digest.
+    #[arg(help = "Start the queued entry with its preview digest", long_help)]
     #[arg(long, requires_all = ["message", "note"], conflicts_with = "confirm_read")]
     pub start_queued: Option<String>,
     /// Why this readback or queued start is requested (recorded in the journal).
+    #[arg(help = "Reason to record for this action", long_help)]
     #[arg(long, requires = "message")]
     pub note: Option<String>,
 }

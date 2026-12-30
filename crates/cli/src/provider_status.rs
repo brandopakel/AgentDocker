@@ -17,35 +17,45 @@ pub struct ProviderArgs {
 #[derive(Subcommand)]
 enum ProviderCommand {
     /// Report a provider limit or interruption for the current process.
+    #[command(about = "Report a provider limit or interruption", long_about)]
     Report {
         /// Agent id/name, or the current AgentDocker session from the environment.
-        #[arg(env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name or ID", long_help)]
+        #[arg(env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         /// usage, rate, budget, billing, concurrency, context, authentication, transport or unknown.
+        #[arg(help = "Kind of provider limit or interruption", long_help)]
         #[arg(long)]
         kind: String,
         /// Only a reset time explicitly supplied by the provider, with offset.
+        #[arg(help = "Reset time supplied by the provider", long_help)]
         #[arg(long)]
         reset_at: Option<DateTime<Utc>>,
         /// Explicit non-secret group matching the agent's provider-quota label.
+        #[arg(help = "Provider quota group for this agent", long_help)]
         #[arg(long)]
         quota_group: Option<String>,
         /// Scope the report to this model; must match the agent's registered model.
+        #[arg(help = "Report for the agent's registered model", long_help)]
         #[arg(long)]
         model: Option<String>,
     },
     /// Resume queued delivery after checking provider availability. Received
     /// input is not replayed, and existing uncertain-input protection remains.
+    #[command(about = "Resume delivery after checking the provider", long_about)]
     Resume {
         /// Agent id/name, or the current AgentDocker session from the environment.
-        #[arg(env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name or ID", long_help)]
+        #[arg(env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
     },
     /// Start the session's bound input receiver again after the daemon gave
     /// up restarting it. The queue and the provider session are untouched.
+    #[command(about = "Restart the session's input receiver", long_about)]
     Retry {
         /// Agent id/name, or the current AgentDocker session from the environment.
-        #[arg(env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name or ID", long_help)]
+        #[arg(env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
     },
 }
