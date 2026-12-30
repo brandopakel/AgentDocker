@@ -2537,6 +2537,8 @@ impl App {
             EventKind::InputRetained { .. }
             | EventKind::InputRetentionCleared { .. }
             | EventKind::InputDeliveryReported { .. }
+            | EventKind::InputBoundaryMissed { .. }
+            | EventKind::InputBoundaryCleared { .. }
             | EventKind::AgentPtyChannelUpdated { .. }
             | EventKind::InputHeldForTyping { .. }
             | EventKind::InputBound { .. }

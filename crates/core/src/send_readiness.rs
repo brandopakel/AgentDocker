@@ -42,6 +42,12 @@ pub enum SendIssue {
     StandbyEnded,
     /// An unsent draft stands in its terminal composer past typing quiet.
     HeldForDraft,
+    /// A committed `pause` notice missed at least one mid-turn boundary.
+    PauseUnreached,
+    /// A committed `resume` notice missed at least one mid-turn boundary.
+    ResumeUnreached,
+    /// Queued messages missed at least three mid-turn boundaries past 30 s.
+    WaitingTurnEnd,
     ReceiverSilent,
     DeliveryPaused,
     ProviderBlocked(ProviderIssueKind),
@@ -62,6 +68,9 @@ impl<'de> Deserialize<'de> for SendIssue {
             NoReceiver,
             StandbyEnded,
             HeldForDraft,
+            PauseUnreached,
+            ResumeUnreached,
+            WaitingTurnEnd,
             ReceiverSilent,
             DeliveryPaused,
             ProviderBlocked {
@@ -77,6 +86,9 @@ impl<'de> Deserialize<'de> for SendIssue {
             Wire::NoReceiver => Self::NoReceiver,
             Wire::StandbyEnded => Self::StandbyEnded,
             Wire::HeldForDraft => Self::HeldForDraft,
+            Wire::PauseUnreached => Self::PauseUnreached,
+            Wire::ResumeUnreached => Self::ResumeUnreached,
+            Wire::WaitingTurnEnd => Self::WaitingTurnEnd,
             Wire::ReceiverSilent => Self::ReceiverSilent,
             Wire::DeliveryPaused => Self::DeliveryPaused,
             Wire::ProviderBlocked { detail } => Self::ProviderBlocked(detail),
@@ -94,6 +106,9 @@ impl SendIssue {
             Self::NoReceiver => "Messages may wait for its next prompt",
             Self::StandbyEnded => "Standby ended: not listening",
             Self::HeldForDraft => "Waiting for an unsent draft in its composer",
+            Self::PauseUnreached => "Pause did not reach this session",
+            Self::ResumeUnreached => "Resume did not reach this session",
+            Self::WaitingTurnEnd => "Messages waiting until its turn ends",
             Self::ReceiverSilent => "Not heard from recently",
             Self::DeliveryPaused => "Not receiving messages",
             Self::ProviderBlocked(kind) => kind.label(),
@@ -168,6 +183,9 @@ impl RecipientReadiness {
             State::Unreachable => SendIssue::Unreachable,
             State::StandbyEnded => SendIssue::StandbyEnded,
             State::HeldForDraft => SendIssue::HeldForDraft,
+            State::PauseUnreached => SendIssue::PauseUnreached,
+            State::ResumeUnreached => SendIssue::ResumeUnreached,
+            State::WaitingTurnEnd => SendIssue::WaitingTurnEnd,
             State::AwaitsCheckIn
             | State::AwaitsFirstPrompt
             | State::AwaitsChannelConsent
@@ -199,6 +217,9 @@ impl RecipientReadiness {
             SendIssue::Unreachable => State::Unreachable,
             SendIssue::StandbyEnded => State::StandbyEnded,
             SendIssue::HeldForDraft => State::HeldForDraft,
+            SendIssue::PauseUnreached => State::PauseUnreached,
+            SendIssue::ResumeUnreached => State::ResumeUnreached,
+            SendIssue::WaitingTurnEnd => State::WaitingTurnEnd,
             SendIssue::NoReceiver if self.fix == Some(Fix::WaitForCheckIn) => State::AwaitsCheckIn,
             SendIssue::NoReceiver if self.fix == Some(Fix::TypeFirstPrompt) => {
                 State::AwaitsFirstPrompt
@@ -446,6 +467,9 @@ mod tests {
                 SendIssue::NoReceiver,
                 SendIssue::StandbyEnded,
                 SendIssue::HeldForDraft,
+                SendIssue::PauseUnreached,
+                SendIssue::ResumeUnreached,
+                SendIssue::WaitingTurnEnd,
                 SendIssue::ReceiverSilent,
                 SendIssue::Unreachable,
                 SendIssue::DeliveryPaused,
@@ -469,6 +493,14 @@ mod tests {
                     Some(Fix::WaitForCheckIn),
                     Some(Fix::Attach {
                         command: "agentdocker attach claude-1".into(),
+                    }),
+                    Some(Fix::InterruptTurn {
+                        key: "Esc".into(),
+                        attach_command: Some("agentdocker attach codex-1".into()),
+                    }),
+                    Some(Fix::InterruptTurn {
+                        key: "Esc".into(),
+                        attach_command: None,
                     }),
                     Some(Fix::StartLiveChannel {
                         command: "cd '/w' && agentdocker agy -- --conversation c1".into(),

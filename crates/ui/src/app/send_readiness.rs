@@ -62,7 +62,10 @@ impl Readiness {
                 | State::Paused
                 | State::Silent
                 | State::Unreachable
-                | State::HeldForDraft,
+                | State::HeldForDraft
+                | State::PauseUnreached
+                | State::ResumeUnreached
+                | State::WaitingTurnEnd,
             ) => Tone::Attention,
             Self::Decided(State::Ended) | Self::Unavailable => Tone::Neutral,
         }
@@ -75,6 +78,7 @@ impl Readiness {
             Self::Decided(
                 State::HeldForTyping
                 | State::HeldForDraft
+                | State::WaitingTurnEnd
                 | State::WaitsForPrompt
                 | State::AwaitsCheckIn,
             ) => Some(Icon::Clock),
@@ -85,7 +89,9 @@ impl Readiness {
                 | State::Unreachable
                 | State::StandbyEnded
                 | State::AwaitsFirstPrompt
-                | State::AwaitsChannelConsent,
+                | State::AwaitsChannelConsent
+                | State::PauseUnreached
+                | State::ResumeUnreached,
             ) => Some(Icon::Alert),
             Self::Decided(State::Ended) | Self::Unavailable => None,
         }

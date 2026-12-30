@@ -386,6 +386,18 @@ pub fn event_line(event: &Event) -> String {
                 if delivery.paused { "paused" } else { "updated" }
             )
         }
+        EventKind::InputBoundaryMissed {
+            agent,
+            message,
+            kind,
+            consecutive,
+        } => format!(
+            "input boundary   {} missed {consecutive}x ({kind} {message})",
+            agent.short()
+        ),
+        EventKind::InputBoundaryCleared { agent } => {
+            format!("input boundary   {} cleared", agent.short())
+        }
         EventKind::AgentPtyChannelUpdated { agent, pty_channel } => {
             let detail = match &pty_channel.paused {
                 Some(pause) => format!("paused ({})", pause.kind.words()),
