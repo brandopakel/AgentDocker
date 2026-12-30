@@ -3239,6 +3239,7 @@ mod tests {
 
         let chat_one = send(&daemon, &first, &receiver, "chat one").await;
         let chat_two = send(&daemon, &second, &receiver, "chat two").await;
+        let chat_three = send(&daemon, &second, &receiver, "chat three").await;
         assert!(matches!(
             daemon
                 .handle(Request::Pause {
@@ -3256,11 +3257,12 @@ mod tests {
                 .iter()
                 .map(|m| (m.kind.clone(), m.id.clone()))
                 .collect();
-            assert_eq!(raw.len(), 3);
+            assert_eq!(raw.len(), 4);
             assert_eq!(raw[0], ("chat".into(), chat_one.clone()));
             assert_eq!(raw[1], ("chat".into(), chat_two.clone()));
-            assert_eq!(raw[2].0, "pause");
-            raw[2].1.clone()
+            assert_eq!(raw[2], ("chat".into(), chat_three.clone()));
+            assert_eq!(raw[3].0, "pause");
+            raw[3].1.clone()
         };
 
         let birth = receiver.process_started_at.unwrap();
@@ -3277,13 +3279,73 @@ mod tests {
             }
         };
 
-        // Raw front (`chat_one`) is no longer the pending head once `pause`
-        // moves ahead of ordinary messages in `order_inbox_for_read`.
+        // Neither the ordered head (`pause_id`) nor the first deliverable
+        // ordinary message (`chat_one`): must be refused as `Invalid`.
+        for non_head in [&chat_two, &chat_three] {
+            assert!(matches!(
+                daemon
+                    .handle(report(InputReport::Paused {
+                        reason: "provider unloaded".into(),
+                        retained: Some(non_head.clone()),
+                    }))
+                    .await,
+                Response::Error {
+                    code: ErrorCode::Invalid,
+                    ..
+                }
+            ));
+        }
+
+        // Reverse race: `chat_one` was already offered (`HookOffered`) before
+        // `pause` arrived and moved ahead of it in `order_inbox_for_read`.
+        // Reporting `Paused { retained: Some(chat_one) }` must still succeed.
+        let accepted_ordinary = daemon
+            .handle(report(InputReport::Paused {
+                reason: "provider unloaded after offering chat_one".into(),
+                retained: Some(chat_one.clone()),
+            }))
+            .await;
+        assert!(
+            matches!(accepted_ordinary, Response::Ok),
+            "{accepted_ordinary:?}"
+        );
+        {
+            let state = lock(&daemon.state);
+            let delivery = state
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .input_delivery
+                .as_ref()
+                .unwrap();
+            assert!(delivery.paused);
+            let retained = delivery.retained_for(Some(birth)).unwrap();
+            assert_eq!(retained.message, chat_one);
+            assert_eq!(retained.from, first.id.to_string());
+        }
+        assert!(matches!(
+            daemon
+                .handle(Request::ProviderInbox {
+                    agent: receiver.id.to_string(),
+                    acknowledge: vec![chat_one],
+                    token: Some(TOKEN.into()),
+                })
+                .await,
+            Response::InputBatch { .. }
+        ));
+        assert!(matches!(
+            daemon.handle(report(InputReport::Ready)).await,
+            Response::Ok
+        ));
+
+        // Now `[pause_id, chat_two, chat_three]` remain: `chat_three` is still
+        // rejected, while retaining the lifecycle-ordered `pause_id` head
+        // succeeds and records provider-paused delivery state.
         assert!(matches!(
             daemon
                 .handle(report(InputReport::Paused {
                     reason: "provider unloaded".into(),
-                    retained: Some(chat_one.clone()),
+                    retained: Some(chat_three),
                 }))
                 .await,
             Response::Error {
@@ -3291,9 +3353,6 @@ mod tests {
                 ..
             }
         ));
-
-        // Retaining the lifecycle-ordered `pause` head succeeds and records
-        // provider-paused delivery state.
         let accepted = daemon
             .handle(report(InputReport::Paused {
                 reason: "provider unloaded".into(),
@@ -3316,7 +3375,7 @@ mod tests {
             assert_eq!(retained.from, person.id.to_string());
         }
 
-        // After the retained `pause` is acknowledged and cleared, `chat_one`
+        // After the retained `pause` is acknowledged and cleared, `chat_two`
         // becomes the pending head again.
         assert!(matches!(
             daemon
@@ -3336,7 +3395,7 @@ mod tests {
             daemon
                 .handle(report(InputReport::Paused {
                     reason: "provider unloaded again".into(),
-                    retained: Some(chat_one),
+                    retained: Some(chat_two),
                 }))
                 .await,
             Response::Ok

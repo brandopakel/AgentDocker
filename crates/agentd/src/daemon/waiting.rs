@@ -561,19 +561,30 @@ impl State {
                     );
                 }
                 if let Some(message) = retained {
+                    // A receiver reserves the ordered head at offer time; a
+                    // committed lifecycle notice (`pause`, `resume`) may arrive
+                    // afterwards and move ahead of an already-offered ordinary
+                    // head. Accept either the ordered head or the first
+                    // deliverable ordinary message in `order_inbox_for_read`.
                     let Some(head) = self
                         .inboxes
                         .get(&id)
                         .and_then(|queue| {
-                            agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
-                                self.held_answers.contains_key(msg_id)
-                            })
-                            .into_iter()
-                            .next()
+                            let ordered =
+                                agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
+                                    self.held_answers.contains_key(msg_id)
+                                });
+                            let ordered_head = ordered.first().cloned();
+                            let ordinary_head = ordered
+                                .into_iter()
+                                .find(|envelope| !envelope.is_lifecycle_notice());
+                            ordered_head
+                                .into_iter()
+                                .chain(ordinary_head)
+                                .find(|candidate| candidate.id == message)
                         })
                         .filter(|head| {
                             bound
-                                && head.id == message
                                 // A receipt precedes its ACK. The head can
                                 // still be queued when it is already settled.
                                 && !delivery.received.as_ref().is_some_and(|r| r.messages.contains(&head.id))
