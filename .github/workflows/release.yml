@@ -53,7 +53,6 @@ jobs:
       - name: Check Mac signing setup before building
         if: runner.os == 'macOS'
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
@@ -61,7 +60,7 @@ jobs:
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
         run: |
-          python3 -c 'import os, sys; sys.path.insert(0, "packaging/desktop"); import release; release.signing_config(os.environ, required=not release.preview(os.environ["RELEASE_TAG"]))'
+          python3 -c 'import os, sys; sys.path.insert(0, "packaging/desktop"); import release; release.signing_config(os.environ)'
       - name: Build exact native source
         env:
           NATIVE_TARGET: ${{ matrix.target }}
@@ -88,7 +87,7 @@ jobs:
   windows-preview:
     name: Accepted Windows x64 portable preview
     needs: validate
-    if: needs.validate.outputs.preview == 'true'
+    if: false
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -165,7 +164,7 @@ jobs:
           if-no-files-found: error
   formula:
     name: Generate verified Homebrew formula
-    needs: [build, desktop]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -176,38 +175,23 @@ jobs:
           pattern: binary-*
           merge-multiple: true
           path: checksums
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: desktop-release-*
-          merge-multiple: true
-          path: checksums
       - name: Generate formula
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python3 packaging/homebrew/generate.py "$RELEASE_TAG" checksums \
-            agentdocker.rb --cask agentdocker-app.rb
-      - name: Validate formula and cask
-        run: |
+          python3 packaging/homebrew/generate.py "$RELEASE_TAG" checksums agentdocker.rb
           ruby -c agentdocker.rb
-          ruby -c agentdocker-app.rb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: formula
-          path: |
-            agentdocker.rb
-            agentdocker-app.rb
+          path: agentdocker.rb
           if-no-files-found: error
   publish:
-    needs: [validate, build, desktop, windows-preview, feed, formula]
-    # A stable tag deliberately skips Windows. A prerelease must pass its
-    # extracted-archive acceptance; no failed job is bypassed by this guard.
+    needs: [validate, build, desktop, feed, formula]
     if: >-
       ${{ !cancelled() && needs.validate.result == 'success' &&
           needs.build.result == 'success' && needs.desktop.result == 'success' &&
-          needs.feed.result == 'success' && needs.formula.result == 'success' &&
-          ((needs.validate.outputs.preview == 'true' && needs.windows-preview.result == 'success') ||
-           (needs.validate.outputs.preview == 'false' && needs.windows-preview.result == 'skipped')) }}
+          needs.feed.result == 'success' && needs.formula.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -236,26 +220,20 @@ jobs:
         with:
           name: formula
           path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: needs.validate.outputs.preview == 'true'
-        with:
-          name: windows-preview-release
-          merge-multiple: true
-          path: dist
       - name: Publish verified artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          python3 packaging/desktop/release.py check-assets --tag "$RELEASE_TAG" --directory dist
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft > release.json; then
             python3 -c 'import json; assert json.load(open("release.json"))["isDraft"], "refusing to replace a published release"'
           else
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --draft
           fi
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > release-notes.md
-          python3 packaging/desktop/release.py notes --tag "$RELEASE_TAG" --file release-notes.md
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
           gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,assets,body > draft.json
+          python3 packaging/desktop/release.py check-assets --tag "$RELEASE_TAG" --draft draft.json
           # A 404 means the first stable release; other lookup failures are
           # rejected by publication(), leaving the draft intact.
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" > latest.json || true
@@ -318,8 +296,8 @@ jobs:
           # empty token was the only way that was allowed to be true. A
           # revoked one made `git` exit non-zero, failed this job, and
           # took release publication with it. This job now runs only after
-          # the download assets have been published. The formula and the cask
-          # are attached to this run either way.
+          # the download assets have been published. The formula
+          # is attached to this run either way.
           # The token reaches git through a helper that reads it from
           # the environment, so it is in neither the process arguments
           # nor `tap/.git/config`. A URL carrying it is in both, and the
@@ -330,6 +308,8 @@ jobs:
           # helper already configured is asked as well and may answer
           # with different credentials than the ones this step was
           # given. An empty value clears the list.
+          # Expand the token only inside Git's helper.
+          # shellcheck disable=SC2016
           HELPER='!f() { printf "username=x-access-token\npassword=%s\n" "$TAP_TOKEN"; }; f'
           tap_git() {
             git -c credential.helper= -c "credential.helper=$HELPER" "$@"
@@ -337,20 +317,19 @@ jobs:
           if ! tap_git clone --depth 1 \
             "https://github.com/${TAP_REPOSITORY}.git" tap; then
             echo "::warning::cannot read ${TAP_REPOSITORY}; is HOMEBREW_TAP_TOKEN still valid?"
-            echo "The formula and cask are attached to this run; copy them across by hand."
+            echo "The formula is attached to this run; copy it across by hand."
             exit 0
           fi
-          mkdir -p tap/Formula tap/Casks
+          mkdir -p tap/Formula
           cp agentdocker.rb tap/Formula/agentdocker.rb
-          [ -f agentdocker-app.rb ] && cp agentdocker-app.rb tap/Casks/agentdocker-app.rb
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula Casks
+          git add Formula/agentdocker.rb
           git diff --cached --quiet && { echo "tap already current"; exit 0; }
           git commit -m "agentdocker ${RELEASE_TAG}"
           if ! tap_git push; then
             echo "::warning::cannot write to ${TAP_REPOSITORY}; does HOMEBREW_TAP_TOKEN still"
-            echo "have Contents: read and write? The formula and cask are attached to this run."
+            echo "have Contents: read and write? The formula is attached to this run."
             exit 0
           fi

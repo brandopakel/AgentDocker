@@ -1,0 +1,124 @@
+name: Clean Mac install
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published release tag, including the leading v
+        type: string
+        required: true
+      formula:
+        description: Also check the Homebrew formula for the latest stable release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require a clean runner and enabled Gatekeeper assessments
+        run: |
+          python3 - <<'PY'
+          import os, re
+          number = r"(?:0|[1-9][0-9]*)"
+          part = rf"(?:{number}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+          if not re.fullmatch(rf"v{number}\.{number}\.{number}(?:-{part}(?:\.{part})*)?", os.environ["TAG"]):
+              raise SystemExit("Expected a release tag such as v1.0.0 or v1.0.0-rc.1")
+          PY
+          for command in agentdocker agentd agentdocker-ui; do
+            if command -v "$command"; then echo "Already installed: $command"; exit 1; fi
+          done
+          for path in "$HOME/.agentdocker" "$HOME/.local/share/agentdocker" \
+              "$HOME/.local/bin"/{agentdocker,agentd,agentdocker-ui} \
+              /Applications/AgentDocker.app "$HOME/Applications/AgentDocker.app"; do
+            if [[ -e "$path" || -L "$path" ]]; then echo "Already present: $path"; exit 1; fi
+          done
+          status=$(spctl --status)
+          echo "$status"
+          if [[ "$status" == "assessments disabled" ]]; then
+            sudo -n spctl --global-enable
+          fi
+          spctl --status | grep -Fx 'assessments enabled'
+      - name: Run the documented installer for this version
+        env:
+          AGENTDOCKER_VERSION: ${{ inputs.version }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/brandopakel/AgentDocker/main/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          test "$(command -v agentdocker)" = "$HOME/.local/bin/agentdocker"
+          app=/Applications/AgentDocker.app
+          if [[ ! -d "$app" ]]; then app="$HOME/Applications/AgentDocker.app"; fi
+          test -x "$app/Contents/MacOS/agentdocker-ui"
+          app=$(cd "$app" && pwd -P)
+          echo "APP=$app" >> "$GITHUB_ENV"
+          xattr -r "$app" "$HOME/.local/share/agentdocker/desktop" \
+            "$HOME/.local/bin/agentdocker" "$HOME/.local/bin/agentd" > "$RUNNER_TEMP/attributes"
+          xattr -s "$HOME/.local/bin/agentdocker" "$HOME/.local/bin/agentd" >> "$RUNNER_TEMP/attributes"
+          if grep -F com.apple.quarantine "$RUNNER_TEMP/attributes"; then exit 1; fi
+          echo "The installed files have no quarantine mark."
+          agentdocker --version | grep -Fx "agentdocker ${TAG#v}"
+      - name: Check the running app and capture its window
+        run: |
+          cat > "$RUNNER_TEMP/window.swift" <<'SWIFT'
+          import AppKit
+          let path = CommandLine.arguments[1]
+          let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "dev.agentdocker.desktop")
+          guard let app = apps.first(where: { $0.bundleURL?.resolvingSymlinksInPath().path == path && !$0.isTerminated }),
+                let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+                let window = windows.first(where: {
+                    $0[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier &&
+                    $0[kCGWindowLayer as String] as? Int == 0
+                }), let number = window[kCGWindowNumber as String] as? Int else {
+              fputs("No live app window at the installed path. Check the launch on a Mac.\n", stderr)
+              exit(1)
+          }
+          print(number)
+          SWIFT
+          swiftc "$RUNNER_TEMP/window.swift" -o "$RUNNER_TEMP/window"
+          open "$APP"
+          sleep 15
+          window=$("$RUNNER_TEMP/window" "$APP")
+          screencapture -x -l "$window" "$RUNNER_TEMP/installed.png"
+          test -s "$RUNNER_TEMP/installed.png"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installed-${{ matrix.os }}
+          path: ${{ runner.temp }}/installed.png
+          if-no-files-found: error
+      - name: Check Gatekeeper on a separate copy marked as a browser download
+        run: |
+          copy="$RUNNER_TEMP/Downloaded.app"
+          ditto "$APP" "$copy"
+          codesign --verify --deep --strict "$copy"
+          xattr -w com.apple.quarantine "0081;$(printf '%x' "$(date +%s)");Safari;$(uuidgen)" "$copy"
+          xattr -p com.apple.quarantine "$copy"
+          if spctl --assess --type execute --verbose "$copy" > "$RUNNER_TEMP/assessment" 2>&1; then
+            echo "Gatekeeper accepted the quarantined copy unexpectedly."
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/assessment"
+          grep -F rejected "$RUNNER_TEMP/assessment"
+      - name: Check the formula's own command
+        if: inputs.formula
+        run: |
+          brew install brandopakel/tap/agentdocker
+          prefix=$(brew --prefix)
+          formula=$(brew --prefix agentdocker)
+          xattr -r "$formula/bin" "$prefix/bin/agentdocker" "$prefix/bin/agentd" > "$RUNNER_TEMP/formula"
+          xattr -s "$prefix/bin/agentdocker" "$prefix/bin/agentd" >> "$RUNNER_TEMP/formula"
+          if grep -F com.apple.quarantine "$RUNNER_TEMP/formula"; then exit 1; fi
+          echo "The formula binaries and links have no quarantine mark."
+          "$formula/bin/agentdocker" --version | grep -Fx "agentdocker ${TAG#v}"

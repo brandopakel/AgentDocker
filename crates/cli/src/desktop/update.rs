@@ -8,7 +8,7 @@
 //! the system `curl` with HTTPS-only, redirect-limited, size-capped options,
 //! so no new network stack ships in the CLI. A `file://` feed exists for the
 //! offline smoke and is accepted only alongside `--local-preview`, the same
-//! flag that already admits ad-hoc-signed builds.
+//! flag that admits local builds with an ad hoc signature.
 //!
 //! Nothing here restarts a daemon or stops an agent. The report says whether
 //! agents are live so the person can decide when to restart.
@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 #[cfg(windows)]
 use super::windows::{Layout, perform};
-use super::{Activation, Install, inspect};
+use super::{Activation, Install, inspect_with_signing};
 #[cfg(not(windows))]
 use super::{Layout, perform};
 
@@ -86,7 +86,7 @@ struct FeedRelease {
     #[serde(default)]
     signing: String,
     #[serde(default)]
-    notarized: bool,
+    notarized: Option<bool>,
     archive: Archive,
 }
 
@@ -96,6 +96,17 @@ struct Archive {
     sha256: String,
     bytes: u64,
     url: String,
+}
+
+impl Archive {
+    fn matches(&self, path: &Path) -> Result<bool> {
+        let metadata = match path.symlink_metadata() {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(metadata.is_file() && metadata.len() == self.bytes && file_sha256(path)? == self.sha256)
+    }
 }
 
 /// The one name a release's archive has for `target`: the feed is
@@ -231,10 +242,25 @@ fn fetch_inner(url: &str, destination: &Path, max_bytes: u64, local_preview: boo
     Ok(())
 }
 
-/// Whether the installer may take this release without Gatekeeper's policy
-/// assessment. The explicit flag says yes to any local preview. Staying on
-/// the preview channel is consent to its next build, but only an ad-hoc
-/// build (`local-preview`, which Gatekeeper would refuse) skips the
+/// A stable Mac app with an ad hoc signature is trusted only from this
+/// repository's stable feed and its exact versioned archive. Selection has
+/// already checked the channel, version, target, name and digest format.
+fn official_ad_hoc(feed_url: &str, release: &FeedRelease) -> bool {
+    feed_url == DEFAULT_FEED
+        && release.signing == "ad-hoc"
+        && release.notarized == Some(false)
+        && release.target.ends_with("apple-darwin")
+        && release.archive.url
+            == format!(
+                "https://github.com/brandopakel/AgentDocker/releases/download/v{}/{}",
+                release.version,
+                archive_name(&release.target)
+            )
+}
+
+/// The explicit flag says yes to any local preview. Staying on
+/// the preview channel is consent to its next build, but only a preview
+/// with an ad hoc signature (`local-preview`) skips the
 /// assessment: a Developer-ID-signed preview is still assessed.
 fn accepts_ad_hoc(local_preview: bool, preview_consent: bool, release: &FeedRelease) -> bool {
     local_preview
@@ -347,7 +373,12 @@ fn select(
             "Windows packages are currently preview-only"
         );
         ensure!(
-            if mac {
+            if mac && feed.channel == "stable" {
+                matches!(
+                    (entry.signing.as_str(), entry.notarized),
+                    ("ad-hoc", Some(false)) | ("developer-id", Some(true))
+                )
+            } else if mac {
                 matches!(entry.signing.as_str(), "developer-id" | "local-preview")
             } else if windows {
                 entry.signing == "unsigned-preview"
@@ -355,12 +386,6 @@ fn select(
                 entry.signing == "checksum"
             },
             "unknown feed signing policy"
-        );
-        ensure!(
-            feed.channel != "stable"
-                || !mac
-                || (entry.signing == "developer-id" && entry.notarized),
-            "stable Mac feed requires notarized Developer ID packages"
         );
     }
     let release = feed
@@ -852,7 +877,6 @@ fn run_with_home(
     let on_preview = !parse_version(baseline)?.pre.is_empty();
     let preview_consent = options.local_preview || (feed.channel == "preview" && on_preview);
     let preview_consent_required = feed.channel == "preview" && !preview_consent;
-    let accept_ad_hoc = accepts_ad_hoc(options.local_preview, preview_consent, &release);
     let minimum_schema = super::required_state_schema(active, state_home)?;
     ensure!(
         !update_available || release.state_schema >= minimum_schema,
@@ -888,7 +912,7 @@ fn run_with_home(
             "source_commit": release.source_commit,
             "state_schema": release.state_schema,
             "signing": release.signing,
-            "notarized": release.notarized,
+            "notarized": release.notarized.unwrap_or(false),
             "archive": release.archive,
         },
         "update_available": update_available,
@@ -910,6 +934,11 @@ fn run_with_home(
         "{} is a preview build; pass --local-preview to download and install preview builds",
         release.version
     );
+    let official = official_ad_hoc(&feed_url, &release);
+    ensure!(
+        release.signing != "ad-hoc" || options.local_preview || official,
+        "an ad hoc Mac app outside the official stable feed requires --local-preview; nothing installed"
+    );
     // Download once per version; a complete, matching archive is reused.
     layout.ensure_root()?;
     let staging = layout.root.join("downloads");
@@ -917,17 +946,7 @@ fn run_with_home(
     let version_dir = staging.join(parse_version(&release.version)?.to_string());
     dirs::ensure_private_dir(&version_dir)?;
     let archive = version_dir.join(&release.archive.name);
-    let matches = |path: &Path| -> Result<bool> {
-        let metadata = match path.symlink_metadata() {
-            Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        Ok(metadata.is_file()
-            && metadata.len() == release.archive.bytes
-            && file_sha256(path)? == release.archive.sha256)
-    };
-    if !matches(&archive)? {
+    if !release.archive.matches(&archive)? {
         let partial = version_dir.join(format!("{}.part", release.archive.name));
         let _ = std::fs::remove_file(&partial);
         fetch(
@@ -937,7 +956,7 @@ fn run_with_home(
             options.local_preview,
         )
         .context("cannot download the update archive")?;
-        if !matches(&partial)? {
+        if !release.archive.matches(&partial)? {
             let _ = std::fs::remove_file(&partial);
             bail!(
                 "downloaded archive does not match the feed (expected {} bytes, sha256 {}); nothing installed",
@@ -947,6 +966,12 @@ fn run_with_home(
         }
         std::fs::rename(&partial, &archive)?;
     }
+    // A cached or fresh archive has now matched both the size and the
+    // digest in the feed. A custom feed cannot opt into the stable exception.
+    let accept_ad_hoc =
+        accepts_ad_hoc(options.local_preview, preview_consent, &release) || official;
+    let expected_signing = (feed.channel == "stable" && release.target.ends_with("apple-darwin"))
+        .then_some(release.signing.as_str());
     update["downloaded"] = json!(archive);
     let extracted = if cfg!(windows) {
         version_dir.join(format!("payload-{}", uuid::Uuid::new_v4()))
@@ -964,7 +989,7 @@ fn run_with_home(
         // Use the same already-established preview consent for staging and
         // activation. Otherwise an installed ad-hoc preview is offered its
         // successor, then staging incorrectly asks Gatekeeper to assess it.
-        let (source, candidate) = inspect(&payload, accept_ad_hoc)?;
+        let (source, candidate) = inspect_with_signing(&payload, accept_ad_hoc, expected_signing)?;
         ensure!(
             candidate.version == release.version
                 && candidate.source_commit == release.source_commit
@@ -1117,6 +1142,90 @@ mod tests {
             }]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn stable_mac_ad_hoc_consent_is_limited_to_the_official_archive() {
+        let target = "aarch64-apple-darwin";
+        let url = "https://github.com/brandopakel/AgentDocker/releases/download/v0.2.0/agentdocker-desktop-aarch64-apple-darwin.zip";
+        let mut offered = feed("stable", target, url);
+        let signed = select(&offered, target, false, false).unwrap();
+        assert!(!official_ad_hoc(DEFAULT_FEED, &signed));
+        offered.releases[0].signing = "ad-hoc".into();
+        offered.releases[0].notarized = Some(false);
+        let mut entry = select(&offered, target, false, false).unwrap();
+        assert!(official_ad_hoc(DEFAULT_FEED, &entry));
+        for other in [
+            PREVIEW_FEED,
+            "https://example.invalid/updates.json",
+            "file:///updates.json",
+        ] {
+            assert!(!official_ad_hoc(other, &entry));
+        }
+        for other in [
+            url.replace("0.2.0", "0.2.1"),
+            url.replace("aarch64", "x86_64"),
+            url.replace("github.com", "example.invalid"),
+            "file:///app.zip".into(),
+        ] {
+            entry.archive.url = other;
+            assert!(!official_ad_hoc(DEFAULT_FEED, &entry));
+        }
+        // A preview feed cannot opt in by using the stable label.
+        offered.channel = "preview".into();
+        assert!(select(&offered, target, true, true).is_err());
+    }
+
+    #[test]
+    fn mac_archive_must_match_the_size_digest_and_signed_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("download.zip");
+        let mut archive = feed("stable", "aarch64-apple-darwin", "https://example.invalid/")
+            .releases
+            .remove(0)
+            .archive;
+        std::fs::write(&path, b"archive").unwrap();
+        archive.sha256 = file_sha256(&path).unwrap();
+        assert!(!archive.matches(&path).unwrap());
+        archive.bytes = 7;
+        assert!(archive.matches(&path).unwrap());
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(!archive.matches(&path).unwrap());
+
+        // Check the label mismatch before any platform verifier is invoked.
+        let app = tmp.path().join("payload");
+        let resources = if cfg!(target_os = "macos") {
+            app.join("Contents/Resources")
+        } else {
+            app.clone()
+        };
+        std::fs::create_dir_all(&resources).unwrap();
+        for label in [Value::Null, json!("local-preview"), json!("developer-id")] {
+            let metadata = json!({"format": 1, "product":"agentdocker", "signing":label});
+            std::fs::write(resources.join("build.json"), metadata.to_string()).unwrap();
+            let err = inspect_with_signing(&app, true, Some("ad-hoc")).unwrap_err();
+            assert!(err.to_string().contains("signing policy"), "{err}");
+        }
+    }
+
+    #[test]
+    fn stable_mac_policy_rejects_missing_and_contradictory_signing_metadata() {
+        let target = "x86_64-apple-darwin";
+        let mut offered = feed("stable", target, "https://example.invalid/app.zip");
+        for (label, notarized) in [
+            ("local-preview", Some(false)),
+            ("ad-hoc", Some(true)),
+            ("ad-hoc", None),
+            ("developer-id", Some(false)),
+            ("developer-id", None),
+            ("", Some(false)),
+        ] {
+            let entry = &mut offered.releases[0];
+            entry.signing = label.into();
+            entry.notarized = notarized;
+            assert!(!official_ad_hoc(DEFAULT_FEED, entry));
+            assert!(select(&offered, target, true, true).is_err());
+        }
     }
 
     #[test]

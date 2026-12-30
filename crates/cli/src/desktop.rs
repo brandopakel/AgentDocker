@@ -180,8 +180,9 @@ enum DesktopCommand {
         #[arg(help = "Show the proposed installation changes", long_help)]
         #[arg(long)]
         preview: bool,
-        /// Permit an ad-hoc-signed Mac preview; public installs require Gatekeeper acceptance.
-        #[arg(help = "Allow an ad hoc signed Mac preview", long_help)]
+        /// Allow a Mac app with an ad hoc signature. This skips the Gatekeeper
+        /// assessment. The app’s signature is still checked.
+        #[arg(help = "Allow an ad hoc signed Mac app", long_help)]
         #[arg(long)]
         local_preview: bool,
         /// Refuse a different payload than the reviewed SHA-256 release ID.
@@ -200,8 +201,9 @@ enum DesktopCommand {
         #[arg(help = "Show the proposed rollback", long_help)]
         #[arg(long)]
         preview: bool,
-        /// Permit an ad-hoc-signed Mac preview; public installs require Gatekeeper acceptance.
-        #[arg(help = "Allow an ad hoc signed Mac preview", long_help)]
+        /// Allow a Mac app with an ad hoc signature. This skips the Gatekeeper
+        /// assessment. The app’s signature is still checked.
+        #[arg(help = "Allow an ad hoc signed Mac app", long_help)]
         #[arg(long)]
         local_preview: bool,
         /// Refuse a different payload than the reviewed SHA-256 release ID.
@@ -273,7 +275,8 @@ enum DesktopCommand {
         #[arg(help = "Install the verified release for next launch", long_help)]
         #[arg(long)]
         apply: bool,
-        /// Permit an ad-hoc-signed Mac preview and preview feeds; public updates require Gatekeeper acceptance.
+        /// Allow local files, preview feeds and Mac apps with an ad hoc signature.
+        /// Updates from the official stable feed do not need this flag.
         #[arg(help = "Allow local previews and preview feeds", long_help)]
         #[arg(long)]
         local_preview: bool,
@@ -1426,6 +1429,14 @@ fn checked_command(argv: &[String], timeout: Duration) -> Result<()> {
 }
 
 fn inspect(source: &Path, local_preview: bool) -> Result<(PathBuf, Release)> {
+    inspect_with_signing(source, local_preview, None)
+}
+
+fn inspect_with_signing(
+    source: &Path,
+    allow_ad_hoc: bool,
+    expected_signing: Option<&str>,
+) -> Result<(PathBuf, Release)> {
     let source = source
         .canonicalize()
         .context("desktop source does not exist")?;
@@ -1464,6 +1475,12 @@ fn inspect(source: &Path, local_preview: bool) -> Result<(PathBuf, Release)> {
         value["format"] == 1 && value["product"] == "agentdocker",
         "unknown desktop artifact format"
     );
+    if let Some(signing) = expected_signing {
+        ensure!(
+            value["signing"] == signing,
+            "the Mac app's signing policy does not match the feed; nothing installed"
+        );
+    }
     let target = value["target"].as_str().context("missing desktop target")?;
     let compatible = if cfg!(target_os = "macos") {
         target == "universal-apple-darwin"
@@ -1522,7 +1539,7 @@ fn inspect(source: &Path, local_preview: bool) -> Result<(PathBuf, Release)> {
             ],
             Duration::from_secs(60),
         )?;
-        if !local_preview {
+        if !allow_ad_hoc {
             checked_command(
                 &[
                     "/usr/sbin/spctl".into(),

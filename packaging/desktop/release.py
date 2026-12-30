@@ -17,6 +17,9 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 TARGETS = {"aarch64-apple-darwin", "x86_64-apple-darwin",
            "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"}
+CLI_TARGETS = {"aarch64-apple-darwin", "x86_64-apple-darwin",
+               "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"}
+PREVIEW_MARKER = "<!-- agentdocker-windows-preview -->"
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 SIGNING_ENV = ("MACOS_CERTIFICATE_BASE64", "MACOS_CERTIFICATE_PASSWORD",
                "MACOS_SIGNING_IDENTITY", "MACOS_NOTARY_KEY", "MACOS_NOTARY_KEY_ID",
@@ -40,6 +43,39 @@ def preview(tag):
     return "-" in version(tag).split("+", 1)[0]
 
 
+def feed_name(tag):
+    return "updates-preview.json" if preview(tag) else "updates.json"
+
+
+def release_files(tag):
+    archives = {f"agentdocker-{target}.tar.gz" for target in CLI_TARGETS}
+    for target in TARGETS:
+        suffix = ".zip" if target.endswith("apple-darwin") else ".tar.gz"
+        archives.add(f"agentdocker-desktop-{target}{suffix}")
+    return (archives | {name + ".sha256" for name in archives}
+            | {f"manifest-{target}.json" for target in TARGETS}
+            | {feed_name(tag), "agentdocker.rb"})
+
+
+def check_assets(tag, directory=None, draft=None):
+    """Check both sides of an upload. Retrying an upload leaves unrelated draft assets in place."""
+    expected = release_files(tag)
+    error = "Release files or notes do not match the selected channel. Check the draft before publishing."
+    if directory is not None:
+        paths = list(directory.iterdir())
+        if any(path.is_symlink() or not path.is_file() for path in paths):
+            raise ValueError(error)
+        names = [path.name for path in paths]
+    else:
+        release = json.loads(draft.read_text(encoding="utf-8"))
+        if (release.get("isDraft") is not True or release.get("tagName") != tag
+                or not isinstance(release.get("body"), str) or PREVIEW_MARKER in release["body"]):
+            raise ValueError(error)
+        names = [asset["name"] for asset in release["assets"]]
+    if len(names) != len(expected) or set(names) != expected:
+        raise ValueError(error)
+
+
 def publication(tag, latest):
     """Only a newer stable version may move GitHub's latest download endpoint."""
     requested = version(tag)
@@ -53,12 +89,12 @@ def publication(tag, latest):
     return tuple(map(int, requested.split("."))) > tuple(map(int, previous.split(".")))
 
 
-def signing_config(environment, required):
+def signing_config(environment):
     values = {key: environment.get(key, "") for key in SIGNING_ENV}
     # An empty export password is valid, but the variable must be supplied.
     present = [bool(values[key]) if key != "MACOS_CERTIFICATE_PASSWORD"
                else key in environment for key in SIGNING_ENV]
-    if not any(values.values()) and not required:
+    if not any(values.values()):
         return None
     if not all(present):
         raise ValueError("Mac releases need all signing/notary variables; see docs/DISTRIBUTION-SETUP.md")
@@ -85,8 +121,8 @@ def credential_command(*arguments):
 
 
 @contextmanager
-def signing(environment, required):
-    configuration = signing_config(environment, required)
+def signing(environment):
+    configuration = signing_config(environment)
     if configuration is None:
         yield []
         return
@@ -151,8 +187,9 @@ def prepare(native_manifest, output, tag, environment=None):
         arguments = ["--binary-dir", build["binary_directory"], "--output", str(payload),
                      "--version", requested, "--source", build["source_commit"], "--target", target]
         if target.endswith("apple-darwin"):
-            with signing(environment, required=not preview(tag)) as flags:
-                info = packager.package(packager.parser().parse_args([*arguments, *flags]))
+            with signing(environment) as flags:
+                args = packager.parser().parse_args([*arguments, *flags])
+                info = packager.package(args, stable=not preview(tag))
         else:
             info = packager.package(packager.parser().parse_args(arguments))
         # Run feed policy before exposing any completed release assets.
@@ -177,8 +214,7 @@ def collect(directory, output, tag):
         raise ValueError("release feed version does not match tag")
     feed = module("feed")
     value = feed.generate(manifests, preview=preview(tag))
-    expected_name = "updates-preview.json" if preview(tag) else "updates.json"
-    if output.name != expected_name:
+    if output.name != feed_name(tag):
         raise ValueError("feed filename must match the stable/preview channel")
     feed.write(output, value)
     return value
@@ -294,7 +330,7 @@ def windows_preview(native_manifest, accepted, output, tag, source):
 
 
 def preview_notes(tag, notes):
-    marker = "<!-- agentdocker-windows-preview -->"
+    marker = PREVIEW_MARKER
     if not preview(tag) or marker in notes:
         return notes
     return (marker + "\nWindows x64 is an **unsigned portable preview**. Extract the whole ZIP "
@@ -322,6 +358,11 @@ if __name__ == "__main__":
     feed_parser.add_argument("--directory", type=Path, required=True)
     validate_parser = commands.add_parser("validate")
     validate_parser.add_argument("--tag", required=True)
+    check_parser = commands.add_parser("check-assets")
+    check_parser.add_argument("--tag", required=True)
+    source = check_parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--directory", type=Path)
+    source.add_argument("--draft", type=Path)
     publication_parser = commands.add_parser("publication")
     publication_parser.add_argument("--tag", required=True)
     publication_parser.add_argument("--latest", type=Path, required=True)
@@ -336,6 +377,8 @@ if __name__ == "__main__":
         prepare(args.native_manifest, args.output, args.tag)
     elif args.command == "feed":
         collect(args.directory, args.output, args.tag)
+    elif args.command == "check-assets":
+        check_assets(args.tag, args.directory, args.draft)
     elif args.command == "windows-preview":
         windows_preview(args.native_manifest, args.accepted, args.output, args.tag, args.source)
     elif args.command == "notes":

@@ -87,9 +87,16 @@ the daemon inside it — through the app's own installer, so `agentdocker deskto
 update` and rollback work from the first install; on Linux, or with
 `AGENTDOCKER_INSTALL=cli`, it puts the two commands under `~/.local/bin`. A
 release that has no desktop archive falls back to the commands and says so.
-An app not signed with a Developer ID is quarantined by macOS when downloaded:
-right-click it and choose **Open** once, or
-`xattr -dr com.apple.quarantine ~/Applications/AgentDocker.app`.
+Installed this way, AgentDocker opens on a Mac without a security prompt.
+
+With Homebrew, use `brew install brandopakel/tap/agentdocker` for the commands
+on macOS or Linux; the Mac app comes with the installer above.
+
+**macOS:** a copy of the app downloaded in a browser is marked by macOS as
+downloaded and will not open until you allow it once in **System Settings →
+Privacy & Security → Open Anyway**, following
+[Apple's instructions](https://support.apple.com/102445). Company policy may
+prevent that exception. The installer and Homebrew are not affected.
 
 For source installs, the CLI and daemon declare Rust 1.87 as their minimum
 and the desktop app declares Rust 1.95. The checkout pins its build toolchain
@@ -2595,8 +2602,8 @@ Current behaviour that the sections above do not already state, by area.
 - The desktop app ships as `AgentDocker.app` on macOS, with its own icon,
   so the Dock and the app switcher name it properly. `agentdocker ui`
   first launches a matching sibling `agentdocker-ui`, then falls back to the
-  bundle when no sibling exists. Local preview bundles use ad-hoc signing. Public macOS
-  distribution requires Developer ID signing and notarization.
+  bundle when no sibling exists. Mac builds are ad hoc signed and not
+  notarized by Apple.
 
 ### Usage
 

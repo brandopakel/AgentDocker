@@ -3,8 +3,10 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -89,6 +91,42 @@ class DesktopRelease(unittest.TestCase):
             RELEASE.collect(self.root, output, "v0.2.0")
         self.assertEqual(output.read_bytes(), before)
 
+    def test_mac_release_without_credentials_marks_the_bundle_before_signing(self):
+        package = RELEASE.module("package")
+        feed = RELEASE.module("feed")
+        binaries = self.root / "bin"
+        binaries.mkdir()
+        for name in package.BINARIES:
+            (binaries / name).write_bytes(b"fixture")
+            (binaries / name).chmod(0o755)
+        native = binaries / "native-build.json"
+        target = "aarch64-apple-darwin"
+
+        def macos(args, stage, info):
+            # Replace only the native bundle tools on a non-Mac test host.
+            self.assertEqual(info["signing"], policy)
+            self.assertIsNone(args.identity)
+            archive = stage / f"agentdocker-desktop-{target}.zip"
+            archive.write_bytes(b"archive")
+            return binaries, archive, binaries
+
+        for version, policy in (("0.2.0", "ad-hoc"), ("0.2.0-rc.1", "local-preview")):
+            native.write_text(json.dumps({
+                "format": 1, "version": version, "source_commit": "a" * 40,
+                "source_tree": "b" * 40, "source_input_sha256": "c" * 64,
+                "source_dirty": False, "state_schema": 10, "target": target,
+                "binary_directory": str(binaries),
+                "binary_sha256": {n: package.sha256(binaries / n) for n in package.BINARIES},
+            }))
+            output = self.root / version
+            with patch.object(RELEASE, "module", side_effect={"package": package, "feed": feed}.__getitem__), \
+                    patch.object(package, "macos", side_effect=macos):
+                RELEASE.prepare(native, output, "v" + version, {})
+            manifest = output / f"manifest-{target}.json"
+            release = feed.generate([manifest], preview="-" in version)["releases"][0]
+            self.assertEqual(release["signing"], policy)
+            self.assertIs(release["notarized"], False)
+
     def test_unsigned_preview_cannot_replace_stable_feed(self):
         self.release_assets("0.2.0-rc.1", signed=False)
         output = self.root / "updates.json"
@@ -112,16 +150,75 @@ class DesktopRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             RELEASE.publication("v0.2.1", {"status": "403"})
 
+    def test_cli_targets_follow_the_non_pull_request_matrix(self):
+        workflow = (ROOT / ".github/workflows/cli-release.yml").read_text()
+        # The fallback of the matrix expression is what a tag builds.
+        matrix = re.search(r"\|\|\s*'(\[.*?\])'\s*\)", workflow)
+        self.assertIsNotNone(matrix)
+        self.assertCountEqual(RELEASE.CLI_TARGETS, [job["target"] for job in json.loads(matrix[1])])
+
+    def test_staged_files_and_draft_match_each_release_channel(self):
+        self.release_assets()
+        for target in RELEASE.CLI_TARGETS:
+            (self.root / f"agentdocker-{target}.tar.gz").touch()
+        for archive in [*self.root.glob("*.tar.gz"), *self.root.glob("*.zip")]:
+            (self.root / (archive.name + ".sha256")).touch()
+        (self.root / "agentdocker.rb").touch()
+        for tag, feed in (("v0.2.0", "updates.json"), ("v0.2.1-rc.1", "updates-preview.json")):
+            with self.subTest(tag=tag):
+                (self.root / feed).touch()
+                names = {path.name for path in self.root.iterdir()}
+                self.assertEqual(len(names), 22)
+                self.assertEqual(RELEASE.release_files(tag), names)
+                command = [sys.executable, RELEASE.__file__, "check-assets", "--tag", tag]
+                subprocess.run([*command, "--directory", self.root], check=True)
+                draft = self.root / "draft.json"
+                draft.write_text(json.dumps({"tagName": tag, "isDraft": True, "body": "Prepared notes",
+                                             "assets": [{"name": name} for name in names]}))
+                subprocess.run([*command, "--draft", draft], check=True)
+                draft.unlink()
+                (self.root / feed).unlink()
+
+    def test_staged_files_reject_missing_extra_and_wrong_channel(self):
+        tag = "v0.2.0"
+        for name in RELEASE.release_files(tag) - {"updates.json"}:
+            (self.root / name).touch()
+        with self.assertRaisesRegex(ValueError, "Release files"):
+            RELEASE.check_assets(tag, directory=self.root)
+        (self.root / "updates-preview.json").touch()
+        with self.assertRaisesRegex(ValueError, "Release files"):
+            RELEASE.check_assets(tag, directory=self.root)
+        (self.root / "updates.json").touch()
+        with self.assertRaisesRegex(ValueError, "Release files"):
+            RELEASE.check_assets(tag, directory=self.root)
+
+    def test_retry_refuses_stale_draft_assets_or_notes_before_publication(self):
+        tag = "v0.2.0-rc.1"
+        assets = [{"name": name} for name in RELEASE.release_files(tag)]
+        draft = self.root / "draft.json"
+        for change in ({"assets": assets[:-1]}, {"assets": assets + [{"name": "old.zip"}]},
+                       {"assets": assets + [{"name": "agentdocker-app.rb"}]},
+                       {"assets": assets + assets[:1]}, {"isDraft": False}, {"tagName": "v0.1.0"},
+                       {"body": "Prepared notes\n<!-- agentdocker-windows-preview -->"}):
+            with self.subTest(change=change):
+                draft.write_text(json.dumps({"tagName": tag, "isDraft": True, "body": "Prepared notes",
+                                             "assets": assets, **change}))
+                with self.assertRaisesRegex(ValueError, "Check the draft"):
+                    RELEASE.check_assets(tag, draft=draft)
+
     def test_signing_requires_complete_credentials_and_cleanup_on_package_failure(self):
-        self.assertIsNone(RELEASE.signing_config({}, False))
-        with self.assertRaises(ValueError):
-            RELEASE.signing_config({}, True)
-        with self.assertRaises(ValueError):
-            RELEASE.signing_config({"MACOS_NOTARY_KEY": "partial"}, False)
+        self.assertIsNone(RELEASE.signing_config({}))
+        self.assertIsNone(RELEASE.signing_config(dict.fromkeys(RELEASE.SIGNING_ENV, "")))
+        for key in RELEASE.SIGNING_ENV:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "all signing"):
+                RELEASE.signing_config({key: "partial"})
         environment = dict.fromkeys(RELEASE.SIGNING_ENV, "test")
         environment.update(MACOS_CERTIFICATE_BASE64=base64.b64encode(b"fixture cert").decode(),
                            MACOS_SIGNING_IDENTITY="Developer ID Application: Fixture",
                            MACOS_CERTIFICATE_PASSWORD="")
+        for key in RELEASE.SIGNING_ENV:
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, "all signing"):
+                RELEASE.signing_config({k: v for k, v in environment.items() if k != key})
         calls = []
         def command(*arguments):
             calls.append(arguments)
@@ -132,7 +229,7 @@ class DesktopRelease(unittest.TestCase):
             return ""
         with patch.object(RELEASE, "credential_command", side_effect=command):
             with self.assertRaisesRegex(RuntimeError, "package failed"):
-                with RELEASE.signing(environment, True) as flags:
+                with RELEASE.signing(environment) as flags:
                     self.assertIn("--notary-profile", flags)
                     raise RuntimeError("package failed")
         self.assertEqual(calls[-3], ("security", "default-keychain", "-d", "user", "-s", "/fixture/login.keychain-db"))
