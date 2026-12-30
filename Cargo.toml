@@ -28,7 +28,7 @@ accesskit = "0.24.1"
 raw-window-handle = "0.6"
 proptest = "1.6"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 ignore = "0.4"
 same-file = "1"
 indexmap = { version = "2", features = ["serde"] }

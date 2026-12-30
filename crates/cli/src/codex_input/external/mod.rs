@@ -39,27 +39,34 @@ use std::{
 #[derive(clap::Args)]
 pub struct Args {
     /// Canonical AgentDocker record ID for the verified provider session.
+    #[arg(help = "Verified agent record ID", long_help)]
     #[arg(long)]
     pub agent: String,
     /// Existing Codex provider process ID; the receiver never starts that session.
+    #[arg(help = "Process ID of the running Codex instance", long_help)]
     #[arg(long)]
     pub pid: u32,
     /// Exact provider process birth in RFC3339 format.
     #[arg(long)]
     pub started_at: DateTime<Utc>,
     /// Persisted Codex conversation ID verified by the provider hook.
+    #[arg(help = "Verified Codex conversation ID", long_help)]
     #[arg(long)]
     pub thread: String,
     /// Absolute path to the existing provider configuration profile.
+    #[arg(help = "Absolute path to the provider profile", long_help)]
     #[arg(long)]
     pub profile: PathBuf,
     /// Absolute physical checkout path for the verified provider session.
+    #[arg(help = "Physical path to the verified checkout", long_help)]
     #[arg(long)]
     pub cwd: PathBuf,
     /// Absolute path to the existing provider executable.
+    #[arg(help = "Absolute path to the provider executable", long_help)]
     #[arg(long)]
     pub program: PathBuf,
     /// A verified prior binding to this persisted conversation.
+    #[arg(help = "Verified prior binding for the conversation", long_help)]
     #[arg(long)]
     pub predecessor: Option<String>,
     /// Private exact-generation app-server record (owned-launch integration).

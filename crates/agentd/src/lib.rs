@@ -115,19 +115,23 @@ pub fn stored_state_schema(home: &std::path::Path) -> anyhow::Result<Option<u32>
 #[command(
     name = "agentd",
     version,
+    max_term_width = 100,
     about = "AgentDocker daemon: supervises agents, routes messages, arbitrates leases"
 )]
 pub struct Args {
     /// Print this binary's version, platform and state schema as JSON, then exit without opening state.
+    #[arg(help = "Print version, platform and schema as JSON", long_help)]
     #[arg(long)]
     build_info: bool,
 
-    /// Directory for the socket, logs and state.
-    #[arg(long, env = "AGENTDOCKER_HOME", default_value_os_t = agentdocker_host::dirs::home())]
+    /// Directory for the socket, logs and state (default: ~/.agentdocker).
+    #[arg(help = "Directory for the socket, logs and state", long_help)]
+    #[arg(long, env = "AGENTDOCKER_HOME", hide_env_values = true, hide_default_value = true, default_value_os_t = agentdocker_host::dirs::home())]
     home: PathBuf,
 
     /// Unix socket to listen on (default: <home>/agentd.sock).
-    #[arg(long, env = "AGENTDOCKER_SOCKET")]
+    #[arg(help = "Unix socket to listen on", long_help)]
+    #[arg(long, env = "AGENTDOCKER_SOCKET", hide_env_values = true)]
     socket: Option<PathBuf>,
 
     /// Run as one managed agent's session owner: read the launch from
