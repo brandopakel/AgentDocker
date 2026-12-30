@@ -3456,6 +3456,50 @@ mod unix_suite {
         };
         let first = boundary();
         assert!(first.contains("mid-turn-for-codex"), "{first}");
+        // Plain unbound Codex delivering a pause on its own PostToolUse hook
+        // must acknowledge before reporting Working so it never flashes
+        // PauseUnreached or emits input_boundary_missed on the delivering step.
+        let _ = env.rpc(json!({"op": "me", "workdir": proj}));
+        let before_plain_pause = env.event_cursor();
+        let plain_pause = env.rpc(json!({
+            "op": "pause",
+            "from": "user",
+            "project": proj,
+            "reason": "plain codex pause no false miss",
+        }));
+        assert_eq!(plain_pause["type"], "pause", "{plain_pause}");
+        let plain_pause_out = boundary();
+        assert!(
+            plain_pause_out.contains("Pause: plain codex pause no false miss"),
+            "{plain_pause_out}"
+        );
+        let plain_rec: AgentRecord =
+            serde_json::from_value(env.rpc(json!({"op": "inspect", "agent": id}))["agent"].clone())
+                .unwrap();
+        assert!(
+            plain_rec.missed_delivery.is_none(),
+            "delivering plain Codex boundary must not record missed_delivery: {plain_rec:?}"
+        );
+        let plain_missed: Vec<_> = env
+            .replay_events_after(&before_plain_pause)
+            .into_iter()
+            .filter(|e| e["kind"]["agent"] == id && e["kind"]["event"] == "input_boundary_missed")
+            .collect();
+        assert!(
+            plain_missed.is_empty(),
+            "delivering plain Codex boundary must not emit input_boundary_missed: {plain_missed:?}"
+        );
+        let plain_resume = env.rpc(json!({
+            "op": "resume_project",
+            "from": "user",
+            "project": proj,
+        }));
+        assert_eq!(plain_resume["type"], "ok", "{plain_resume}");
+        let plain_resume_out = boundary();
+        assert!(
+            plain_resume_out.contains("Resume: carry on."),
+            "{plain_resume_out}"
+        );
         assert_mid_turn_priority_and_missed_boundaries(env, &proj, &id, boundary);
 
         // 2. Bound external native receiver (`codex-queue`) path on a non-write
@@ -3573,6 +3617,7 @@ mod unix_suite {
             std::thread::sleep(Duration::from_millis(25));
         }
 
+        let before_native_deliver = env.event_cursor();
         send_peer_message(
             env,
             &native_proj,
@@ -3598,10 +3643,228 @@ mod unix_suite {
                 .contains("native-read-boundary-delivery"),
             "non-write PostToolUse Read must extend past 1 s peek ceiling and deliver via native receiver: {native_mid}"
         );
+        let native_rec: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": native_id}))["agent"].clone(),
+        )
+        .unwrap();
+        assert!(
+            native_rec.offered_input.is_some(),
+            "native hook offer must record offered_input in agentd: {native_rec:?}"
+        );
+        assert!(
+            native_rec.missed_delivery.is_none(),
+            "delivering native Codex boundary must not record missed_delivery: {native_rec:?}"
+        );
+        // A second tool boundary before the receiver's transcript receipt lands
+        // must still not miscount the already-offered head as missed.
+        let _ = native_drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "codex",
+            "cwd": native_proj,
+            "event": {
+                "hook_event_name": "PostToolUse",
+                "session_id": native_sid,
+                "cwd": native_proj,
+                "tool_name": "Read",
+                "tool_input": {"file_path": native_proj.join("README.md")},
+            }
+        }));
+        let pre_receipt_rec: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": native_id}))["agent"].clone(),
+        )
+        .unwrap();
+        assert!(
+            pre_receipt_rec.missed_delivery.is_none(),
+            "pre-receipt PostToolUse must not miscount offered head as missed: {pre_receipt_rec:?}"
+        );
+        let native_false_misses: Vec<_> = env
+            .replay_events_after(&before_native_deliver)
+            .into_iter()
+            .filter(|e| {
+                e["kind"]["agent"] == native_id && e["kind"]["event"] == "input_boundary_missed"
+            })
+            .collect();
+        assert!(
+            native_false_misses.is_empty(),
+            "delivering and pre-receipt native Codex boundaries must not emit input_boundary_missed: {native_false_misses:?}"
+        );
+
+        // Now send a pause while the earlier hook offer is still awaiting receipt
+        // (so `codex-queue` returns Empty on the next hook): the real Codex hook
+        // reports Working after `context()` gets nothing and MUST flag PauseUnreached.
+        let _ = env.rpc(json!({"op": "me", "workdir": native_proj}));
+        let native_pause = env.rpc(json!({
+            "op": "pause",
+            "from": "user",
+            "project": native_proj,
+            "reason": "missed while prior offer unsettled",
+        }));
+        assert_eq!(native_pause["type"], "pause", "{native_pause}");
+        let missed_hook = native_drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "codex",
+            "cwd": native_proj,
+            "event": {
+                "hook_event_name": "PreToolUse",
+                "session_id": native_sid,
+                "cwd": native_proj,
+                "tool_name": "Read",
+                "tool_input": {"file_path": native_proj.join("README.md")},
+            }
+        }));
+        assert!(
+            !missed_hook["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("Pause: missed while prior offer unsettled"),
+            "{missed_hook}"
+        );
+        let missed_rec: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": native_id}))["agent"].clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            readiness::decide(&missed_rec, Utc::now(), None).state,
+            State::PauseUnreached,
+            "unoffered pause after real Codex hook boundary must surface PauseUnreached: {missed_rec:?}"
+        );
         if let Some(mut child) = receiver.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+
+        // 3. Bound external native receiver (`codex-queue`) delivering a `pause`
+        //    directly on `PreToolUse` `Read` followed by an immediate pre-receipt
+        //    `PostToolUse` `Read`: neither boundary may flash `PauseUnreached` or
+        //    emit `input_boundary_missed`.
+        let pause_proj = env.fresh_git_project("mid-codex-native-pause");
+        let pause_codex_home = env.tmp.path().join(env.next_id("codex-pause-home"));
+        std::fs::create_dir_all(&pause_codex_home).unwrap();
+        let pause_mock_log = env.tmp.path().join(env.next_id("codex-pause-log"));
+        std::fs::write(&pause_mock_log, "").unwrap();
+        let pause_sid = "019b0000-2222-7000-8000-000000000099";
+        let pause_sessions = pause_codex_home.join("sessions");
+        std::fs::create_dir_all(&pause_sessions).unwrap();
+        std::fs::write(
+            pause_sessions.join(format!("rollout-{pause_sid}.jsonl")),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {"id": pause_sid, "cwd": pause_proj.canonicalize().unwrap()}
+                })
+            ),
+        )
+        .unwrap();
+        let mut pause_drv = env.spawn_driver_with_env(
+            "codex",
+            &[],
+            &[
+                ("CODEX_HOME", pause_codex_home.to_str().unwrap()),
+                (CODEX_MOCK_ENV, pause_mock_log.to_str().unwrap()),
+                ("AGENTDOCKER_TEST_CODEX_IN_PROGRESS", "1"),
+            ],
+            &pause_proj,
+        );
+        pause_drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "codex",
+            "cwd": pause_proj,
+            "event": {"hook_event_name": "SessionStart", "session_id": pause_sid, "cwd": pause_proj}
+        }));
+        let pause_agent = find_live_agent(env, "codex", pause_sid);
+        let pause_id = pause_agent["id"].as_str().unwrap().to_owned();
+        let pause_hook_sock = env
+            .state_home
+            .join(agentdocker_core::paths::CODEX_QUEUE_DIR)
+            .join(&pause_id)
+            .join("hook.sock");
+        let pause_bind_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let insp = env.rpc(json!({"op": "inspect", "agent": pause_id}));
+            let agent = &insp["agent"];
+            if agent["input_binding"].is_object()
+                && agent["input_delivery"]["paused"] == false
+                && pause_hook_sock.exists()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < pause_bind_deadline,
+                "codex-queue did not bind healthy receiver for pause test: {insp}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = env.rpc(json!({"op": "me", "workdir": pause_proj}));
+        let before_pause_hook = env.event_cursor();
+        let sent_pause = env.rpc(json!({
+            "op": "pause",
+            "from": "user",
+            "project": pause_proj,
+            "reason": "deliver cleanly on PreToolUse",
+        }));
+        assert_eq!(sent_pause["type"], "pause", "{sent_pause}");
+        let pre_out = pause_drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "codex",
+            "cwd": pause_proj,
+            "event": {
+                "hook_event_name": "PreToolUse",
+                "session_id": pause_sid,
+                "cwd": pause_proj,
+                "tool_name": "Read",
+                "tool_input": {"file_path": pause_proj.join("README.md")},
+            }
+        }));
+        assert!(
+            pre_out["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("Pause: deliver cleanly on PreToolUse"),
+            "{pre_out}"
+        );
+        let after_pre: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": pause_id}))["agent"].clone(),
+        )
+        .unwrap();
+        assert!(after_pre.offered_input.is_some(), "{after_pre:?}");
+        assert!(after_pre.missed_delivery.is_none(), "{after_pre:?}");
+        assert_ne!(
+            readiness::decide(&after_pre, Utc::now(), None).state,
+            State::PauseUnreached
+        );
+        let _ = pause_drv.ask(&json!({
+            "kind": "hook",
+            "runtime": "codex",
+            "cwd": pause_proj,
+            "event": {
+                "hook_event_name": "PostToolUse",
+                "session_id": pause_sid,
+                "cwd": pause_proj,
+                "tool_name": "Read",
+                "tool_input": {"file_path": pause_proj.join("README.md")},
+            }
+        }));
+        let after_post: AgentRecord = serde_json::from_value(
+            env.rpc(json!({"op": "inspect", "agent": pause_id}))["agent"].clone(),
+        )
+        .unwrap();
+        assert!(after_post.missed_delivery.is_none(), "{after_post:?}");
+        assert_ne!(
+            readiness::decide(&after_post, Utc::now(), None).state,
+            State::PauseUnreached
+        );
+        let pause_false_misses: Vec<_> = env
+            .replay_events_after(&before_pause_hook)
+            .into_iter()
+            .filter(|e| {
+                e["kind"]["agent"] == pause_id && e["kind"]["event"] == "input_boundary_missed"
+            })
+            .collect();
+        assert!(
+            pause_false_misses.is_empty(),
+            "delivered Codex pause must not emit input_boundary_missed on PreToolUse or pre-receipt PostToolUse: {pause_false_misses:?}"
+        );
     }
 
     fn mid_turn_antigravity(env: &Env) {

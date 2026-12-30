@@ -75,6 +75,29 @@ async fn frame(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Ve
     Ok(bytes)
 }
 
+/// Context returned by the bound native receiver together with the live hook
+/// socket stream so the hook can flush stdout immediately and then wait briefly
+/// for the receiver's post-offer `InputReport::Offered` commit to close the
+/// stream before reporting `Working` activity.
+pub struct NativeContext {
+    pub text: String,
+    stream: Stream,
+}
+
+impl NativeContext {
+    pub async fn wait_settled(mut self, deadline: tokio::time::Instant) {
+        let mut buf = [0u8; 64];
+        let _ = timeout_at(deadline, async {
+            while let Ok(n) = self.stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+}
+
 /// Ask the bound native receiver for an active-turn hook offer using a
 /// two-stage deadline: connecting, sending the request and waiting for the
 /// receiver's peek (`Kind::Empty` vs `Kind::Probe`) stays bounded by
@@ -86,7 +109,7 @@ pub async fn context(
     session: &str,
     peek_deadline: tokio::time::Instant,
     delivery_deadline: tokio::time::Instant,
-) -> Result<Option<String>> {
+) -> Result<Option<NativeContext>> {
     if !matches!(event, "PreToolUse" | "PostToolUse") {
         return Ok(None);
     }
@@ -139,7 +162,11 @@ pub async fn context(
         session: session.into(),
         nonce: uuid::Uuid::new_v4().simple().to_string(),
     };
-    exchange_with_deadlines(&mut stream, &request, peek_cutoff, delivery_cutoff).await
+    Ok(
+        exchange_with_deadlines(&mut stream, &request, peek_cutoff, delivery_cutoff)
+            .await?
+            .map(|text| NativeContext { text, stream }),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -363,6 +390,7 @@ pub(super) async fn serve(
             "hook ended before handoff"
         );
         let thread = ledger.record().binding.provider.session.clone();
+        let offered_message = found.envelope.id.clone();
         handoff::offer(
             &mut stream,
             &request,
@@ -380,7 +408,32 @@ pub(super) async fn serve(
                 Ok(result["deleted"] == true)
             },
         )
-        .await
+        .await?;
+        // Record the pending hook offer in `agentd` before closing `stream` so
+        // the hook's post-delivery `ReportActivity(Working)` and subsequent
+        // pre-receipt tool boundaries do not miscount this offered head as
+        // missed. Best-effort: `handoff::offer`'s 1,000 ms window is unchanged,
+        // and an older daemon or transport hiccup never fails a completed offer.
+        if ledger.phase() == super::Phase::HookOffered
+            && ledger
+                .record()
+                .attempt
+                .as_ref()
+                .is_some_and(|a| a.message == offered_message.as_str())
+        {
+            let _ = timeout(
+                Duration::from_millis(250),
+                super::report(
+                    client,
+                    ledger,
+                    agentdocker_core::InputReport::Offered {
+                        message: offered_message,
+                    },
+                ),
+            )
+            .await;
+        }
+        Ok(())
     })
     .await;
     trace.finish(&ledger.record().binding.agent, matches!(result, Ok(Ok(()))));

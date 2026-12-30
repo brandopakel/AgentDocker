@@ -678,7 +678,7 @@ fn antigravity_awaits_first_prompt(agent: &AgentRecord) -> bool {
 
 fn missed_delivery_state(agent: &AgentRecord, now: DateTime<Utc>) -> Option<State> {
     let missed = agent.missed_delivery.as_ref()?;
-    if !missed.current_for(agent, now) {
+    if !missed.current_for(agent) {
         return None;
     }
     match missed.kind.as_str() {
@@ -1061,6 +1061,26 @@ impl Decision {
                 (Fix::StartLiveChannel { .. }, State::StandbyEnded) => {
                     format!("Standby ended: not listening. {action}")
                 }
+                (
+                    Fix::InterruptTurn {
+                        attach_command: Some(command),
+                        key,
+                    },
+                    _,
+                ) => format!(
+                    "{} To end its turn now, run {command}, then press {key}.",
+                    why(self.state, runtime)
+                ),
+                (
+                    Fix::InterruptTurn {
+                        attach_command: None,
+                        key,
+                    },
+                    _,
+                ) => format!(
+                    "{} To end its turn now, press {key} in {name}'s terminal.",
+                    why(self.state, runtime)
+                ),
                 _ => format!("{} {action}", why(self.state, runtime)),
             };
         }
@@ -1124,9 +1144,9 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
         ),
         State::HeldForTyping => "The person is typing in its terminal; what was sent waits until they stop, then goes in.".into(),
         State::HeldForDraft => "An unsent draft stands in its terminal composer, so AgentDocker holds wake injection rather than typing over it; its messages are kept until the draft is sent or cleared.".into(),
-        State::PauseUnreached => "Pause did not reach this session.".into(),
-        State::ResumeUnreached => "Resume did not reach this session.".into(),
-        State::WaitingTurnEnd => "Messages waiting until its turn ends.".into(),
+        State::PauseUnreached => "This session is working and has passed a tool step without taking the pause; the notice is kept and arrives when its turn ends.".into(),
+        State::ResumeUnreached => "This session is working and has passed a tool step without taking the resume; the notice is kept and arrives when its turn ends.".into(),
+        State::WaitingTurnEnd => "This session is working and has passed its last tool steps without taking its messages; they are kept and arrive when its turn ends.".into(),
     }
 }
 
@@ -2482,6 +2502,133 @@ mod tests {
             serde_json::from_value::<Fix>(serde_json::json!({"kind": "interrupt_turn", "key": ""}))
                 .unwrap(),
             Fix::Other
+        );
+    }
+
+    #[test]
+    fn missed_delivery_holds_past_five_minutes_without_reports_and_formats_approved_guidance() {
+        let birth = born();
+        let missed_at = birth + chrono::Duration::seconds(10);
+        // Simulate a long silent tool call (20 minutes with no hook reports).
+        let later = missed_at + chrono::Duration::minutes(20);
+
+        let mut verified = AgentRecord::new(
+            AgentSpec {
+                name: "codex-1".into(),
+                runtime: "codex".into(),
+                tty: true,
+                ..Default::default()
+            },
+            true,
+            birth,
+        );
+        verified.status = AgentStatus::Running;
+        verified.process_started_at = Some(birth);
+        // Receiver heartbeat stays current during the long tool call.
+        verified.input_delivery = Some(InputDelivery {
+            retained: None,
+            process_started_at: birth,
+            paused: false,
+            pause_reason: None,
+            reported_at: later - chrono::Duration::seconds(10),
+            received: Some(crate::ReceivedInput {
+                messages: vec![crate::MessageId::from(String::from("prev"))],
+                receipt: crate::InputReceipt::Codex {
+                    thread: "t".into(),
+                    turn: "turn-0".into(),
+                    item: "item-0".into(),
+                },
+            }),
+            received_at: Some(birth + chrono::Duration::seconds(1)),
+            typing_until: None,
+        });
+
+        let mut unverified = AgentRecord::new(
+            AgentSpec {
+                name: "claude-1".into(),
+                runtime: "claude-code".into(),
+                tty: true,
+                ..Default::default()
+            },
+            false,
+            birth,
+        );
+        unverified.status = AgentStatus::Running;
+        unverified.process_started_at = Some(birth);
+        unverified.adapter_contacts.insert(
+            AdapterKind::Hooks,
+            AdapterContact {
+                process_started_at: birth,
+                observed_at: missed_at,
+            },
+        );
+
+        let cases = [
+            (
+                "pause",
+                1,
+                State::PauseUnreached,
+                "This session is working and has passed a tool step without taking the pause; the notice is kept and arrives when its turn ends.",
+            ),
+            (
+                "resume",
+                1,
+                State::ResumeUnreached,
+                "This session is working and has passed a tool step without taking the resume; the notice is kept and arrives when its turn ends.",
+            ),
+            (
+                "chat",
+                3,
+                State::WaitingTurnEnd,
+                "This session is working and has passed its last tool steps without taking its messages; they are kept and arrive when its turn ends.",
+            ),
+        ];
+
+        for (kind, consecutive, expected_state, expected_why) in cases {
+            let missed = crate::agent::MissedDelivery {
+                process_started_at: Some(birth),
+                message: crate::MessageId::from(format!("msg-{kind}")),
+                kind: kind.into(),
+                oldest_waiting_at: birth,
+                consecutive,
+                last_missed_at: missed_at,
+            };
+            verified.missed_delivery = Some(missed.clone());
+            unverified.missed_delivery = Some(missed);
+
+            let v_dec = decide(&verified, later, None);
+            assert_eq!(v_dec.state, expected_state, "{kind} verified past 5m");
+            assert_eq!(
+                v_dec.person_action("codex", "codex-1").as_deref(),
+                Some("agentdocker attach codex-1, then press Esc")
+            );
+            assert_eq!(
+                v_dec.guidance_for("codex", &verified.id, "codex-1"),
+                format!(
+                    "{expected_why} To end its turn now, run agentdocker attach codex-1, then press Esc."
+                )
+            );
+
+            let u_dec = decide(&unverified, later, None);
+            assert_eq!(u_dec.state, expected_state, "{kind} unverified past 5m");
+            assert_eq!(
+                u_dec.person_action("claude-code", "claude-1").as_deref(),
+                Some("Press Esc in claude-1's terminal: its turn ends and the message arrives")
+            );
+            assert_eq!(
+                u_dec.guidance_for("claude-code", &unverified.id, "claude-1"),
+                format!("{expected_why} To end its turn now, press Esc in claude-1's terminal.")
+            );
+        }
+
+        // A new process generation drops the previous run's missed delivery.
+        verified.process_started_at = Some(later);
+        let deliv = verified.input_delivery.as_mut().unwrap();
+        deliv.process_started_at = later;
+        deliv.reported_at = later;
+        assert_eq!(
+            decide(&verified, later, None).state,
+            State::Ready { receiving: false }
         );
     }
 }

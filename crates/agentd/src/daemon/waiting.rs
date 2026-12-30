@@ -511,6 +511,11 @@ impl State {
         });
         let previous = delivery.retained_for(Some(process_started_at)).cloned();
         delivery.retained = previous.clone();
+        let previous_offered = record.offered_input.clone();
+        let mut offered = record
+            .offered_input
+            .clone()
+            .filter(|o| o.process_started_at == process_started_at);
         let mut received = false;
         match report {
             InputReport::Received { mut input } => {
@@ -535,6 +540,12 @@ impl State {
                 received = previous
                     .as_ref()
                     .is_some_and(|old| input.messages.contains(&old.message));
+                if offered
+                    .as_ref()
+                    .is_some_and(|o| input.messages.contains(&o.message))
+                {
+                    offered = None;
+                }
                 if delivery.received.as_ref() != Some(&input) {
                     delivery.received_at = Some(now);
                     delivery.received = Some(input);
@@ -549,6 +560,33 @@ impl State {
             InputReport::Ready => {
                 delivery.paused = false;
                 delivery.pause_reason = None;
+                if offered.as_ref().is_some_and(|o| {
+                    !self
+                        .inboxes
+                        .get(&id)
+                        .is_some_and(|q| q.iter().any(|m| m.id == o.message))
+                }) {
+                    offered = None;
+                }
+            }
+            InputReport::Offered { message } => {
+                let Some(head) = self.pending_head_for_bound_receiver(
+                    &id,
+                    &record,
+                    bound,
+                    process_started_at,
+                    &delivery,
+                    &message,
+                ) else {
+                    return Response::error(
+                        ErrorCode::Invalid,
+                        "offered input must name this bound receiver's pending head",
+                    );
+                };
+                offered = Some(agentdocker_core::agent::OfferedInput {
+                    process_started_at,
+                    message: head.id,
+                });
             }
             InputReport::Paused { reason, retained } => {
                 if reason.trim().is_empty()
@@ -561,41 +599,14 @@ impl State {
                     );
                 }
                 if let Some(message) = retained {
-                    // A receiver reserves the ordered head at offer time; a
-                    // committed lifecycle notice (`pause`, `resume`) may arrive
-                    // afterwards and move ahead of an already-offered ordinary
-                    // head. Accept either the ordered head or the first
-                    // deliverable ordinary message in `order_inbox_for_read`.
-                    let Some(head) = self
-                        .inboxes
-                        .get(&id)
-                        .and_then(|queue| {
-                            let ordered =
-                                agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
-                                    self.held_answers.contains_key(msg_id)
-                                });
-                            let ordered_head = ordered.first().cloned();
-                            let ordinary_head = ordered
-                                .into_iter()
-                                .find(|envelope| !envelope.is_lifecycle_notice());
-                            ordered_head
-                                .into_iter()
-                                .chain(ordinary_head)
-                                .find(|candidate| candidate.id == message)
-                        })
-                        .filter(|head| {
-                            bound
-                                // A receipt precedes its ACK. The head can
-                                // still be queued when it is already settled.
-                                && !delivery.received.as_ref().is_some_and(|r| r.messages.contains(&head.id))
-                                && !self.held_answers.contains_key(&head.id)
-                                && record.input_binding.as_ref().is_some_and(|binding| {
-                                    binding.provider.process.started_at == process_started_at
-                                        && Some(binding.provider.process.pid) == record.pid
-                                        && !binding.uncertain.contains(&message)
-                                })
-                        })
-                    else {
+                    let Some(head) = self.pending_head_for_bound_receiver(
+                        &id,
+                        &record,
+                        bound,
+                        process_started_at,
+                        &delivery,
+                        &message,
+                    ) else {
                         return Response::error(
                             ErrorCode::Invalid,
                             "retained input must name this bound receiver's pending head",
@@ -606,6 +617,7 @@ impl State {
                         from: head.from.clone(),
                     });
                 }
+                offered = None;
                 delivery.paused = true;
                 delivery.pause_reason = Some(reason);
                 delivery.typing_until = None;
@@ -644,7 +656,7 @@ impl State {
         }
         delivery.process_started_at = process_started_at;
         delivery.reported_at = observed_at;
-        if record.input_delivery.as_ref() == Some(&delivery) {
+        if record.input_delivery.as_ref() == Some(&delivery) && previous_offered == offered {
             return Response::Ok;
         }
         if record
@@ -658,6 +670,7 @@ impl State {
             );
         }
         record.input_delivery = Some(delivery.clone());
+        record.offered_input = offered;
         let changed = delivery.retained != previous;
         let kind = match (&delivery.retained, &previous, held) {
             (Some(head), _, _) if changed => EventKind::InputRetained {
@@ -703,6 +716,51 @@ impl State {
         Response::Ok
     }
 
+    /// Validate that `message` names this bound receiver's unsettled pending
+    /// head — either the ordered head or the first deliverable ordinary
+    /// message in `order_inbox_for_read` (a committed lifecycle notice may
+    /// move ahead of an already-offered ordinary head).
+    fn pending_head_for_bound_receiver(
+        &self,
+        id: &AgentId,
+        record: &AgentRecord,
+        bound: bool,
+        process_started_at: DateTime<Utc>,
+        delivery: &agentdocker_core::InputDelivery,
+        message: &MessageId,
+    ) -> Option<Envelope> {
+        self.inboxes
+            .get(id)
+            .and_then(|queue| {
+                let ordered = agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
+                    self.held_answers.contains_key(msg_id)
+                });
+                let ordered_head = ordered.first().cloned();
+                let ordinary_head = ordered
+                    .into_iter()
+                    .find(|envelope| !envelope.is_lifecycle_notice());
+                ordered_head
+                    .into_iter()
+                    .chain(ordinary_head)
+                    .find(|candidate| &candidate.id == message)
+            })
+            .filter(|head| {
+                bound
+                    // A receipt precedes its ACK. The head can still be queued
+                    // when it is already settled.
+                    && !delivery
+                        .received
+                        .as_ref()
+                        .is_some_and(|r| r.messages.contains(&head.id))
+                    && !self.held_answers.contains_key(&head.id)
+                    && record.input_binding.as_ref().is_some_and(|binding| {
+                        binding.provider.process.started_at == process_started_at
+                            && Some(binding.provider.process.pid) == record.pid
+                            && !binding.uncertain.contains(message)
+                    })
+            })
+    }
+
     /// Front unoffered waiting message in `record`'s ordered delivery queue
     /// whose `sent_at <= as_of`, together with the earliest `sent_at` among
     /// all currently unoffered waiting messages.
@@ -723,6 +781,11 @@ impl State {
                         .is_some_and(|r| r.messages.contains(msg_id))
             })
         };
+        let offered_for_run = |msg_id: &MessageId| {
+            record.offered_input.as_ref().is_some_and(|o| {
+                Some(o.process_started_at) == record.process_started_at && &o.message == msg_id
+            })
+        };
         let offered_to_opencode = |msg_id: &MessageId| {
             record.spec.runtime == "opencode" && record.legacy_offers.contains_key(msg_id)
         };
@@ -731,6 +794,7 @@ impl State {
         for envelope in ordered {
             if envelope.sent_at > as_of
                 || received_for_run(&envelope.id)
+                || offered_for_run(&envelope.id)
                 || offered_to_opencode(&envelope.id)
             {
                 continue;

@@ -600,6 +600,19 @@ pub struct AgentRecord {
     /// queue is clear or no boundary has missed since the message arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_delivery: Option<MissedDelivery>,
+    /// Queue head a bound external receiver offered to an active-turn hook
+    /// while awaiting its exact provider receipt; cleared on receipt, pause,
+    /// acknowledgement, or a new process generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_input: Option<OfferedInput>,
+}
+
+/// Queue head reserved and offered by a bound external receiver on an active-turn
+/// hook boundary while awaiting its exact provider receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferedInput {
+    pub process_started_at: DateTime<Utc>,
+    pub message: crate::MessageId,
 }
 
 /// Minimum consecutive missed mid-turn boundaries before an ordinary queued
@@ -624,13 +637,12 @@ pub struct MissedDelivery {
 }
 
 impl MissedDelivery {
-    /// Whether this record belongs to `agent`'s current live generation and is
-    /// still recent enough (`ActivityObservation::current` 5-minute window).
-    pub fn current_for(&self, agent: &AgentRecord, now: DateTime<Utc>) -> bool {
-        self.process_started_at == agent.process_started_at
-            && self.consecutive > 0
-            && now >= self.last_missed_at
-            && (now - self.last_missed_at) < chrono::Duration::minutes(5)
+    /// Whether this record belongs to `agent`'s current live generation.
+    /// Intentionally has no wall-clock expiry: a single long tool call emits no
+    /// hooks while running, so the reading must stay in place until delivery,
+    /// acknowledgement, turn end, or process restart clears it.
+    pub fn current_for(&self, agent: &AgentRecord) -> bool {
+        self.process_started_at == agent.process_started_at && self.consecutive > 0
     }
 }
 
@@ -1389,6 +1401,7 @@ impl AgentRecord {
         self.reported_model = None;
         self.pty_channel = None;
         self.missed_delivery = None;
+        self.offered_input = None;
     }
 
     /// Its current run states this provider and model, replacing both: one
@@ -1546,6 +1559,7 @@ impl AgentRecord {
             trust_worktree: false,
             pty_channel: None,
             missed_delivery: None,
+            offered_input: None,
         }
     }
 }

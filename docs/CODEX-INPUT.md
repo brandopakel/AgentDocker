@@ -209,14 +209,20 @@ durable handoff window intact) only once `Kind::Probe` confirms a candidate
 message exists. Committed `pause` and `resume` lifecycle notices sort ahead of
 ordinary queued messages and preempt an unconsumed `Phase::Queued` entry only
 when `thread/queue/delete` confirms removal (`deleted == true`), leaving the
-entry untouched for the receipt loop when unconfirmed. When a tool boundary
-reports `working` activity while the front unoffered message stays queued, the
-daemon counts consecutive missed boundaries on the agent record: a `pause` or
-`resume` that misses one boundary reads `"Pause did not reach this session"` or
-`"Resume did not reach this session"` at once, and an ordinary message at least
-30 seconds old that misses three consecutive boundaries reads
-`"Messages waiting until its turn ends"`, each naming `Esc` to end the turn
-until delivery clears it. Human and
+entry untouched for the receipt loop when unconfirmed. Root delivery boundaries
+report `working` activity after stdout flush and acknowledgement (or, on a bound
+receiver, after the receiver records `report_input(offered)` following
+`handoff::offer` while awaiting the exact transcript receipt), so a boundary
+that offers a message and any pre-receipt boundary behind it never count as
+missed. When a tool boundary reports `working` activity while the front
+unoffered message stays queued, the daemon counts consecutive missed boundaries
+on the agent record without a wall-clock expiry (so long silent tool calls keep
+the reading until delivery, offer, receipt, acknowledgement, turn end, or
+process restart clears it): a `pause` or `resume` that misses one boundary reads
+`"Pause did not reach this session"` or `"Resume did not reach this session"` at
+once, and an ordinary message at least 30 seconds old that misses three
+consecutive boundaries reads `"Messages waiting until its turn ends"`, each
+naming `Esc` to end the turn until delivery clears it. Human and
 peer text exceeding the 6,000-byte hook context budget stays on the native route;
 generated stale notices may omit repeated metadata while retaining the original
 ID and complete paths, with an explicit summary label. Permission answers keep
