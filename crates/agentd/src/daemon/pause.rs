@@ -624,4 +624,99 @@ mod tests {
             assert_eq!(messages[2].payload["text"], "older-2");
         }
     }
+
+    #[tokio::test]
+    async fn supervised_pty_snapshot_orders_pause_ahead_of_chats_and_past_held_answers() {
+        let dir = TempDir::new().unwrap();
+        let here = dir.path().join("project");
+        std::fs::create_dir(&here).unwrap();
+        let daemon = open(&dir);
+        assert!(matches!(
+            daemon
+                .handle(Request::Me {
+                    workdir: Some(here.clone()),
+                })
+                .await,
+            Response::Agent { .. }
+        ));
+        let Response::Agent { agent: agy } = daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "agy".into(),
+                    runtime: "antigravity".into(),
+                    workdir: Some(here.clone()),
+                    ..Default::default()
+                },
+                pid: Some(std::process::id()),
+                session: None,
+            })
+            .await
+        else {
+            panic!("register agy")
+        };
+        let birth = agy.process_started_at.unwrap();
+
+        let Response::Sent {
+            message: held_answer,
+            ..
+        } = daemon
+            .handle(Request::Send {
+                from: HUMAN.into(),
+                to: agy.id.to_string(),
+                kind: "answer".into(),
+                payload: json!({"text": "held answer"}),
+                reply_to: None,
+                links: Vec::new(),
+                idempotency_key: None,
+            })
+            .await
+        else {
+            panic!("send held answer")
+        };
+        let Response::Sent {
+            message: gated_chat,
+            ..
+        } = daemon
+            .handle(Request::Send {
+                from: HUMAN.into(),
+                to: agy.id.to_string(),
+                kind: "chat".into(),
+                payload: json!({"text": "behind held answer"}),
+                reply_to: None,
+                links: Vec::new(),
+                idempotency_key: None,
+            })
+            .await
+        else {
+            panic!("send gated chat")
+        };
+        lock(&daemon.state).held_answers.insert(
+            held_answer.clone(),
+            agentdocker_core::MessageId::from(String::from("question-1")),
+        );
+
+        assert!(matches!(
+            daemon
+                .handle(Request::Pause {
+                    from: HUMAN.into(),
+                    project: Some(here.display().to_string()),
+                    reason: "stop right now".into(),
+                })
+                .await,
+            Response::Pause { .. }
+        ));
+
+        let pause_id = lock(&daemon.state).inboxes[&agy.id]
+            .iter()
+            .find(|m| m.kind == "pause")
+            .unwrap()
+            .id
+            .clone();
+        let snapshot = daemon
+            .supervised_pty_snapshot(&agy.id, birth, Utc::now())
+            .expect("supervised pty snapshot");
+        assert_eq!(snapshot.deliverable_messages, vec![pause_id]);
+        assert!(!snapshot.deliverable_messages.contains(&held_answer));
+        assert!(!snapshot.deliverable_messages.contains(&gated_chat));
+    }
 }

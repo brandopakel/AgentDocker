@@ -1414,7 +1414,7 @@ impl App {
                 .and_then(|d| d.person_action(&recipient.runtime, &recipient.name))
                 .unwrap_or_else(|| recipient.hint().to_owned());
             return Some(format!(
-                "Paused · {} ({}) — {}",
+                "Paused · {} has not been told ({}) — {}",
                 recipient.name,
                 recipient.label(),
                 action
@@ -1428,12 +1428,12 @@ impl App {
             .collect();
         if names.is_empty() {
             return Some(format!(
-                "Paused · {} sessions need input attention.",
+                "Paused · {} sessions have not been told.",
                 report.needs_attention
             ));
         }
         Some(format!(
-            "Paused · {} sessions need input attention: {}.",
+            "Paused · {} sessions have not been told: {}.",
             report.needs_attention,
             names.join(", ")
         ))
@@ -9938,5 +9938,75 @@ pub(crate) mod tests {
         .unwrap();
         assert!(app.journal_author(&unknown).contains("codex-2"));
         assert_eq!(app.name_of("nobody"), "an unknown session");
+    }
+
+    #[test]
+    fn pause_readiness_notice_uses_unreached_wording_for_single_and_multiple_sessions() {
+        use agentdocker_core::{AgentId, RecipientReadiness, SendIssue, SendReadiness};
+
+        assert_eq!(
+            App::pause_readiness_notice(&SendReadiness {
+                recipients: 1,
+                needs_attention: 0,
+                details: Vec::new(),
+            }),
+            None
+        );
+
+        let one = RecipientReadiness {
+            agent: AgentId::from("codex-a"),
+            name: "codex-a".into(),
+            runtime: "codex".into(),
+            issue: SendIssue::NoReceiver,
+            resume_session: None,
+            fix: Some(agentdocker_core::readiness::interrupt_turn_fix(&record(
+                "codex-a",
+                "codex",
+                Some(42),
+            ))),
+        };
+        let single = App::pause_readiness_notice(&SendReadiness {
+            recipients: 1,
+            needs_attention: 1,
+            details: vec![one.clone()],
+        })
+        .unwrap();
+        assert!(
+            single.starts_with("Paused · codex-a has not been told ("),
+            "{single}"
+        );
+
+        let two = RecipientReadiness {
+            agent: AgentId::from("claude-b"),
+            name: "claude-b".into(),
+            runtime: "claude-code".into(),
+            ..one
+        };
+        let multi = App::pause_readiness_notice(&SendReadiness {
+            recipients: 2,
+            needs_attention: 2,
+            details: vec![
+                RecipientReadiness {
+                    agent: AgentId::from("codex-a"),
+                    name: "codex-a".into(),
+                    runtime: "codex".into(),
+                    ..two.clone()
+                },
+                two,
+            ],
+        })
+        .unwrap();
+        assert!(
+            multi.starts_with("Paused · 2 sessions have not been told: codex-a ("),
+            "{multi}"
+        );
+
+        let omitted = App::pause_readiness_notice(&SendReadiness {
+            recipients: 2,
+            needs_attention: 2,
+            details: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(omitted, "Paused · 2 sessions have not been told.");
     }
 }

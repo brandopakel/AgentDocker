@@ -564,7 +564,13 @@ impl State {
                     let Some(head) = self
                         .inboxes
                         .get(&id)
-                        .and_then(|queue| queue.front())
+                        .and_then(|queue| {
+                            agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
+                                self.held_answers.contains_key(msg_id)
+                            })
+                            .into_iter()
+                            .next()
+                        })
                         .filter(|head| {
                             bound
                                 && head.id == message
@@ -1289,12 +1295,13 @@ impl Daemon {
                 .inboxes
                 .get(id)
                 .map(|queue| {
-                    queue
-                        .iter()
-                        .take_while(|m| !state.held_answers.contains_key(&m.id))
-                        .filter(|m| m.kind != "stale")
-                        .map(|m| m.id.clone())
-                        .collect()
+                    agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
+                        state.held_answers.contains_key(msg_id)
+                    })
+                    .into_iter()
+                    .filter(|m| m.kind != "stale")
+                    .map(|m| m.id.clone())
+                    .collect()
                 })
                 .unwrap_or_default()
         };
