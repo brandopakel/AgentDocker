@@ -1956,7 +1956,10 @@ fn perform(layout: &Layout, install: Install) -> Result<serde_json::Value> {
     // The generation the pointer names before it moves: the cleanup
     // after this activation keeps it, for a reader already following it.
     let replaced = layout.root.join("current").read_link().ok();
+    let binaries = layout.payload(&candidate).join(layout.binary_subdir());
     if changed {
+        #[cfg(unix)]
+        check_daemon_before_activation(socket.clone())?;
         layout.activate(candidate, current.map(|active| active.current))?;
     } else if cfg!(target_os = "macos") && candidate.launcher_redirect == 1 {
         // Reinstalling the active release also repairs an older managed
@@ -1973,7 +1976,7 @@ fn perform(layout: &Layout, install: Install) -> Result<serde_json::Value> {
     // hand over to, and a reload would only replace the daemon with the
     // same binary.
     let daemon = if changed {
-        daemon_after_activation(socket)
+        daemon_after_activation(socket, binaries)
     } else {
         let serving = serving_daemon(socket);
         let summary = if serving.is_null() {
@@ -2037,13 +2040,49 @@ fn serving_daemon(socket: Option<PathBuf>) -> serde_json::Value {
     .unwrap_or(serde_json::Value::Null)
 }
 
-/// Ask a running daemon to reload to the release just activated, and
-/// report what serves afterwards. Nothing is started here: with no daemon
-/// answering, the next launch starts the installed release. A refusal is
-/// reported with the daemon's reason, since a daemon that keeps serving
-/// the previous release is the safe outcome, not a failure of the
-/// installation.
-fn daemon_after_activation(socket: Option<PathBuf>) -> serde_json::Value {
+#[cfg(unix)]
+fn check_daemon_before_activation(socket: Option<PathBuf>) -> Result<()> {
+    std::thread::spawn(move || {
+        let client = crate::client::Client::new(socket).with_start_timeout(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                crate::service::retirement::check_activation(&client),
+            )
+            .await
+            .context("cannot verify the daemon before upgrading")?
+        })
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("could not check the daemon before upgrading"))?
+}
+
+/// Use the CLI in the inspected payload, including when the installing
+/// command came from an older generation. Never take a binary from PATH.
+#[cfg(unix)]
+fn restart_activated(binaries: &Path, socket: &Path) -> Result<()> {
+    let cli = binaries.join("agentdocker");
+    let argv = vec![
+        cli.to_str()
+            .context("installed CLI path is not UTF-8")?
+            .into(),
+        "--socket".into(),
+        socket.to_str().context("socket path is not UTF-8")?.into(),
+        "daemon".into(),
+        "restart".into(),
+    ];
+    let result = command::run(binaries, &argv, Duration::from_secs(60))?;
+    ensure!(result.success, "{}", result.text.trim());
+    Ok(())
+}
+
+/// Prefer the checked handover. Only a tagged, explicit refusal because
+/// reload is disabled permits a preserving restart. No fallback on a lost
+/// reply, a busy daemon or a failed transfer.
+fn daemon_after_activation(socket: Option<PathBuf>, binaries: PathBuf) -> serde_json::Value {
     use agentdocker_core::{Request, Response};
     std::thread::spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -2067,7 +2106,10 @@ fn daemon_after_activation(socket: Option<PathBuf>) -> serde_json::Value {
                 }) => Some(json!({"version": version, "pid": pid, "executable": executable})),
                 _ => None,
             };
-            let Some(before) = serving(client.call(&Request::Ping).await) else {
+            let ping = client.call(&Request::Ping).await;
+            #[cfg(unix)]
+            let preserves = matches!(&ping, Ok(Response::Pong {features,..}) if features.iter().any(|name|name==agentdocker_core::protocol::FEATURE_PRESERVE_SESSIONS));
+            let Some(before) = serving(ping) else {
                 return handover(
                     json!({
                         "answered": false,
@@ -2090,6 +2132,25 @@ fn daemon_after_activation(socket: Option<PathBuf>) -> serde_json::Value {
                         None => "reloaded, but no daemon answered afterwards; check `agentdocker daemon status`".to_owned(),
                     };
                     json!({"answered": true, "reloaded": true, "before": before, "serving": after, "summary": summary})
+                }
+                #[cfg(unix)]
+                Ok(Response::Error { code: agentdocker_core::ErrorCode::Unavailable, details: Some(details), .. })
+                    if preserves && details["reload_disabled"] == true => {
+                    let restart=restart_activated(&binaries,client.socket_path());
+                    let after=serving(client.call(&Request::Ping).await);
+                    let matched=after.as_ref().is_some_and(|now| {
+                        now["pid"].is_number() && now["pid"]!=before["pid"] &&
+                        now["executable"].as_str().is_some_and(|path|
+                            ["agentd","agentdocker"].iter().any(|name|
+                                agentdocker_host::program::same_file(Path::new(path),&binaries.join(name))))
+                    });
+                    let confirmed=restart.is_ok() && matched;
+                    let summary=match restart {
+                        Ok(()) if matched=>"restarted the daemon on the installed release. Sessions kept running.".to_owned(),
+                        Ok(())=>"could not confirm the installed daemon is serving. Check agentdocker daemon status".to_owned(),
+                        Err(e)=>format!("could not confirm the daemon restart ({e:#}). Check agentdocker daemon status"),
+                    };
+                    json!({"answered":true,"method":"restart","reloaded":confirmed.then_some(true),"before":before,"serving":after,"summary":summary})
                 }
                 Ok(Response::Error { code, message, .. }) => json!({
                     "answered": true, "reloaded": false, "serving": before,
@@ -2232,9 +2293,21 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::time::{Duration, Instant};
 
-        for observed_pid in [Some(202), Some(101), None] {
+        for (observed_pid, disabled) in [
+            (Some(202), false),
+            (Some(101), false),
+            (None, false),
+            (Some(202), true),
+            (Some(101), true),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
+            use std::os::unix::fs::PermissionsExt;
             let socket = tmp.path().join("reload.sock");
+            let cli = tmp.path().join("agentdocker");
+            let executable = tmp.path().join("agentd");
+            std::fs::write(&executable, b"daemon").unwrap();
+            std::fs::write(&cli, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> restart-args\n").unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
             let server = std::thread::spawn(move || {
@@ -2268,17 +2341,35 @@ mod tests {
                     if let Some(pid) = pid {
                         let response = json!({
                             "type": "pong", "version": "fixture", "uptime_secs": 1,
-                            "pid": pid, "executable": format!("/release-{pid}/agentd")
+                            "pid": pid, "executable": executable,
+                            "features": ["preserve_sessions"]
                         });
                         writeln!(stream, "{response}").unwrap();
+                    } else if disabled && operation == "reload" {
+                        let refusal = json!({"type":"error","code":"unavailable","message":"disabled",
+                            "details":{"reload_disabled":true}});
+                        writeln!(stream, "{refusal}").unwrap();
                     }
-                    // Reload is read, then the connection closes without a
-                    // reply; the last Ping may likewise have no answer.
+                    // Otherwise close without replying to Reload or the last Ping.
                 }
             });
-            let report = daemon_after_activation(Some(socket));
+            let report = daemon_after_activation(Some(socket.clone()), tmp.path().into());
             server.join().unwrap();
             assert_eq!(report["before"]["pid"], 101);
+            let args = tmp.path().join("restart-args");
+            if disabled {
+                assert_eq!(
+                    std::fs::read_to_string(args).unwrap(),
+                    format!("--socket\n{}\ndaemon\nrestart\n", socket.display())
+                );
+                assert_eq!(report["method"], "restart");
+                if observed_pid == Some(202) {
+                    assert_eq!(report["reloaded"], true, "{report}");
+                    continue;
+                }
+            } else {
+                assert!(!args.exists(), "never restart on an uncertain reply");
+            }
             assert!(report["reloaded"].is_null(), "{report}");
             assert_eq!(report["outcome"], "unknown", "a lost reply proves nothing");
             match observed_pid {

@@ -5114,18 +5114,6 @@ impl App {
         self.link.open();
         self.answer_conversations(self.link.connection(), keeps);
     }
-
-    /// What a daemon restart costs: live sessions AgentDocker started
-    /// stop with it, and those set to restore start again.
-    pub(crate) fn restart_cost(&self) -> (usize, usize) {
-        let managed: Vec<_> = self
-            .agents
-            .iter()
-            .filter(|a| a.managed && a.status.is_live())
-            .collect();
-        let restore = managed.iter().filter(|a| a.spec.restore).count();
-        (managed.len(), restore)
-    }
 }
 
 /// Which daemon answered: what it says it is and where it runs from.

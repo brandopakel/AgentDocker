@@ -1,12 +1,9 @@
-//! Snapshot restore: what a restarted daemon brings back.
+//! Recovery after a restart. Take supervised runs back from their owners
+//! before serving requests. Only a missing run with an explicit restore
+//! policy is eligible for snapshot recovery. A lost supervisor without a
+//! report always needs a person's decision.
 //!
-//! `agentd` going down takes its managed agents with it — they are its
-//! children and its shutdown SIGTERMs them. Until now that was the end of
-//! them: the records stayed, the processes did not, and the next `ps`
-//! showed a column of exited agents.
-//!
-//! A restarted daemon can do better, because everything needed is already
-//! stored. A managed agent's record carries its command, directory,
+//! A managed agent's record carries its command, directory,
 //! environment and whether it wanted a terminal, so the process can be
 //! started again. More usefully, everything *about* the agent is keyed by
 //! its id — the read set, the journal cursor, its checkpoints, the leases
@@ -53,6 +50,13 @@ pub(super) struct HeldLease {
     pub note: Option<String>,
 }
 
+// Some earlier daemons left the last owner's identity on a prepared
+// snapshot after clearing the child pid. There is no child to attach to
+// until launch commits. Use the same predicate on both recovery paths.
+fn owned_run(record: &AgentRecord) -> bool {
+    record.owner.is_some() && !(record.status == AgentStatus::Created && record.pid.is_none())
+}
+
 /// How long a restore point is worth acting on. A daemon that has been
 /// down for a day is not resuming a session; re-taking a day-old lease
 /// would be claiming a resource on behalf of work nobody is doing.
@@ -66,7 +70,7 @@ impl Daemon {
         let candidates: Vec<AgentRecord> = lock(&self.state)
             .registry
             .live()
-            .filter(|a| a.managed && a.owner.is_some())
+            .filter(|a| a.managed && owned_run(a))
             .cloned()
             .collect();
         for record in candidates {
@@ -251,11 +255,13 @@ impl Daemon {
     /// agent's control is this supervision's or nobody's. A run that
     /// replaced it under the same id is neither reported lost nor ended,
     /// and a run already ended is not reported lost again.
-    fn owner_lost(&self, supervision: &Supervision, reason: String) {
+    pub(crate) fn owner_lost(&self, supervision: &Supervision, reason: String) -> Ended {
         let mut state = lock(&self.state);
         if !state.carries(supervision) || !state.holds(supervision) {
             tracing::debug!(agent = %supervision.agent.short(), "a lost owner's run was already replaced");
-            return;
+            return Ended::Superseded {
+                same_run: state.carries(supervision),
+            };
         }
         state.emit(EventKind::AgentOwnerLost {
             agent: supervision.agent.clone(),
@@ -263,8 +269,12 @@ impl Daemon {
         });
         // Gone, with no report of its own at the address (one would have
         // been read as its exit): nobody is left to let go.
-        let _ =
-            state.end_supervised_leaving(supervision, AgentStatus::Failed { reason }, None, false);
+        state.end_supervised_leaving(
+            supervision,
+            AgentStatus::Failed { reason },
+            Some(agentdocker_core::RunEnd::OwnerLost { process_live: true }),
+            false,
+        )
     }
 
     /// Let go the owners the store still holds as owed their leave
@@ -410,17 +420,21 @@ impl Daemon {
     /// Never fatal: an agent whose command or directory has gone is
     /// recorded as failed and the rest still come back.
     pub async fn restore_agents(self: &Arc<Self>) {
-        // Not `live()`: how the last daemon ended decides what the store
-        // says. A clean shutdown stopped these agents, so their records
-        // read `exited`; a crash wrote nothing, so they still read
-        // `running`. Either way the process is gone and the agent asked
-        // to come back, which is the whole of the question.
+        // Recover earlier daemons' restore points. A retained owner is
+        // already attached or retrying. An owner whose exit is unknown
+        // needs an explicit reconnect, never a second automatic launch.
         let candidates: Vec<AgentRecord> = {
             let state = lock(&self.state);
             state
                 .registry
                 .all()
-                .filter(|a| a.managed && a.spec.restore && a.container.is_none())
+                .filter(|a| {
+                    a.managed
+                        && a.spec.restore
+                        && a.container.is_none()
+                        && !(a.status.is_live() && owned_run(a))
+                        && !matches!(a.ending, Some(agentdocker_core::RunEnd::OwnerLost { .. }))
+                })
                 .cloned()
                 .collect()
         };
@@ -429,6 +443,11 @@ impl Daemon {
         }
         info!(agents = candidates.len(), "restoring agents");
         for record in candidates {
+            // A coordinator fence defers the remaining work. No launch
+            // failed, so do not end the run and release its leases.
+            let Ok(_admitted) = self.admit_background() else {
+                break;
+            };
             let id = record.id.clone();
             if let Err(error) = self.restore_one(record).await {
                 warn!(agent = %id.short(), %error, "could not restore agent");
@@ -549,9 +568,6 @@ impl Daemon {
     }
 
     async fn restore_one(self: &Arc<Self>, record: AgentRecord) -> anyhow::Result<()> {
-        let _admitted = self
-            .admit_background()
-            .map_err(|error| anyhow::anyhow!("restore refused: {error:?}"))?;
         let id = record.id.clone();
         // Process inspection is host I/O: do it without the coordination lock.
         if record.process_group.is_some_and(supervisor::group_exists) {
@@ -727,6 +743,7 @@ impl Daemon {
         let mut record = current.clone();
         record.status = AgentStatus::Created;
         record.begin_run();
+        record.owner = None;
         record.pid = None;
         record.process_started_at = None;
         record.process_group = None;
@@ -1256,6 +1273,23 @@ mod tests {
     /// while the record is live and carries that run: not after it was
     /// replaced, and not a second time after its end was recorded (the
     /// ended record still carries the owner and the child).
+    #[tokio::test]
+    async fn a_reused_owner_pid_is_lost_and_never_reattached() {
+        let dir = TempDir::new().unwrap();
+        let mut owner = a_living_owner();
+        owner.started_at -= chrono::Duration::seconds(90);
+        let (daemon, id) = holding(&dir, &owner);
+        daemon.reattach_owners().await;
+        let state = lock(&daemon.state);
+        let record = state.registry.get(&id).unwrap();
+        assert_eq!(
+            record.ending,
+            Some(agentdocker_core::RunEnd::OwnerLost { process_live: true })
+        );
+        assert!(!record.status.is_live());
+        assert!(!state.supervised.contains_key(&id));
+    }
+
     #[tokio::test]
     async fn an_owner_is_reported_lost_once_and_only_for_the_run_on_the_record() {
         let dir = TempDir::new().unwrap();
@@ -2424,6 +2458,7 @@ mod tests {
             }),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let mut line = serde_json::to_vec(&hello).unwrap();
         line.push(b'\n');
@@ -2595,6 +2630,7 @@ mod tests {
             child: Some(child),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let mut line = serde_json::to_vec(&hello).unwrap();
         line.push(b'\n');
@@ -2895,6 +2931,7 @@ mod tests {
                     child: Some(identity.clone()),
                     activated: true,
                     output_offset: 0,
+                    terminal_size: None,
                 };
                 for text in [
                     serde_json::to_string(&hello).unwrap(),
@@ -3123,6 +3160,7 @@ mod tests {
             child: Some(child.clone()),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let mut line = serde_json::to_vec(&hello).unwrap();
         line.push(b'\n');
@@ -3567,10 +3605,25 @@ mod tests {
         let socket = daemon.socket.clone();
         let (prepared, _) = daemon.prepare_restore(&record).unwrap().unwrap();
         assert_eq!(prepared.status, AgentStatus::Created);
+        assert!(prepared.owner.is_none());
         assert!(!marker.exists());
+        // Reproduce an interruption on an older daemon too. It stored the
+        // prior owner's identity even though no new child had started.
+        let mut previous_format = prepared.clone();
+        previous_format.owner = record.owner.clone();
+        assert!(previous_format.owner.is_some());
+        lock(&daemon.state)
+            .store
+            .upsert_agent(&previous_format)
+            .unwrap();
         // Lose the daemon after the transaction and before process spawn.
         drop(daemon);
         let daemon = Arc::new(Daemon::open(home, socket).unwrap());
+        daemon.reattach_owners().await;
+        assert_eq!(
+            lock(&daemon.state).registry.get(&record.id).unwrap().status,
+            AgentStatus::Created
+        );
         daemon.restore_agents().await;
         let (running, protected) = {
             let state = lock(&daemon.state);

@@ -407,6 +407,11 @@ async fn serve(args: Args) -> anyhow::Result<()> {
     daemon.collect_usage();
     daemon::otlp::spawn(daemon.clone());
 
+    // Restore supervision before a client can mutate the recovered runs.
+    // A successor already took this step before accepting coordination.
+    if !owners_reattached {
+        daemon.reattach_owners().await;
+    }
     let maintenance = async {
         // Liveness and lease expiration must not retire restore candidates
         // while their identities and protection are being recovered.
@@ -416,9 +421,6 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         // Here and not with the reattachment, which a successor makes
         // while it may not write yet.
         daemon.acknowledge_owners();
-        if !owners_reattached {
-            daemon.reattach_owners().await;
-        }
         daemon.restore_agents().await;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         // After a stall (a slow git sweep, a long store write) the missed
@@ -510,6 +512,9 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         }
     };
 
+    // Unix session owners keep running. Only an explicit, authorized
+    // prepare_daemon_stop with stop_agents ends their runs.
+    #[cfg(not(unix))]
     daemon.stop_all().await;
     let _ = std::fs::remove_file(&daemon.socket);
     let _ = std::fs::remove_file(&restricted);

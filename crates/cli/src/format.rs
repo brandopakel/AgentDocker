@@ -1459,6 +1459,15 @@ pub fn event_line(event: &Event) -> String {
             team.as_ref()
                 .map_or_else(|| "no team".to_owned(), |t| t.describe())
         ),
+        EventKind::DaemonStopPrepared {
+            running,
+            managed,
+            hold_secs,
+            ..
+        } => format!(
+            "daemon ready to stop for {hold_secs}s  ({running} sessions running, {managed} supervised)"
+        ),
+        EventKind::DaemonStopCancelled => "daemon stop cancelled".to_owned(),
         EventKind::DaemonStopping { reason } => format!("daemon stopping  ({reason})"),
         EventKind::DaemonTransferOffered {
             transfer,

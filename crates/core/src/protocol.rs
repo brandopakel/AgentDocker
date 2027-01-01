@@ -104,11 +104,17 @@ pub struct LaunchRole {
     pub replace: Vec<AgentId>,
 }
 
+/// Ordinary shutdown leaves supervised sessions with their session owners.
+/// The client must see this before asking a live daemon to stop for an upgrade.
+pub const FEATURE_PRESERVE_SESSIONS: &str = "preserve_sessions";
+
 /// The names a daemon of this build answers in `pong.features`.
 pub const FEATURES: &[&str] = &[
     FEATURE_FRESH_CLAIM,
     FEATURE_DIGEST_MAX_BYTES,
     FEATURE_PLAN_REVISION,
+    #[cfg(unix)]
+    FEATURE_PRESERVE_SESSIONS,
 ];
 
 /// Whether a daemon may write coordination state, as its `pong` says.
@@ -739,8 +745,19 @@ pub enum Request {
         #[serde(default = "default_changes_limit")]
         limit: usize,
     },
-    /// Ask the daemon to exit: managed agents get SIGTERM, as on Ctrl-C.
+    /// Ask the coordinator alone to exit. On an older daemon this also
+    /// stopped supervised agents. Check FEATURE_PRESERVE_SESSIONS first.
     Shutdown,
+    /// Drain mutations before the service manager stops this daemon.
+    /// Only the person may explicitly end supervised sessions as well.
+    PrepareDaemonStop {
+        #[serde(default)]
+        stop_agents: bool,
+    },
+    /// Release this preparation when stopping the service failed.
+    CancelDaemonStop {
+        ticket: String,
+    },
     /// Request planned replacement. Currently returns Unavailable without
     /// changing the daemon or agents while safe live transfer is unfinished.
     Reload,
@@ -2296,6 +2313,12 @@ pub enum ErrorCode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    /// A short-lived admission hold for exactly this daemon generation.
+    DaemonStopPrepared {
+        ticket: String,
+        running: usize,
+        managed: usize,
+    },
     /// Includes optional coverage.tracking byte capacity and refusal coverage;
     /// older reports omit it, which does not establish bounded tracking.
     Usage {

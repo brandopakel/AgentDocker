@@ -159,27 +159,32 @@ pub fn parent_and_name(pid: u32) -> Option<(u32, String)> {
     }
 }
 
-/// Whether a process with this pid exists at all.
-///
-/// Only that. It says nothing about *which* process — a recycled pid
-/// exists just as convincingly as the one that registered it, which is
-/// what [`start_time`] is for. Signal zero is the portable way to ask:
-/// it performs the permission checks and reaches the process without
-/// delivering anything, so `EPERM` is a yes.
+/// Whether a process can still run. A reused PID is a different question:
+/// compare its [`start_time`] with the one recorded for the run.
 #[cfg(unix)]
 pub fn alive(pid: u32) -> bool {
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw <= 0 {
-        return false;
+    live_pid(pid) == Some(true)
+}
+
+/// Signal zero still succeeds between exit and wait. A process in that
+/// state has released its locks and cannot answer a client. Require
+/// positive evidence of exit: an unreadable process might still be live.
+#[cfg(unix)]
+pub(crate) fn live_pid(pid: u32) -> Option<bool> {
+    let raw = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    // SAFETY: signal zero performs the permission check without delivery.
+    if unsafe { libc::kill(raw, 0) } != 0 {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => return Some(false),
+            Some(libc::EPERM) => {}
+            _ => return None,
+        }
     }
-    // SAFETY: kill only reads its scalar arguments, and signal zero
-    // delivers nothing.
-    if unsafe { libc::kill(raw, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let exited = imp::zombie(pid);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let exited = false;
+    Some(!exited)
 }
 
 #[cfg(windows)]
@@ -1078,6 +1083,9 @@ mod imp {
     }
 
     fn birth(info: &libc::proc_bsdinfo) -> Option<DateTime<Utc>> {
+        if info.pbi_status == u32::from(ZOMBIE) {
+            return None;
+        }
         let secs = i64::try_from(info.pbi_start_tvsec).ok()?;
         let nanos = u32::try_from(info.pbi_start_tvusec)
             .ok()?
@@ -1095,9 +1103,15 @@ mod imp {
     const STATE: usize = 36;
     const ZOMBIE: u8 = 5;
 
-    /// The start time the kernel's process table keeps for `pid`, which,
-    /// unlike `proc_pidinfo`, it gives for another user's process too.
-    pub fn kernel_start_time(pid: u32) -> Option<DateTime<Utc>> {
+    pub fn zombie(pid: u32) -> bool {
+        // proc_pidinfo can stop returning a record as soon as a child exits.
+        match bsdinfo(pid) {
+            Some(info) => info.pbi_status == u32::from(ZOMBIE),
+            None => kernel_record(pid).is_some_and(|record| record[STATE] == ZOMBIE),
+        }
+    }
+
+    fn kernel_record(pid: u32) -> Option<[u8; KINFO_PROC]> {
         let pid = libc::c_int::try_from(pid).ok()?;
         let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
         let mut record = [0u8; KINFO_PROC];
@@ -1114,7 +1128,14 @@ mod imp {
                 0,
             )
         };
-        if asked != 0 || size != KINFO_PROC || record[STATE] == ZOMBIE {
+        (asked == 0 && size == KINFO_PROC).then_some(record)
+    }
+
+    /// The start time the kernel's process table keeps for `pid`, which,
+    /// unlike `proc_pidinfo`, it gives for another user's process too.
+    pub fn kernel_start_time(pid: u32) -> Option<DateTime<Utc>> {
+        let record = kernel_record(pid)?;
+        if record[STATE] == ZOMBIE {
             return None;
         }
         let secs = i64::from_ne_bytes(record[START_SECONDS..START_SECONDS + 8].try_into().ok()?);
@@ -1146,6 +1167,16 @@ mod imp {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
+    pub fn zombie(pid: u32) -> bool {
+        // Field 3 follows the last ')' in stat. The command may itself
+        // contain parentheses, spaces or bytes that are not UTF-8.
+        std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.iter()
+                .rposition(|&b| b == b')')
+                .is_some_and(|end| stat[end + 1..].starts_with(b" Z "))
+        })
+    }
+
     pub fn start_time(pid: u32) -> Option<DateTime<Utc>> {
         parent_and_birth(pid).map(|(_, birth)| birth)
     }
@@ -1156,6 +1187,9 @@ mod imp {
         // 4 overall, the second after the closing parenthesis, and
         // `starttime` field 22, the 20th.
         let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        if fields.first() == Some(&"Z") {
+            return None;
+        }
         let ppid: u32 = fields.get(1)?.parse().ok()?;
         let ticks: i64 = fields.get(19)?.parse().ok()?;
         // SAFETY: sysconf has no preconditions.

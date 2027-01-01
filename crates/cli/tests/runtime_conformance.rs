@@ -674,6 +674,7 @@ mod standin {
 
     fn agy_fixture_bytes(name: &str) -> &'static [u8] {
         match name {
+            "idle_default" => include_bytes!("../../core/tests/fixtures/agy_1_5_21/idle_80x24.bin"),
             "idle" => include_bytes!("../../core/tests/fixtures/agy_1_5_21/idle_100x28.bin"),
             "active_turn" => {
                 include_bytes!("../../core/tests/fixtures/agy_1_5_21/active_turn_100x28.bin")
@@ -829,6 +830,10 @@ mod standin {
                     }
                     let _ = writeln!(stream, "{}", json!({"ok": true}));
                 }
+                "size" => {
+                    let size = agentdocker_host::pty::window_size(1);
+                    let _ = writeln!(stream, "{}", json!({"size": size}));
+                }
                 "enable_auto_wake" => {
                     let cid = cmd["cid"].as_str().unwrap().to_owned();
                     let cwd = PathBuf::from(cmd["cwd"].as_str().unwrap());
@@ -904,6 +909,7 @@ mod unix_suite {
             ("row_06_edit_leases", row_06_edit_leases),
             ("row_07_mid_turn_messages", row_07_mid_turn_messages),
             ("row_08_idle_wake", row_08_idle_wake),
+            ("row_08_supervised_restart", row_08_supervised_restart),
             ("row_09_managed_launch", row_09_managed_launch),
             ("row_10_truthful_status", row_10_truthful_status),
             ("row_11_resume_own_record", row_11_resume_own_record),
@@ -1792,6 +1798,72 @@ mod unix_suite {
             format!("{prefix}-{n}")
         }
 
+        /// Restart through the real CLI in the isolated home. There is no
+        /// provider input between snapshots. The existing channel must do
+        /// the next delivery by itself, including for a returned record.
+        fn restart_with(&self, id: &str) {
+            let ping = || self.rpc(json!({"op":"ping"}))["pid"].clone();
+            let record = || self.rpc(json!({"op":"inspect", "agent":id}))["agent"].clone();
+            let old = ping();
+            let before = record();
+            let result = Command::new(&self.agentdocker_exe)
+                .args(["daemon", "restart"])
+                .env_clear()
+                .env("HOME", &self.machine_home)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}:/usr/bin:/bin",
+                        self.bin_dir.display(),
+                        self.daemon_bin_dir.display()
+                    ),
+                )
+                .env("AGENTDOCKER_HOME", &self.state_home)
+                .env("AGENTDOCKER_SOCKET", &self.socket)
+                .env("AGENTDOCKER_NO_AUTOSTART", "1")
+                .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
+                .env("AGENTDOCKER_PERSON_CHECK", "off")
+                .env("AGENTDOCKER_AGENT_CHECK", "off")
+                .env(STANDIN_ENV, "1")
+                .env(CODEX_MOCK_ENV, self.tmp.path().join("codex-app.jsonl"))
+                .env(LAUNCH_DIR_ENV, self.tmp.path().join("launches"))
+                .env(AGENTDOCKER_EXE_ENV, &self.agentdocker_exe)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "restart {result:?}");
+            assert_ne!(ping(), old);
+            let after = record();
+            assert_eq!(after["id"], id);
+            assert!(after["pid"].is_number(), "{after}");
+            if before["managed"] == true {
+                assert!(before["owner"].is_object(), "{before}");
+            }
+            for field in [
+                "pid",
+                "process_started_at",
+                "owner",
+                "managed",
+                "roles",
+                "status",
+                "session",
+                "started_at",
+            ] {
+                assert_eq!(
+                    before[field], after[field],
+                    "{field} changed across restart for {id}"
+                );
+            }
+            let ps = self.cli_in(
+                &self.machine_home,
+                self.tmp.path(),
+                &["ps", "--no-discover", "--input-details"],
+            );
+            assert!(
+                ps.status.success() && String::from_utf8_lossy(&ps.stdout).contains(&id[..8]),
+                "{ps:?}"
+            );
+        }
+
         fn fresh_git_project(&self, prefix: &str) -> PathBuf {
             let dir = self.tmp.path().join(self.next_id(prefix));
             std::fs::create_dir_all(&dir).unwrap();
@@ -1940,6 +2012,11 @@ mod unix_suite {
 
     impl Drop for Env {
         fn drop(&mut self) {
+            // A normal daemon exit now leaves supervised sessions alive.
+            let _ = rpc(
+                &self.socket,
+                json!({"op":"prepare_daemon_stop","stop_agents":true}),
+            );
             let _ = rpc(&self.socket, json!({"op": "shutdown"}));
             let deadline = Instant::now() + Duration::from_secs(5);
             while self.daemon.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
@@ -4074,6 +4151,7 @@ mod unix_suite {
             after_esc["agent"]["reported_activity"]["activity"], "working",
             "UserPromptSubmit with no Stop leaves reported_activity working: {after_esc}"
         );
+        env.restart_with(&id);
         send_peer_message(env, &proj, &id, "wake-claude-after-esc");
         let pushed_after_esc = drv.ask(&json!({"kind": "claude_channel_next", "ack": true}));
         assert!(
@@ -4224,6 +4302,7 @@ mod unix_suite {
         ));
 
         // Send message while idle with zero typed line -> bridge starts a turn and proves receipt.
+        env.restart_with(&id);
         send_peer_message(env, &proj, &id, "wake-codex-while-idle");
         let wake_deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -4253,6 +4332,145 @@ mod unix_suite {
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         serde_json::from_str(&line).expect("parse agy tui ctl reply")
+    }
+
+    fn row_08_supervised_restart() {
+        let env = Env::start();
+        managed_claude_after_restart(&env);
+        managed_agy_after_restart(&env, false);
+        managed_agy_after_restart(&env, true);
+        // Managed Codex is exercised by idle_wake_codex in the same row.
+    }
+
+    fn managed_claude_after_restart(env: &Env) {
+        let project = env.fresh_git_project("supervised-channel");
+        let listener = UnixListener::bind(project.join(HOOK_SOCKET)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut spec = AgentSpec {
+            runtime: "claude-code".into(),
+            name: env.next_id("supervised-channel"),
+            command: vec![env.bin_dir.join("claude").display().to_string()],
+            workdir: Some(project.clone()),
+            tty: true,
+            ..Default::default()
+        };
+        agentdocker_host::provider_input::enable_claude_channel(&mut spec, &env.agentdocker_exe)
+            .unwrap();
+        let launched = env.rpc(json!({"op":"run","spec":spec}));
+        let id = launched["agent"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{launched}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            if let Ok((stream, _)) = listener.accept() {
+                break stream;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no supervised Claude connection: {launched}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
+        let mut driver = BufReader::new(stream);
+        let mut read = |request: Option<Value>| {
+            if let Some(request) = request {
+                writeln!(driver.get_mut(), "{request}").unwrap();
+            }
+            let mut line = String::new();
+            driver.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        assert_eq!(read(None)["pid"], launched["agent"]["pid"]);
+        let ready = read(Some(json!({"kind":"claude_channel_start","cwd":project})));
+        assert_eq!(ready["ready"], true, "{ready}");
+        env.restart_with(id);
+        send_peer_message(env, &project, id, "managed-channel-after-restart");
+        let pushed = read(Some(json!({"kind":"claude_channel_next","ack":true})));
+        assert!(
+            pushed["notification"]
+                .to_string()
+                .contains("managed-channel-after-restart"),
+            "{pushed}"
+        );
+        writeln!(driver.get_mut(), "{}", json!({"kind":"exit"})).unwrap();
+    }
+
+    fn managed_agy_after_restart(env: &Env, resized: bool) {
+        let label = if resized {
+            "resized-agy"
+        } else {
+            "supervised-agy"
+        };
+        let proj = env.fresh_git_project(label);
+        trust_antigravity(env, &proj);
+        let ctl = env.tmp.path().join(format!("{label}.sock"));
+        let mut spec = AgentSpec {
+            runtime: "antigravity".into(),
+            name: env.next_id("supervised-agy"),
+            command: vec![env.bin_dir.join("agy").display().to_string()],
+            workdir: Some(proj.clone()),
+            tty: true,
+            ..Default::default()
+        };
+        spec.env
+            .insert(AGY_TUI_SOCK_ENV.into(), ctl.display().to_string());
+        let started = env.rpc(json!({"op":"run","spec":spec}));
+        let id = started["agent"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ctl.exists() {
+            assert!(Instant::now() < deadline, "{started}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cid = env.next_id("managed-conversation");
+        let hook = agy_tui_ctl(
+            &ctl,
+            json!({"kind":"hook","cwd":proj,
+            "event":{"hookEventName":"SessionStart","conversationId":cid,"cwd":proj}}),
+        );
+        assert_eq!(hook["status"], 0, "{hook}");
+        agy_tui_ctl(
+            &ctl,
+            json!({"kind":"enable_auto_wake","cid":cid,"cwd":proj}),
+        );
+        // A person who attached and detached may have resized the PTY.
+        // Wait for the child to see that size before drawing its idle prompt.
+        let screen = if resized {
+            let attach = env.rpc(json!({"op":"attach","agent":id,"cols":100,"rows":28}));
+            assert_eq!(attach["type"], "events_ready", "{attach}");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while agy_tui_ctl(&ctl, json!({"kind":"size"}))["size"] != json!([100, 28]) {
+                assert!(Instant::now() < deadline, "owner did not resize");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            "idle"
+        } else {
+            "idle_default"
+        };
+        agy_tui_ctl(&ctl, json!({"kind":"screen","name":screen}));
+        env.restart_with(id);
+        send_peer_message(env, &proj, id, "managed-agy-after-restart");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let state = agy_tui_ctl(&ctl, json!({"kind":"state"}));
+            if state["wake_turns"]
+                .to_string()
+                .contains("managed-agy-after-restart")
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let after = env.rpc(json!({"op":"inspect","agent":id}));
+                panic!("no supervised wake: {state} record: {after}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        agy_tui_ctl(&ctl, json!({"kind":"exit"}));
     }
 
     fn idle_wake_antigravity(env: &Env) {
@@ -4362,6 +4580,7 @@ mod unix_suite {
             assert_eq!(agent["managed"], false);
             assert_eq!(agent["terminal_reconnect"], true);
             agy_tui_ctl(&ctl_sock, json!({"kind":"screen","name":"idle"}));
+            env.restart_with(&id);
             send_peer_message(env, &proj, &id, "agy-return");
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
@@ -4380,6 +4599,7 @@ mod unix_suite {
         // Queue a deliverable message BEFORE cycling through non-idle screens:
         // zero wake bytes may be injected on trust dialog, permission prompt,
         // active turn, unsent draft, modal/unrecognised screen, or user typing.
+        env.restart_with(&id);
         send_peer_message(env, &proj, &id, "wake-agy-idle-1");
 
         for screen in ["untrusted", "permission", "active_turn"] {
@@ -5455,6 +5675,7 @@ mod unix_suite {
         )
         .unwrap();
         assert_eq!(who["id"], id);
+        env.restart_with(id);
         send_peer_message(env, &project, id, "after-return");
         let pushed = read(Some(json!({"kind":"claude_channel_next","ack":true})));
         assert!(

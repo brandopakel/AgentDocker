@@ -55,9 +55,12 @@ installer asks a running daemon to reload to it and prints the
 daemon's answer under `daemon` in its report. With the reload gate on
 (`AGENTDOCKER_EXPERIMENTAL_RELOAD=1` in the daemon's environment) the daemon
 hands over to a successor and retires the predecessor while agents keep
-running; without it, the daemon
-refuses, keeps serving the old build, and the report says so until you end
-agent work and run `make restart-daemon` (or `agentdocker daemon restart`).
+running. On macOS and Linux, if the daemon explicitly reports that reload
+is disabled and supports preserving sessions, the installer uses the new
+CLI's `daemon restart` and checks which build answers. You can also use
+`make restart-daemon` to restart the daemon while sessions keep running.
+If an older daemon cannot hand its supervised sessions over, the installer
+refuses the upgrade while they are running. See [Daemon replacement](GUIDE.md#daemon-replacement).
 If the reload reply is lost or unexpected, the installer probes the serving
 daemon again without replaying the reload. Its report sets `reloaded` to `null`
 (unknown), preserves `before`, and shows the newly observed `serving` daemon

@@ -689,6 +689,8 @@ fn plan_state_home_entries(
     let sock_path = socket
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dirs::socket_path(home));
+    #[cfg(unix)]
+    let restart_lock = paths::daemon_restart_lock(&sock_path);
     let daemon_lock_name = paths::daemon_lock(home, &sock_path)
         .file_name()
         .map(|n| n.to_os_string());
@@ -724,6 +726,8 @@ fn plan_state_home_entries(
             continue;
         }
         let is_known_lock = daemon_lock_name.as_deref() == Some(name.as_os_str());
+        #[cfg(unix)]
+        let is_known_lock = is_known_lock || (path == restart_lock && meta.is_file());
         let is_known_dir = meta.is_dir() && paths::STATE_HOME_DIRS.contains(&name_str.as_ref());
         let is_known_file = !meta.is_dir()
             && (paths::STATE_HOME_FILES.contains(&name_str.as_ref()) || is_known_lock);
@@ -1218,6 +1222,22 @@ pub(in crate::desktop) async fn run_purge(
         );
     }
 
+    // Keep the existing restart lock until the instance lock is released.
+    // Never unlink an active restart's lock or create one during preview.
+    let sock_path = socket
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dirs::socket_path(state_home));
+    #[cfg(unix)]
+    let restart_path = paths::daemon_restart_lock(&sock_path);
+    #[cfg(unix)]
+    let _restart_guard = if restart_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        Some(lock::try_exclusive_existing(&restart_path)?.context(
+            "a daemon start or restart is in progress. Retry the purge when it finishes",
+        )?)
+    } else {
+        None
+    };
+
     let uid = crate::service::current_uid_for_service();
     let mut services_removed = false;
 
@@ -1262,9 +1282,6 @@ pub(in crate::desktop) async fn run_purge(
     // On an unverified or absent home we never create a lock file inside it,
     // but if an existing lock file is already there we still acquire it (without
     // unlinking it afterward) so an active daemon is still detected and fenced.
-    let sock_path = socket
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| dirs::socket_path(state_home));
     let daemon_lock_path = paths::daemon_lock(state_home, &sock_path);
     let lock_busy_err = || {
         let prefix = if services_removed {

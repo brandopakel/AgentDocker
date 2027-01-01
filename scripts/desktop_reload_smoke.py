@@ -318,12 +318,13 @@ def trial(args):
             work = root / "work"
             work.mkdir()
             agent = rpc(sock, {"op": "run", "spec": {"name": "keeper", "workdir": str(work),
-                                                     "command": ["sh", "-c", "while :; do sleep 1; done"]}})
+                                                     "command": ["sleep", "600"]}})
             assert agent["type"] == "agent", agent
             keeper = agent["agent"]
             # Whoever serves after each handoff, so cleanup can reach it
             # even when the shutdown request itself fails.
             serving_pid = daemon.pid
+            stopped = None
             try:
                 # Install the second generation: the daemon hands over to it.
                 second_id = cli("install", "--from", second, "--preview")["candidate"]["id"]
@@ -367,7 +368,11 @@ def trial(args):
                 result["scenarios"].append("daemon status names the serving pid and executable")
             finally:
                 try:
-                    rpc(sock, {"op": "shutdown"})
+                    # A daemon shutdown now leaves its supervised agents running.
+                    try:
+                        stopped = rpc(sock, {"op": "prepare_daemon_stop", "stop_agents": True})
+                    finally:
+                        rpc(sock, {"op": "shutdown"})
                 except OSError:
                     pass
                 deadline = time.monotonic() + 10
@@ -384,6 +389,7 @@ def trial(args):
                 if daemon.poll() is None:
                     daemon.kill()
                 daemon.wait(timeout=10)
+            assert stopped and stopped["type"] == "daemon_stop_prepared" and stopped["managed"] == 0, stopped
         result["passed"] = True
     (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))

@@ -999,29 +999,9 @@ impl App {
                 small("Restarting the background service…", c).width(Fill),
             ]
         } else if self.link.confirming_restart() {
-            // The question and what it costs, as counts: the sessions this
-            // app launched stop, some of them start again; nothing else is
-            // said, since nothing else changes.
-            let (stop, back) = self.restart_cost();
-            let stops = |n: usize| {
-                if n == 1 {
-                    "1 launched session stops".to_owned()
-                } else {
-                    format!("{n} launched sessions stop")
-                }
-            };
-            let cost = match (stop, back) {
-                (0, _) => String::new(),
-                (n, 0) => format!(" {}.", stops(n)),
-                (n, m) => format!(
-                    " {}, {m} start{} again.",
-                    stops(n),
-                    if m == 1 { "s" } else { "" }
-                ),
-            };
             row![
                 dot(c.amber, 7.0, c),
-                small(format!("Restart the background service?{cost}"), c).width(Fill),
+                small("Restart AgentDocker's daemon? Your sessions keep running. Messages wait until it is back.", c).width(Fill),
                 primary(
                     "daemon-restart-confirm",
                     "Restart",
@@ -1111,6 +1091,8 @@ impl App {
                 Some(Activity::Waiting { .. }) => "waiting for you".to_owned(),
                 Some(activity) => activity.label().to_owned(),
             }
+        } else if let Some(end @ agentdocker_core::RunEnd::OwnerLost { .. }) = agent.ending {
+            end.words()
         } else if let agentdocker_core::AgentStatus::Failed { reason } = &agent.status {
             format!("failed: {reason}")
         } else if let Some(ending) = agent
@@ -5697,17 +5679,13 @@ mod tests {
         });
         service.confirm_restart = true;
         let strip = seen(app.daemon_notice(c).expect("the strip"));
+        let question = "Restart AgentDocker's daemon? Your sessions keep running. Messages wait until it is back.";
         assert!(
-            strip
-                .texts
-                .iter()
-                .any(|t| t == "Restart the background service?"),
-            "nothing launched: the question alone: {:?}",
+            strip.texts.iter().any(|t| t == question),
+            "{:?}",
             strip.texts
         );
-        for gone in ["keep running", "on their own", "started in a terminal"] {
-            assert!(!strip.reads(gone), "no reassurance: {gone}");
-        }
+        let without_sessions = strip.texts;
         let mut launched = AgentRecord::new(
             AgentSpec {
                 name: "launched".into(),
@@ -5721,13 +5699,10 @@ mod tests {
         launched.status = AgentStatus::Running;
         app.agents.push(launched);
         let strip = seen(app.daemon_notice(c).expect("the strip"));
-        assert!(
-            strip
-                .reads("Restart the background service? 1 launched session stops, 1 starts again."),
-            "{:?}",
-            strip.texts
+        assert_eq!(
+            strip.texts, without_sessions,
+            "a supervised session keeps running too"
         );
-        assert!(!strip.reads("keep running"));
         app.link.serving().unwrap().confirm_restart = false;
 
         let project = ProjectRef::directory("/fixture/alpha");

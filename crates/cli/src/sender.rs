@@ -59,6 +59,10 @@ pub fn ensure_person_offline(explicit: Option<&str>) -> Result<()> {
     ensure_person_for(explicit, "clean a repository")
 }
 
+pub(crate) fn ensure_person_stop_agents() -> Result<()> {
+    ensure_person_for(None, "stop all supervised sessions")
+}
+
 pub(crate) fn ensure_person_readback() -> Result<()> {
     ensure_person_for(None, "confirm a readback")
 }

@@ -43,7 +43,11 @@ def finish_smoke(window, daemon, endpoint, report, output, started, primary_erro
     try:
         if daemon is not None and daemon.poll() is None:
             try:
-                rpc(endpoint, {"op": "shutdown"})
+                # Plain shutdown leaves agents running, even on a failed trial.
+                try:
+                    rpc(endpoint, {"op": "prepare_daemon_stop", "stop_agents": True}, timeout=20)
+                finally:
+                    rpc(endpoint, {"op": "shutdown"})
                 daemon.wait(timeout=10)
             except Exception as error:
                 retain("daemon shutdown", error)
@@ -432,7 +436,7 @@ def smoke(binary_dir, output, *, skip_idle_measurement=False):
                                       "acceptance": "Login works with SSO and a password", "column": "ready"})["task"]
                 # This agent belongs to the full sequence of bounded windows,
                 # not a guessed wall-clock duration. Stop it explicitly below;
-                # the owned daemon's shutdown also retires it on failure.
+                # finish_smoke stops all fixture agents on failure.
                 narrow = rpc(endpoint, {"op": "run", "spec": {"name": "narrow-fixture", "runtime": "fixture",
                               "command": [sys.executable, "-c", "import signal; signal.pause()"],
                               "workdir": str(project), "restore": False}})["agent"]

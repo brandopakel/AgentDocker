@@ -376,15 +376,16 @@ impl Daemon {
             // being run. Refusing is not a failure: the daemon and its
             // agents keep running, which is exactly what the earliest
             // attempt did not manage.
-            return Response::error(
-                ErrorCode::Unavailable,
-                format!(
+            return Response::Error {
+                code: ErrorCode::Unavailable,
+                details: Some(serde_json::json!({"reload_disabled": true})),
+                message: format!(
                     "live daemon reload is unavailable: session owners, the coordinator fence and the \
                      successor handover are in place, but their acceptance matrix is still being recorded; \
                      set `[experimental] reload = true` in the daemon's agentd.toml (or {ENABLE}=1 on the daemon) to allow it; \
                      the current daemon and agents remain running"
                 ),
-            );
+            };
         }
         let held = match self.take_held() {
             Ok(held) => held,

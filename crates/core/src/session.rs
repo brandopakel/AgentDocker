@@ -113,6 +113,10 @@ pub struct OwnerHello {
     /// Bytes of terminal output produced so far; `Attach { after }` resumes
     /// from an offset a previous controller had already relayed.
     pub output_offset: u64,
+    /// Current PTY columns and rows, so a returning controller can interpret
+    /// the owner's scrollback even after a resize. Absent on older owners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_size: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

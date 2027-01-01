@@ -24,6 +24,8 @@ use crate::format;
 pub(crate) mod windows;
 
 pub(crate) mod ownership;
+#[cfg(unix)]
+pub(crate) mod retirement;
 pub(crate) mod systemd;
 
 pub(crate) const LABEL: &str = "dev.agentdocker.agentd";
@@ -58,10 +60,20 @@ pub enum DaemonCommand {
     /// Start the service, or the daemon itself when no service is installed.
     #[command(about = "Start the service or daemon", long_about)]
     Start,
-    /// Stop the service if installed, else ask a running daemon to exit.
-    #[command(about = "Stop the service or daemon", long_about)]
+    /// Stop the daemon, leaving sessions running unless asked to end them.
+    #[cfg(unix)]
+    #[command(name = "stop", about = "Stop the daemon", long_about)]
+    StopOptions {
+        /// End all supervised sessions before stopping the daemon.
+        #[arg(long)]
+        stop_agents: bool,
+    },
+    // The other service backend also builds in the shared parser tests.
+    #[cfg(any(not(unix), test))]
+    #[cfg_attr(unix, command(skip))]
+    #[cfg_attr(unix, allow(dead_code))]
     Stop,
-    /// Stop, then start.
+    /// Restart the daemon and keep sessions running.
     Restart,
     /// Request experimental live replacement; requires the daemon reload gate.
     /// Without AGENTDOCKER_EXPERIMENTAL_RELOAD=1 on the daemon, it is refused.
@@ -341,6 +353,7 @@ pub fn systemd_unit(layout: &Layout) -> String {
          \n\
          [Service]\n\
          ExecStart={}\n\
+         KillMode=process\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          Environment=RUST_LOG=info\n\
@@ -545,44 +558,56 @@ pub(crate) enum Manager {
 const MANAGER_WITHIN: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
-/// Run `program` with `args`, its output read on a thread so a full pipe
-/// cannot hold it, and give up after [`MANAGER_WITHIN`].
+/// Read the manager's answer within [`MANAGER_WITHIN`].
 fn bounded(
     program: &str,
     args: &[&str],
 ) -> std::result::Result<(std::process::ExitStatus, String), String> {
-    use std::io::Read;
-    let mut child = Command::new(program)
-        .args(args)
+    let out = manager_output_within(Command::new(program).args(args), MANAGER_WITHIN)
+        .map_err(|err| format!("cannot query {program}: {err}"))?;
+    Ok((
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+// Mutation and observation must both finish before the daemon's preparation
+// expires. A stuck manager must not strand the restart lock. Files also
+// avoid waiting for an inherited pipe in a manager's descendant.
+#[cfg(unix)]
+fn manager_output_within(command: &mut Command, within: Duration) -> Result<std::process::Output> {
+    use std::io::{Read, Seek};
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
-    let mut stdout = child.stdout.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
-    let deadline = std::time::Instant::now() + MANAGER_WITHIN;
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let deadline = Instant::now() + within;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            other => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{program} did not answer within {MANAGER_WITHIN:?}"
-                ));
+                other?;
+                bail!("service manager did not answer within {within:?}");
             }
-            Err(error) => return Err(format!("cannot wait for {program}: {error}")),
         }
     };
-    Ok((status, reader.join().unwrap_or_default()))
+    let read = |file: &mut std::fs::File| -> Result<Vec<u8>> {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: read(&mut stdout)?,
+        stderr: read(&mut stderr)?,
+    })
 }
 
 #[cfg(unix)]
@@ -695,6 +720,7 @@ pub(crate) fn the_service(
     }
 }
 
+#[cfg(not(unix))]
 /// Does the service manager consider it loaded / active?
 fn loaded(layout: &Layout, macos: bool) -> bool {
     if !SERVICE_MANAGER {
@@ -750,6 +776,14 @@ fn execute_commands(commands: &[Cmd], dry_run: bool) -> Result<()> {
         commands,
         dry_run,
         &mut |argv| {
+            #[cfg(unix)]
+            if matches!(argv[0].as_str(), "launchctl" | "systemctl") {
+                return manager_output_within(
+                    Command::new(&argv[0]).args(&argv[1..]),
+                    Duration::from_secs(8),
+                )
+                .with_context(|| format!("cannot run {}", argv.join(" ")));
+            }
             Command::new(&argv[0])
                 .args(&argv[1..])
                 .output()
@@ -820,9 +854,17 @@ fn wait_for_bootout(
 /// Ask a daemon on this socket to exit, then wait until it is gone. Used
 /// before handing the socket to the service, so the service's daemon does
 /// not find the lock taken.
+#[cfg(any(not(unix), test))]
 async fn retire(client: &Client) -> Result<()> {
-    if client.call(&Request::Ping).await.is_err() {
+    retire_checked(client, None).await
+}
+
+async fn retire_checked(client: &Client, expected: Option<u32>) -> Result<()> {
+    let Ok(Response::Pong { pid, .. }) = client.call(&Request::Ping).await else {
         return Ok(());
+    };
+    if expected.is_some() && pid != expected {
+        bail!("a different daemon now owns the socket. Check agentdocker daemon status");
     }
     client.call(&Request::Shutdown).await?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -945,12 +987,11 @@ pub async fn run(socket: Option<PathBuf>, args: DaemonArgs) -> Result<()> {
                 layout.unit_path()
             };
             ownership::verify_existing_file(&def_path, macos, false)?;
-            if !dry_run {
-                retire(&client).await?;
-            }
-            execute(&install_plan(&layout, macos), dry_run)?;
-            if !dry_run {
-                wait_for_daemon(&client).await?;
+            if dry_run {
+                execute(&install_plan(&layout, macos), true)?;
+            } else {
+                #[cfg(unix)]
+                retirement::change(&layout, macos, retirement::Operation::Install).await?;
             }
         }
         DaemonCommand::Uninstall { dry_run } => {
@@ -960,11 +1001,19 @@ pub async fn run(socket: Option<PathBuf>, args: DaemonArgs) -> Result<()> {
                 layout.unit_path()
             };
             ownership::verify_existing_file(&def_path, macos, false)?;
-            execute(&uninstall_plan(&layout, macos), dry_run)?;
+            if dry_run {
+                execute(&uninstall_plan(&layout, macos), true)?;
+            } else {
+                #[cfg(unix)]
+                retirement::change(&layout, macos, retirement::Operation::Remove).await?;
+            }
         }
         DaemonCommand::Start => {
             if installed(&layout, macos) {
+                #[cfg(unix)]
+                let _starting = client.hold_restart(&layout.home)?;
                 execute(&start_plan(&layout, macos), false)?;
+                wait_for_daemon(&client).await?;
             } else {
                 // No service: a client with autostart starts one on demand.
                 layout
@@ -973,29 +1022,16 @@ pub async fn run(socket: Option<PathBuf>, args: DaemonArgs) -> Result<()> {
                     .call(&Request::Ping)
                     .await?;
             }
-            wait_for_daemon(&client).await?;
         }
-        DaemonCommand::Stop => {
-            if installed(&layout, macos) && loaded(&layout, macos) {
-                execute(&stop_plan(&layout, macos), false)?;
-            }
-            retire(&client).await?;
+        #[cfg(any(not(unix), test))]
+        DaemonCommand::Stop => unreachable!("handled by the native service"),
+        #[cfg(unix)]
+        DaemonCommand::StopOptions { stop_agents } => {
+            retirement::change(&layout, macos, retirement::Operation::Stop { stop_agents }).await?;
         }
         DaemonCommand::Restart => {
-            if installed(&layout, macos) && loaded(&layout, macos) {
-                execute(&stop_plan(&layout, macos), false)?;
-            }
-            retire(&client).await?;
-            if installed(&layout, macos) {
-                execute(&start_plan(&layout, macos), false)?;
-            } else {
-                layout
-                    .client()
-                    .with_start_timeout(Some(Duration::from_secs(5)))
-                    .call(&Request::Ping)
-                    .await?;
-            }
-            wait_for_daemon(&client).await?;
+            #[cfg(unix)]
+            retirement::change(&layout, macos, retirement::Operation::Restart).await?;
         }
         DaemonCommand::Vacuum { force } => {
             let response = client
@@ -1317,7 +1353,7 @@ async fn status(layout: &Layout, macos: bool, socket: Option<PathBuf>, json: boo
         .as_ref()
         .and_then(|(definition, manager)| the_service(daemon_pid, definition, manager));
     if json {
-        let value = status_value(
+        let mut value = status_value(
             &observation,
             &socket,
             service
@@ -1326,8 +1362,17 @@ async fn status(layout: &Layout, macos: bool, socket: Option<PathBuf>, json: boo
             manager_name,
             &layout.log(),
         );
+        if !macos && installed(layout, macos) {
+            value["kill_mode"] = serde_json::json!(retirement::kill_mode().ok());
+        }
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
+    }
+    if !macos && installed(layout, macos) {
+        println!(
+            "KillMode  {}",
+            retirement::kill_mode().unwrap_or_else(|_| "unknown".into())
+        );
     }
     match &service {
         None => println!("service   none here"),
@@ -1872,6 +1917,7 @@ mod tests {
         assert!(
             text.contains("ExecStart=:/opt/agentdocker/bin/agentd --home /Users/me/.agentdocker\n")
         );
+        assert!(text.contains("KillMode=process\n"));
         assert!(text.contains("Restart=on-failure"));
         assert!(text.contains("WantedBy=default.target"));
         let mut odd = layout();

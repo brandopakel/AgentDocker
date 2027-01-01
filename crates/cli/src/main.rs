@@ -9809,6 +9809,35 @@ mod ps_table_tests {
         zindle_b.project = Some(ProjectRef::directory("/work/other"));
         zindle_b.spec.workdir = Some(PathBuf::from("/work/other"));
 
+        for process_live in [true, false] {
+            let mut lost = older_neon.clone();
+            lost.managed = true;
+            lost.spec.name = "editor".into();
+            lost.status = agentdocker_core::AgentStatus::Failed {
+                reason: "no report".into(),
+            };
+            lost.ending = Some(agentdocker_core::RunEnd::OwnerLost { process_live });
+            let records = [lost];
+            let table = agent_table(
+                &Fleet {
+                    agents: &records,
+                    unadopted: &[],
+                    activity: &[],
+                    input_sources: &records,
+                    aliases: &BTreeMap::new(),
+                    tokens: &HashMap::new(),
+                    restarts: &BTreeMap::new(),
+                },
+                ts(now),
+                true,
+            );
+            assert!(cell(&table, 0, "STATUS").contains("its supervisor is gone"));
+            assert_eq!(
+                cell(&table, 0, "INPUT").contains("agentdocker reconnect editor"),
+                !process_live
+            );
+        }
+
         let agents = vec![
             older_neon,
             newer_neon,

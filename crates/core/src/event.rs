@@ -1268,6 +1268,16 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         team: Option<crate::team::TeamMembership>,
     },
+    /// The coordinator has drained new work for a bounded stop. A
+    /// reservation that expires without a shutdown has no further effect.
+    DaemonStopPrepared {
+        stop_agents: bool,
+        running: usize,
+        managed: usize,
+        hold_secs: u64,
+    },
+    /// The caller gave back a stop reservation before shutting down.
+    DaemonStopCancelled,
     /// The daemon is about to exit; `reason` is `signal`, `request` or
     /// `transferred`.
     DaemonStopping {
@@ -1492,6 +1502,8 @@ impl EventKind {
         "checkpoints_pruned",
         "agent_vcs_changed",
         "agent_team_changed",
+        "daemon_stop_prepared",
+        "daemon_stop_cancelled",
         "daemon_stopping",
         "daemon_transfer_offered",
         "daemon_transfer_readdressed",

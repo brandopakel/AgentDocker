@@ -523,7 +523,7 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
         relayed: 0,
     };
     if child.tty {
-        spawned.open_session();
+        spawned.open_session(None);
     }
     Ok(spawned)
 }
@@ -709,7 +709,7 @@ pub async fn reattach(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<R
         relayed: 0,
     };
     if child.tty {
-        spawned.open_session();
+        spawned.open_session(hello.terminal_size);
         // Show what it printed while nobody was looking.
         spawned
             .controller
@@ -931,7 +931,11 @@ fn remove_unowned_socket(home: &Path, agent: &AgentId) {
 }
 
 impl Spawned {
-    fn open_session(&mut self) {
+    fn open_session(&mut self, terminal_size: Option<(u16, u16)>) {
+        let size = terminal_size
+            .filter(|&(cols, rows)| cols > 0 && rows > 0)
+            .map(|(cols, rows)| (cols.min(SCREEN_COLS), rows.min(SCREEN_ROWS)))
+            .unwrap_or((80, 24));
         let (output, _) = broadcast::channel::<Vec<u8>>(256);
         let (input, keystrokes) = mpsc::channel::<Vec<u8>>(64);
         let (resize, resizes) = mpsc::channel::<(u16, u16)>(8);
@@ -941,7 +945,7 @@ impl Spawned {
             input,
             resize,
             scrollback: scrollback.clone(),
-            size: Arc::new(std::sync::Mutex::new((80, 24))),
+            size: Arc::new(std::sync::Mutex::new(size)),
             last_user_input: Arc::new(std::sync::Mutex::new(None)),
         });
         self.keystrokes = Some(keystrokes);
@@ -1057,12 +1061,12 @@ impl Spawned {
 /// How supervision ended: with the owner's exit report, or without one.
 enum Outcome {
     Exited(ExitReport),
-    /// It failed, with the evidence of how where there is any, and
-    /// whether an owner waits for its report to be acknowledged.
+    /// The owner disappeared without leaving an exit report.
+    OwnerLost,
+    /// The owner waits for a failed launch to be acknowledged.
     Failed {
         reason: String,
         ending: Option<agentdocker_core::RunEnd>,
-        owner_waits: bool,
     },
 }
 
@@ -1395,11 +1399,7 @@ async fn relay_until_exit(
                 return Outcome::Exited(report);
             }
             if !owner_alive(&spawned.owner) {
-                return Outcome::Failed {
-                    reason: "session owner lost".into(),
-                    ending: None,
-                    owner_waits: false,
-                };
+                return Outcome::OwnerLost;
             }
             // A daemon that has offered coordination away does not compete
             // for the owner: the successor is attaching, and reconnecting
@@ -1451,7 +1451,6 @@ pub fn supervise(
             Outcome::Failed {
                 reason,
                 ending: spawned.launch_ending.take(),
-                owner_waits: true,
             }
         } else {
             let mut keystrokes = spawned.keystrokes.take();
@@ -1492,11 +1491,8 @@ pub fn supervise(
                 }
                 ended
             }
-            Outcome::Failed {
-                reason,
-                ending,
-                owner_waits,
-            } => {
+            Outcome::OwnerLost => daemon.owner_lost(&supervision, "session owner lost".into()),
+            Outcome::Failed { reason, ending } => {
                 // Durable first, then acknowledged, as an exit is. A command
                 // that could not be executed left an exit report the owner
                 // waits to have acknowledged, holding the id's lock while it
@@ -1511,18 +1507,16 @@ pub fn supervise(
                     daemon.end_supervised(&supervision, AgentStatus::Failed { reason }, ending);
                 match ended {
                     Ended::Recorded { .. } | Ended::Superseded { same_run: false } => {
-                        if owner_waits {
-                            acknowledged = spawned
-                                .controller
-                                .send(&OwnerCommand::Acknowledge)
-                                .await
-                                .is_ok();
-                        }
+                        acknowledged = spawned
+                            .controller
+                            .send(&OwnerCommand::Acknowledge)
+                            .await
+                            .is_ok();
                     }
-                    Ended::NotWritten if owner_waits => {
+                    Ended::NotWritten => {
                         tracing::warn!(agent = %id, "launch failure not recorded durably; the owner's report is not acknowledged");
                     }
-                    Ended::NotWritten | Ended::Superseded { same_run: true } => {}
+                    Ended::Superseded { same_run: true } => {}
                 }
                 ended
             }
@@ -1892,6 +1886,7 @@ mod tests {
             }),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let (original, _peer) = agentdocker_host::ipc::pair().await.unwrap();
         let (reader, writer) = original.into_split();
@@ -1918,7 +1913,7 @@ mod tests {
             scrollback: None,
             relayed: 0,
         };
-        spawned.open_session();
+        spawned.open_session(None);
         spawned
             .session
             .as_ref()
@@ -2053,7 +2048,7 @@ mod tests {
                 scrollback: None,
                 relayed: 0,
             };
-            spawned.open_session();
+            spawned.open_session(None);
             let session = spawned.session.as_ref().unwrap();
             session.input.try_send(vec![b'x'; 65536]).unwrap();
             session.resize.try_send((100, 30)).unwrap();

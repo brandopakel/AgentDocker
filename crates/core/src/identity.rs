@@ -644,6 +644,10 @@ pub fn can_bring_back_on<'a>(
     windows: bool,
 ) -> bool {
     !record.status.is_live()
+        && !matches!(
+            record.ending,
+            Some(crate::RunEnd::OwnerLost { process_live: true })
+        )
         && relaunches_here_on(record, windows)
         && live_conversation_holder(record, agents).is_none()
 }

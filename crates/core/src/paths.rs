@@ -322,6 +322,13 @@ pub fn lock_path(socket: &Path) -> PathBuf {
     socket.with_extension("lock")
 }
 
+/// Held exclusively through an explicit daemon change and shared by
+/// on-demand starters until they have connected.
+#[cfg(unix)]
+pub fn daemon_restart_lock(socket: &Path) -> PathBuf {
+    lock_path(socket).with_extension("restart.lock")
+}
+
 /// Historical sibling worktrees folder (`<home>.worktrees`) used by earlier
 /// releases before checkouts moved inside each repository. Trailing slashes on
 /// `home` are ignored so `/path/state/` yields `/path/state.worktrees`.

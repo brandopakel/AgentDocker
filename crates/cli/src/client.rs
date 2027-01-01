@@ -180,6 +180,31 @@ impl Client {
             .await
     }
 
+    /// Serialize explicit service replacement with on-demand startup. A
+    /// process lock disappears on crash, including a killed restart client.
+    #[cfg(unix)]
+    pub(crate) fn hold_restart(&self, home: &Path) -> Result<agentdocker_host::lock::Lock> {
+        let path = paths::daemon_restart_lock(&self.socket);
+        prepare_home(home, &path)?;
+        let _ = dirs::private_file(&path, true, false)?;
+        agentdocker_host::lock::try_exclusive_present(&path)?
+            .context("another daemon start or restart is already in progress")
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn start_held(
+        &self,
+        home: &Path,
+        hold: &agentdocker_host::lock::Lock,
+        timeout: Duration,
+    ) -> Result<()> {
+        let lock = paths::daemon_restart_lock(&self.socket);
+        anyhow::ensure!(hold.is_at(&lock)?, "lost the daemon restart lock");
+        self.start_inner(home, timeout, true, || spawn_agentd(&self.socket, home))
+            .await?;
+        Ok(())
+    }
+
     /// [`Client::start_daemon`], with its way of spawning a daemon given:
     /// what the tests stand in for.
     #[cfg(unix)]
@@ -187,9 +212,21 @@ impl Client {
         &self,
         home: &Path,
         timeout: Duration,
+        spawn: impl FnMut() -> Result<std::process::Child>,
+    ) -> Result<Stream> {
+        self.start_inner(home, timeout, false, spawn).await
+    }
+
+    #[cfg(unix)]
+    async fn start_inner(
+        &self,
+        home: &Path,
+        timeout: Duration,
+        restart_held: bool,
         mut spawn: impl FnMut() -> Result<std::process::Child>,
     ) -> Result<Stream> {
         use agentdocker_host::presence::{self, Next};
+        let mut starting = None;
         let lock_path = paths::daemon_lock(home, &self.socket);
         let log_path = paths::daemon_log(home);
         let deadline = Instant::now() + timeout;
@@ -248,6 +285,13 @@ impl Client {
                         && spawned_at.is_none_or(|at| at.elapsed() >= presence::RESPAWN_AFTER) =>
                 {
                     prepare_home(home, &lock_path)?;
+                    if !restart_held && starting.is_none() {
+                        starting = Some(agentdocker_host::lock::try_shared(&paths::daemon_restart_lock(&self.socket))?
+                            .context("the daemon is restarting. Nothing was sent. Try again when it returns")?);
+                        // The manager may have completed its restart between
+                        // the last observation and our shared lock.
+                        continue;
+                    }
                     child.0 = Some(spawn()?);
                     spawned_at = Some(Instant::now());
                 }
@@ -1413,6 +1457,23 @@ mod stream_tests {
             }
         });
         listener
+    }
+
+    #[tokio::test]
+    async fn an_autostart_cannot_race_a_service_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let client = Client::new(Some(tmp.path().join("sock")));
+        let hold = client.hold_restart(&home).unwrap();
+        let error = client
+            .start_with(&home, Duration::from_secs(1), || {
+                panic!("an autostart raced the service manager")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("restarting"), "{error:#}");
+        drop(hold);
+        assert!(client.hold_restart(&home).is_ok());
     }
 
     #[tokio::test]

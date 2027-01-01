@@ -3,9 +3,8 @@
 # `make install` is the one most people want: build the release binaries,
 # package the native app for this machine, and install it for this user so
 # the next launch of AgentDocker (Dock, Spotlight, `agentdocker`, `agentd`)
-# runs what you just built. Installation asks the daemon to reload; the
-# experimental gate permits replacement while preserving agents. Otherwise
-# the daemon keeps serving; `make restart-daemon` is the explicit fallback.
+# runs what you just built. Installation asks a running service to hand over
+# or restart with its sessions intact.
 #
 # Every target is a thin wrapper over the scripts the release pipeline uses,
 # so a local install is the same payload shape as a published one.
@@ -109,7 +108,7 @@ install: app ## Build, package, and install for this user (takes effect on next 
 	$(call FORGET,"$(PACKAGE_DIR)/$(PAYLOAD)")
 	"$(PACKAGED_CLI)" desktop $(PREFIX_FLAG) status
 	@echo; echo "Installed. Quit and reopen AgentDocker to run this build."; \
-	  echo "The report's 'daemon' entry says whether a running daemon reloaded to it; if it did not, make restart-daemon switches it once agent work is done"
+	  echo "The report's 'daemon' entry says which build is serving. Check agentdocker daemon status before a manual restart."
 
 status: ## Show the active and previous installed versions
 	agentdocker desktop $(PREFIX_FLAG) status
@@ -117,8 +116,8 @@ status: ## Show the active and previous installed versions
 rollback: ## Activate the previous retained version
 	agentdocker desktop $(PREFIX_FLAG) rollback $(LOCAL_PREVIEW)
 
-restart-daemon: ## Stop the running daemon so the next client starts the installed one (end agent work first)
-	agentdocker daemon stop && echo "Daemon stopped; the next agentdocker command or app launch starts the installed build."
+restart-daemon: ## Restart the background service and keep sessions running
+	agentdocker daemon restart
 
 run: ## Run the desktop app from this checkout against your real daemon (debug build)
 	$(PREFLIGHT)
