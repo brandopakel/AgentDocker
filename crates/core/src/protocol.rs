@@ -385,6 +385,13 @@ pub enum Request {
         agent: String,
         spec: crate::AgentSpec,
     },
+    /// Reserve this exact ended identity for a person's terminal launch.
+    /// The socket peer is the launcher. Registration proves the provider.
+    ResumeTerminal {
+        agent: crate::AgentId,
+        spec: crate::AgentSpec,
+        launcher: crate::ProcessIdentity,
+    },
     /// Launch a command inside a retained immutable image, with optional scoped mounts.
     RunContainer {
         spec: crate::AgentSpec,

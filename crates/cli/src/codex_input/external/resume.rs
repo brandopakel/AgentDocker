@@ -32,6 +32,12 @@ pub(super) async fn predecessor(client: &Client, binding: &Binding) -> Result<Op
         return Ok(None);
     };
     ensure!(
+        !agents
+            .iter()
+            .any(|a| a.id.as_str() == binding.agent && a.terminal_reconnect),
+        "another record is bound to this Codex conversation. Check agentdocker ps --all before reconnecting"
+    );
+    ensure!(
         matching.next().is_none(),
         "more than one record is bound to this Codex conversation"
     );

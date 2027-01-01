@@ -171,6 +171,8 @@ pub enum Fix {
     /// Type a first line in the Antigravity CLI's terminal so its first
     /// turn runs, its hooks register and its standby can listen.
     TypeFirstPrompt,
+    /// Claude is waiting for consent in the terminal used to reconnect.
+    AcceptInTerminal,
     /// Attach to the session's managed terminal (puts the person in front of
     /// Claude's prompt without typing or accepting anything for them).
     Attach { command: String },
@@ -236,6 +238,7 @@ impl<'de> Deserialize<'de> for Fix {
                 Some("read_inbox") => Self::ReadInbox,
                 Some("wait_for_check_in") => Self::WaitForCheckIn,
                 Some("type_first_prompt") => Self::TypeFirstPrompt,
+                Some("accept_in_terminal") => Self::AcceptInTerminal,
                 Some("attach") => {
                     field("command").map_or(Self::Other, |command| Self::Attach { command })
                 }
@@ -424,6 +427,16 @@ pub fn claude_prompt_notice(attach_command: &str) -> String {
     )
 }
 
+const TERMINAL_PROMPT: &str = "Its prompt is in the terminal where you brought it back.";
+
+pub fn claude_prompt_for(agent: &AgentRecord) -> String {
+    if agent.terminal_reconnect {
+        format!("{}. {TERMINAL_PROMPT}", State::AwaitsChannelConsent.label())
+    } else {
+        claude_prompt_notice(&attach_command(agent))
+    }
+}
+
 /// The `Fix::InterruptTurn` for `agent`, naming `Esc` and carrying
 /// `agentdocker attach <name>` when the session runs on an attachable
 /// daemon-owned PTY.
@@ -599,6 +612,7 @@ pub fn first_turn_notice(
 /// from the same core sentences used by the CLI and session terminal hooks.
 pub fn fix_notice(decision: &Decision) -> Option<String> {
     match (&decision.state, &decision.fix) {
+        (_, Fix::AcceptInTerminal) => Some(TERMINAL_PROMPT.to_owned()),
         (State::AwaitsChannelConsent, Fix::Attach { command }) => {
             Some(claude_prompt_notice(command))
         }
@@ -623,7 +637,7 @@ pub fn fix_notice(decision: &Decision) -> Option<String> {
     }
 }
 
-/// Whether `agent` is a live managed Claude Code session on a daemon-owned PTY
+/// Whether `agent` is a live Claude Code session on a supervised PTY or in the person's terminal
 /// launched with the AgentDocker channel flag that has not yet reported
 /// `input_delivery` for its current `process_started_at`.
 ///
@@ -634,8 +648,7 @@ pub fn fix_notice(decision: &Decision) -> Option<String> {
 pub fn claude_awaits_channel_consent(agent: &AgentRecord) -> bool {
     agent.status.is_live()
         && agent.spec.runtime == "claude-code"
-        && agent.managed
-        && agent.spec.tty
+        && ((agent.managed && agent.spec.tty) || (agent.terminal_reconnect && !agent.managed))
         && !agent.spec.in_pane
         && agent
             .spec
@@ -862,6 +875,7 @@ fn fix_among<'a>(
         State::Paused => Fix::ReviewDelivery,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
         State::AwaitsFirstPrompt => Fix::TypeFirstPrompt,
+        State::AwaitsChannelConsent if agent.terminal_reconnect => Fix::AcceptInTerminal,
         State::AwaitsChannelConsent => target().map_or(Fix::None, |word| Fix::Attach {
             command: format!("agentdocker attach {word}"),
         }),
@@ -964,6 +978,7 @@ impl Decision {
                 State::WaitsForPrompt,
             ) => "Stands by after turn; quit and run this for unlimited wake.",
             (Fix::StartLiveChannel { .. }, _) => "Quit it, then run this in a terminal.",
+            (Fix::AcceptInTerminal, _) => TERMINAL_PROMPT,
             (Fix::None, State::Ended) => "Its messages wait until it is resumed.",
             (Fix::None, State::Ready { .. }) => "It takes messages now.",
             (Fix::None, State::HeldForTyping) => "It takes them once the person stops typing.",
@@ -1022,6 +1037,7 @@ impl Decision {
             Fix::ReviewRetained => "Your message is waiting behind one whose delivery is unconfirmed. The person must review delivery in AgentDocker. Do not send it again.".into(),
             Fix::ReviewDelivery => "Review its delivery in AgentDocker before reconnecting it.".into(),
             Fix::TypeFirstPrompt => "Type \"ready\" in its terminal to run its first turn so its hooks register and its standby can listen.".into(),
+            Fix::AcceptInTerminal => TERMINAL_PROMPT.to_owned(),
             Fix::Attach { command } => claude_prompt_notice(command),
             Fix::InterruptTurn {
                 key,
@@ -1046,7 +1062,7 @@ impl Decision {
         let id = agent.short();
         if let Some(action) = self.person_action(runtime, name) {
             return match (&self.fix, self.state) {
-                (Fix::Attach { .. }, State::AwaitsChannelConsent) => {
+                (Fix::Attach { .. } | Fix::AcceptInTerminal, State::AwaitsChannelConsent) => {
                     format!("{action} Its messages are kept.")
                 }
                 (

@@ -26,6 +26,8 @@ const VERSION: &str = "AGENTDOCKER_TEST_APP_SERVER_VERSION";
 /// or terminal program. Its value is the fixture's directory.
 #[cfg(unix)]
 const NATIVE: &str = "AGENTDOCKER_TEST_NATIVE_CODEX";
+#[cfg(unix)]
+const NATIVE_SESSION: &str = "12345678-abcd-4123-8123-123456789abc";
 
 fn main() {
     #[cfg(unix)]
@@ -94,6 +96,11 @@ fn main() {
         (
             "the_native_launcher_writes_nothing_over_the_codex_screen",
             the_native_launcher_writes_nothing_over_the_codex_screen,
+        ),
+        #[cfg(unix)]
+        (
+            "terminal_reconnect_binds_the_codex_tui",
+            terminal_reconnect_binds_the_codex_tui,
         ),
     ];
     // The libtest command line that `cargo test` and nextest speak:
@@ -1833,7 +1840,7 @@ mod native {
                 "thread/start" => {
                     let now = chrono::Utc::now().timestamp();
                     let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
-                    let thread = json!({"id": "thread-native", "sessionId": "thread-native",
+                    let thread = json!({"id": super::NATIVE_SESSION, "sessionId": super::NATIVE_SESSION,
                         "cwd": cwd, "createdAt": now, "updatedAt": now, "preview": "",
                         "status": {"type": "idle"}, "threadSource": "user",
                         "forkedFromId": null, "parentThreadId": null, "ephemeral": false,
@@ -1848,7 +1855,9 @@ mod native {
                     Some(thread) => json!({"thread": thread}),
                     None => return Err("no thread".into()),
                 },
-                "thread/queue/list" => json!({"data": [], "nextCursor": null}),
+                "thread/queue/list" | "thread/items/list" => {
+                    json!({"data": [], "nextCursor": null})
+                }
                 other => return Err(format!("{other} is not served here")),
             })
         }
@@ -1982,6 +1991,16 @@ mod native {
 /// the receiver's output is its own log's, never the screen's.
 #[cfg(unix)]
 fn the_native_launcher_writes_nothing_over_the_codex_screen() {
+    exercise_native_launcher(false);
+}
+
+#[cfg(unix)]
+fn terminal_reconnect_binds_the_codex_tui() {
+    exercise_native_launcher(true);
+}
+
+#[cfg(unix)]
+fn exercise_native_launcher(returning: bool) {
     use std::process::{Command, Stdio};
     let root = fixture::root();
     let home = root.path().join("home");
@@ -1996,18 +2015,50 @@ fn the_native_launcher_writes_nothing_over_the_codex_screen() {
     let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
     let terminal = root.path().join("terminal");
     let screen = std::fs::File::create(&terminal).unwrap();
-    let mut launch = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("codex-native")
-        .arg("--program")
-        .arg(&exe)
-        .arg("--profile")
-        .arg(&codex_home)
-        .arg("--cwd")
-        .arg(&checkout)
-        .arg("--name")
-        .arg("native")
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_agentdocker"));
+    cli.arg("--socket").arg(&socket);
+    let mut pty = None;
+    let expected = if returning {
+        let mut prior = Command::new("sleep").arg("20").spawn().unwrap();
+        let registered = fixture::rpc(&socket, json!({
+            "op":"register", "pid":prior.id(), "spec":{"name":"native","runtime":"codex","workdir":checkout,
+            "labels":{"session_id":NATIVE_SESSION},"env":{"CODEX_HOME":codex_home}}
+        })).unwrap();
+        prior.kill().unwrap();
+        prior.wait().unwrap();
+        let id = registered["agent"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{registered}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fixture::rpc(&socket, json!({"op":"inspect","agent":id})).unwrap()["agent"]["status"]
+            ["state"]
+            == "running"
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut outer = agentdocker_host::pty::Pty::open().unwrap();
+        let slave = outer.take_slave().unwrap();
+        cli.args(["reconnect", id, "--codex"])
+            .arg(&exe)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave));
+        pty = Some(outer);
+        Some(id.to_owned())
+    } else {
+        cli.arg("codex-native")
+            .arg("--program")
+            .arg(&exe)
+            .arg("--profile")
+            .arg(&codex_home)
+            .arg("--cwd")
+            .arg(&checkout)
+            .args(["--name", "native"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(screen.try_clone().unwrap()));
+        None
+    };
+    let mut launch = cli
         .env("AGENTDOCKER_HOME", &home)
         .env("AGENTDOCKER_SOCKET", &socket)
         .env("AGENTDOCKER_NO_AUTOSTART", "1")
@@ -2017,8 +2068,6 @@ fn the_native_launcher_writes_nothing_over_the_codex_screen() {
         .env_remove("AGENTDOCKER_TOKEN_FILE")
         .env_remove("AGENTDOCKER_TRACE_NATIVE_STARTUP")
         .env_remove(TRANSCRIPT)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(screen.try_clone().unwrap()))
         .stderr(Stdio::from(screen))
         .spawn()
         .unwrap();
@@ -2068,6 +2117,18 @@ fn the_native_launcher_writes_nothing_over_the_codex_screen() {
         std::thread::sleep(Duration::from_millis(50));
     };
     let shown = shown();
+    if let Some(expected) = expected {
+        assert!(status.success(), "{status:?}: {shown}");
+        assert_eq!(id, expected);
+        assert_eq!(agent["managed"], false);
+        assert_eq!(agent["terminal_reconnect"], true);
+        assert_eq!(
+            agent["pid"],
+            agent["input_binding"]["provider"]["process"]["pid"]
+        );
+        drop(pty);
+        return;
+    }
     let begins = shown
         .find(native::STARTED)
         .unwrap_or_else(|| panic!("the screen never began:\n{shown}"));

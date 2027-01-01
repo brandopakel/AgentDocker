@@ -206,7 +206,8 @@ impl RecipientReadiness {
 
     /// The decided state this readiness reports. A session that waits for
     /// its check-in, an Antigravity session waiting for its first prompt,
-    /// and a session that waits for its next prompt share the wire kind
+    /// a Claude session awaiting consent, and a session that waits for
+    /// its next prompt share the wire kind
     /// `no_receiver`; the fix tells them apart.
     pub fn state(&self) -> Option<State> {
         Some(match self.issue {
@@ -224,7 +225,9 @@ impl RecipientReadiness {
             SendIssue::NoReceiver if self.fix == Some(Fix::TypeFirstPrompt) => {
                 State::AwaitsFirstPrompt
             }
-            SendIssue::NoReceiver if matches!(self.fix, Some(Fix::Attach { .. })) => {
+            SendIssue::NoReceiver
+                if matches!(self.fix, Some(Fix::Attach { .. } | Fix::AcceptInTerminal)) =>
+            {
                 State::AwaitsChannelConsent
             }
             SendIssue::NoReceiver => State::WaitsForPrompt,

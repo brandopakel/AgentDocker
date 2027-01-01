@@ -77,7 +77,7 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
     if let Some(program) = args.managed_program {
         return run_managed(client, program, args.arguments).await;
     }
-    run_with_launch(client, args, None, None, None).await
+    run_with_launch(client, args, None).await
 }
 
 /// Foreground native reconnect for an ended Antigravity CLI session in its own
@@ -88,6 +88,7 @@ pub(crate) async fn run_reconnect(
     workdir: std::path::PathBuf,
     arguments: Vec<String>,
     allow_agentdocker_tools: bool,
+    target: (agentdocker_core::AgentId, agentdocker_core::AgentSpec),
 ) -> Result<()> {
     std::env::set_current_dir(&workdir).with_context(|| {
         format!(
@@ -102,7 +103,10 @@ pub(crate) async fn run_reconnect(
         managed_program: None,
         arguments,
     };
-    run_with_launch(client, args, None, None, Some(program)).await
+    let (id, mut spec) = target;
+    spec.command = vec![program.to_string_lossy().into_owned()];
+    spec.command.extend(args.arguments.iter().cloned());
+    run_with_launch(client, args, Some(Reconnect { program, id, spec })).await
 }
 
 /// Managed reconnect wrapper started by `agentd`'s session owner under
@@ -311,13 +315,13 @@ pub(crate) async fn run_prepared_guided(client: Client, prepared: PreparedGuided
     exec(&prepared.program, &prepared.arguments)
 }
 
-async fn run_with_launch(
-    client: Client,
-    args: Args,
-    launch_project: Option<String>,
-    launch_role: Option<agentdocker_core::LaunchRole>,
-    explicit_program: Option<std::path::PathBuf>,
-) -> Result<()> {
+struct Reconnect {
+    program: std::path::PathBuf,
+    id: agentdocker_core::AgentId,
+    spec: agentdocker_core::AgentSpec,
+}
+
+async fn run_with_launch(client: Client, args: Args, reconnect: Option<Reconnect>) -> Result<()> {
     let spec = agentdocker_core::runtime::spec(antigravity::RUNTIME)
         .context("this build knows no Antigravity CLI")?;
     ensure!(
@@ -325,8 +329,8 @@ async fn run_with_launch(
         "the Antigravity CLI's hooks are not installed on Windows, so a session there cannot stand by"
     );
     let roots = agentdocker_host::runtimes::Roots::from_env();
-    let program = match explicit_program {
-        Some(program) => program,
+    let program = match &reconnect {
+        Some(target) => target.program.clone(),
         None => agentdocker_host::runtimes::find_cli(spec, &roots)
             .context("the Antigravity CLI (agy) is not on PATH")?,
     };
@@ -391,36 +395,45 @@ async fn run_with_launch(
         use std::io::IsTerminal as _;
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             let profile_dir = roots.home.join(".gemini").join("antigravity-cli");
+            // A terminal return already carries its command, tool choice
+            // and standby on the checked identity. No second person grant.
+            let (standby, recorded_command, allow) =
+                if let Some(Reconnect { id, spec, .. }) = reconnect {
+                    crate::reconnect::reserve_terminal(&client, &id, spec).await?;
+                    (0, None, false)
+                } else {
+                    (args.standby, recorded_command, args.allow_agentdocker_tools)
+                };
             let code = crate::pty_channel::run_owned(
                 client,
                 &program,
                 &arguments,
                 &profile_dir,
-                args.standby,
-                launch_project,
-                launch_role,
+                standby,
+                None,
+                None,
                 recorded_command,
-                args.allow_agentdocker_tools,
+                allow,
             )
             .await?;
             std::process::exit(code);
         }
     }
-    if args.standby > 0
-        || launch_role.is_some()
-        || recorded_command.is_some()
-        || args.allow_agentdocker_tools
-    {
+    ensure!(
+        reconnect.is_none(),
+        "the interactive terminal closed. Run agentdocker reconnect again"
+    );
+    if args.standby > 0 || recorded_command.is_some() || args.allow_agentdocker_tools {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
             .context("this process's start cannot be read")?;
         client
             .call(&Request::PrepareLaunch {
                 from: HUMAN.into(),
-                project: launch_project,
+                project: None,
                 pid,
                 born,
-                role: launch_role,
+                role: None,
                 standby_secs: (args.standby > 0).then_some(args.standby),
                 command: recorded_command,
                 allow_agentdocker_tools: args.allow_agentdocker_tools,
