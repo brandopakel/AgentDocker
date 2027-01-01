@@ -230,12 +230,17 @@ impl Client {
         let lock_path = paths::daemon_lock(home, &self.socket);
         let log_path = paths::daemon_log(home);
         let deadline = Instant::now() + timeout;
-        let mut child = StartingChild(None);
+        let mut child = presence::StartingChild::new(&log_path);
         let mut spawned_at: Option<Instant> = None;
         loop {
             dirs::check_socket_parent(&self.socket)?;
-            if let Some(status) = child.0.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
-                child.0 = None;
+            if let Some(status) = child
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+            {
+                let pid = child.child.take().expect("observed child").id();
+                child.record_exit(pid, status);
                 if !status.success() {
                     bail!(
                         "agentd exited ({status}) before listening on {}:\n{}",
@@ -258,7 +263,7 @@ impl Client {
                     Some(rest) => {
                         match tokio::time::timeout(rest, Stream::connect(&self.socket)).await {
                             Ok(Ok(stream)) => {
-                                child.0.take();
+                                child.child.take();
                                 return Ok(stream);
                             }
                             // Gone or busy again between the look and the
@@ -281,7 +286,7 @@ impl Client {
                 // Nothing is started once the wait has run out.
                 Next::Spawn
                     if time_left.is_some()
-                        && child.0.is_none()
+                        && child.child.is_none()
                         && spawned_at.is_none_or(|at| at.elapsed() >= presence::RESPAWN_AFTER) =>
                 {
                     prepare_home(home, &lock_path)?;
@@ -292,7 +297,7 @@ impl Client {
                         // the last observation and our shared lock.
                         continue;
                     }
-                    child.0 = Some(spawn()?);
+                    child.child = Some(spawn()?);
                     spawned_at = Some(Instant::now());
                 }
                 Next::Spawn | Next::Wait => {}
@@ -301,6 +306,7 @@ impl Client {
                 .checked_duration_since(Instant::now())
                 .filter(|rest| !rest.is_zero())
             else {
+                child.reason = "startup timed out waiting for the socket to answer";
                 return Err(StartTimedOut(format!(
                     "agentd did not come up at {} within {timeout:?}: {} (see {}):\n{}",
                     self.socket.display(),
@@ -385,13 +391,25 @@ impl Client {
         let mut response = self.call_once(request).await?;
         let deadline = Instant::now() + TRANSFER_WINDOW;
         let mut told = false;
-        while transferring(&response) {
+        while retryable_refusal(&response) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             if !told {
-                eprintln!("agentdocker: the daemon is handing over to a successor; retrying");
+                if matches!(
+                    &response,
+                    Response::Error {
+                        code: agentdocker_core::ErrorCode::StartupFailed,
+                        ..
+                    }
+                ) {
+                    eprintln!(
+                        "agentdocker: daemon startup stopped. Nothing was applied. Retrying."
+                    );
+                } else {
+                    eprintln!("agentdocker: the daemon is handing over to a successor; retrying");
+                }
                 told = true;
             }
             tokio::time::sleep(Duration::from_millis(250).min(remaining)).await;
@@ -582,11 +600,12 @@ impl Client {
     }
 }
 
-fn transferring(response: &Response) -> bool {
+fn retryable_refusal(response: &Response) -> bool {
     matches!(
         response,
         Response::Error {
-            code: agentdocker_core::ErrorCode::Transferring,
+            code: agentdocker_core::ErrorCode::Transferring
+                | agentdocker_core::ErrorCode::StartupFailed,
             ..
         }
     )
@@ -605,7 +624,9 @@ enum Ended {
 
 /// Retain startup ownership until the daemon accepts a connection. A failed or
 /// cancelled startup reaps only the child this client created.
+#[cfg(not(unix))]
 struct StartingChild(Option<std::process::Child>);
+#[cfg(not(unix))]
 impl Drop for StartingChild {
     fn drop(&mut self) {
         if let Some(child) = &mut self.0 {
@@ -989,7 +1010,7 @@ pub fn exit_code(code: &agentdocker_core::ErrorCode) -> i32 {
         Conflict | NameTaken | Deadlock => EXIT_HELD,
         Forbidden | Paused | IdentityMismatch => EXIT_REFUSED,
         StorageUnavailable | Unavailable | EngineUnavailable | BuildFailed | Backpressure
-        | Timeout | Cancelled | Transferring | EventHistoryLost => EXIT_UNAVAILABLE,
+        | Timeout | Cancelled | Transferring | StartupFailed | EventHistoryLost => EXIT_UNAVAILABLE,
         Internal | Unconfirmed => EXIT_UNEXPECTED,
     }
 }
@@ -1066,6 +1087,7 @@ mod exit_tests {
             (ErrorCode::Timeout, EXIT_UNAVAILABLE),
             (ErrorCode::Cancelled, EXIT_UNAVAILABLE),
             (ErrorCode::Transferring, EXIT_UNAVAILABLE),
+            (ErrorCode::StartupFailed, EXIT_UNAVAILABLE),
             (ErrorCode::EventHistoryLost, EXIT_UNAVAILABLE),
             (ErrorCode::Internal, EXIT_UNEXPECTED),
             (ErrorCode::Unconfirmed, EXIT_UNEXPECTED),
@@ -1477,10 +1499,35 @@ mod stream_tests {
     }
 
     #[tokio::test]
+    async fn startup_cancellation_records_the_pid_and_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        dirs::secure_state_dir(&home).unwrap();
+        let client = Client::new(Some(tmp.path().join("sock")));
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let mut send = Some(send);
+        let start = client.start_with(&home, Duration::from_secs(10), || {
+            let child = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+            send.take().unwrap().send(child.id()).unwrap();
+            Ok(child)
+        });
+        let pid = tokio::select! {
+            pid = recv => pid.unwrap(),
+            result = start => panic!("unexpected start result {result:?}"),
+        };
+        let log = std::fs::read_to_string(paths::daemon_log(&home)).unwrap();
+        assert!(
+            log.contains(&format!("pid={pid} startup cancelled")),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
     async fn startup_timeout_reaps_our_child_and_success_releases_it() {
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("sock");
         let home = tmp.path().join("home");
+        dirs::secure_state_dir(&home).unwrap();
         let client = Client::new(Some(socket.clone()));
         let mut pid = 0u32;
         let error = client
@@ -1498,6 +1545,11 @@ mod stream_tests {
         assert!(
             is_start_timed_out(&error),
             "startup timeout must carry typed StartTimedOut: {error:#}"
+        );
+        let log = std::fs::read_to_string(paths::daemon_log(&home)).unwrap();
+        assert!(
+            log.contains(&format!("pid={pid} startup timed out")),
+            "{log}"
         );
         // A daemon that exits fatally before listening is unreachable, not slow.
         let exited = client

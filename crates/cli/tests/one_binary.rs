@@ -367,3 +367,70 @@ fn a_renamed_reload_candidate_is_started_as_the_daemon() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// The owner's hello needs a reply from the replacement daemon itself.
+#[cfg(unix)]
+#[test]
+fn restart_right_after_launch_keeps_one_daemon_and_all_owners() {
+    use serde_json::json;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("state");
+    let socket = root.join("daemon.sock");
+    let mut command = Command::new(cli());
+    command
+        .args(["daemon", "run"])
+        .env_clear()
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin");
+    let fixture = Fixture::start(command, &home, &socket, &[]);
+    let mut runs = vec![];
+    for index in 0..3 {
+        let response = rpc(
+            &socket,
+            json!({"op":"run","spec":{
+                "name":format!("sleeper-{index}"),"workdir":root,"command":["/bin/sleep","30"]
+            }}),
+        )
+        .unwrap();
+        assert_eq!(response["type"], "agent", "{response}");
+        runs.push(response["agent"].clone());
+    }
+    let restart = Command::new(cli())
+        .args(["daemon", "restart"])
+        .env_clear()
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("AGENTDOCKER_HOME", &home)
+        .env("AGENTDOCKER_SOCKET", &socket)
+        .env("AGENTDOCKER_NO_NOTIFICATIONS", "1")
+        .env("AGENTDOCKER_PERSON_CHECK", "off")
+        .env("RUST_LOG", "info")
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    let ping = || {
+        rpc(&socket, json!({"op":"ping"})).unwrap()["pid"]
+            .as_u64()
+            .unwrap()
+    };
+    let replacement = ping();
+    assert_ne!(replacement, u64::from(fixture.daemon.id()));
+    for run in &runs {
+        let response = rpc(&socket, json!({"op":"inspect","agent":run["id"]})).unwrap();
+        for field in ["pid", "owner", "process_started_at", "status"] {
+            assert_eq!(response["agent"][field], run[field], "{response}");
+        }
+        assert_eq!(ping(), replacement);
+    }
+    let log = std::fs::read_to_string(agentdocker_core::paths::daemon_log(&home)).unwrap();
+    assert_eq!(log.matches("agentd listening").count(), 1, "{log}");
+    assert!(
+        !log.contains("startup cancelled") && !log.contains("startup timed out"),
+        "{log}"
+    );
+    for run in runs {
+        rpc(&socket, json!({"op":"stop","agent":run["id"],"force":true})).unwrap();
+    }
+    assert_eq!(ping(), replacement);
+}

@@ -1,5 +1,5 @@
 //! Recovery after a restart. Take supervised runs back from their owners
-//! before serving requests. Only a missing run with an explicit restore
+//! before serving requests that depend on them. Only a missing run with an explicit restore
 //! policy is eligible for snapshot recovery. A lost supervisor without a
 //! report always needs a person's decision.
 //!
@@ -67,73 +67,103 @@ impl Daemon {
     /// previous daemon. Runs before the liveness sweep, so an agent with a
     /// live owner is never retired for lacking a supervisor here.
     pub async fn reattach_owners(self: &Arc<Self>) {
-        let candidates: Vec<AgentRecord> = lock(&self.state)
+        for record in self.owned_candidates() {
+            let result = supervisor::reattach(self, &record).await;
+            self.finish_reattach(record, result);
+        }
+    }
+
+    fn owned_candidates(&self) -> Vec<AgentRecord> {
+        lock(&self.state)
             .registry
             .live()
             .filter(|a| a.managed && owned_run(a))
             .cloned()
-            .collect();
-        for record in candidates {
-            let id = record.id.clone();
-            match supervisor::reattach(self, &record).await {
-                Ok(supervisor::Reattached::Running(spawned)) => {
-                    let supervising = self.supervision_of(&id, &spawned);
-                    let owner_pid = spawned.owner.pid;
-                    {
-                        let mut state = lock(&self.state);
-                        state.install(
-                            &supervising,
-                            spawned.control.clone(),
-                            spawned.session.clone(),
-                            true,
-                        );
-                        state.emit(EventKind::AgentOwnerReattached {
-                            agent: id.clone(),
-                            owner_pid,
-                        });
-                    }
-                    info!(agent = %id.short(), owner_pid, "reattached to the session owner");
-                    supervisor::supervise(self.clone(), supervising, *spawned);
-                }
-                Ok(supervisor::Reattached::Exited(report)) => {
-                    info!(agent = %id.short(), "the agent finished while no daemon was watching");
-                    // Nothing of this run is installed here yet: the exit
-                    // is the record's while the record carries the run
-                    // and no installation holds the agent.
-                    let found = self.supervision(
-                        &id,
-                        &report.owner,
-                        Some(report.child.pid),
-                        Some(report.child.started_at),
+            .collect()
+    }
+
+    /// One shared deadline for the ordinary start. An unresponsive owner
+    /// gets a placeholder before clients or the liveness sweep can proceed.
+    /// Handover keeps its separate, ordered recovery before acceptance.
+    pub async fn reattach_at_startup(self: &Arc<Self>) {
+        use futures_util::{StreamExt, stream};
+        use tokio::time::{Instant, timeout_at};
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut pending = stream::iter(self.owned_candidates())
+            .map(|record| async move {
+                let result = timeout_at(deadline, supervisor::reattach(self, &record))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("owner startup deadline elapsed")));
+                (record, result)
+            })
+            .buffer_unordered(64);
+        while let Some((record, result)) = pending.next().await {
+            self.finish_reattach(record, result);
+        }
+    }
+
+    fn finish_reattach(
+        self: &Arc<Self>,
+        record: AgentRecord,
+        result: anyhow::Result<supervisor::Reattached>,
+    ) {
+        let id = record.id.clone();
+        match result {
+            Ok(supervisor::Reattached::Running(spawned)) => {
+                let supervising = self.supervision_of(&id, &spawned);
+                let owner_pid = spawned.owner.pid;
+                {
+                    let mut state = lock(&self.state);
+                    state.install(
+                        &supervising,
+                        spawned.control.clone(),
+                        spawned.session.clone(),
+                        true,
                     );
-                    self.recover_owner_exit(report, &found);
-                }
-                Err(error) => {
-                    let owner = record.owner.clone().expect("candidates have owners");
-                    if !supervisor::owner_alive(&owner) {
-                        let reason = format!("session owner lost across restart: {error:#}");
-                        warn!(agent = %id.short(), %reason, "cannot reattach");
-                        // Nothing of this run was installed here: the
-                        // record is ended only while it still carries it.
-                        let lost =
-                            self.supervision(&id, &owner, record.pid, record.process_started_at);
-                        self.owner_lost(&lost, reason);
-                        continue;
-                    }
-                    // The owner lives but did not answer in time: the agent
-                    // stays owned, out of the liveness sweep's and restore's
-                    // reach, and attachment is retried until the owner
-                    // answers, exits or dies. Other recovery is not held up.
-                    warn!(agent = %id.short(), %error, "session owner alive but not answering; retrying");
-                    let (control, stopped) = tokio::sync::watch::channel(None);
-                    let waiting =
-                        self.supervision(&id, &owner, record.pid, record.process_started_at);
-                    self.install(&waiting, control, None, true);
-                    let daemon = self.clone();
-                    tokio::spawn(async move {
-                        daemon.retry_reattach(record, waiting, stopped).await;
+                    state.emit(EventKind::AgentOwnerReattached {
+                        agent: id.clone(),
+                        owner_pid,
                     });
                 }
+                info!(agent = %id.short(), owner_pid, "reattached to the session owner");
+                supervisor::supervise(self.clone(), supervising, *spawned);
+            }
+            Ok(supervisor::Reattached::Exited(report)) => {
+                info!(agent = %id.short(), "the agent finished while no daemon was watching");
+                // Nothing of this run is installed here yet: the exit
+                // is the record's while the record carries the run
+                // and no installation holds the agent.
+                let found = self.supervision(
+                    &id,
+                    &report.owner,
+                    Some(report.child.pid),
+                    Some(report.child.started_at),
+                );
+                self.recover_owner_exit(report, &found);
+            }
+            Err(error) => {
+                let owner = record.owner.clone().expect("candidates have owners");
+                if !supervisor::owner_alive(&owner) {
+                    let reason = format!("session owner lost across restart: {error:#}");
+                    warn!(agent = %id.short(), %reason, "cannot reattach");
+                    // Nothing of this run was installed here: the
+                    // record is ended only while it still carries it.
+                    let lost = self.supervision(&id, &owner, record.pid, record.process_started_at);
+                    self.owner_lost(&lost, reason);
+                    return;
+                }
+                // The owner lives but did not answer in time: the agent
+                // stays owned, out of the liveness sweep's and restore's
+                // reach, and attachment is retried until the owner
+                // answers, exits or dies. Other recovery is not held up.
+                warn!(agent = %id.short(), %error, "session owner alive but not answering; retrying");
+                let (control, stopped) = tokio::sync::watch::channel(None);
+                let waiting = self.supervision(&id, &owner, record.pid, record.process_started_at);
+                self.install(&waiting, control, None, true);
+                let daemon = self.clone();
+                tokio::spawn(async move {
+                    daemon.retry_reattach(record, waiting, stopped).await;
+                });
             }
         }
     }
@@ -1273,6 +1303,51 @@ mod tests {
     /// while the record is live and carries that run: not after it was
     /// replaced, and not a second time after its end was recorded (the
     /// ended record still carries the owner and the child).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_silent_owners_share_one_deadline_and_stay_supervised() {
+        let dir = TempDir::new().unwrap();
+        let owner = a_living_owner();
+        let (daemon, first) = holding(&dir, &owner);
+        let mut ids = vec![first];
+        for index in 1..4 {
+            let mut record = carrying(&owner, owner.pid);
+            record.spec.name = format!("worker-{index}");
+            ids.push(record.id.clone());
+            assert!(matches!(
+                daemon.insert_record_for_test(record),
+                Response::Agent { .. }
+            ));
+        }
+        let mut sockets = vec![];
+        for id in &ids {
+            let path = agentdocker_core::session::socket_path(&daemon.home, id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            sockets.push(tokio::net::UnixListener::bind(path).unwrap());
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            daemon.reattach_at_startup(),
+        )
+        .await
+        .expect("owner timeouts accumulated");
+        for socket in sockets {
+            tokio::time::timeout(std::time::Duration::from_secs(1), socket.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        daemon.check_liveness();
+        let state = lock(&daemon.state);
+        for id in ids {
+            assert!(state.supervised.contains_key(&id));
+            assert_eq!(
+                state.registry.get(&id).unwrap().status,
+                AgentStatus::Running
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_reused_owner_pid_is_lost_and_never_reattached() {
         let dir = TempDir::new().unwrap();

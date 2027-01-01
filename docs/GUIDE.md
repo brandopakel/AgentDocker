@@ -1758,7 +1758,9 @@ returns it takes charge of that same session again. A session running in
 your own terminal stays there. To tell which you have, look at `managed`
 in `agentdocker inspect <agent>`. It is `true` for a supervised session.
 
-During a restart a command waits or says the daemon is restarting. Messages
+During a restart, `agentdocker daemon status` can show `starting` while the
+daemon reconnects sessions. Other commands wait for it to finish or report
+that it is restarting. Messages
 already queued stay queued. If a send fails because the daemon is away,
 try again when it returns.
 

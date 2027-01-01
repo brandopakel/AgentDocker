@@ -437,6 +437,7 @@ mod tests {
                         messages: Vec::new(),
                     },
                     Request::Ping => Response::Pong {
+                        starting: false,
                         version: "test".into(),
                         uptime_secs: 1,
                         restricted: None,

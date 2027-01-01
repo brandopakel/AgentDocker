@@ -1406,6 +1406,21 @@ async fn status(layout: &Layout, macos: bool, socket: Option<PathBuf>, json: boo
         (
             _,
             Some(Response::Pong {
+                starting: true,
+                version,
+                pid,
+                ..
+            }),
+        ) => {
+            println!(
+                "daemon    agentd {version} starting at {}{} (reconnecting sessions)",
+                socket.display(),
+                pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+            );
+        }
+        (
+            _,
+            Some(Response::Pong {
                 version,
                 uptime_secs,
                 restricted,
@@ -1593,6 +1608,7 @@ mod tests {
         assert_eq!(value["daemon"]["refusal"]["details"]["pid"], 7);
         let serving = Observation {
             endpoint: Endpoint::Answered(Answer::Pong(Box::new(Response::Pong {
+                starting: false,
                 version: "1".into(),
                 uptime_secs: 3,
                 restricted: None,
