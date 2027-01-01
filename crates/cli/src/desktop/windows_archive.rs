@@ -60,8 +60,9 @@ pub(super) fn extract(archive: &Path, destination: &Path) -> Result<PathBuf> {
         let entry = archive.by_index(index)?;
         // Exact ASCII names also exclude traversal, alternate data streams,
         // device names, case aliases, trailing dots/spaces and directory entries.
+        let name = entry.name()?;
         ensure!(
-            NAMES.contains(&entry.name()) && seen.insert(entry.name().to_owned()),
+            NAMES.contains(&name.as_ref()) && seen.insert(name.into_owned()),
             "Windows ZIP has an unknown or duplicate path"
         );
         ensure!(
@@ -102,7 +103,7 @@ pub(super) fn extract(archive: &Path, destination: &Path) -> Result<PathBuf> {
     dirs::secure_state_dir(&payload.join("licenses"))?;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let path = destination.join(entry.name());
+        let path = destination.join(entry.name()?.as_ref());
         let expected = entry.size();
         let mut target = dirs::create_private_file(&path)?;
         let copied = std::io::copy(&mut entry.take(expected + 1), &mut target)?;

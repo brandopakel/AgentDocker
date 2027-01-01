@@ -838,14 +838,19 @@ mod tests {
     }
 
     fn git(cwd: &Path, args: &[&str]) -> bool {
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .current_dir(cwd)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .stdin(std::process::Stdio::null())
             .output()
             .is_ok_and(|output| output.status.success())
     }

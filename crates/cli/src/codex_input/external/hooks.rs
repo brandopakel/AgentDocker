@@ -23,6 +23,8 @@ use handoff::{Candidate, Route, Trace};
 
 const LIMIT: usize = 6000;
 const BUDGET: Duration = Duration::from_secs(3);
+const PEEK_BUDGET: Duration = Duration::from_secs(1);
+const MIN_PEEK_FLOOR: Duration = Duration::from_millis(200);
 const PROTOCOL: u32 = 3;
 const OUTPUT_RESERVE: Duration = Duration::from_millis(200);
 
@@ -73,58 +75,98 @@ async fn frame(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Ve
     Ok(bytes)
 }
 
+/// Context returned by the bound native receiver together with the live hook
+/// socket stream so the hook can flush stdout immediately and then wait briefly
+/// for the receiver's post-offer `InputReport::Offered` commit to close the
+/// stream before reporting `Working` activity.
+pub struct NativeContext {
+    pub text: String,
+    stream: Stream,
+}
+
+impl NativeContext {
+    pub async fn wait_settled(mut self, deadline: tokio::time::Instant) {
+        let mut buf = [0u8; 64];
+        let _ = timeout_at(deadline, async {
+            while let Ok(n) = self.stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// Ask the bound native receiver for an active-turn hook offer using a
+/// two-stage deadline: connecting, sending the request and waiting for the
+/// receiver's peek (`Kind::Empty` vs `Kind::Probe`) stays bounded by
+/// `peek_deadline`, and extends to `delivery_deadline` only once `Kind::Probe`
+/// proves a candidate message exists.
 pub async fn context(
     agent: &AgentRecord,
     event: &str,
     session: &str,
-    outer_deadline: tokio::time::Instant,
-) -> Result<Option<String>> {
+    peek_deadline: tokio::time::Instant,
+    delivery_deadline: tokio::time::Instant,
+) -> Result<Option<NativeContext>> {
     if !matches!(event, "PreToolUse" | "PostToolUse") {
         return Ok(None);
     }
-    let available = outer_deadline.saturating_duration_since(tokio::time::Instant::now());
-    let Some(budget) = available
+    let now = tokio::time::Instant::now();
+    let effective_delivery = delivery_deadline.max(peek_deadline);
+    let available_delivery = effective_delivery.saturating_duration_since(now);
+    let Some(delivery_budget) = available_delivery
         .checked_sub(OUTPUT_RESERVE)
         .filter(|b| !b.is_zero())
     else {
         return Ok(None);
     };
-    let budget = budget.min(BUDGET);
-    timeout(budget, async {
-        let expires_ms = monotonic_millis()?
-            .checked_add(budget.as_millis() as u64)
-            .context("native hook deadline overflow")?;
-        let path = local::endpoint(&dirs::home(), agent.id.as_str(), "hook")?;
-        let mut stream = match Stream::connect(path).await {
-            Ok(stream) => stream,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let process = ProcessIdentity {
-            pid: std::process::id(),
-            started_at: procinfo::start_time(std::process::id())
-                .context("hook process birth unavailable")?,
-        };
-        let request = Request {
-            protocol: PROTOCOL,
-            scope: Scope::Root,
-            expires_ms,
-            process,
-            event: event.into(),
-            session: session.into(),
-            nonce: uuid::Uuid::new_v4().simple().to_string(),
-        };
-        exchange(&mut stream, &request).await
-    })
-    .await
-    .context("native hook response timed out; input retained for reconciliation")?
+    let delivery_budget = delivery_budget.min(BUDGET);
+    let delivery_cutoff = now + delivery_budget;
+    // Keep empty-queue and wedged-receiver lookups inside the 1 s coordination
+    // ceiling (with a small floor once coordination already succeeded), never
+    // exceeding the delivery cutoff.
+    let peek_cutoff = peek_deadline.max(now + MIN_PEEK_FLOOR).min(delivery_cutoff);
+    if peek_cutoff <= now {
+        return Ok(None);
+    }
+    let expires_ms = monotonic_millis()?
+        .checked_add(delivery_budget.as_millis() as u64)
+        .context("native hook deadline overflow")?;
+    let path = local::endpoint(&dirs::home(), agent.id.as_str(), "hook")?;
+    let mut stream = match timeout_at(peek_cutoff, Stream::connect(path)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Ok(None),
+    };
+    let process = ProcessIdentity {
+        pid: std::process::id(),
+        started_at: procinfo::start_time(std::process::id())
+            .context("hook process birth unavailable")?,
+    };
+    let request = Request {
+        protocol: PROTOCOL,
+        scope: Scope::Root,
+        expires_ms,
+        process,
+        event: event.into(),
+        session: session.into(),
+        nonce: uuid::Uuid::new_v4().simple().to_string(),
+    };
+    Ok(
+        exchange_with_deadlines(&mut stream, &request, peek_cutoff, delivery_cutoff)
+            .await?
+            .map(|text| NativeContext { text, stream }),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -175,13 +217,33 @@ impl Request {
 /// A protocol-2 receiver closes on the new request. Only the first read
 /// can treat a clean close or reset as no context. A truncated frame,
 /// changed nonce or disconnect after Ready is still an error.
-async fn exchange(stream: &mut Stream, request: &Request) -> Result<Option<String>> {
-    send(stream, request).await?;
-    match receive(stream, request, 256).await {
-        Ok(Kind::Empty) => return Ok(None),
-        Ok(Kind::Probe) => (),
-        Ok(_) => anyhow::bail!("unexpected native hook response before probe"),
-        Err(error)
+#[cfg(test)]
+async fn exchange(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    request: &Request,
+) -> Result<Option<String>> {
+    let deadline = Instant::now() + BUDGET;
+    exchange_with_deadlines(stream, request, deadline, deadline).await
+}
+
+async fn exchange_with_deadlines(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    request: &Request,
+    peek_cutoff: Instant,
+    delivery_cutoff: Instant,
+) -> Result<Option<String>> {
+    let first = timeout_at(peek_cutoff, async {
+        send(stream, request).await?;
+        receive(stream, request, 256).await
+    })
+    .await;
+    match first {
+        // Timed out before any probe arrived: nothing was reserved.
+        Err(_) => return Ok(None),
+        Ok(Ok(Kind::Empty)) => return Ok(None),
+        Ok(Ok(Kind::Probe)) => (),
+        Ok(Ok(_)) => anyhow::bail!("unexpected native hook response before probe"),
+        Ok(Err(error))
             if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
                 matches!(
                     e.kind(),
@@ -191,14 +253,18 @@ async fn exchange(stream: &mut Stream, request: &Request) -> Result<Option<Strin
         {
             return Ok(None);
         }
-        Err(error) => return Err(error),
+        Ok(Err(error)) => return Err(error),
     }
-    send(stream, &request.reply(Kind::Ready)).await?;
-    match receive(stream, request, 32 * 1024).await? {
-        Kind::Empty => Ok(None),
-        Kind::Context(text) if text.len() <= LIMIT => Ok(Some(text)),
-        _ => anyhow::bail!("invalid native hook handoff"),
-    }
+    timeout_at(delivery_cutoff, async {
+        send(stream, &request.reply(Kind::Ready)).await?;
+        match receive(stream, request, 32 * 1024).await? {
+            Kind::Empty => Ok(None),
+            Kind::Context(text) if text.len() <= LIMIT => Ok(Some(text)),
+            _ => anyhow::bail!("invalid native hook handoff"),
+        }
+    })
+    .await
+    .context("native hook response timed out; input retained for reconciliation")?
 }
 
 fn verified(request: &Request, binding: &Binding) -> Result<bool> {
@@ -293,15 +359,29 @@ pub(super) async fn serve(
     else {
         return Ok(());
     };
-    let deadline = Instant::now() + request.remaining()?;
+    let remaining = request.remaining()?;
+    let now = Instant::now();
+    let deadline = now + remaining;
+    let peek_deadline = now + remaining.min(PEEK_BUDGET);
     let mut trace = Trace::new();
     let result = timeout_at(deadline, async {
         ensure!(
             verified(&request, &ledger.record().binding)?,
             "native hook belongs to another provider generation"
         );
-        identity(client, &ledger.record().binding).await?;
-        let Some(found) = candidate(&request, client, provider, ledger, origin, &mut trace).await?
+        timeout_at(peek_deadline, identity(client, &ledger.record().binding))
+            .await
+            .context("native hook identity peek timed out")??;
+        let Some(found) = candidate(
+            &request,
+            client,
+            provider,
+            ledger,
+            origin,
+            peek_deadline,
+            &mut trace,
+        )
+        .await?
         else {
             return send(&mut stream, &request.reply(Kind::Empty)).await;
         };
@@ -310,6 +390,7 @@ pub(super) async fn serve(
             "hook ended before handoff"
         );
         let thread = ledger.record().binding.provider.session.clone();
+        let offered_message = found.envelope.id.clone();
         handoff::offer(
             &mut stream,
             &request,
@@ -327,7 +408,32 @@ pub(super) async fn serve(
                 Ok(result["deleted"] == true)
             },
         )
-        .await
+        .await?;
+        // Record the pending hook offer in `agentd` before closing `stream` so
+        // the hook's post-delivery `ReportActivity(Working)` and subsequent
+        // pre-receipt tool boundaries do not miscount this offered head as
+        // missed. Best-effort: `handoff::offer`'s 1,000 ms window is unchanged,
+        // and an older daemon or transport hiccup never fails a completed offer.
+        if ledger.phase() == super::Phase::HookOffered
+            && ledger
+                .record()
+                .attempt
+                .as_ref()
+                .is_some_and(|a| a.message == offered_message.as_str())
+        {
+            let _ = timeout(
+                Duration::from_millis(250),
+                super::report(
+                    client,
+                    ledger,
+                    agentdocker_core::InputReport::Offered {
+                        message: offered_message,
+                    },
+                ),
+            )
+            .await;
+        }
+        Ok(())
     })
     .await;
     trace.finish(&ledger.record().binding.agent, matches!(result, Ok(Ok(()))));
@@ -346,13 +452,47 @@ fn can_offer(
     !uncertain.contains(&envelope.id) && answers::is_input(origin, envelope, answers_routed)
 }
 
-/// Look up the FIFO head without changing either queue or the ledger.
+/// Preempt an idle native-queue entry (`Phase::Queued`) for a higher-priority
+/// lifecycle notice (`pause` or `resume`) by running the confirmed delete first.
+/// Returns `Ok(true)` only when `delete` confirmed removal and cleared the
+/// attempt (`M` remains in `agentd`'s inbox); if `M` was already taken, gone,
+/// or `delete` errored, leaves `M` in `ledger` for the receipt loop and returns
+/// `Ok(false)` so nothing else is offered in this hook.
+async fn preempt_queued_for_lifecycle(
+    ledger: &mut Ledger,
+    envelope: &Envelope,
+    already_received: bool,
+    queued_id: Option<String>,
+    delete: impl AsyncFnOnce(String) -> Result<bool>,
+) -> Result<bool> {
+    if !envelope.is_lifecycle_notice() || ledger.phase() != super::Phase::Queued {
+        return Ok(false);
+    }
+    if already_received {
+        return Ok(false);
+    }
+    let Some(id) = queued_id else {
+        return Ok(false);
+    };
+    match delete(id.clone()).await {
+        Ok(true) => {
+            ledger.clear_preempted_queued_attempt(&id)?;
+            Ok(true)
+        }
+        Ok(false) | Err(_) => Ok(false),
+    }
+}
+
+/// Look up the queue head without altering the queue, preempting an unconsumed
+/// `Phase::Queued` entry only when a lifecycle notice (`pause`/`resume`) arrives
+/// ahead of it and Codex confirms `thread/queue/delete`.
 async fn candidate(
     request: &Request,
     client: &Client,
     provider: &mut Provider,
-    ledger: &Ledger,
+    ledger: &mut Ledger,
     origin: &Origin,
+    peek_deadline: Instant,
     trace: &mut Trace,
 ) -> Result<Option<Candidate>> {
     if ledger.resolved_hook_request(&request.nonce) {
@@ -366,20 +506,51 @@ async fn candidate(
     if !ledger.phase().open_to_a_hook() {
         return Ok(None);
     }
-    let (messages, uncertain, answers_routed) = queue(client, ledger, Vec::new()).await?;
+    let (messages, uncertain, answers_routed) =
+        timeout_at(peek_deadline, queue(client, ledger, Vec::new()))
+            .await
+            .context("native hook queue peek timed out")??;
     let Some(envelope) = messages.into_iter().next() else {
         return Ok(None);
     };
     if !can_offer(&envelope, origin, &uncertain, answers_routed) {
         return Ok(None);
     }
-    if ledger
-        .record()
-        .attempt
-        .as_ref()
-        .is_some_and(|a| a.message != envelope.id.as_str())
+    let thread = ledger.record().binding.provider.session.clone();
+    if let Some(attempt) = ledger.record().attempt.clone()
+        && attempt.message != envelope.id.as_str()
     {
-        return Ok(None);
+        if !envelope.is_lifecycle_notice() || ledger.phase() != super::Phase::Queued {
+            return Ok(None);
+        }
+        let already_received =
+            receipts::find(provider, &thread, &attempt, &ledger.record().binding)
+                .await?
+                .is_some();
+        let queued_id = if already_received {
+            None
+        } else {
+            receipts::queued(provider, &thread, &attempt).await?
+        };
+        let preempted = preempt_queued_for_lifecycle(
+            ledger,
+            &envelope,
+            already_received,
+            queued_id,
+            async |id: String| {
+                let result = provider
+                    .request(
+                        "thread/queue/delete",
+                        json!({"threadId":thread,"queuedSubmissionId":id}),
+                    )
+                    .await?;
+                Ok(result["deleted"] == true)
+            },
+        )
+        .await?;
+        if !preempted {
+            return Ok(None);
+        }
     }
     trace.begin(&envelope.id);
     let input = ledger
@@ -391,7 +562,6 @@ async fn candidate(
     let Some(context) = compact_context(&input)? else {
         return Ok(None);
     };
-    let thread = ledger.record().binding.provider.session.clone();
     let metadata = provider
         .request(
             "thread/read",
@@ -589,5 +759,188 @@ mod tests {
         let (mut a, mut b) = ipc::pair().await.unwrap();
         a.write_all(b"abc\n").await.unwrap();
         assert_eq!(frame(&mut b, 4).await.unwrap(), b"abc\n");
+    }
+
+    #[tokio::test]
+    async fn two_stage_exchange_bounds_wedged_peek_but_extends_once_probe_arrives() {
+        let pid = std::process::id();
+        let req = Request {
+            protocol: PROTOCOL,
+            scope: Scope::Root,
+            expires_ms: monotonic_millis().unwrap() + 2500,
+            process: ProcessIdentity {
+                pid,
+                started_at: procinfo::start_time(pid).unwrap(),
+            },
+            session: "fixture-thread".into(),
+            event: "PostToolUse".into(),
+            nonce: "c".repeat(32),
+        };
+
+        // Case 1: wedged receiver never sends Probe — stops at peek_cutoff (80 ms),
+        // well before delivery_cutoff (2 s), returning Ok(None) with nothing reserved.
+        let (mut hook, _wedged_receiver) = tokio::io::duplex(4096);
+        let start = Instant::now();
+        let out = exchange_with_deadlines(
+            &mut hook,
+            &req,
+            start + Duration::from_millis(80),
+            start + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, None);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // Case 2: Probe arrives inside peek_cutoff (30 ms), and Context arrives
+        // after peek_cutoff (140 ms) inside delivery_cutoff (2 s) — delivers!
+        let (mut hook, mut receiver) = tokio::io::duplex(4096);
+        let start = Instant::now();
+        let server = async {
+            let incoming: Request =
+                serde_json::from_slice(&frame(&mut receiver, 2048).await.unwrap()).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            send(&mut receiver, &incoming.reply(Kind::Probe))
+                .await
+                .unwrap();
+            assert!(matches!(
+                receive(&mut receiver, &incoming, 256).await.unwrap(),
+                Kind::Ready
+            ));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            send(
+                &mut receiver,
+                &incoming.reply(Kind::Context("delivered mid-turn".into())),
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = tokio::join!(
+            exchange_with_deadlines(
+                &mut hook,
+                &req,
+                start + Duration::from_millis(90),
+                start + Duration::from_secs(2),
+            ),
+            server
+        );
+        assert_eq!(reply.unwrap().as_deref(), Some("delivered mid-turn"));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_preemption_clears_queued_attempt_only_on_confirmed_delete() {
+        use crate::codex_input::external::{ledger::Phase, testing};
+
+        let pause = Envelope::new(
+            "user",
+            agentdocker_core::Destination::parse("codex"),
+            "pause",
+            json!({"text": "Pause: hold", "reason": "hold"}),
+            None,
+            chrono::Utc::now(),
+        );
+        let ordinary = Envelope::new(
+            "peer",
+            agentdocker_core::Destination::parse("codex"),
+            "chat",
+            json!({"text": "another chat"}),
+            None,
+            chrono::Utc::now(),
+        );
+
+        // Outcome A: delete returns false (or errors) — M stays in Phase::Queued
+        // for the receipt loop and nothing else is offered in this hook.
+        for outcome in [Ok(false), Err(anyhow::anyhow!("delete failed"))] {
+            let w = testing::world(false, false, true);
+            let mut ledger = w.ledger();
+            let older = w.message("older queued message");
+            testing::take_to(&mut ledger, &older, Phase::Queued);
+            let queued_id = ledger
+                .record()
+                .attempt
+                .as_ref()
+                .and_then(|a| a.queued.clone())
+                .unwrap();
+            let preempted = preempt_queued_for_lifecycle(
+                &mut ledger,
+                &pause,
+                false,
+                Some(queued_id.clone()),
+                async move |_| outcome,
+            )
+            .await
+            .unwrap();
+            assert!(!preempted);
+            assert_eq!(ledger.phase(), Phase::Queued);
+            assert_eq!(
+                ledger.record().attempt.as_ref().map(|a| a.message.as_str()),
+                Some(older.id.as_str())
+            );
+        }
+
+        // Ordinary messages never preempt a queued attempt.
+        {
+            let w = testing::world(false, false, true);
+            let mut ledger = w.ledger();
+            let older = w.message("older queued message");
+            testing::take_to(&mut ledger, &older, Phase::Queued);
+            let queued_id = ledger
+                .record()
+                .attempt
+                .as_ref()
+                .and_then(|a| a.queued.clone())
+                .unwrap();
+            let preempted = preempt_queued_for_lifecycle(
+                &mut ledger,
+                &ordinary,
+                false,
+                Some(queued_id),
+                async |_| Ok(true),
+            )
+            .await
+            .unwrap();
+            assert!(!preempted);
+            assert_eq!(ledger.phase(), Phase::Queued);
+        }
+
+        // Outcome B: confirmed delete (`deleted == true`) clears M's attempt so
+        // `pause` can be offered Fresh while M stays unacknowledged in agentd's
+        // inbox for subsequent delivery (never dropped, never delivered twice).
+        let w = testing::world(false, false, true);
+        let mut ledger = w.ledger();
+        let older = w.message("older queued message");
+        testing::take_to(&mut ledger, &older, Phase::Queued);
+        let queued_id = ledger
+            .record()
+            .attempt
+            .as_ref()
+            .and_then(|a| a.queued.clone())
+            .unwrap();
+        let preempted =
+            preempt_queued_for_lifecycle(&mut ledger, &pause, false, Some(queued_id), async |_| {
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert!(preempted);
+        assert_eq!(ledger.phase(), Phase::Empty);
+        assert!(ledger.record().attempt.is_none());
+        // The pause notice can now be reserved Fresh immediately.
+        ledger
+            .prepare_hook(
+                &pause,
+                Some("anchor-item".into()),
+                ledger::HookOffer {
+                    request: "d".repeat(32),
+                    context: ledger::input(&pause).unwrap(),
+                    transcript: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(ledger.phase(), Phase::HookOffered);
+        assert_eq!(
+            ledger.record().attempt.as_ref().map(|a| a.message.as_str()),
+            Some(pause.id.as_str())
+        );
     }
 }

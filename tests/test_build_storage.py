@@ -268,8 +268,13 @@ class PruneSelection(unittest.TestCase):
         self.assertIn("origin/main is unknown", reasons[unknown])
 
     def test_git_says_merged_current_unmerged_absent_or_unknown(self):
+        git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         def git(*args, cwd):
-            return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+            return subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                cwd=cwd, env=git_env, stdin=subprocess.DEVNULL,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary).resolve()
             origin, clone = base / "origin", base / "clone"
@@ -1272,9 +1277,10 @@ class SeedUnderCargo(unittest.TestCase):
             '    println!("cargo:rerun-if-changed=build.rs");\n}\n')
         (dep / "src/lib.rs").write_text(
             'include!(concat!(env!("OUT_DIR"), "/made.rs"));\npub fn word() -> &\'static str { MADE }\n')
-        git = ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        git = ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
         for command in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "a dependency"]):
-            subprocess.run([*git, *command], cwd=dep, check=True, capture_output=True, timeout=60)
+            subprocess.run([*git, *command], cwd=dep, env=git_env, stdin=subprocess.DEVNULL, check=True, capture_output=True, timeout=60)
 
         warm = self.checkout("warm", "warm")
         built = self.cargo(warm, "build")

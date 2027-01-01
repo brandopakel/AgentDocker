@@ -409,7 +409,9 @@ class VerifyOrder(unittest.TestCase):
 
             git_env = dict(
                 os.environ,
-                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_SYSTEM=os.devnull,
+                GIT_CONFIG_NOSYSTEM="1",
                 GIT_AUTHOR_NAME="t",
                 GIT_AUTHOR_EMAIL="t@example.invalid",
                 GIT_COMMITTER_NAME="t",
@@ -417,7 +419,10 @@ class VerifyOrder(unittest.TestCase):
             )
 
             def git(*args):
-                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=git_env)
+                subprocess.run(
+                    ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                    cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True, env=git_env,
+                )
 
             git("init", "-q", "-b", "main")
             git("add", "-A")

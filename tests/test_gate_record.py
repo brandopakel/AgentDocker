@@ -105,10 +105,11 @@ class Fixture(unittest.TestCase):
 
 
 def git(root, *args):
-    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
-                   env=dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="t",
-                            GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
-                            GIT_COMMITTER_EMAIL="t@example.invalid"))
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args], cwd=root, check=True, capture_output=True,
+                   stdin=subprocess.DEVNULL,
+                   env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid"))
 
 
 class GateRecord(unittest.TestCase):
@@ -411,13 +412,13 @@ class GateRecord(unittest.TestCase):
     def test_a_quick_without_a_merge_base_is_recorded_failing_before_any_step(self):
         def unrelated(root):
             # origin/main names a commit that shares no history with HEAD.
-            env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="t",
-                       GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
-                       GIT_COMMITTER_EMAIL="t@example.invalid")
-            empty = subprocess.run(["git", "hash-object", "-t", "tree", "-w", "--stdin"], cwd=root,
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                       GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                       GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+            empty = subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "hash-object", "-t", "tree", "-w", "--stdin"], cwd=root,
                                    input="", capture_output=True, text=True, check=True, env=env).stdout.strip()
-            other = subprocess.run(["git", "commit-tree", empty, "-m", "unrelated"], cwd=root,
-                                   capture_output=True, text=True, check=True, env=env).stdout.strip()
+            other = subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "commit-tree", empty, "-m", "unrelated"], cwd=root,
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, env=env).stdout.strip()
             git(root, "update-ref", "refs/remotes/origin/main", other)
 
         result = self.run_verify("quick", {"AGENTDOCKER_AGENT_ID": "abc"}, prepare=unrelated)

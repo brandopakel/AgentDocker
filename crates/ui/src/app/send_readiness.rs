@@ -62,7 +62,10 @@ impl Readiness {
                 | State::Paused
                 | State::Silent
                 | State::Unreachable
-                | State::HeldForDraft,
+                | State::HeldForDraft
+                | State::PauseUnreached
+                | State::ResumeUnreached
+                | State::WaitingTurnEnd,
             ) => Tone::Attention,
             Self::Decided(State::Ended) | Self::Unavailable => Tone::Neutral,
         }
@@ -75,6 +78,7 @@ impl Readiness {
             Self::Decided(
                 State::HeldForTyping
                 | State::HeldForDraft
+                | State::WaitingTurnEnd
                 | State::WaitsForPrompt
                 | State::AwaitsCheckIn,
             ) => Some(Icon::Clock),
@@ -85,7 +89,9 @@ impl Readiness {
                 | State::Unreachable
                 | State::StandbyEnded
                 | State::AwaitsFirstPrompt
-                | State::AwaitsChannelConsent,
+                | State::AwaitsChannelConsent
+                | State::PauseUnreached
+                | State::ResumeUnreached,
             ) => Some(Icon::Alert),
             Self::Decided(State::Ended) | Self::Unavailable => None,
         }
@@ -281,6 +287,36 @@ impl App {
                 .align_y(iced::Center)
                 .into(),
             );
+        }
+        if let Fix::InterruptTurn {
+            key: interrupt_key,
+            attach_command,
+        } = &decision.fix
+        {
+            let notice = agentdocker_core::readiness::interrupt_turn_notice(
+                interrupt_key,
+                attach_command.as_deref(),
+                &agent.spec.name,
+            );
+            if attach_command.is_some() {
+                return Some(
+                    row![
+                        small(notice, c).width(Fill),
+                        action(
+                            format!("interrupt-attach-{key}-{}", agent.id),
+                            "Attach",
+                            self.link
+                                .is_up()
+                                .then(|| Message::Attach(agent.id.to_string())),
+                            false,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                    .into(),
+                );
+            }
+            return Some(small(notice, c).into());
         }
         let hint = small(
             agentdocker_core::readiness::fix_notice(&decision)

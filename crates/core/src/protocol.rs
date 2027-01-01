@@ -2808,6 +2808,10 @@ pub enum Response {
     },
     Pause {
         pause: crate::Pause,
+        /// Snapshot of the project's live recipients that need input attention
+        /// for the `pause` notice; absent from older daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        readiness: Option<crate::SendReadiness>,
     },
     Pauses {
         pauses: Vec<crate::Pause>,
@@ -3056,6 +3060,73 @@ mod tests {
             }
         ));
         assert_eq!(serde_json::to_value(response).unwrap(), legacy);
+    }
+
+    #[test]
+    fn pause_readiness_and_interrupt_turn_stay_compatible_with_older_peers() {
+        let legacy_pause = serde_json::json!({
+            "type": "pause",
+            "pause": {
+                "project": "6db5832c6f2848762c807a3800d85f65a9b37c31",
+                "by": "user",
+                "reason": "maintenance",
+                "at": "2026-01-01T00:00:00Z"
+            }
+        });
+        let decoded: Response = serde_json::from_value(legacy_pause.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Response::Pause {
+                readiness: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy_pause);
+
+        // Simulate a pre-readiness client shape without `readiness` or `InterruptTurn`.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OlderResponse {
+            Pause { pause: crate::Pause },
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OlderFix {
+            None,
+            #[serde(other)]
+            Other,
+        }
+        let with_readiness = Response::Pause {
+            pause: crate::Pause {
+                project: "6db5832c6f2848762c807a3800d85f65a9b37c31".into(),
+                by: "user".into(),
+                reason: "maintenance".into(),
+                at: chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            },
+            readiness: Some(crate::SendReadiness {
+                recipients: 1,
+                needs_attention: 1,
+                details: vec![crate::RecipientReadiness {
+                    agent: "a1".into(),
+                    name: "codex-1".into(),
+                    runtime: "codex".into(),
+                    issue: crate::SendIssue::NoReceiver,
+                    resume_session: None,
+                    fix: Some(crate::readiness::Fix::InterruptTurn {
+                        key: "Esc".into(),
+                        attach_command: Some("agentdocker attach codex-1".into()),
+                    }),
+                }],
+            }),
+        };
+        let wire = serde_json::to_value(&with_readiness).unwrap();
+        let OlderResponse::Pause { pause } = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(pause.reason, "maintenance");
+        let older_fix: OlderFix =
+            serde_json::from_value(wire["readiness"]["details"][0]["fix"].clone()).unwrap();
+        assert_eq!(older_fix, OlderFix::Other);
     }
 
     #[test]

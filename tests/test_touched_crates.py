@@ -162,7 +162,12 @@ class TouchedCrates(unittest.TestCase):
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    return subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+        cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, check=True,
+    ).stdout
 
 
 class TouchedCratesInGit(unittest.TestCase):

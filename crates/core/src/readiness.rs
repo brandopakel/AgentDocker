@@ -59,6 +59,13 @@ pub enum State {
     /// begun since ([`crate::agent::standby_clock`]): it no longer
     /// listens, whatever its last words on its own screen say.
     StandbyEnded,
+    /// A committed `pause` notice missed at least one mid-turn tool boundary.
+    PauseUnreached,
+    /// A committed `resume` notice missed at least one mid-turn tool boundary.
+    ResumeUnreached,
+    /// An ordinary message has waited at least 30 seconds and missed at least
+    /// three consecutive mid-turn tool boundaries.
+    WaitingTurnEnd,
 }
 
 impl State {
@@ -80,6 +87,9 @@ impl State {
             Self::HeldForDraft => "Waiting for an unsent draft in its composer",
             Self::StandingBy => "Standing by for messages",
             Self::StandbyEnded => "Standby ended: not listening",
+            Self::PauseUnreached => "Pause did not reach this session",
+            Self::ResumeUnreached => "Resume did not reach this session",
+            Self::WaitingTurnEnd => "Messages waiting until its turn ends",
         }
     }
 
@@ -177,6 +187,13 @@ pub enum Fix {
     },
     /// A person can arm the current session's turn-end hook without a restart.
     ArmStandby { command: String },
+    /// Interrupt the session's active turn in its terminal so queued messages
+    /// or a pause/resume notice arrive right away.
+    InterruptTurn {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach_command: Option<String>,
+    },
     /// Nothing to do, or nothing here can do it.
     None,
     /// A fix from a newer daemon.
@@ -238,6 +255,19 @@ impl<'de> Deserialize<'de> for Fix {
                 Some("arm_standby") => field("command")
                     .filter(|command| repairs::valid_standby_command(command))
                     .map_or(Self::Other, |command| Self::ArmStandby { command }),
+                Some("interrupt_turn") => {
+                    let attach_command = match value.get("attach_command") {
+                        None | Some(serde_json::Value::Null) => Some(None),
+                        Some(_) => field("attach_command").map(Some),
+                    };
+                    match (field("key"), attach_command) {
+                        (Some(key), Some(attach_command)) => Self::InterruptTurn {
+                            key,
+                            attach_command,
+                        },
+                        _ => Self::Other,
+                    }
+                }
                 Some("none") => Self::None,
                 _ => Self::Other,
             },
@@ -392,6 +422,26 @@ pub fn claude_prompt_notice(attach_command: &str) -> String {
     format!(
         "The session is waiting for you to accept Claude's prompt; {attach_command} takes you to it; Ctrl-] leaves it running."
     )
+}
+
+/// The `Fix::InterruptTurn` for `agent`, naming `Esc` and carrying
+/// `agentdocker attach <name>` when the session runs on an attachable
+/// daemon-owned PTY.
+pub fn interrupt_turn_fix(agent: &AgentRecord) -> Fix {
+    Fix::InterruptTurn {
+        key: "Esc".to_owned(),
+        attach_command: can_attach(agent).then(|| attach_command(agent)),
+    }
+}
+
+/// The single instruction for ending a running turn so queued messages or a
+/// lifecycle notice arrive at once, shared across `ps`, the desktop app and
+/// `agentdocker pause`.
+pub fn interrupt_turn_notice(key: &str, attach_command: Option<&str>, name: &str) -> String {
+    match attach_command {
+        Some(command) => format!("{command}, then press {key}"),
+        None => format!("Press {key} in {name}'s terminal: its turn ends and the message arrives"),
+    }
 }
 
 /// The one-line message shown when another live process attempts to resume a
@@ -626,6 +676,24 @@ fn antigravity_awaits_first_prompt(agent: &AgentRecord) -> bool {
         })
 }
 
+fn missed_delivery_state(agent: &AgentRecord, now: DateTime<Utc>) -> Option<State> {
+    let missed = agent.missed_delivery.as_ref()?;
+    if !missed.current_for(agent) {
+        return None;
+    }
+    match missed.kind.as_str() {
+        "pause" if missed.consecutive >= 1 => Some(State::PauseUnreached),
+        "resume" if missed.consecutive >= 1 => Some(State::ResumeUnreached),
+        _ if missed.consecutive >= crate::agent::MISSED_BOUNDARY_THRESHOLD
+            && (now - missed.oldest_waiting_at).num_seconds()
+                >= crate::agent::MISSED_BOUNDARY_MIN_AGE_SECS =>
+        {
+            Some(State::WaitingTurnEnd)
+        }
+        _ => None,
+    }
+}
+
 fn state(
     agent: &AgentRecord,
     now: DateTime<Utc>,
@@ -673,7 +741,9 @@ fn state(
         InputReadiness::Unverified if claude_awaits_channel_consent(agent) => {
             State::AwaitsChannelConsent
         }
-        InputReadiness::Unverified => State::WaitsForPrompt,
+        InputReadiness::Unverified => {
+            missed_delivery_state(agent, now).unwrap_or(State::WaitsForPrompt)
+        }
         // A ready receiver that is holding its input for the person's
         // typing says so: what was sent waits on them, not on it.
         InputReadiness::AwaitingFirstReceipt | InputReadiness::Verified
@@ -695,6 +765,11 @@ fn state(
             }) =>
         {
             State::HeldForDraft
+        }
+        InputReadiness::AwaitingFirstReceipt | InputReadiness::Verified
+            if missed_delivery_state(agent, now).is_some() =>
+        {
+            missed_delivery_state(agent, now).expect("checked")
         }
         InputReadiness::AwaitingFirstReceipt => State::Ready { receiving: false },
         InputReadiness::Verified => State::Ready { receiving: true },
@@ -767,6 +842,9 @@ fn fix_among<'a>(
     match state {
         State::Ready { .. } | State::HeldForTyping | State::HeldForDraft | State::StandingBy => {
             Fix::None
+        }
+        State::PauseUnreached | State::ResumeUnreached | State::WaitingTurnEnd => {
+            interrupt_turn_fix(agent)
         }
         State::StandbyEnded => repairs::live_channel(agent).unwrap_or(Fix::None),
         // A simultaneous provider limit keeps its label. Waiting for
@@ -865,6 +943,20 @@ impl Decision {
                 "Attach to accept Claude's prompt; Ctrl-] leaves it running."
             }
             (
+                Fix::InterruptTurn {
+                    attach_command: Some(_),
+                    ..
+                },
+                _,
+            ) => "Attach, then press Esc to end its turn.",
+            (
+                Fix::InterruptTurn {
+                    attach_command: None,
+                    ..
+                },
+                _,
+            ) => "Press Esc in its terminal to end its turn.",
+            (
                 Fix::StartLiveChannel {
                     standby_bound_secs: Some(_),
                     ..
@@ -931,6 +1023,10 @@ impl Decision {
             Fix::ReviewDelivery => "Review its delivery in AgentDocker before reconnecting it.".into(),
             Fix::TypeFirstPrompt => "Type \"ready\" in its terminal to run its first turn so its hooks register and its standby can listen.".into(),
             Fix::Attach { command } => claude_prompt_notice(command),
+            Fix::InterruptTurn {
+                key,
+                attach_command,
+            } => interrupt_turn_notice(key, attach_command.as_deref(), name),
             Fix::StartLiveChannel { command, .. } => format!(
                 "After saving work and exiting it, run this in a terminal: {command}."
             ),
@@ -965,6 +1061,26 @@ impl Decision {
                 (Fix::StartLiveChannel { .. }, State::StandbyEnded) => {
                     format!("Standby ended: not listening. {action}")
                 }
+                (
+                    Fix::InterruptTurn {
+                        attach_command: Some(command),
+                        key,
+                    },
+                    _,
+                ) => format!(
+                    "{} To end its turn now, run {command}, then press {key}.",
+                    why(self.state, runtime)
+                ),
+                (
+                    Fix::InterruptTurn {
+                        attach_command: None,
+                        key,
+                    },
+                    _,
+                ) => format!(
+                    "{} To end its turn now, press {key} in {name}'s terminal.",
+                    why(self.state, runtime)
+                ),
                 _ => format!("{} {action}", why(self.state, runtime)),
             };
         }
@@ -1028,6 +1144,9 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
         ),
         State::HeldForTyping => "The person is typing in its terminal; what was sent waits until they stop, then goes in.".into(),
         State::HeldForDraft => "An unsent draft stands in its terminal composer, so AgentDocker holds wake injection rather than typing over it; its messages are kept until the draft is sent or cleared.".into(),
+        State::PauseUnreached => "This session is working and has passed a tool step without taking the pause; the notice is kept and arrives when its turn ends.".into(),
+        State::ResumeUnreached => "This session is working and has passed a tool step without taking the resume; the notice is kept and arrives when its turn ends.".into(),
+        State::WaitingTurnEnd => "This session is working and has passed its last tool steps without taking its messages; they are kept and arrive when its turn ends.".into(),
     }
 }
 
@@ -2323,5 +2442,193 @@ mod tests {
         ended.status = AgentStatus::Exited { code: Some(0) };
         assert_eq!(first_turn_notice(&ended, now, false), None);
         assert!(!is_deaf_typed_launch(&ended, &decide(&ended, now, None)));
+    }
+
+    #[test]
+    fn interrupt_turn_fix_renders_approved_managed_and_terminal_words_and_roundtrips() {
+        let now = born();
+        let mut managed = AgentRecord::new(
+            AgentSpec {
+                name: "codex-1".into(),
+                runtime: "codex".into(),
+                tty: true,
+                ..Default::default()
+            },
+            true,
+            now,
+        );
+        managed.status = AgentStatus::Running;
+        let managed_fix = interrupt_turn_fix(&managed);
+        assert_eq!(
+            managed_fix,
+            Fix::InterruptTurn {
+                key: "Esc".into(),
+                attach_command: Some("agentdocker attach codex-1".into()),
+            }
+        );
+        let managed_decision = Decision {
+            state: State::WaitsForPrompt,
+            fix: managed_fix.clone(),
+        };
+        assert_eq!(
+            managed_decision
+                .person_action("codex", "codex-1")
+                .as_deref(),
+            Some("agentdocker attach codex-1, then press Esc")
+        );
+        let encoded = serde_json::to_value(&managed_fix).unwrap();
+        assert_eq!(encoded["kind"], "interrupt_turn");
+        assert_eq!(serde_json::from_value::<Fix>(encoded).unwrap(), managed_fix);
+
+        let mut terminal = managed.clone();
+        terminal.managed = false;
+        let terminal_fix = interrupt_turn_fix(&terminal);
+        let terminal_decision = Decision {
+            state: State::WaitsForPrompt,
+            fix: terminal_fix.clone(),
+        };
+        assert_eq!(
+            terminal_decision
+                .person_action("codex", "codex-1")
+                .as_deref(),
+            Some("Press Esc in codex-1's terminal: its turn ends and the message arrives")
+        );
+        assert_eq!(
+            serde_json::from_value::<Fix>(serde_json::to_value(&terminal_fix).unwrap()).unwrap(),
+            terminal_fix
+        );
+        // Malformed or unknown payloads fall back to Fix::Other without failing decode.
+        assert_eq!(
+            serde_json::from_value::<Fix>(serde_json::json!({"kind": "interrupt_turn", "key": ""}))
+                .unwrap(),
+            Fix::Other
+        );
+    }
+
+    #[test]
+    fn missed_delivery_holds_past_five_minutes_without_reports_and_formats_approved_guidance() {
+        let birth = born();
+        let missed_at = birth + chrono::Duration::seconds(10);
+        // Simulate a long silent tool call (20 minutes with no hook reports).
+        let later = missed_at + chrono::Duration::minutes(20);
+
+        let mut verified = AgentRecord::new(
+            AgentSpec {
+                name: "codex-1".into(),
+                runtime: "codex".into(),
+                tty: true,
+                ..Default::default()
+            },
+            true,
+            birth,
+        );
+        verified.status = AgentStatus::Running;
+        verified.process_started_at = Some(birth);
+        // Receiver heartbeat stays current during the long tool call.
+        verified.input_delivery = Some(InputDelivery {
+            retained: None,
+            process_started_at: birth,
+            paused: false,
+            pause_reason: None,
+            reported_at: later - chrono::Duration::seconds(10),
+            received: Some(crate::ReceivedInput {
+                messages: vec![crate::MessageId::from(String::from("prev"))],
+                receipt: crate::InputReceipt::Codex {
+                    thread: "t".into(),
+                    turn: "turn-0".into(),
+                    item: "item-0".into(),
+                },
+            }),
+            received_at: Some(birth + chrono::Duration::seconds(1)),
+            typing_until: None,
+        });
+
+        let mut unverified = AgentRecord::new(
+            AgentSpec {
+                name: "claude-1".into(),
+                runtime: "claude-code".into(),
+                tty: true,
+                ..Default::default()
+            },
+            false,
+            birth,
+        );
+        unverified.status = AgentStatus::Running;
+        unverified.process_started_at = Some(birth);
+        unverified.adapter_contacts.insert(
+            AdapterKind::Hooks,
+            AdapterContact {
+                process_started_at: birth,
+                observed_at: missed_at,
+            },
+        );
+
+        let cases = [
+            (
+                "pause",
+                1,
+                State::PauseUnreached,
+                "This session is working and has passed a tool step without taking the pause; the notice is kept and arrives when its turn ends.",
+            ),
+            (
+                "resume",
+                1,
+                State::ResumeUnreached,
+                "This session is working and has passed a tool step without taking the resume; the notice is kept and arrives when its turn ends.",
+            ),
+            (
+                "chat",
+                3,
+                State::WaitingTurnEnd,
+                "This session is working and has passed its last tool steps without taking its messages; they are kept and arrive when its turn ends.",
+            ),
+        ];
+
+        for (kind, consecutive, expected_state, expected_why) in cases {
+            let missed = crate::agent::MissedDelivery {
+                process_started_at: Some(birth),
+                message: crate::MessageId::from(format!("msg-{kind}")),
+                kind: kind.into(),
+                oldest_waiting_at: birth,
+                consecutive,
+                last_missed_at: missed_at,
+            };
+            verified.missed_delivery = Some(missed.clone());
+            unverified.missed_delivery = Some(missed);
+
+            let v_dec = decide(&verified, later, None);
+            assert_eq!(v_dec.state, expected_state, "{kind} verified past 5m");
+            assert_eq!(
+                v_dec.person_action("codex", "codex-1").as_deref(),
+                Some("agentdocker attach codex-1, then press Esc")
+            );
+            assert_eq!(
+                v_dec.guidance_for("codex", &verified.id, "codex-1"),
+                format!(
+                    "{expected_why} To end its turn now, run agentdocker attach codex-1, then press Esc."
+                )
+            );
+
+            let u_dec = decide(&unverified, later, None);
+            assert_eq!(u_dec.state, expected_state, "{kind} unverified past 5m");
+            assert_eq!(
+                u_dec.person_action("claude-code", "claude-1").as_deref(),
+                Some("Press Esc in claude-1's terminal: its turn ends and the message arrives")
+            );
+            assert_eq!(
+                u_dec.guidance_for("claude-code", &unverified.id, "claude-1"),
+                format!("{expected_why} To end its turn now, press Esc in claude-1's terminal.")
+            );
+        }
+
+        // A new process generation drops the previous run's missed delivery.
+        verified.process_started_at = Some(later);
+        let deliv = verified.input_delivery.as_mut().unwrap();
+        deliv.process_started_at = later;
+        deliv.reported_at = later;
+        assert_eq!(
+            decide(&verified, later, None).state,
+            State::Ready { receiving: false }
+        );
     }
 }

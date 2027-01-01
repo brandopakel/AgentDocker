@@ -846,14 +846,19 @@ def smoke(binary_dir, output, *, skip_idle_measurement=False):
             # and Merge into main makes a merge commit in the main folder.
             repo, login = root / "review-repo", root / "review-login"
             repo.mkdir(mode=0o700)
+            git_env = dict(env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
             def git(cwd, *args):
-                subprocess.run(["git", "-c", "user.email=smoke@example.com", "-c", "user.name=Smoke", *args],
-                               cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["git", "-c", "user.email=smoke@example.com", "-c", "user.name=Smoke",
+                                "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                               cwd=cwd, env=git_env, stdin=subprocess.DEVNULL, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             git(repo, "init", "-q", "-b", "main")
             # The daemon's merge commit needs an identity of its own: a fresh
-            # runner has no global one.
+            # runner has no global one, and a host with global signing must not prompt.
             git(repo, "config", "user.email", "smoke@example.com")
             git(repo, "config", "user.name", "Smoke")
+            git(repo, "config", "commit.gpgsign", "false")
+            git(repo, "config", "tag.gpgsign", "false")
             (repo / "README.md").write_text("fixture\n")
             git(repo, "add", ".")
             git(repo, "commit", "-qm", "initial")

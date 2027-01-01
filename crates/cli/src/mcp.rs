@@ -4748,6 +4748,7 @@ mod tests {
     /// to a different repository with a commit only that repository has.
     fn review_session() -> (tempfile::TempDir, agentdocker_core::AgentRecord, String) {
         let dir = tempfile::tempdir().unwrap();
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["commit", "--allow-empty", "-qm", "session project"],
@@ -4766,9 +4767,15 @@ mod tests {
                         "-c",
                         "commit.gpgsign=false",
                         "-c",
+                        "tag.gpgsign=false",
+                        "-c",
                         "core.hooksPath=/dev/null"
                     ])
                     .args(args)
+                    .env("GIT_CONFIG_GLOBAL", null_cfg)
+                    .env("GIT_CONFIG_SYSTEM", null_cfg)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .stdin(std::process::Stdio::null())
                     .status()
                     .unwrap()
                     .success()

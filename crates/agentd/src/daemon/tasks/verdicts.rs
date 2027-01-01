@@ -271,7 +271,7 @@ impl Daemon {
             read_from: Option<DateTime<Utc>>,
             found: Option<agentdocker_core::evidence::Found>,
         }
-        let read = state.store_read("usage evidence", |store| {
+        let read = state.store_read_with_hooks("usage evidence", |store| {
             store.bounded_snapshot(deadline, |snapshot| {
                 let previous = match since {
                     Some(_) => None,
@@ -1245,6 +1245,7 @@ mod tests {
     fn a_tag_named_like_the_branch_does_not_hide_it() {
         let tmp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
             let status = std::process::Command::new("git")
                 .args([
                     "-c",
@@ -1258,6 +1259,10 @@ mod tests {
                 ])
                 .args(args)
                 .current_dir(tmp.path())
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
             assert!(status.status.success(), "git {args:?}: {status:?}");
@@ -1283,10 +1288,16 @@ mod tests {
 
     /// A checkout on `branch` (unborn: no commit is needed to be on it).
     fn repository(path: &std::path::Path, branch: &str) {
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         std::fs::create_dir_all(path).unwrap();
         let status = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(["init", "-q", "-b", branch])
             .arg(path)
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
             .status()
             .unwrap();
         assert!(status.success());
@@ -2535,12 +2546,17 @@ mod tests {
 
     /// Make an empty commit in `repo`; its full id.
     fn commit_in(repo: &std::path::Path, message: &str) -> String {
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .args(["-c", "user.email=t@example.invalid", "-c", "user.name=T"])
-                .args(["-c", "commit.gpgsign=false"])
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
                 .args(args)
                 .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
             assert!(output.status.success(), "git {args:?}: {output:?}");

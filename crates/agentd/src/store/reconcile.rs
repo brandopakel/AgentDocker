@@ -227,7 +227,15 @@ impl Store {
         let conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(std::time::Duration::ZERO)?;
         if exclusive {
-            conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+            // In WAL mode this must be the first statement. rusqlite's
+            // pragma_update first queries pragma_pragma_list, which would
+            // open the database in shared mode before taking the lock.
+            let locking: String =
+                conn.query_row("PRAGMA locking_mode=EXCLUSIVE", [], |row| row.get(0))?;
+            anyhow::ensure!(
+                locking.eq_ignore_ascii_case("exclusive"),
+                "exclusive locking unavailable"
+            );
         }
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))

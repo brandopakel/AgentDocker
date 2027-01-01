@@ -249,6 +249,19 @@ pub enum EventKind {
         agent: AgentId,
         delivery: crate::InputDelivery,
     },
+    /// A mid-turn tool-boundary activity report observed a waiting queued
+    /// message or lifecycle notice still unoffered in `agent`'s inbox.
+    InputBoundaryMissed {
+        agent: AgentId,
+        message: MessageId,
+        kind: String,
+        consecutive: u32,
+    },
+    /// The previously missed mid-turn queue head was delivered, acknowledged,
+    /// or cleared when the turn ended.
+    InputBoundaryCleared {
+        agent: AgentId,
+    },
     /// Owned-PTY live channel state or wake transition recorded on `agent`.
     AgentPtyChannelUpdated {
         agent: AgentId,
@@ -1331,6 +1344,8 @@ impl EventKind {
         "input_retained",
         "input_retention_cleared",
         "input_delivery_reported",
+        "input_boundary_missed",
+        "input_boundary_cleared",
         "agent_pty_channel_updated",
         "input_held_for_typing",
         "input_bound",
@@ -1569,6 +1584,15 @@ mod tests {
             EventKind::InputHeldForTyping {
                 agent: AgentId::from("a1b2c3"),
                 until: DateTime::from_timestamp(1_700_000_003, 0).unwrap(),
+            },
+            EventKind::InputBoundaryMissed {
+                agent: AgentId::from("a1b2c3"),
+                message: MessageId::from(String::from("msg-1")),
+                kind: "pause".to_owned(),
+                consecutive: 1,
+            },
+            EventKind::InputBoundaryCleared {
+                agent: AgentId::from("a1b2c3"),
             },
             EventKind::LaunchGrantExpired {
                 project: Some(ProjectId::from("p1")),

@@ -7,11 +7,16 @@ const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// Run git in `dir`, which must succeed; its standard output, trimmed.
 fn git_in(dir: &Path, args: &[&str]) -> String {
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let output = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", null_cfg)
+        .env("GIT_CONFIG_SYSTEM", null_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     assert!(output.status.success(), "git {args:?}: {output:?}");
@@ -37,6 +42,7 @@ fn repository(path: &Path, branch: &str) {
     git_in(path, &["config", "user.name", "t"]);
     git_in(path, &["config", "user.email", "t@example.com"]);
     git_in(path, &["config", "commit.gpgsign", "false"]);
+    git_in(path, &["config", "tag.gpgsign", "false"]);
     git_in(path, &["commit", "-q", "--allow-empty", "-m", "root"]);
 }
 
@@ -895,11 +901,33 @@ fn a_chained_copy_of_ours_never_loops() {
         std::fs::write(hooks.join(name), &script).unwrap();
         make_executable(&hooks.join(name));
     }
-    let argv: Vec<String> = ["git", "commit", "-q", "--allow-empty", "-m", "ends"]
-        .map(str::to_owned)
-        .to_vec();
-    let output =
-        agentdocker_host::command::run(&repo, &argv, std::time::Duration::from_secs(20)).unwrap();
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let argv: Vec<String> = [
+        "git",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "ends",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let git_env = [
+        ("GIT_CONFIG_GLOBAL", Some(std::ffi::OsStr::new(null_cfg))),
+        ("GIT_CONFIG_SYSTEM", Some(std::ffi::OsStr::new(null_cfg))),
+        ("GIT_CONFIG_NOSYSTEM", Some(std::ffi::OsStr::new("1"))),
+    ];
+    let output = agentdocker_host::command::run_with_env(
+        &repo,
+        &argv,
+        std::time::Duration::from_secs(20),
+        &git_env,
+    )
+    .unwrap();
     assert!(output.success, "{}", output.text);
     assert!(
         runs(&log).is_empty(),
@@ -1409,6 +1437,9 @@ PY
             .env("GO", &go)
             .env("DONE", &done)
             .env("CLI", &cli)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1417,7 +1448,7 @@ PY
     };
     let mut owner_process = session(
         r#"while [ ! -f "$GO" ]; do sleep 0.05; done
-git -C "$WT" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m mine
+git -C "$WT" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c tag.gpgsign=false commit -q --allow-empty -m mine
 touch "$DONE"; sleep 60"#,
     );
     let register_as = |name: &'static str, pid: u32| {

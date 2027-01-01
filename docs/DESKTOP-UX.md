@@ -523,7 +523,7 @@ wrap as the list narrows. On a small screen they move within the same row.
 | Lamp | Words |
 | --- | --- |
 | Green | Ready for messages · Receiving messages · Standing by for messages |
-| Amber | Sent · waiting for the agent to take it · Messages may wait for its next prompt · Waits until it checks in · Waiting for its first prompt · type "ready" · Waiting for the person to stop typing · Waiting for an unsent draft in its composer · Readiness unavailable |
+| Amber | Sent · waiting for the agent to take it · Messages may wait for its next prompt · Waits until it checks in · Waiting for its first prompt · type "ready" · Waiting for the person to stop typing · Waiting for an unsent draft in its composer · Pause did not reach this session · Resume did not reach this session · Messages waiting until its turn ends · Readiness unavailable |
 | Red | Not receiving messages · Not heard from recently · Can't receive messages · Standby ended: not listening · Session ended with a delivery notice such as *2 not delivered* |
 | Red | Usage limit · Rate limit · Session budget reached · Provider credit unavailable · Provider capacity reached · Conversation context full · Provider sign-in needed · Provider unavailable · Provider availability unknown |
 | All dark | Session ended (or `Session ended · agentdocker reconnect <ref>` beside **Reconnect here** when the session can be brought back) |
@@ -834,7 +834,7 @@ project forgets the old asks. In a narrow window the map and headings scroll hor
 to hold: they read the reason as a `pause` message, the daemon refuses their
 new leases until **Resume**, and while it holds the header shows a chip
 beside **Resume** that starts the reason (*Paused · reason*), the whole
-reason in its detail when the chip cuts it. What an agent already holds, it keeps; your own actions are not
+reason in its detail when the chip cuts it. When a session cannot take the pause as it is sent, a notice says so: *Paused · &lt;name&gt; has not been told (&lt;its reading&gt;) — &lt;the one fix&gt;* for one session, *Paused · &lt;N&gt; sessions have not been told: …* for several. What an agent already holds, it keeps; your own actions are not
 held; only you can pause or resume, an agent asks with a message.
 **Launch agent…** opens the form, led by its **Task** field. For Claude and Codex it offers **Model** and **Effort**, each a chip that opens its list: the provider's default first, named (*Default (&lt;model&gt;)*), then the models the provider shows on this machine (Codex's `models_cache.json`; Claude's aliases) and the efforts the chosen model takes. The defaults are read from the provider's own settings (`~/.codex/config.toml`, `~/.claude/settings.json`) off the UI thread; nothing is fetched. A choice becomes the tool's own options (`--model`, `--effort`, `-c model_reasoning_effort=…`) before **More options**' arguments, which win where they name one (in any spelling the tool takes, the last in force): the chip then shows the argument's value and gives way to it, and an effort the model in force does not take is dropped. Changing the tool starts from its defaults, and a read made for an earlier tool never applies. The session's panel says the model and effort it was launched with (`<model> · xhigh`). A Codex launch left on the default model is given none and records none, since a trusted project's own configuration may override the default. In a git project it offers **Own worktree**, on by default: the session works on a branch of its own (`agent/<name>`) in its own folder inside the project (`.agentdocker/worktrees/<name>`, which AgentDocker keeps out of git), with the files the project's `.worktreeinclude` lists copied in; off, it works in the project folder on its current branch. Pressing the button again leaves the form open; **Cancel**
 or a press outside the dialog closes it) to choose an installed CLI and start it at the project root
@@ -1234,7 +1234,7 @@ to stop typing** (a live Codex or Antigravity CLI terminal you are typing in hol
 another sender's message until you have stopped for three seconds or pressed
 Enter; nothing is typed over your line), **Waiting for an unsent draft in its
 composer** (an Antigravity CLI terminal with unsubmitted text in its composer
-holds incoming wakes without touching your draft until you send or clear it), **Can't receive
+holds incoming wakes without touching your draft until you send or clear it), **Pause did not reach this session**, **Resume did not reach this session**, **Messages waiting until its turn ends**, **Can't receive
 messages**, **Session ended** or the provider's limit, in a tone that follows
 the state (positive while it takes them, the accent while words or the
 session wait, amber when something stands in the way, quiet once ended); with words queued behind current delivery that no receipt names it

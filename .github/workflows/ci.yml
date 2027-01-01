@@ -38,6 +38,41 @@ jobs:
             python3 scripts/docs_check.py
           fi
 
+  dependencies:
+    name: dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - name: Check the workspace and fuzz dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r version digest < <(awk '$1 == "cargo-deny" { print $2, $3 }' scripts/tool_pins.txt)
+          package="cargo-deny-$version-x86_64-unknown-linux-musl"
+          archive="$RUNNER_TEMP/$package.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/$package.tar.gz"
+          echo "$digest  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/cargo-deny"
+          for manifest in Cargo.toml fuzz/Cargo.toml; do
+            "$RUNNER_TEMP/$package/cargo-deny" --manifest-path "$manifest" --locked --all-features \
+              --config "$(dirname "$manifest")/deny.toml" check --warn unmaintained \
+              --deny license-not-encountered advisories licenses
+          done
+      - name: Review dependency changes
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: low
+          fail-on-scopes: runtime, development, unknown
+          comment-summary-in-pr: never
+
   check:
     name: fmt + clippy + test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

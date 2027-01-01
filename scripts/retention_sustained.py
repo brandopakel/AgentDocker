@@ -96,9 +96,12 @@ def trial(args):
         sock = root / "agentd.sock"
         work = root / "work"
         work.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+        git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "init", "-q"],
+                       cwd=work, env=git_env, stdin=subprocess.DEVNULL, check=True)
         subprocess.run(["git", "-c", "user.name=retention", "-c", "user.email=retention@localhost",
-                        "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init"], cwd=work, check=True)
+                        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init"],
+                       cwd=work, env=git_env, stdin=subprocess.DEVNULL, check=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTDOCKER_")}
         env["AGENTDOCKER_PERSON_CHECK"] = "off"  # its own daemon: act as the person from anywhere
         env["AGENTDOCKER_AGENT_CHECK"] = "off"  # and as any of its agents

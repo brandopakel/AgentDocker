@@ -639,8 +639,11 @@ mod unix {
         master_file: File,
         initial_size: (u16, u16),
     ) -> Result<i32> {
-        let user_in = AsyncFd::with_interest(user_in_file, Interest::READABLE)?;
-        let master = AsyncFd::new(master_file)?;
+        // SAFETY: Each registration owns its File. The relay only borrows the
+        // files for I/O, so their descriptors stay open and unchanged.
+        let user_in = unsafe { AsyncFd::register_with_interest(user_in_file, Interest::READABLE)? };
+        // SAFETY: The same ownership and borrowing apply to the PTY master.
+        let master = unsafe { AsyncFd::register(master_file)? };
         let user_in_raw = user_in.as_raw_fd();
         let master_raw = master.as_raw_fd();
 

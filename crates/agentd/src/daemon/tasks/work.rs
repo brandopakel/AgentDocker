@@ -395,6 +395,7 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         let git = |args: &[&str]| {
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
             let out = std::process::Command::new("git")
                 .current_dir(&repo)
                 .args([
@@ -404,8 +405,14 @@ mod tests {
                     "user.email=t@example.com",
                     "-c",
                     "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
                 ])
                 .args(args)
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
             assert!(

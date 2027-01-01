@@ -74,23 +74,49 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/window.swift" <<'SWIFT'
           import AppKit
-          let path = CommandLine.arguments[1]
-          let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "dev.agentdocker.desktop")
-          guard let app = apps.first(where: { $0.bundleURL?.resolvingSymlinksInPath().path == path && !$0.isTerminated }),
-                let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
-                let window = windows.first(where: {
-                    $0[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier &&
-                    $0[kCGWindowLayer as String] as? Int == 0
-                }), let number = window[kCGWindowNumber as String] as? Int else {
-              fputs("No live app window at the installed path. Check the launch on a Mac.\n", stderr)
+          import Darwin
+
+          // The launcher execs the active payload. Launch Services can report
+          // a different bundle path from the running executable.
+          let payload = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath().path
+          fputs("Installed executable: \(payload)\n", stderr)
+          var owners = Set<pid_t>()
+          while let line = readLine(), let pid = pid_t(line) {
+              var buffer = [CChar](repeating: 0, count: Int(4 * MAXPATHLEN))
+              let size = buffer.withUnsafeMutableBytes {
+                  proc_pidpath(pid, $0.baseAddress, UInt32($0.count))
+              }
+              guard size > 0 else { continue }
+              let path = URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path
+              if path == payload { owners.insert(pid) }
+          }
+          fputs("Matching UI PIDs: \(owners.sorted())\n", stderr)
+          guard !owners.isEmpty else {
+              fputs("No running process for the installed AgentDocker executable.\n", stderr)
+              exit(1)
+          }
+          guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
+              fputs("Could not read the list of on-screen windows.\n", stderr)
+              exit(1)
+          }
+          let matches = windows.filter { window in
+              guard let pid = window[kCGWindowOwnerPID as String] as? pid_t else { return false }
+              return owners.contains(pid) && window[kCGWindowLayer as String] as? Int == 0
+          }
+          fputs("On-screen windows: \(windows.count), matching layer-0 windows: \(matches.count)\n", stderr)
+          guard let number = matches.first?[kCGWindowNumber as String] as? Int else {
+              fputs("No visible layer-0 window for the installed AgentDocker process.\n", stderr)
               exit(1)
           }
           print(number)
           SWIFT
           swiftc "$RUNNER_TEMP/window.swift" -o "$RUNNER_TEMP/window"
+          payload="$HOME/.local/share/agentdocker/desktop/current/payload/Contents/MacOS/agentdocker-ui"
+          test -x "$payload"
+          echo "Opening launcher: $APP"
           open "$APP"
           sleep 15
-          window=$("$RUNNER_TEMP/window" "$APP")
+          window=$(pgrep -x agentdocker-ui | "$RUNNER_TEMP/window" "$payload")
           screencapture -x -l "$window" "$RUNNER_TEMP/installed.png"
           test -s "$RUNNER_TEMP/installed.png"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

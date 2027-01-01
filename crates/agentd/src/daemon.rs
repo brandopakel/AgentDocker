@@ -5078,11 +5078,21 @@ impl State {
         what: &str,
         op: impl FnOnce(&Store) -> anyhow::Result<T>,
     ) -> Option<T> {
+        self.store_read_with_hooks(what, |store| op(store))
+    }
+
+    /// Bounded reads need exclusive access to install and remove SQLite's
+    /// progress handler. The same read fence and error handling apply.
+    fn store_read_with_hooks<T>(
+        &mut self,
+        what: &str,
+        op: impl FnOnce(&mut Store) -> anyhow::Result<T>,
+    ) -> Option<T> {
         if self.storage_error.is_some() {
             return None;
         }
         let started = state_timing_start();
-        let result = op(&self.store);
+        let result = op(&mut self.store);
         state_timing_finish(what, started);
         match result {
             Ok(value) => Some(value),

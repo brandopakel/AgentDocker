@@ -183,9 +183,11 @@ async fn queue(
             messages,
             uncertain,
             answers_routed,
-        } if agent.as_str() == ledger.record().binding.agent => {
-            Ok((messages, uncertain, answers_routed))
-        }
+        } if agent.as_str() == ledger.record().binding.agent => Ok((
+            agentdocker_core::message::order_inbox_for_read(&messages, |_| false),
+            uncertain,
+            answers_routed,
+        )),
         Response::InputWaiting { .. } => Ok((Vec::new(), Vec::new(), false)),
         _ => bail!("native input controller no longer owns this queue"),
     }
