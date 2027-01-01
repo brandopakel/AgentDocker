@@ -127,6 +127,7 @@ impl State {
         );
         if committed == Persisted::Committed {
             self.settle_pty_wake_ack(&id, &messages, now);
+            self.clear_settled_missed_delivery(&id, now);
         }
         self.write_failure().unwrap_or(Response::Ok)
     }
@@ -169,19 +170,17 @@ impl State {
         if let Some(error) = self.storage_failure() {
             return Err(Box::new(error));
         }
-        // An answer held for a waiting ask is not in the queue for anyone,
-        // and neither is anything behind it: the queue is delivered in
-        // order, and an answer that comes back to it when the ask ends
-        // must not find later messages already delivered ahead of it.
+        // Committed lifecycle notices (`pause`, `resume`) come ahead of
+        // ordinary messages and are never gated behind an answer held for a
+        // waiting `ask`; ordinary messages keep FIFO order and stop before the
+        // first held answer and anything behind it.
         let messages: Vec<Envelope> = self
             .inboxes
             .get(id)
             .map(|queue| {
-                queue
-                    .iter()
-                    .take_while(|m| !self.held_answers.contains_key(&m.id))
-                    .cloned()
-                    .collect()
+                agentdocker_core::message::order_inbox_for_read(queue, |msg_id| {
+                    self.held_answers.contains_key(msg_id)
+                })
             })
             .unwrap_or_default();
         if drain && !messages.is_empty() {

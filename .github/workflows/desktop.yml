@@ -5,6 +5,11 @@ on:
   push:
     branches: [main, 'batch/**']
   workflow_dispatch:
+    inputs:
+      stable_mac_check:
+        description: Check stable Mac signing on a release branch without publishing
+        type: boolean
+        default: false
 
 # A push to a pull request makes its earlier runs moot: they are cancelled.
 # Any other run is a group of its own, so nothing on main or a batch waits
@@ -17,7 +22,53 @@ permissions:
   contents: read
 
 jobs:
+  stable-mac:
+    if: github.event_name == 'workflow_dispatch' && inputs.stable_mac_check
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-latest, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - name: Package the stable build with no signing credentials
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          python3 scripts/build_native.py --target "$NATIVE_TARGET" > "$RUNNER_TEMP/native-build.json"
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, "packaging/desktop")
+          import release
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          build = root / "native-build.json"
+          tag = "v" + json.loads(build.read_text())["version"]
+          if release.preview(tag):
+              raise SystemExit("Select a branch with a stable version")
+          assets = root / "stable-mac"
+          release.prepare(build, assets, tag, environment={})
+          manifest = assets / ("manifest-" + os.environ["NATIVE_TARGET"] + ".json")
+          info = json.loads(manifest.read_text())
+          if info["signing"] != "ad-hoc" or info["notarized"] is not False:
+              raise SystemExit("Unexpected signing policy")
+          print(json.dumps(info, indent=2))
+          PY
+
   desktop:
+    if: ${{ !inputs.stable_mac_check }}
     name: package and graphical acceptance (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     env:

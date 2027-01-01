@@ -87,7 +87,11 @@ class Documents(unittest.TestCase):
     def test_a_tracked_document_with_a_specific_fails_the_gate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            run = lambda *args: subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+            git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            run = lambda *args: subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                cwd=root, env=git_env, stdin=subprocess.DEVNULL, check=True, capture_output=True,
+            )
             run("init", "-q")
             (root / "docs").mkdir()
             (root / "docs/GUIDE.md").write_text("# Guide\nSeen here\u2028on 21 October 2026.\n")

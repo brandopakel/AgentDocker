@@ -27,7 +27,10 @@ pub(super) fn lamp(readiness: Readiness, pending: bool) -> Lamp {
             | State::AwaitsChannelConsent
             | State::WaitsForPrompt
             | State::HeldForTyping
-            | State::HeldForDraft,
+            | State::HeldForDraft
+            | State::PauseUnreached
+            | State::ResumeUnreached
+            | State::WaitingTurnEnd,
         ) => Lamp::Amber,
         Readiness::Decided(State::Ended) if !pending => Lamp::Dark,
         Readiness::Decided(

@@ -23,6 +23,8 @@ mod git_hook;
 #[cfg(test)]
 mod guide_lists;
 mod guided;
+#[cfg(test)]
+mod help_tests;
 mod hooks;
 mod input_status;
 mod mcp;
@@ -63,12 +65,18 @@ use crate::client::Client;
 #[command(
     name = "agentdocker",
     version,
+    max_term_width = 100,
     about = "Docker-style control plane for AI agents",
     propagate_version = true
 )]
 struct Cli {
     /// Socket of the agentd daemon.
-    #[arg(long, global = true, env = "AGENTDOCKER_SOCKET")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENTDOCKER_SOCKET",
+        hide_env_values = true
+    )]
     socket: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -79,11 +87,19 @@ struct Cli {
 enum Command {
     /// Guided arrow-key terminal launcher: pick a role and tool, set up
     /// wiring if needed, and start the session with its role and idle wake.
+    #[command(about = "Choose a role and tool, then start a session", long_about)]
     Start(guided::StartArgs),
     /// Report provider availability or resume delivery after checking a limit.
+    #[command(
+        about = "Check a provider or resume delivery after a limit",
+        long_about
+    )]
     Provider(provider_status::ProviderArgs),
     /// Preview a legacy identity repair; apply its exact plan only with daemon and sessions stopped.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        override_usage = "agentdocker identity-repair [OPTIONS] --home <HOME>\n       --keep <KEEP> --retire <RETIRE>"
+    )]
     IdentityRepair {
         #[arg(long)]
         home: PathBuf,
@@ -95,18 +111,22 @@ enum Command {
         apply: Option<String>,
     },
     /// Print the portable coordination SKILL.md without connecting to a daemon.
+    #[command(about = "Print the portable AgentDocker SKILL.md", long_about)]
     Skill,
     /// Check that agentd is reachable.
     Ping,
     /// Build an image with an explicit engine and retain immutable input provenance.
+    #[command(about = "Build a container image and record its inputs", long_about)]
     ImageBuild {
         #[arg(long)]
         /// Container engine: docker or podman (required; no fallback).
+        #[arg(help = "Required container engine", long_help)]
         engine: agentdocker_core::ContainerEngine,
         #[arg(long)]
         /// Docker context or Podman connection name.
         connection: Option<String>,
         /// Local directory to capture as build context (maximum 256 MiB).
+        #[arg(help = "Local directory to use as build context", long_help)]
         context: PathBuf,
         #[arg(short = 'f', long, default_value = "Containerfile")]
         /// Recipe path relative to the context.
@@ -116,32 +136,39 @@ enum Command {
         timeout: u64,
         #[arg(long)]
         /// Print the complete JSON record instead of only its ID.
+        #[arg(help = "Print the full record as JSON", long_help)]
         json: bool,
     },
     /// List retained image build records, including finished sessions.
+    #[command(about = "List saved image builds", long_about)]
     Images,
     /// Create a new linked checkout and branch without changing existing
     /// files. With no path it goes in the project's own worktrees folder,
     /// in a folder named for the branch.
+    #[command(about = "Create a linked checkout on a new branch", long_about)]
     WorktreeCreate {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         /// Where the new checkout goes, when not in the project's
         /// worktrees folder (`.agentdocker/worktrees/<branch>` inside the
         /// project, unless the daemon's `[worktrees] dir` says otherwise).
         /// Outside the checkout, or inside that folder.
+        #[arg(help = "Directory for the new checkout", long_help)]
         path: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_name = "NAME")]
         /// Name of the new branch.
         branch: String,
         /// Start point: a branch, tag or commit (default: this session's HEAD).
+        #[arg(help = "Branch, tag or commit to start from", long_help)]
         #[arg(long)]
         from: Option<String>,
         /// A directory of this checkout to seed the new one with, such as
         /// `target` or `node_modules` (repeatable): cloned copy-on-write
         /// where the filesystem can (APFS, reflink), else copied; not on
         /// Windows yet.
+        #[arg(help = "Directory to copy into the new checkout", long_help)]
         #[arg(long = "seed-build", value_name = "DIR")]
         seed_build: Vec<String>,
     },
@@ -151,28 +178,40 @@ enum Command {
     #[command(hide = true)]
     ReportCommit {
         /// The worktree's witness file, in its own git directory.
+        #[arg(help = "Witness file in the worktree's Git directory", long_help)]
         #[arg(long)]
         witness: PathBuf,
     },
     /// Commit this agent's checkout, journaled and attributed to it
+    #[command(about = "Commit changes and record which agent made them", long_about)]
     Commit {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: String,
         #[arg(short, long)]
         #[arg(help = "The commit message.")]
         message: String,
         #[arg(short, long)]
-        #[arg(help = "Stage tracked modifications and deletions first, as `git commit -a` does.")]
+        #[arg(
+            help = "Stage tracked changes and deletions first",
+            long_help = "Stage tracked modifications and deletions first, as `git commit -a` does."
+        )]
         all: bool,
         #[arg(long)]
-        #[arg(help = "Push the branch to its upstream once the commit is made.")]
+        #[arg(
+            help = "Push the branch after committing",
+            long_help = "Push the branch to its upstream once the commit is made."
+        )]
         push: bool,
     },
     /// Show tracked changes in this agent's checkout.
     WorktreeDiff {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
     },
     /// Remove a worktree that is done with: an ended session's own
@@ -180,9 +219,11 @@ enum Command {
     /// project, one nobody works in, named with `--path` or `--branch`.
     /// The worktree must be clean, and its branch is deleted only when
     /// git considers it merged.
+    #[command(about = "Remove a clean worktree nobody is using", long_about)]
     WorktreeRemove {
         /// The ended session whose worktree goes: agent id, name or
         /// unique prefix.
+        #[arg(help = "Ended session whose worktree to remove", long_help)]
         #[arg(
             required_unless_present_any = ["path", "branch"],
             conflicts_with_all = ["path", "branch"]
@@ -196,15 +237,24 @@ enum Command {
         branch: Option<String>,
         /// Who asks, with `--path` or `--branch`: agent id, name or unique
         /// prefix (defaults to this session).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent making the request", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Inspect or clean what AgentDocker has put in a git repository
     /// (witness hook, `.git/info/exclude`, worktrees, crash probes, and
     /// repo-local setup).
+    #[command(
+        about = "Inspect or remove AgentDocker files in a Git repository",
+        long_about
+    )]
     Repo(repo::RepoArgs),
     /// What an agent's branch would bring to the branch in the project's
     /// main checkout: its commits and files, and what stops a merge now.
+    #[command(
+        about = "Preview an agent's commits, files and merge blockers",
+        long_about
+    )]
     ReviewBranch {
         /// Agent id, name or unique prefix.
         agent: String,
@@ -219,31 +269,40 @@ enum Command {
     /// work is not committed, the main checkout has uncommitted changes,
     /// it would conflict, someone holds files there, or its branch moved
     /// since `review-branch` (pass the head it printed).
+    #[command(about = "Merge an agent's branch into the main checkout", long_about)]
     MergeBranch {
         /// Agent id, name or unique prefix.
         agent: String,
         /// The head `review-branch` showed; the merge is refused if it moved.
+        #[arg(help = "Commit shown by review-branch", long_help)]
         #[arg(long)]
         head: String,
     },
     /// Preview or prepare an uncommitted merge of validated source code.
+    #[command(about = "Preview or prepare a merge of validated code", long_about)]
     Integrate {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         /// Source worktree path containing the validated commit.
+        #[arg(help = "Worktree containing the validated code", long_help)]
         source: String,
-        #[arg(long)]
+        #[arg(long, value_name = "ID")]
         /// Passing validation identifier for the source checkout.
+        #[arg(help = "Passing validation for the source", long_help)]
         validation: String,
         #[arg(long)]
         /// Prepare an uncommitted merge and retain the target lease for review.
+        #[arg(help = "Prepare the merge without committing", long_help)]
         apply: bool,
     },
     /// Issue a scoped container credential; the secret is written to a new private file.
+    #[command(about = "Issue a credential for container access", long_about)]
     GrantAccess {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         #[arg(long, default_value = "/workspace")]
         /// Checkout mount path inside the container.
@@ -253,46 +312,64 @@ enum Command {
         ttl: u64,
         #[arg(long)]
         /// New private file in which to store the credential.
+        #[arg(help = "New private file for the credential", long_help)]
         token_file: PathBuf,
     },
     /// Revoke container access without prematurely releasing a live writer's leases.
+    #[command(about = "Revoke container access", long_about)]
     RevokeAccess { grant: String },
     /// Persist task context and content identity before an optional lease release.
+    #[command(about = "Save the task context and a record of the code", long_about)]
     Checkpoint(CheckpointArgs),
     /// Inspect or explicitly accept a verified session handoff.
     Resume {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: String,
         checkpoint: String,
         #[arg(long)]
-        #[arg(help = "Accept this handoff after verifying unchanged content.")]
+        #[arg(
+            help = "Accept the handoff after checking the content",
+            long_help = "Accept this handoff after verifying unchanged content."
+        )]
         acknowledge: bool,
     },
     /// List persisted checkpoints, including finished sessions; `prune` forgets old ones.
+    #[command(about = "List saved checkpoints or prune old ones", long_about)]
     Checkpoints {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: Option<String>,
         /// Every checkpoint, whoever wrote it, whatever --as or the session
         /// says: the way to read one whose author's record is forgotten.
+        #[arg(help = "Include every agent's checkpoints", long_help)]
         #[arg(long)]
         all: bool,
         #[command(subcommand)]
         action: Option<CheckpointAction>,
     },
     /// Hand this agent's work to another: a checkpoint addressed to it, with leases, reads, changes, diff, unread messages and journal bundled around it.
+    #[command(about = "Pass work to another agent with a checkpoint", long_about)]
     Handoff(HandoffArgs),
     /// List handoffs for --as or AGENTDOCKER_AGENT_ID; all when neither is set.
+    #[command(about = "List handoffs for one agent or all agents", long_about)]
     Handoffs {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix.
         agent: Option<String>,
     },
     /// Write this agent's work as a bundle nobody is addressed to yet, as JSON on stdout, to carry to another host.
+    #[command(about = "Export this agent's work as a JSON bundle", long_about)]
     Export {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         #[arg(long)]
         /// What whoever imports it should continue.
@@ -302,17 +379,29 @@ enum Command {
         note: Option<String>,
     },
     /// Bring an exported bundle here for an agent, from a file or stdin; it is then accepted with `resume`.
+    #[command(
+        about = "Import an agent's bundle from a file or standard input",
+        long_about
+    )]
     Import {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         /// Bundle JSON file (default: stdin).
         file: Option<PathBuf>,
     },
     /// Execute a check and retain its command, log, and before/after code fingerprints.
+    #[command(
+        about = "Run a check and save its log and code fingerprints",
+        long_about
+    )]
     Validate {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: String,
         #[arg(long, default_value_t = 300)]
         #[arg(help = "Maximum validation runtime in seconds (1–600).")]
@@ -322,29 +411,43 @@ enum Command {
     },
     /// List retained validation evidence for a session.
     Validations {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: String,
     },
     /// Record content immediately before reading files or searching a directory.
+    #[command(about = "Record files or directories before reading them", long_about)]
     Observe {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: String,
         #[arg(required = true)]
         paths: Vec<String>,
     },
     /// Verify retained observations against current physical content.
+    #[command(about = "Check whether observed files have changed", long_about)]
     Stale {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: String,
         paths: Vec<String>,
     },
     /// Show durable read observations for a session.
     Reads {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent name, ID or unique prefix",
+            long_help = "Agent id, name or unique prefix (defaults to this session)."
+        )]
         agent: String,
     },
     /// List agents (live ones by default), grouped by project.
@@ -354,31 +457,41 @@ enum Command {
         all: bool,
         /// Only agents in this project: an id (or unique prefix), or a path
         /// inside it such as `.`.
+        #[arg(help = "List agents in this project", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Only agents carrying this label (repeatable).
         #[arg(short = 'l', long = "label", value_name = "KEY=VALUE")]
         labels: Vec<String>,
         /// Do not look for running agent processes nobody registered.
+        #[arg(help = "Skip discovery of unregistered agents", long_help)]
         #[arg(long)]
         no_discover: bool,
         /// Show input readiness and reconnect guidance for sessions needing attention.
+        #[arg(help = "Show input readiness and reconnect advice", long_help)]
         #[arg(long)]
         input_details: bool,
         #[command(flatten)]
         look: out::Look,
     },
     /// Find running agent processes (Claude Code, Codex, ...) nobody registered.
+    #[command(
+        about = "Find running agent processes nobody has registered",
+        long_about
+    )]
     Discover,
     /// The ledger: file changes seen in a project, with who held each file.
+    #[command(about = "Show file changes and who held each file", long_about)]
     Changes {
         /// Project: an id prefix or a path inside it (default: current directory).
+        #[arg(help = "Project ID prefix or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Only entries after this sequence number.
         #[arg(long)]
         since: Option<u64>,
         /// Only this file, or everything beneath a directory.
+        #[arg(help = "File or directory to include", long_help)]
         #[arg(long)]
         path: Option<String>,
         /// Only changes attributed to this agent.
@@ -388,15 +501,22 @@ enum Command {
         limit: usize,
     },
     /// Paths changed in more than one checkout of a project: what will collide when the branches meet.
+    #[command(about = "Find paths changed in more than one checkout", long_about)]
     Overlap {
         /// Project: an id prefix or a path inside it (default: current directory).
+        #[arg(help = "Project ID prefix or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Only ledger entries after this sequence number.
         #[arg(long)]
         since: Option<u64>,
         /// Only overlaps involving this agent's checkout.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", value_name = "AGENT")]
+        #[arg(
+            long = "as",
+            env = "AGENTDOCKER_AGENT_ID",
+            hide_env_values = true,
+            value_name = "AGENT"
+        )]
         agent: Option<String>,
     },
     /// Who changed a file, oldest first.
@@ -408,6 +528,7 @@ enum Command {
     /// Register a running process found by `discover`, by pid. From
     /// inside an agent's session only a process it may name, as `register
     /// --pid` does; from your own terminal or the app, any.
+    #[command(about = "Register a running process by its process ID", long_about)]
     Adopt {
         #[arg(required_unless_present = "all")]
         pid: Option<u32>,
@@ -418,21 +539,30 @@ enum Command {
         #[arg(long, conflicts_with = "all")]
         name: Option<String>,
         /// Runtime (default: recognised from the command line, else custom).
+        #[arg(help = "Runtime to use", long_help)]
         #[arg(long, conflicts_with = "all")]
         runtime: Option<String>,
     },
     /// What you can read: every conversation with its unread count, newest first.
+    #[command(about = "List conversations and their unread counts", long_about)]
     Conversations {
         /// Project: an id prefix or a path inside it (default: everywhere).
+        #[arg(help = "Project ID prefix or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Read as this agent rather than as yourself.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", value_name = "AGENT")]
+        #[arg(
+            long = "as",
+            env = "AGENTDOCKER_AGENT_ID",
+            hide_env_values = true,
+            value_name = "AGENT"
+        )]
         agent: Option<String>,
     },
     /// Where one of your messages stands with each agent it was queued for:
     /// answered, delivered, received by the model, shown to its session, or
     /// why it is still waiting. Never "read": nothing says a model read it.
+    #[command(about = "Check delivery of a message to each recipient", long_about)]
     Delivery {
         /// The message id `send` printed.
         message: String,
@@ -442,19 +572,28 @@ enum Command {
     /// The archived messages of one conversation, oldest first.
     History {
         /// `everyone:<project>`, `all`, `channel:<id>`, `dm:<a>:<b>` or `notices:<agent>`, as `conversations` lists them.
+        #[arg(help = "Conversation to read", long_help)]
         conversation: String,
         /// Only messages before this archive sequence, for paging back.
+        #[arg(help = "Show messages before this sequence number", long_help)]
         #[arg(long)]
         before: Option<u64>,
         /// How many, at most.
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Mark the conversation read through the last message shown.
+        #[arg(help = "Mark the conversation read up to this point", long_help)]
         #[arg(long)]
         read: bool,
         /// Read as this agent rather than as yourself: `--read` then moves
         /// that agent's cursor, never the person's.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", value_name = "AGENT")]
+        #[arg(help = "Read as this agent", long_help)]
+        #[arg(
+            long = "as",
+            env = "AGENTDOCKER_AGENT_ID",
+            hide_env_values = true,
+            value_name = "AGENT"
+        )]
         agent: Option<String>,
     },
     /// A thread: one message and the replies under it.
@@ -462,6 +601,7 @@ enum Command {
         /// The root message id.
         message: String,
         /// Only replies after this archive sequence, for paging.
+        #[arg(help = "Show replies after this sequence number", long_help)]
         #[arg(long)]
         after: Option<u64>,
         /// How many replies, at most.
@@ -472,74 +612,106 @@ enum Command {
     Search {
         query: String,
         /// Project: an id prefix or a path inside it (default: everywhere).
+        #[arg(help = "Project ID prefix or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Search as this agent rather than as yourself: only what it could list.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", value_name = "AGENT")]
+        #[arg(help = "Search messages available to this agent", long_help)]
+        #[arg(
+            long = "as",
+            env = "AGENTDOCKER_AGENT_ID",
+            hide_env_values = true,
+            value_name = "AGENT"
+        )]
         agent: Option<String>,
         /// How many matches, at most.
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
     /// The rooms agents share when they turn out to be on the same work: who is in them, and how the reviews stand.
+    #[command(about = "List channels, their members and review status", long_about)]
     Channels {
         /// Project: an id prefix or a path inside it (default: the agent's own).
+        #[arg(help = "Project ID prefix or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Include closed channels that have not been pruned.
+        #[arg(help = "Include closed channels", long_help)]
         #[arg(long)]
         all: bool,
         /// Only channels this agent is in.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", value_name = "AGENT")]
+        #[arg(
+            long = "as",
+            env = "AGENTDOCKER_AGENT_ID",
+            hide_env_values = true,
+            value_name = "AGENT"
+        )]
         agent: Option<String>,
     },
     /// Open, close, or prune a channel.
     Channel(ChannelArgs),
     /// The board of work: cards in columns, pulled by agents one at a time.
+    #[command(about = "Manage work on the project board", long_about)]
     Task(TaskArgs),
     /// A project's plans: specs in Markdown that cards carry out.
+    #[command(
+        about = "Manage project plans and the cards that carry them out",
+        long_about
+    )]
     Plan(PlanArgs),
     /// A project's memory: facts its agents and the person keep for each
     /// other, said to every new session in the project.
+    #[command(about = "Manage facts shared across project sessions", long_about)]
     Memory(MemoryArgs),
     /// Where the work stands in a project, from AgentDocker's own records:
     /// the cards left open, the newest checkpoints, the questions waiting on
     /// the person and the leases held. A session is told it at its start;
     /// an agent reads its own project's, the person any project's.
+    #[command(about = "Summarize work in progress in a project", long_about)]
     Brief {
         /// All of it, not the first 16 KiB, with up to 2,000 open pull
         /// requests asked of GitHub rather than 100.
+        #[arg(help = "Show the full brief and check more pull requests", long_help)]
         #[arg(long)]
         all: bool,
         /// The brief as JSON, exactly what the text is made from.
+        #[arg(help = "Print the brief as JSON", long_help)]
         #[arg(long)]
         json: bool,
         /// For the person: the project, by id or a path in it (this
         /// directory's by default).
+        #[arg(help = "Project ID or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// A project's files, kept beside the work and linked to cards.
+    #[command(about = "Manage project files and link them to cards", long_about)]
     File(FileArgs),
     /// The webhook sinks in agentd.toml: what each attempt to post came to.
+    #[command(about = "Show the results of webhook delivery attempts", long_about)]
     Webhook(WebhookArgs),
     /// Ask the other members of a channel to review this agent's work.
+    #[command(about = "Ask other channel members to review your work", long_about)]
     ReviewRequest {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         /// Channel id or unique prefix.
         channel: String,
         #[arg(long)]
         /// Anything the reviewers should know before they look.
+        #[arg(help = "Note for the reviewers", long_help)]
         note: Option<String>,
     },
     /// Give a verdict on another member's work. Requested changes block it; approvals settle it.
+    #[command(about = "Give a verdict on another channel member's work", long_about)]
     Review {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         /// Channel id or unique prefix.
         channel: String,
@@ -559,90 +731,129 @@ enum Command {
         note: Option<String>,
     },
     /// Give your verdict on a branch at the commit you read. An approval counts at the gate for the roles you hold; any later commit makes it stale.
+    #[command(about = "Record a review verdict on a specific commit", long_about)]
     Verdict(gate::VerdictArgs),
     /// Every retained verdict on a branch or pull request, oldest first: its word, commit, reviewer, counts and what it kept of the reviewer's model.
+    #[command(
+        about = "List review verdicts for a branch or pull request",
+        long_about
+    )]
     Verdicts(gate::VerdictsArgs),
     /// The retained receipts of commits witnessed on a branch or pull request's branch: who wrote each, how the daemon named them, and what the receipts cannot establish.
+    #[command(
+        about = "Show who made each commit witnessed by the daemon",
+        long_about
+    )]
     Authorship(gate::AuthorshipArgs),
     /// Whether a pull request or branch may land: approved at its head as it is now. Exits 1 when not.
+    #[command(about = "Check whether a pull request or branch can merge", long_about)]
     Gate(gate::GateArgs),
     /// Record a local gate run (scripts/verify.sh does this when it ends).
+    #[command(about = "Record a local verification run", long_about)]
     GateRun {
         #[command(subcommand)]
         command: gate_runs::GateRunCommand,
     },
     /// The local gate runs recorded, newest first: each its runner's report of what it ran, how it ended and on which head.
+    #[command(about = "List recorded verification runs, newest first", long_about)]
     GateRuns(gate_runs::GateRunsArgs),
     /// The agent tools installed on this machine — CLI, version, apps — their support tier, and whether AgentDocker is wired into each.
+    #[command(
+        about = "List installed agent tools and their capabilities",
+        long_about
+    )]
     Runtimes {
         /// Print the runtime inventory as JSON, including `support_tier` and `missing_capabilities`.
+        #[arg(help = "Print the runtime inventory as JSON", long_help)]
         #[arg(long)]
         json: bool,
     },
     /// Open the desktop app: a native window over the same socket, showing agents, runtimes, the journal, leases and events.
+    #[command(about = "Open the AgentDocker desktop app", long_about)]
     Ui,
     /// Install, inspect or roll back the native desktop for this user.
+    #[command(about = "Install, inspect or roll back the desktop app", long_about)]
     Desktop(desktop::DesktopArgs),
     /// Connect this terminal to a managed agent's. Ctrl-] detaches and leaves it running.
+    #[command(
+        about = "Connect this terminal to a managed agent's terminal",
+        long_about
+    )]
     Attach {
         /// Agent id, name or unique prefix.
         agent: String,
     },
     /// Connect installed agent tools, retaining a private receipt for review and undo.
+    #[command(about = "Connect installed agent tools to AgentDocker", long_about)]
     #[command(group(clap::ArgGroup::new("guided").args(["preview", "apply", "undo", "health", "list", "show"])))]
     Setup {
         /// Runtimes to set up (default: every installed one); see `runtimes`.
+        #[arg(help = "Runtimes to set up", long_help)]
         runtimes: Vec<String>,
         /// Say what would change without changing it.
         #[arg(long)]
         dry_run: bool,
         /// Save a private, reviewable plan without changing provider configuration.
+        #[arg(help = "Save a setup plan without applying it", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "apply", "undo", "health"])]
         preview: bool,
         /// Apply exactly this saved plan; refuse changed provider configuration.
+        #[arg(help = "Apply the saved plan if still current", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "runtimes", "undo", "health"])]
         apply: Option<String>,
         /// Undo this plan only where its configuration is still unchanged.
+        #[arg(help = "Undo unchanged parts of a saved plan", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "runtimes", "health"])]
         undo: Option<String>,
         /// Check inventory wiring and the daemon connection; no provider/model call.
+        #[arg(help = "Check tool setup and the daemon connection", long_help)]
         #[arg(long, conflicts_with = "dry_run")]
         health: bool,
         /// List saved plans, including interrupted setup operations.
+        #[arg(help = "List saved setup plans", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "runtimes"])]
         list: bool,
         /// Show a saved plan without changing provider configuration.
+        #[arg(help = "Show a saved plan", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "runtimes"])]
         show: Option<String>,
         /// Print a machine-readable plan or health report without configuration secrets.
+        #[arg(help = "Print the plan or health report as JSON", long_help)]
         #[arg(long, conflicts_with = "dry_run")]
         json: bool,
         /// Preview guided start and idle wake for `claude`, `codex` and `agy`. Run `agentdocker setup --apply <id>` to install the wrappers in your shell's startup file.
+        #[arg(help = "Preview guided start and idle wake in the shell", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "runtimes", "health", "list", "show"])]
         shell: bool,
         /// Plan a marked block in this repository's git `pre-commit` hook that refuses a commit over a path another live agent holds; `--apply <id>` installs it, `--undo <id>` takes it back. A daemon that cannot be reached lets the commit through. With `--remove`, takes the block out at once.
+        #[arg(help = "Plan a Git hook to check leases before commits", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "runtimes", "health", "list", "show", "shell"])]
         git_hook: bool,
         /// Take AgentDocker's wiring out of the tools (all, or those named): MCP entries, hooks, skills, the OpenCode plugin and the shell block; with `--git-hook`, this repository's pre-commit block. Only entries that run AgentDocker go; `--preview` saves the plan first, `--undo` puts it back.
+        #[arg(help = "Remove AgentDocker setup from tools", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "apply", "undo", "health", "list", "show", "shell"])]
         remove: bool,
         /// Say what of AgentDocker's is still in the tools' files (all, or those named): what `--remove` would take out, and what it would find and leave, with why. Changes nothing, saves nothing, and exits 1 when anything is left.
+        #[arg(help = "Show what remains in tool configuration", long_help)]
         #[arg(long, conflicts_with_all = ["dry_run", "preview", "apply", "undo", "health", "list", "show", "shell", "git_hook", "remove", "agent"])]
         leftovers: bool,
         /// Docker Agent only: the agent YAML file to add AgentDocker's MCP toolset to (its default agent, the one `docker agent run` runs: `root`, else the first), or to take it out of with `--remove`. Docker Agent reads MCP servers from each agent's file, so `setup docker-agent` needs one.
+        #[arg(help = "Docker Agent YAML file to configure", long_help)]
         #[arg(long, value_name = "FILE", conflicts_with_all = ["apply", "undo", "health", "list", "show", "shell"])]
         agent: Option<PathBuf>,
     },
     /// Launch a command as a supervised agent and print its id.
     Run(RunArgs),
     /// Announce an already-running process as an agent and print its id.
+    #[command(about = "Register a running process as an agent", long_about)]
     Register(RegisterArgs),
     /// Mark an externally managed agent as finished.
     Deregister {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
     },
     /// Give an agent a role, so `role:<name>` names it as a recipient.
+    #[command(about = "Assign a role to an agent", long_about)]
     Role(RoleArgs),
     /// Unavailable in this release: define agents in `Agentfile.toml` and run `agentdocker up` / `agentdocker down`.
     #[command(hide = true, disable_help_flag = true, disable_help_subcommand = true)]
@@ -652,6 +863,7 @@ enum Command {
     },
     /// A project's roles, each with its colour: the five every project
     /// offers and your own. Nothing holds one until you give it.
+    #[command(about = "List the roles available in a project", long_about)]
     Roles {
         #[command(subcommand)]
         action: Option<RolesAction>,
@@ -665,28 +877,37 @@ enum Command {
     /// it has stopped listening, as `ps` does. `off` ends it. The person arms any session;
     /// an agent may shorten or end its own, and arm itself only in a
     /// session launched to stand by (`agentdocker agy`).
+    #[command(about = "Set how long Antigravity listens between turns", long_about)]
     Standby {
         /// Agent id, name or unique prefix (omitted interactively opens the picker).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: Option<String>,
         #[arg(value_name = "DURATION|off", value_parser = parse_standby)]
         bound: Option<u64>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Start the Antigravity CLI in this terminal, armed to stand by for
     /// messages at the end of each turn (`--standby`, 30 minutes unless
     /// said): its own options after `--`. Esc gives the prompt back at
     /// once. Not on Windows.
+    #[command(about = "Start Antigravity CLI with standby enabled", long_about)]
     Agy(agy::Args),
     /// Give a live agent a name of your choosing (its id stays the same).
+    #[command(about = "Change a live agent's name", long_about)]
     Rename {
         /// Agent id, name or unique prefix.
         agent: String,
         /// The new name: up to 64 characters, unique among live agents.
+        #[arg(help = "New name for the agent", long_help)]
         name: String,
     },
     /// Bring an ended session back under its own record, with its
     /// conversation, roles, cards, and live messages.
+    #[command(
+        about = "Bring back an ended session on its original record",
+        long_about
+    )]
     Reconnect(Box<ReconnectArgs>),
     /// Signal an agent to stop.
     Stop {
@@ -696,6 +917,7 @@ enum Command {
         force: bool,
     },
     /// Replace a managed container after confirming exit; print the new agent ID.
+    #[command(about = "Replace a managed container after it exits", long_about)]
     Restart { agent: String },
     /// Forget a finished agent.
     Rm { agent: String },
@@ -712,44 +934,57 @@ enum Command {
         tail: usize,
         /// Show a compressed view through rtk, where it is installed. The
         /// retained log itself is never altered.
+        #[arg(help = "Compress output with rtk when available", long_help)]
         #[arg(long, conflicts_with = "follow")]
         compress: bool,
     },
     /// Show the retained log of one validation, as evidence or compressed
+    #[command(about = "Show the saved log for a check", long_about)]
     Validation {
         /// The validation id, from `validate` or `validations`.
+        #[arg(help = "ID of the validation to show", long_help)]
         id: String,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-        #[arg(help = "Agent whose validations to look in (defaults to this session).")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+        #[arg(
+            help = "Agent whose validations to search",
+            long_help = "Agent whose validations to look in (defaults to this session)."
+        )]
         agent: String,
         /// Show a compressed view through rtk, where it is installed. The
         /// retained log itself is never altered.
+        #[arg(help = "Compress output with rtk when available", long_help)]
         #[arg(long)]
         compress: bool,
     },
     /// Report that an agent is alive.
     #[command(hide = true)]
     Heartbeat {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
     },
     /// Send a message to an agent, this project (`project`), a topic (`topic:name`), or everyone (`all`; sent by an agent, only its own project).
+    #[command(about = "Send a message to an agent or group", long_about)]
     Send(SendArgs),
     /// Report an observed provider turn state (expires after five minutes).
     #[command(hide = true)]
     ReportActivity {
         /// Agent ID or name (defaults to AGENTDOCKER_AGENT_ID).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent ID or name", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         /// Current provider activity: working or idle.
         #[arg(value_parser = ["working", "idle"])]
         activity: String,
     },
     /// Adapter-only contact observation, bound to an exact process birth.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        override_usage = "agentdocker report-adapter [OPTIONS] --as <AGENT>\n       --process-started-at <PROCESS_STARTED_AT> <ADAPTER>"
+    )]
     ReportAdapter {
         /// Agent ID or name (defaults to AGENTDOCKER_AGENT_ID).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent ID or name", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         /// Exact process birth timestamp in RFC 3339 format.
         #[arg(long)]
@@ -758,16 +993,22 @@ enum Command {
         adapter: String,
     },
     /// Adapter-only durable input evidence, bound to an exact process birth.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        override_usage = "agentdocker report-input [OPTIONS] --as <AGENT>\n       --process-started-at <PROCESS_STARTED_AT> --json <JSON>"
+    )]
     ReportInput {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent ID or name (defaults to AGENTDOCKER_AGENT_ID).
+        #[arg(help = "Agent ID or name", long_help)]
         agent: String,
         #[arg(long)]
         /// Exact process birth timestamp for this report, in RFC 3339 format.
+        #[arg(help = "Process start time in RFC 3339 form", long_help)]
         process_started_at: chrono::DateTime<chrono::Utc>,
         #[arg(long)]
         /// InputReport serialized as JSON (ready, paused or received evidence).
+        #[arg(help = "Input report as JSON", long_help)]
         json: String,
     },
     /// Stream messages without consuming them; acknowledge received IDs with inbox --ack.
@@ -777,9 +1018,10 @@ enum Command {
     /// acknowledged there (everything kept, the first time), then streams
     /// live. Acknowledging a topic message's id with `inbox --ack` moves
     /// that topic on past it.
+    #[command(about = "Stream messages without acknowledging them", long_about)]
     Watch {
         /// Receive messages addressed to this agent.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// Receive the messages addressed to you, the human.
         #[arg(long, conflicts_with = "agent")]
@@ -787,79 +1029,105 @@ enum Command {
         /// Replay kept topic messages after this sequence (the `seq:` a
         /// topic line shows) instead of from the agent's acknowledgements;
         /// without an agent, topics are otherwise live only.
+        #[arg(help = "Replay messages after this sequence number", long_help)]
         #[arg(long)]
         after_seq: Option<u64>,
         /// Topic patterns, e.g. `repo/#` or `reviews/+/done`.
+        #[arg(help = "Topic patterns to watch", long_help)]
         topics: Vec<String>,
     },
     /// Register yourself, the person at the keyboard, as an agent named
     /// `user`, so agents can address you, queue messages for you and ask
     /// you things. Idempotent.
+    #[command(
+        about = "Register yourself, the person, as the agent `user`",
+        long_about
+    )]
     Me,
     /// Ask an agent — or the human — a question and wait for the answer.
+    #[command(
+        about = "Ask an agent or a person a question and wait for a reply",
+        long_about
+    )]
     Ask {
         /// Who to ask: an agent id/name, or `user` for the person here.
+        #[arg(help = "Agent or person to ask", long_help)]
         #[arg(long)]
         to: String,
         /// Asker; defaults to this agent's identity, or `user` in a human terminal.
-        #[arg(long, env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent asking for the result", long_help)]
+        #[arg(long, env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
         /// How long to wait before giving up.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         /// Return the question ID immediately; its answer queues in your inbox.
+        #[arg(help = "Return the question ID immediately", long_help)]
         #[arg(long)]
         no_wait: bool,
         /// What kind of decision this is: `question` (the default), `permission`
         /// (one operation, once) or `access` (standing access to something).
+        #[arg(help = "Kind of decision to make", long_help)]
         #[arg(long, value_name = "KIND", default_value = "question")]
         kind: String,
         /// An option to choose from, as `Label` or `Label: what choosing it means`;
         /// repeat for each. Without any, the answer is free text.
+        #[arg(help = "Choice to offer", long_help)]
         #[arg(long = "option", value_name = "LABEL[: DESCRIPTION]")]
         options: Vec<String>,
         /// Several options may be chosen at once.
         #[arg(long, requires = "options")]
         multi: bool,
         /// Take only the options offered, not an answer in the recipient's own words.
+        #[arg(help = "Accept only the choices offered", long_help)]
         #[arg(long = "no-other", requires = "options")]
         no_other: bool,
         /// Seconds after which the question goes stale (shorter than the timeout).
+        #[arg(help = "Seconds before the question goes stale", long_help)]
         #[arg(long, value_name = "SECS")]
         stale_after: Option<u64>,
         /// What a stale question does: `keep_waiting` (the default), `withdraw`,
         /// or `answer:<label>` to take that option as the default.
+        #[arg(help = "What to do when the question goes stale", long_help)]
         #[arg(long, value_name = "ACTION", requires = "stale_after")]
         stale_action: Option<String>,
         /// The question.
         question: String,
     },
     /// Close a question you asked; existing messages and answers are retained.
+    #[command(about = "Close a question you asked", long_about)]
     CancelQuestion {
         /// Asker; defaults to this agent's identity, or user in a human terminal.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent asking the question", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         message: String,
     },
     /// Answer a question somebody is waiting on, by its message id.
+    #[command(about = "Reply to an open question", long_about)]
     Answer {
         /// Answerer; defaults to this agent's identity, or `user` in a human terminal.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent answering the question", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// The question's message id, as `ask` and `questions` print it.
+        #[arg(help = "Message ID of the question", long_help)]
         message: String,
         /// The answer in words, or one option by its label or number;
         /// give `--choice` or `--other` instead to say which it is.
+        #[arg(help = "Answer or choice label", long_help)]
         #[arg(
             required_unless_present_any = ["choices", "other"],
             conflicts_with_all = ["choices", "other"]
         )]
         text: Option<String>,
         /// An option taken, by label or number; repeat for a multi-select question.
+        #[arg(help = "Choose an option by label or number", long_help)]
         #[arg(long = "choice", value_name = "LABEL|N")]
         choices: Vec<String>,
         /// Your own answer for the question's Other, taken as written: never
         /// read as an option's label or number.
+        #[arg(help = "Write your own answer for Other", long_help)]
         #[arg(long, value_name = "WORDS")]
         other: Option<String>,
         /// Your own words beside a choice.
@@ -870,6 +1138,7 @@ enum Command {
     #[command(hide = true)]
     SecretReview(secret_review::Args),
     /// Tokens the providers reported, with what the totals cover.
+    #[command(about = "Show the token counts providers reported", long_about)]
     Usage(UsageArgs),
     /// Measure accounting SQLite storage in an existing home without starting a daemon.
     #[command(hide = true)]
@@ -881,9 +1150,10 @@ enum Command {
     /// blocked, done, failed, stopped), its status this moment (busy,
     /// waiting, idle) and what it waits for from you (permission, input,
     /// sandbox, question), with a block's resource and its holder.
+    #[command(about = "Show what agents are doing and what they need", long_about)]
     Activity {
         /// Only this agent.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// Only agents in this project.
         #[arg(long, value_name = "ID|PATH")]
@@ -896,20 +1166,27 @@ enum Command {
     Waiting,
     /// Tell every agent in a project to hold (`pause "reason"`), lift it
     /// (`pause --lift`), or list what is paused (`pause --list`).
+    #[command(about = "Pause work on a project; `--lift` resumes it", long_about)]
     Pause(PauseArgs),
     /// The fleet, live: who is running, what they are doing, what is
     /// held and who is waiting. Redraws as the daemon reports changes.
+    #[command(about = "Watch agents, their work and their leases live", long_about)]
     Top,
     /// Contests: several agents attempt one task, ranked by a measure
     /// declared before any of them starts.
+    #[command(
+        about = "Have agents try the same task and rank their results",
+        long_about
+    )]
     Contest(ContestArgs),
     /// List contests in a project.
     Contests {
         /// Only contests in this project; defaults to every project.
+        #[arg(help = "Limit contests to this project", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Only contests this agent is in.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// Include closed ones.
         #[arg(long, short = 'a')]
@@ -919,32 +1196,39 @@ enum Command {
     Questions {
         /// Only the questions put to this agent; `--me` is the shorthand
         /// for the ones put to you.
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Show questions for this agent", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// Only the questions put to you.
         #[arg(long, conflicts_with = "agent")]
         me: bool,
     },
     /// Show unacknowledged messages, or acknowledge specific received IDs.
+    #[command(about = "Read or acknowledge messages", long_about)]
     Inbox {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         /// Remove queued messages before replying; a broken connection can lose this delivery.
+        #[arg(help = "Drain before replying, risking message loss", long_help)]
         #[arg(long)]
         drain: bool,
         /// Inspect queued input without consuming it or acting as a receiver.
+        #[arg(help = "Inspect queued input without consuming it", long_help)]
         #[arg(long, conflicts_with_all = ["drain", "ack"])]
         peek: bool,
         /// Acknowledge only these received message IDs, preserving later arrivals.
+        #[arg(help = "Acknowledge only these message IDs", long_help)]
         #[arg(long, num_args = 1.., conflicts_with = "drain")]
         ack: Vec<String>,
     },
     /// Claim a lease on a resource (`path:...`, `branch:...`, `task:...`).
+    #[command(about = "Claim a lease on `path:`, `branch:` or `task:`", long_about)]
     Claim(ClaimArgs),
     /// Extend a lease you hold.
     Renew {
         /// Agent id, name or unique prefix (defaults to this session).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         lease: String,
         #[arg(long, default_value_t = DEFAULT_LEASE_TTL_SECS)]
@@ -953,50 +1237,65 @@ enum Command {
     /// Release a lease you hold, or every lease with --all.
     Release {
         /// Agent id, name or unique prefix (defaults to this session).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// The lease's id, as `claim` printed it, or the resource it is
         /// on, as `claim` took it (`task:local-cargo-campaign`, a path).
         /// A word of hex digits alone is read as a lease id: write a file
         /// of such a name as `./abc` or `path:abc`.
+        #[arg(help = "Lease ID or resource", long_help)]
         #[arg(required_unless_present = "all", value_name = "LEASE|RESOURCE")]
         lease: Option<String>,
         /// Release every lease this agent holds.
         #[arg(long, conflicts_with = "lease")]
         all: bool,
         /// What changed and why; becomes the project's journal entry.
+        #[arg(help = "What changed and why, for the journal", long_help)]
         #[arg(long)]
         summary: Option<String>,
         /// With `--all`: only the leases this teammate owns inside the
         /// session (a Claude Code in-process teammate's id).
+        #[arg(help = "Release only this teammate's leases with --all", long_help)]
         #[arg(long, requires = "all")]
         actor: Option<String>,
     },
     /// Ask whoever holds a resource to let go of it: each holder gets a `release_request` message and answers with `respond-release`; the answer comes back to you as a `release_response` message.
+    #[command(about = "Ask the holders of a resource to release it", long_about)]
     RequestRelease {
         /// Agent id, name or unique prefix (defaults to this session).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// `path:`, `branch:`, `task:`... as `claim` takes it; a bare path is a `path:`.
+        #[arg(help = "Resource to request", long_help)]
         resource: String,
         /// Why you need it, for the holder to read (at most 400 characters).
+        #[arg(help = "Reason to give the holder", long_help)]
         #[arg(long)]
         reason: Option<String>,
     },
     /// Answer a release request put to you, by its message id: `--accept` has the daemon release those leases for you, journaled with `--summary`; `--decline` sends `--reason` back.
+    #[command(
+        about = "Accept or decline a request to release a resource",
+        long_about
+    )]
     RespondRelease {
         /// Agent id, name or unique prefix (defaults to this session).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// The `release_request` message's id.
         request: String,
         /// Let go: the daemon releases the request's leases you still hold.
+        #[arg(help = "Let the daemon release the requested leases", long_help)]
         #[arg(long, required_unless_present = "decline", conflicts_with = "decline")]
         accept: bool,
         /// Keep them, and say why with --reason.
         #[arg(long)]
         decline: bool,
         /// What changed under the leases and why; becomes the journal entry (with --accept).
+        #[arg(help = "What changed and why, for the journal", long_help)]
         #[arg(long, conflicts_with = "reason")]
         summary: Option<String>,
         /// Why you keep them (with --decline).
@@ -1004,6 +1303,7 @@ enum Command {
         reason: Option<String>,
     },
     /// The project's journal: what changed and why, one line per release, note, or commit.
+    #[command(about = "Show what changed in a project and why", long_about)]
     Journal(JournalArgs),
     /// List leases.
     Leases {
@@ -1017,18 +1317,25 @@ enum Command {
         look: out::Look,
     },
     /// Run agentd as a login service, or start, stop, and inspect it.
+    #[command(about = "Manage the agentd service", long_about)]
     Daemon(service::DaemonArgs),
     /// Host integrations: handle a hook event, or install the hook configuration.
+    #[command(about = "Handle a hook event or configure hooks", long_about)]
     Hook(hooks::HookArgs),
     /// Serve AgentDocker's tools to an MCP host (Claude Code, Codex, Cursor...) over stdio.
+    #[command(about = "Serve AgentDocker tools to an MCP client", long_about)]
     Mcp(mcp::McpArgs),
     /// Let clients of your Claude or ChatGPT account (its browser side panel, its apps, a terminal reaching its connectors) join a project's messaging, through a tunnel you run.
+    #[command(about = "Connect Claude or ChatGPT to project messaging", long_about)]
     Connector(connector::ConnectorArgs),
     /// Supervised Codex input controller (launched by run --codex-input).
     #[command(hide = true)]
     CodexInput(codex_input::Args),
     /// Feed an existing Codex conversation through its native input queue.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        override_usage = "agentdocker codex-queue [OPTIONS] --agent <AGENT> --pid <PID>\n       --started-at <STARTED_AT> --thread <THREAD> --profile <PROFILE>\n       --cwd <CWD> --program <PROGRAM>"
+    )]
     CodexQueue(codex_input::external::Args),
     /// Experimental owned Codex native-terminal launcher.
     #[command(hide = true)]
@@ -1037,6 +1344,7 @@ enum Command {
     /// Codex, run through AgentDocker's launcher, so messages wake it even
     /// while it is idle and it can hold a role like any agent.
     /// Experimental.
+    #[command(about = "Start Codex with idle wake (experimental)", long_about)]
     Codex(CodexArgs),
     /// Upgrade only an existing Codex session's receiver to this CLI release.
     #[command(hide = true)]
@@ -1047,6 +1355,10 @@ enum Command {
     /// Review the Codex questions a stopped managed Codex session kept, and
     /// close one whose response may have reached Codex, on your confirmed
     /// word: nothing is ever sent to Codex again.
+    #[command(
+        about = "Review pending questions from a stopped Codex session",
+        long_about
+    )]
     CodexInputResolve(codex_input::resolve::Args),
     /// The conversations Codex's shared app-server has loaded, read through
     /// its control socket, with each one's status and AgentDocker record.
@@ -1056,6 +1368,10 @@ enum Command {
     /// each once what it waits on allows: `depends_on` (running first) and
     /// `after = "<name> exits 0"`. While an entry waits, `up` stays; one
     /// whose wait can no longer be met is not started, with the reason.
+    #[command(
+        about = "Start agents in an Agentfile.toml in dependency order",
+        long_about
+    )]
     Up {
         /// Agentfile to read (default: ./Agentfile.toml).
         #[arg(short = 'f', long)]
@@ -1075,17 +1391,21 @@ enum Command {
         force: bool,
     },
     /// Check, upgrade or describe an Agentfile.toml without starting anything.
+    #[command(about = "Check, upgrade or describe an Agentfile.toml", long_about)]
     #[command(subcommand)]
     Agentfile(AgentfileCommand),
     /// Stream daemon events.
     Events {
         /// Show this many stored events before streaming new ones.
+        #[arg(help = "Number of stored events to show first", long_help)]
         #[arg(long, default_value_t = 0)]
         replay: usize,
         /// Emit checked JSON frames with resumable cursors and replay completion.
+        #[arg(help = "Stream JSON frames with resumable cursors", long_help)]
         #[arg(long, conflicts_with = "replay")]
         resumable: bool,
         /// Resume after this complete JSON cursor from a processed frame.
+        #[arg(help = "Resume after this JSON cursor", long_help)]
         #[arg(long, requires = "resumable")]
         after_cursor: Option<String>,
     },
@@ -1097,6 +1417,7 @@ enum AgentfileCommand {
     /// expanded from this environment, commands built — and show what would
     /// start, or why the file cannot be read; nothing is started and no
     /// daemon is asked.
+    #[command(about = "Check the file before starting agents", long_about)]
     Check {
         /// Agentfile to read (default: ./Agentfile.toml).
         #[arg(short = 'f', long)]
@@ -1105,12 +1426,14 @@ enum AgentfileCommand {
         names: Vec<String>,
         /// The resolved agents as JSON (environment variable names only,
         /// never values).
+        #[arg(help = "Print resolved agents as JSON", long_help)]
         #[arg(long)]
         json: bool,
     },
     /// Rewrite a version 1 file as the latest version, in place, keeping
     /// its comments: `version = 2` at the top, and every `$` doubled so it
     /// still means itself.
+    #[command(about = "Upgrade a version 1 file in place", long_about)]
     Upgrade {
         /// Agentfile to read (default: ./Agentfile.toml).
         #[arg(short = 'f', long)]
@@ -1126,30 +1449,38 @@ enum AgentfileCommand {
 #[derive(Args)]
 struct RunArgs {
     /// Enable idle-message input for a new interactive Claude session (experimental; Claude consent still applies).
+    #[arg(help = "Wake Claude Code while idle (experimental)", long_help)]
     #[arg(long, conflicts_with = "image_build")]
     claude_channel: bool,
     /// Receive queued human and peer messages while idle (experimental Codex app server).
+    #[arg(help = "Deliver messages to idle Codex (experimental)", long_help)]
     #[arg(long, conflicts_with_all = ["image_build", "claude_channel"])]
     codex_input: bool,
     /// Run inside this recorded image build (mounts and network are opt-in).
+    #[arg(help = "Run inside this recorded image build", long_help)]
     #[arg(long)]
     image_build: Option<String>,
     /// Mount the checkout and a private authenticated coordination endpoint.
+    #[arg(help = "Mount the checkout and coordination socket", long_help)]
     #[arg(long, requires = "image_build")]
     mount_checkout: bool,
     /// Running rootless Podman machine for macOS checkout/socket transport.
+    #[arg(help = "Podman machine for the checkout and socket", long_help)]
     #[arg(long, requires = "mount_checkout")]
     podman_machine: Option<String>,
     /// Use an engine-volume coordination socket (automatic on Docker Desktop).
+    #[arg(help = "Use a coordination socket on an engine volume", long_help)]
     #[arg(long, requires = "mount_checkout")]
     engine_relay: bool,
     /// Container networking (none or bridge); host networking is unavailable.
+    #[arg(help = "Container network mode", long_help)]
     #[arg(long, requires = "image_build", value_parser = ["none", "bridge"])]
     network: Option<String>,
     /// Agent name (default: generated).
     #[arg(long)]
     name: Option<String>,
     /// Runtime hosting the agent: claude-code, codex, gemini-cli, cursor, custom...
+    #[arg(help = "Tool hosting the agent", long_help)]
     #[arg(long, default_value = "custom")]
     runtime: String,
     #[arg(long)]
@@ -1166,24 +1497,29 @@ struct RunArgs {
     #[arg(short = 'l', long = "label", value_name = "KEY=VALUE")]
     labels: Vec<String>,
     /// Give the agent its own linked worktree and branch (agent/<name>) under the daemon home, so its edits are a layer of their own.
+    #[arg(help = "Use a separate worktree and branch", long_help)]
     #[arg(long)]
     isolate: bool,
     /// Give the agent a terminal rather than pipes, so an interactive agent works and `attach` can reach it.
+    #[arg(help = "Give the agent a terminal", long_help)]
     #[arg(long, short = 't')]
     tty: bool,
     /// Bring this agent back when `agentd` restarts, under the same
     /// identity, so its read set, journal cursor, checkpoints and leases
     /// still describe it.
+    #[arg(help = "Bring the agent back when agentd restarts", long_help)]
     #[arg(long)]
     restore: bool,
     /// Put the agent in a new `tmux` session instead of running it here,
     /// so you can reach it with `tmux attach`. tmux owns the process, so
     /// there is no captured log and the agent ends when its command does.
+    #[arg(help = "Run in a new tmux session", long_help)]
     #[arg(long, conflicts_with_all = ["tty", "restore", "image_build"])]
     in_pane: bool,
     /// When to start it again after it exits: `no` (the default),
     /// `always`, `on-failure`, or `on-failure:<n>`. Stopping an agent on
     /// purpose clears its policy, so it stays stopped.
+    #[arg(help = "When to restart after exit", long_help)]
     #[arg(long, default_value = "no", conflicts_with = "in_pane")]
     restart: String,
     /// Command to launch, after `--`.
@@ -1206,6 +1542,7 @@ struct RegisterArgs {
     /// inside an agent's session, and one an agent already holds is
     /// registered only from inside that agent's; from your own terminal,
     /// any process may be named.
+    #[arg(help = "Process ID for stop signals", long_help)]
     #[arg(long)]
     pid: Option<u32>,
     /// Working directory (default: current directory).
@@ -1233,9 +1570,11 @@ struct CodexArgs {
     #[arg(long)]
     name: Option<String>,
     /// Reopen this persisted root conversation UUID on AgentDocker's live channel.
+    #[arg(help = "Root conversation UUID to reopen", long_help)]
     #[arg(long)]
     resume: Option<uuid::Uuid>,
     /// Codex's own options, after `--`: `-- --model gpt-6-astra`.
+    #[arg(help = "Options to pass to Codex after --", long_help)]
     #[arg(last = true, allow_hyphen_values = true)]
     arguments: Vec<String>,
 }
@@ -1259,17 +1598,19 @@ enum PlanAction {
     /// A plan in full, and the cards that carry it out.
     Show { plan: String },
     /// Write a new plan; its Markdown from a file, or - for stdin.
+    #[command(about = "Create a plan from Markdown", long_about)]
     New {
         title: String,
         #[arg(long, value_name = "FILE")]
         body: Option<PathBuf>,
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Change a plan's title, its Markdown, or where it stands (draft,
     /// active, done, archived).
+    #[command(about = "Change a plan's title, text or status", long_about)]
     Edit {
         plan: String,
         #[arg(long)]
@@ -1280,11 +1621,12 @@ enum PlanAction {
         /// `plan show` printed it: needed with `--body`. If the plan has
         /// been edited since, nothing is written and the answer says who
         /// changed which sections.
+        #[arg(help = "Revision the edit is based on", long_help)]
         #[arg(long, value_name = "N")]
         revision: Option<u64>,
         #[arg(long)]
         status: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
 }
@@ -1299,6 +1641,7 @@ struct MemoryArgs {
 enum MemoryAction {
     /// Keep a fact for the project's agents: at most 2048 characters, never
     /// a secret.
+    #[command(about = "Save a fact for the project's agents", long_about)]
     Add {
         text: String,
         /// The memory this one replaces.
@@ -1306,75 +1649,87 @@ enum MemoryAction {
         supersedes: Option<String>,
         /// Said first in the profile, before the recent ones: a convention
         /// or a decision rather than news.
+        #[arg(help = "Put this fact first in the profile", long_help)]
         #[arg(long)]
         standing: bool,
         /// No longer said after this: an RFC 3339 time, or a span from now
         /// such as 90m, 12h, 7d or 2w.
+        #[arg(help = "When to stop sharing the fact", long_help)]
         #[arg(long, value_name = "WHEN", value_parser = parse_when)]
         forget_after: Option<chrono::DateTime<chrono::Utc>>,
         /// Said only to the agents holding this role, and to the person;
         /// repeat for several. To everyone when none is named.
+        #[arg(help = "Share only with holders of this role", long_help)]
         #[arg(long = "role", value_name = "ROLE")]
         roles: Vec<String>,
         /// When its fact became true, if before now: an RFC 3339 time, a
         /// date, or a span ago such as 3d.
+        #[arg(help = "When the fact became true", long_help)]
         #[arg(long, value_name = "WHEN", value_parser = parse_past)]
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// The project's memories that answer the words, the best first.
+    #[command(about = "Search project memories", long_about)]
     Search {
         query: Vec<String>,
         #[arg(long)]
         limit: Option<usize>,
         /// Read them as they stood then: an RFC 3339 time, a date, or a
         /// span ago such as 3d.
+        #[arg(help = "Show memories as of this time", long_help)]
         #[arg(long, value_name = "WHEN", value_parser = parse_past)]
         as_of: Option<chrono::DateTime<chrono::Utc>>,
         /// The superseded memories that answer too, each with what
         /// replaced it.
+        #[arg(help = "Include matching superseded memories", long_help)]
         #[arg(long)]
         history: bool,
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// What the project's agents should know first: the standing
     /// memories, then the newest, as many as fit a profile.
+    #[command(about = "Show what agents should know about the project", long_about)]
     Profile {
         /// Exactly what a new session is told in full at its start, which
         /// is less than the profile: the standing memories it tells by
         /// their first words only are listed on stderr.
+        #[arg(help = "Show what a new session receives", long_help)]
         #[arg(long)]
         session: bool,
         /// As they stood then: an RFC 3339 time, a date, or a span ago.
+        #[arg(help = "Show the profile as of this time", long_help)]
         #[arg(long, value_name = "WHEN", value_parser = parse_past)]
         as_of: Option<chrono::DateTime<chrono::Utc>>,
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Forget a memory for good: your own, or any as the person. Forgetting
     /// a retirement brings back the memory it retired.
+    #[command(about = "Delete a memory permanently", long_about)]
     Forget {
         memory: String,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Retire a memory that is no longer true: it stops being said and
     /// stays in the history with your reason. Any agent of the project
     /// may, and the person; it is undone by forgetting the retirement.
+    #[command(about = "Stop sharing an outdated memory at session start", long_about)]
     Retire {
         memory: String,
         /// Why it no longer holds; the history keeps it.
         #[arg(long)]
         reason: String,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
 }
@@ -1390,6 +1745,7 @@ enum WebhookAction {
     /// A sink's newest delivery attempts, oldest first: the event, which
     /// attempt, what came of it, the status code or why there was none,
     /// how long it took and when the next is due.
+    #[command(about = "Show recent webhook delivery attempts", long_about)]
     Deliveries {
         /// The sink's `name` in agentd.toml.
         webhook: String,
@@ -1419,16 +1775,18 @@ enum FileAction {
     },
     /// Keep a file in the project (at most 4 MiB); the same name again is
     /// a new version. `--task` links it to a card.
+    #[command(about = "Save a file in the project", long_about)]
     Put {
         path: PathBuf,
         /// Its name in the project (default: the file's own).
+        #[arg(help = "File name to use in the project", long_help)]
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
         task: Option<String>,
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Write a file's bytes to stdout, or to `--out`.
@@ -1443,13 +1801,13 @@ enum FileAction {
         task: String,
         #[arg(long)]
         unlink: bool,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Delete a file.
     Rm {
         file: String,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
 }
@@ -1457,31 +1815,40 @@ enum FileAction {
 #[derive(Subcommand)]
 enum RolesAction {
     /// Make a role from its name; its address is made from the name.
+    #[command(about = "Create a project role", long_about)]
     Add {
         name: String,
         /// red, blue, green, yellow, purple, orange, pink or cyan.
+        #[arg(help = "Role colour", long_help)]
         #[arg(long)]
         color: Option<String>,
         #[arg(long)]
         description: Option<String>,
         /// The only MCP tools its holders are offered, comma-separated,
         /// besides the few every agent keeps (every tool when absent).
+        #[arg(help = "Limit this role to the listed MCP tools", long_help)]
         #[arg(long, value_name = "TOOL,…", value_delimiter = ',')]
         tools: Option<Vec<String>>,
     },
     /// Rename, recolour or describe a role, or name its tools; its address
     /// stays.
+    #[command(
+        about = "Change a role's name, colour, description or tools",
+        long_about
+    )]
     Set {
         role: String,
         #[arg(long)]
         name: Option<String>,
         /// red, blue, green, yellow, purple, orange, pink or cyan.
+        #[arg(help = "Role colour", long_help)]
         #[arg(long)]
         color: Option<String>,
         #[arg(long)]
         description: Option<String>,
         /// The only MCP tools its holders are offered, comma-separated,
         /// besides the few every agent keeps.
+        #[arg(help = "Limit this role to the listed MCP tools", long_help)]
         #[arg(long, value_name = "TOOL,…", value_delimiter = ',')]
         tools: Option<Vec<String>>,
         /// Offer its holders every tool again.
@@ -1496,29 +1863,37 @@ enum RolesAction {
 enum TaskAction {
     /// File a card: a title, what done means, and where (Backlog unless
     /// said). Prints its key.
+    #[command(about = "Create a card", long_about)]
     Create {
         title: String,
         /// What done means; an agent reads it before moving the card.
+        #[arg(help = "Conditions for completing this card", long_help)]
         #[arg(long, default_value = "")]
         acceptance: String,
         /// backlog, ready, in-progress, review, done, blocked or cancelled.
+        #[arg(help = "Column for the card", long_help)]
         #[arg(long)]
         column: Option<String>,
         /// A lane by slug, name or category; overrides --column.
+        #[arg(help = "Lane name, slug or category", long_help)]
         #[arg(long)]
         lane: Option<String>,
         /// Board slug or name (default: the project's main board).
+        #[arg(help = "Board name or slug", long_help)]
         #[arg(long)]
         board: Option<String>,
         /// Project id, root or unique prefix (default: this directory's).
+        #[arg(help = "Project ID, root or unique prefix", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Who files it (defaults to you, or the session this runs in).
+        #[arg(help = "Who files the card", long_help)]
         from: Option<String>,
         /// A typed reference, `kind:target` (repeatable, at most 16):
         /// path, commit, pr, url, task (a card's key or id), message or
         /// memory.
+        #[arg(help = "Reference in kind:target form", long_help)]
         #[arg(long = "link", value_name = "KIND:TARGET", value_parser = parse_link)]
         links: Vec<agentdocker_core::Link>,
         #[command(flatten)]
@@ -1528,6 +1903,7 @@ enum TaskAction {
     /// each like create's fields with an optional `ref` the others name
     /// as their parent or in blocked_by. All or none; prints each ref's
     /// key.
+    #[command(about = "Create cards from a JSON file or standard input", long_about)]
     CreateMany {
         file: PathBuf,
         #[arg(long, value_name = "ID|PATH")]
@@ -1536,7 +1912,7 @@ enum TaskAction {
         board: Option<String>,
         #[arg(long)]
         lane: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// One card in full: fields, comments and history.
@@ -1547,14 +1923,17 @@ enum TaskAction {
     },
     /// Take a card from the pull source nobody else holds: yours, in the
     /// pull target. With no card named, the next ready one.
+    #[command(about = "Take an available card", long_about)]
     Pull {
         /// Card key, id or unique prefix; the next ready card when absent.
+        #[arg(help = "Card key, ID or unique prefix", long_help)]
         task: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// Take over a card whose holder's lease lapsed, naming that
         /// holder (yourself, for your own lapsed hold); refused if the
         /// card names somebody else or the hold is live.
+        #[arg(help = "Previous holder of a lapsed lease", long_help)]
         #[arg(long, value_name = "AGENT")]
         take_over_from: Option<String>,
         #[arg(long, value_name = "ID|PATH")]
@@ -1565,6 +1944,7 @@ enum TaskAction {
         /// it, and what it waited on has happened: say what, and the card
         /// is freed and taken in one change. Your words and what it
         /// waited on are kept on the card and in the journal.
+        #[arg(help = "Explain what cleared the external blocker", long_help)]
         #[arg(
             long,
             value_name = "WHAT HAPPENED",
@@ -1574,6 +1954,7 @@ enum TaskAction {
         unblock: Option<String>,
     },
     /// Move a card to a lane: anybody in its project may. It stays its holder's, unless somebody else sends it back to a waiting lane, which frees it.
+    #[command(about = "Move a card to a lane", long_about)]
     Move {
         task: String,
         /// A lane by slug, name or category (review, done…).
@@ -1587,11 +1968,12 @@ enum TaskAction {
         /// Put it just before this card in the lane.
         #[arg(long)]
         before: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
     },
     /// Edit a card's words and fields, or hand it to somebody
     /// (`--assignee ""` takes it away).
+    #[command(about = "Edit a card or assign it to someone", long_about)]
     Update {
         task: String,
         #[arg(long)]
@@ -1600,10 +1982,11 @@ enum TaskAction {
         acceptance: Option<String>,
         #[arg(long)]
         assignee: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// Replace the card's links: `kind:target` (repeatable); give
         /// `--no-links` to clear them.
+        #[arg(help = "Replace the card's links", long_help)]
         #[arg(long = "link", value_name = "KIND:TARGET", value_parser = parse_link)]
         links: Vec<agentdocker_core::Link>,
         #[arg(long, conflicts_with = "links")]
@@ -1620,6 +2003,7 @@ enum TaskAction {
         #[arg(long)]
         due: Option<String>,
         /// Something off the board it waits on; empty clears it.
+        #[arg(help = "What the card is waiting for outside the board", long_help)]
         #[arg(long)]
         blocker: Option<String>,
         /// The card it is part of; empty clears it.
@@ -1627,21 +2011,25 @@ enum TaskAction {
         parent: Option<String>,
         /// Replace the cards it waits on (repeatable); `--no-blocked-by`
         /// clears them.
+        #[arg(help = "Replace the cards this one depends on", long_help)]
         #[arg(long = "blocked-by")]
         blocked_by: Vec<String>,
         #[arg(long, conflicts_with = "blocked_by")]
         no_blocked_by: bool,
         /// Replace its tags (repeatable); `--no-tags` clears them.
+        #[arg(help = "Replace the card's tags", long_help)]
         #[arg(long = "tag")]
         tags: Vec<String>,
         #[arg(long, conflicts_with = "tags")]
         no_tags: bool,
         /// The plan it carries out, by id or title; empty clears it.
+        #[arg(help = "Plan ID or title", long_help)]
         #[arg(long)]
         plan: Option<String>,
     },
     /// Cards that answer some words, best first: a key exactly, else every
     /// word somewhere on the card, typing slips forgiven.
+    #[command(about = "Find cards by key or text", long_about)]
     Search {
         query: String,
         /// One project's cards (default: every project's).
@@ -1654,14 +2042,17 @@ enum TaskAction {
     },
     /// Start an agent on a card nobody holds: it is handed the card and
     /// told to work on it.
+    #[command(about = "Start an agent on an unclaimed card", long_about)]
     Start {
         task: String,
         /// The command-line agent, as `agentdocker runtimes` names it.
-        #[arg(long)]
+        #[arg(help = "Tool to start, as listed by runtimes", long_help)]
+        #[arg(long, value_name = "TOOL")]
         runtime: String,
         /// For an Antigravity CLI session: let AgentDocker's own MCP tools
         /// run without agy asking each time, for this session alone. Off
         /// unless you give it; never shell commands or another server.
+        #[arg(help = "Allow AgentDocker tools for this session", long_help)]
         #[arg(long)]
         allow_agentdocker_tools: bool,
         /// Its arguments, after `--`.
@@ -1678,6 +2069,10 @@ enum TaskAction {
     /// Add a rule: when a card comes into a lane (`--enter`), or has sat
     /// in one for days (`--idle LANE --days N`), comment, move, archive or
     /// start an agent on it.
+    #[command(
+        about = "Add a rule for cards entering or staying in a lane",
+        long_about
+    )]
     RuleAdd {
         name: String,
         #[arg(long, value_name = "LANE", conflicts_with = "idle")]
@@ -1723,13 +2118,14 @@ enum TaskAction {
     Tag {
         name: String,
         /// gray, red, orange, yellow, green, teal, blue or purple.
+        #[arg(help = "Tag colour", long_help)]
         #[arg(long)]
         color: Option<String>,
         #[arg(long)]
         rename: Option<String>,
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Delete a tag, and take it off every card.
@@ -1745,27 +2141,28 @@ enum TaskAction {
         /// The comment this answers.
         #[arg(long)]
         reply_to: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Rewrite a comment you wrote.
     CommentEdit {
         comment: String,
         body: String,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Delete a comment: yours, or any as the person. Its place in the
     /// thread stays.
+    #[command(about = "Delete a comment", long_about)]
     CommentDelete {
         comment: String,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         from: Option<String>,
     },
     /// Take a card off the board, kept for the record.
     Archive {
         task: String,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
     },
     /// Put an archived card back where it was.
@@ -1796,6 +2193,7 @@ enum TaskAction {
     /// Rename a board, or reshape it: its lanes from a JSON file (or -
     /// for stdin), an array of `{slug, name, category, owner, wip?}`,
     /// and which lanes a pull takes from and into.
+    #[command(about = "Rename a board or change its lanes", long_about)]
     BoardUpdate {
         board: String,
         #[arg(long)]
@@ -1823,14 +2221,16 @@ enum TaskAction {
         lane: Option<String>,
         /// Whose: an agent, me (with --as), mine (yours and the agents you
         /// launched or started; an agent's own with --as), or none.
+        #[arg(help = "Filter by who holds the card", long_help)]
         #[arg(long)]
         assignee: Option<String>,
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
         /// Only cards not done, cancelled or archived.
         #[arg(long)]
         open: bool,
         /// Words in the key, title, description or acceptance.
+        #[arg(help = "Search card text", long_help)]
         #[arg(long)]
         query: Option<String>,
         #[arg(long)]
@@ -1840,10 +2240,12 @@ enum TaskAction {
         archived: bool,
         /// At most this many cards (1-500; 100 by default), within a
         /// page's byte budget.
+        #[arg(help = "Maximum number of cards to show", long_help)]
         #[arg(long, default_value_t = agentdocker_core::protocol::TASKS_LIMIT)]
         limit: usize,
         /// Skip this many cards first: the next page starts where the
         /// last one said it went on.
+        #[arg(help = "Number of cards to skip", long_help)]
         #[arg(long, default_value_t = 0)]
         offset: usize,
         #[command(flatten)]
@@ -1885,36 +2287,43 @@ struct CardFields {
 #[derive(Subcommand)]
 enum ChannelAction {
     /// Open a channel for a task, rather than wait for a collision.
+    #[command(about = "Open a channel for a task", long_about)]
     Open {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         /// What the channel is about.
         task: String,
         #[arg(long = "with", value_name = "AGENT")]
         /// Who to put in it (default: everyone else in the project).
+        #[arg(help = "Agents to include in the channel", long_help)]
         members: Vec<String>,
         /// The #name people will use (lowercase, digits, hyphens); made
         /// from the task when absent.
+        #[arg(help = "Channel name", long_help)]
         #[arg(long)]
         name: Option<String>,
         /// The project the channel belongs to (id or path), when the
         /// opener is in none or in another; your own project otherwise.
+        #[arg(help = "Project that owns the channel", long_help)]
         #[arg(long)]
         project: Option<String>,
     },
     /// Add a live agent to a channel you belong to.
     Invite {
         /// Agent id, name or unique prefix (defaults to this session).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         channel: String,
         member: String,
     },
     /// The work is final: close it and tell the members.
     Close {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         /// Agent id, name or unique prefix (defaults to this session).
+        #[arg(help = "Agent name, ID or unique prefix", long_help)]
         agent: String,
         /// Channel id or unique prefix.
         channel: String,
@@ -1925,6 +2334,7 @@ enum ChannelAction {
     /// Forget channels closed longer ago than this.
     Prune {
         /// Project: an id prefix or a path inside it (default: every project).
+        #[arg(help = "Project ID prefix or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         #[arg(long, default_value_t = 14 * 24 * 60 * 60, value_name = "SECONDS")]
@@ -1938,10 +2348,12 @@ struct JournalArgs {
     #[command(subcommand)]
     action: Option<JournalAction>,
     /// Project: an id prefix or a path inside it (default: current directory).
+    #[arg(help = "Project ID prefix or path", long_help)]
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// Only entries after this sequence number (`120`), or within this
     /// long (`2h`, `7d`).
+    #[arg(help = "Show entries after this sequence number", long_help)]
     #[arg(long, value_name = "SEQ|DURATION")]
     since: Option<String>,
     /// Only entries up to this sequence number.
@@ -1957,6 +2369,7 @@ struct JournalArgs {
     #[arg(long)]
     kind: Option<String>,
     /// Only entries touching this file, or anything beneath a directory.
+    #[arg(help = "File or directory to match", long_help)]
     #[arg(long)]
     path: Option<String>,
     /// Full-text search over summaries.
@@ -1970,15 +2383,18 @@ struct JournalArgs {
     follow: bool,
     /// Only what the reader has not been shown yet: the human's cursor,
     /// or an agent's with --as.
+    #[arg(help = "Show entries new to the reader", long_help)]
     #[arg(long, conflicts_with = "follow")]
     new: bool,
     /// With --new: mark what was shown as seen.
     #[arg(long, requires = "new")]
     ack: bool,
     /// With --new: show entries from every branch instead of counting them.
+    #[arg(help = "Include every branch with --new", long_help)]
     #[arg(long, requires = "new")]
     all_branches: bool,
     /// With --new: reader identity (defaults to AGENTDOCKER_AGENT_ID, then user).
+    #[arg(help = "Reader for --new", long_help)]
     #[arg(long = "as", value_name = "AGENT", requires = "new")]
     reader: Option<String>,
 }
@@ -1987,12 +2403,14 @@ struct JournalArgs {
 enum CheckpointAction {
     /// Forget checkpoints older than this whose sessions have finished, with
     /// the handoff bundles carrying them. Live sessions' checkpoints stay.
+    #[command(about = "Forget old checkpoints from finished sessions", long_about)]
     Prune {
         /// Age, as `30m`, `12h`, `30d`, or seconds.
         #[arg(long, value_name = "DURATION")]
         older_than: String,
         /// Only this agent's checkpoints (default: every finished session's).
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(help = "Show this agent's checkpoints", long_help)]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: Option<String>,
     },
 }
@@ -2029,16 +2447,19 @@ fn seq_or_duration(text: &str) -> Result<(Option<u64>, Option<u64>)> {
 enum JournalAction {
     /// Append a note to the journal of the agent's project.
     Add {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         summary: String,
     },
     /// Drop entries below a sequence number, or older than an age.
+    #[command(about = "Remove entries by age or sequence number", long_about)]
     Prune {
         /// A sequence number (`120`) or an age (`30d`, `12h`, `45m`).
+        #[arg(help = "Sequence number or age to prune before", long_help)]
         #[arg(long, value_name = "SEQ|DURATION")]
         before: String,
         /// Project: an id prefix or a path inside it (default: current directory).
+        #[arg(help = "Project ID prefix or path", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
     },
@@ -2048,9 +2469,11 @@ enum JournalAction {
 #[derive(Args)]
 struct PauseArgs {
     /// Why; what the agents read. Not with --lift or --list.
+    #[arg(help = "Reason to show the agents", long_help)]
     reason: Option<String>,
     /// Lift the pause: the agents get a `resume` message and may take
     /// leases again.
+    #[arg(help = "Resume work and notify the agents", long_help)]
     #[arg(long, conflicts_with_all = ["reason", "list"])]
     lift: bool,
     /// The projects that are paused, and why.
@@ -2058,24 +2481,29 @@ struct PauseArgs {
     list: bool,
     /// Project id, root or unique prefix (default: the one this
     /// directory is in).
+    #[arg(help = "Project ID, root or unique prefix", long_help)]
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// Who is asking (defaults to you, or the session this runs in).
-    #[arg(long, env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Who is asking", long_help)]
+    #[arg(long, env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     from: Option<String>,
 }
 
 #[derive(Args)]
 struct SendArgs {
     /// Sender; defaults to this agent's identity, or `user` in a human terminal.
-    #[arg(long, env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent sending the message", long_help)]
+    #[arg(long, env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     from: Option<String>,
     /// Agent id/name or `role:<name>` (the one agent holding that role in
     /// the sender's project), `project` (everyone working in this
     /// directory's project) or `project:<id|path>`, `topic:<name>`, or `all`.
+    #[arg(help = "Message recipient or group", long_help)]
     #[arg(long)]
     to: String,
     /// Message kind: chat, task, handoff, question, answer, notice...
+    #[arg(help = "Kind of message", long_help)]
     #[arg(long, default_value = "chat")]
     kind: String,
     /// Id of the message this replies to.
@@ -2089,11 +2517,13 @@ struct SendArgs {
     /// A typed reference beside the text, `kind:target` (repeatable, at
     /// most 16): path, commit, pr, url, task (a card's key or id), message
     /// or memory.
+    #[arg(help = "Reference in kind:target form", long_help)]
     #[arg(long = "link", value_name = "KIND:TARGET", value_parser = parse_link)]
     links: Vec<agentdocker_core::Link>,
     /// Your own token for this one send (a UUID, say): repeating the
     /// command with the same key after a lost answer queues nothing and
     /// prints the first message id again.
+    #[arg(help = "Key to avoid duplicate sends on retry", long_help)]
     #[arg(long, value_name = "KEY")]
     idempotency_key: Option<String>,
 }
@@ -2103,33 +2533,45 @@ struct SendArgs {
 /// brings the derived parser nearer to overflowing it.
 #[derive(Args)]
 struct CheckpointArgs {
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
-    #[arg(help = "Agent id, name or unique prefix (defaults to this session).")]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
+    #[arg(
+        help = "Agent name, ID or unique prefix",
+        long_help = "Agent id, name or unique prefix (defaults to this session)."
+    )]
     agent: String,
     key: String,
     #[arg(long)]
     #[arg(help = "Task the replacement session should continue.")]
     task: String,
     #[arg(long = "assumption")]
-    #[arg(help = "Assumption to review during recovery (repeatable).")]
+    #[arg(
+        help = "Assumption to review during recovery",
+        long_help = "Assumption to review during recovery (repeatable)."
+    )]
     assumptions: Vec<String>,
     #[arg(long = "next")]
     #[arg(help = "Next action for the replacement (repeatable).")]
     next_steps: Vec<String>,
     /// A typed reference for the replacement to open first, `kind:target` (repeatable).
+    #[arg(help = "Reference for the next agent", long_help)]
     #[arg(long = "link", value_name = "KIND:TARGET", value_parser = parse_link)]
     links: Vec<agentdocker_core::Link>,
     #[arg(long)]
-    #[arg(help = "Release this agent’s leases only after saving the checkpoint.")]
+    #[arg(
+        help = "Release leases after saving the checkpoint",
+        long_help = "Release this agent’s leases only after saving the checkpoint."
+    )]
     release_leases: bool,
 }
 
 #[derive(Args)]
 struct HandoffArgs {
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     /// Agent id, name or unique prefix (defaults to this session).
+    #[arg(help = "Agent name, ID or unique prefix", long_help)]
     agent: String,
     /// The recipient: id, name or unique prefix, or `role:<name>` for the one agent holding that role in this project.
+    #[arg(help = "Recipient's name, ID or unique prefix", long_help)]
     to: String,
     #[arg(long)]
     /// What the recipient should continue.
@@ -2138,10 +2580,12 @@ struct HandoffArgs {
     /// Anything the daemon does not already know.
     note: Option<String>,
     /// A typed reference for the recipient to open first, `kind:target` (repeatable).
+    #[arg(help = "Reference for the recipient", long_help)]
     #[arg(long = "link", value_name = "KIND:TARGET", value_parser = parse_link)]
     links: Vec<agentdocker_core::Link>,
     #[arg(long)]
     /// Move this agent's leases to the recipient when it accepts, instead of releasing them now.
+    #[arg(help = "Transfer leases when the recipient accepts", long_help)]
     transfer_leases: bool,
     #[arg(long)]
     /// Retries with the same key return the same bundle.
@@ -2311,6 +2755,7 @@ fn parse_past(text: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
 #[derive(Args)]
 struct UsageStorageArgs {
     /// Existing private AgentDocker state home to inspect; no database is created or migrated.
+    #[arg(help = "Existing state directory to inspect", long_help)]
     #[arg(long)]
     home: PathBuf,
 }
@@ -2318,18 +2763,23 @@ struct UsageStorageArgs {
 #[derive(Args)]
 struct UsageScanArgs {
     /// Codex JSONL file or directory; repeat for additional selected inputs.
+    #[arg(help = "Codex JSONL file or directory", long_help)]
     #[arg(long, required_unless_present = "claude")]
     codex: Vec<PathBuf>,
     /// Claude JSONL file or directory; repeat for additional selected inputs.
+    #[arg(help = "Claude JSONL file or directory", long_help)]
     #[arg(long, required_unless_present = "codex")]
     claude: Vec<PathBuf>,
     /// From an RFC3339 timestamp or duration; defaults to the earliest selected sample.
+    #[arg(help = "Start time or duration", long_help)]
     #[arg(long)]
     since: Option<String>,
     /// Until an RFC3339 timestamp; defaults to the captured scan start time.
+    #[arg(help = "End time in RFC 3339 form", long_help)]
     #[arg(long)]
     until: Option<chrono::DateTime<chrono::Utc>>,
     /// Group the JSON report by model, provider or UTC hour.
+    #[arg(help = "Group the JSON report by this field", long_help)]
     #[arg(long, default_value = "model", value_parser = ["model", "provider", "hour"])]
     by: String,
 }
@@ -2337,6 +2787,7 @@ struct UsageScanArgs {
 #[derive(Args)]
 struct UsageArgs {
     /// Only this agent (id, name or unique prefix); explicit query filter.
+    #[arg(help = "Include only this agent", long_help)]
     // This selects whose usage is included, not the request's sender identity.
     // Inheriting AGENTDOCKER_AGENT_ID would silently hide other agents' totals.
     #[arg(long = "agent", visible_alias = "as")]
@@ -2345,12 +2796,14 @@ struct UsageArgs {
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// From when: a duration back from now (`30m`, `24h`, `7d`) or an RFC 3339 time.
+    #[arg(help = "Start time or how far back to look", long_help)]
     #[arg(long)]
     since: Option<String>,
     /// Until when, RFC 3339; now when not given.
     #[arg(long)]
     until: Option<chrono::DateTime<chrono::Utc>>,
     /// One row per agent, model, provider, project, hour, card (the board card held) or role.
+    #[arg(help = "Group totals by this field", long_help)]
     #[arg(long, default_value = "agent", value_parser = ["agent", "model", "provider", "project", "hour", "card", "role"])]
     by: String,
     /// The report as JSON, as the daemon answered it.
@@ -2367,26 +2820,32 @@ struct ReconnectArgs {
     agent: String,
     /// Keep the reconnected session running in the background and print its id,
     /// instead of opening or attaching to its terminal here.
+    #[arg(help = "Keep the session running in the background", long_help)]
     #[arg(long)]
     detach: bool,
     /// The Claude Code executable when it is not on PATH as `claude`.
+    #[arg(help = "Path to the Claude Code executable", long_help)]
     #[arg(long, value_name = "PATH")]
     claude: Option<PathBuf>,
     /// The Codex executable when it is not on PATH as `codex`.
+    #[arg(help = "Path to the Codex executable", long_help)]
     #[arg(long, value_name = "PATH")]
     codex: Option<PathBuf>,
     /// The Antigravity CLI executable when it is not on PATH as `agy`.
+    #[arg(help = "Path to the Antigravity CLI executable", long_help)]
     #[arg(long, value_name = "PATH")]
     agy: Option<PathBuf>,
 }
 
 #[derive(Args)]
 struct RoleArgs {
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     /// Agent id, name or unique prefix (defaults to this session; omitted interactively opens the picker).
+    #[arg(help = "Agent name, ID or unique prefix", long_help)]
     agent: Option<String>,
     /// The roles it holds from now on, from its project's palette
     /// (`agentdocker roles`): `reviewer`, or `reviewer tester`.
+    #[arg(help = "Roles the agent will hold", long_help)]
     #[arg(conflicts_with_all = ["clear", "add", "remove"])]
     roles: Vec<String>,
     /// Give it this role as well; repeat for several.
@@ -2409,26 +2868,30 @@ struct ContestArgs {
 #[derive(Subcommand)]
 enum ContestCommand {
     /// Announce a task and fix the measure that ranks the attempts.
+    #[command(about = "Set a task and choose how to rank attempts", long_about)]
     Open {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         /// What everyone is attempting.
         task: String,
         /// What is compared: `seconds` (how long each entry's own
         /// validation took, as the daemon timed it — nobody reports it)
         /// or any other name, which entrants report themselves.
+        #[arg(help = "How to rank attempts", long_help)]
         #[arg(long, default_value = "seconds")]
         measure: String,
         /// More is better, rather than less.
         #[arg(long)]
         higher_is_better: bool,
         /// Differences smaller than this are ties for review to settle.
+        #[arg(help = "Differences below this count as ties", long_help)]
         #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         noise: f64,
         /// Other entrants; more may join while it is open.
         #[arg(long)]
         entrant: Vec<String>,
         /// Project to open it in; defaults to the opener's own.
+        #[arg(help = "Project to hold the contest in", long_help)]
         #[arg(long, value_name = "ID|PATH")]
         project: Option<String>,
         /// Do not open a channel for the entrants.
@@ -2437,21 +2900,24 @@ enum ContestCommand {
     },
     /// Join an open contest.
     Enter {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         contest: String,
     },
     /// Submit an attempt: the validation that says it works, and — for a
     /// reported measure — the number it scored.
+    #[command(about = "Submit a validated attempt", long_about)]
     Submit {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         contest: String,
         /// A passing validation of your own, from `agentdocker validate`.
+        #[arg(help = "Your passing validation", long_help)]
         validation: String,
         /// The score, for a contest ranked by a reported measure. A
         /// measure can legitimately be negative — a delta, a margin —
         /// so a leading minus is a number here, not another flag.
+        #[arg(help = "Score for this attempt", long_help)]
         #[arg(long, allow_negative_numbers = true)]
         score: Option<f64>,
     },
@@ -2459,17 +2925,20 @@ enum ContestCommand {
     Show { contest: String },
     /// Declare the answer. Without `--winner` the ranking decides, which
     /// it can only do when the metric actually separated the entries.
+    #[command(about = "Choose a winner and close the contest", long_about)]
     Close {
-        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+        #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
         agent: String,
         contest: String,
         /// Who won. Omit it to let the ranking decide, which it can only
         /// do when the entries are further apart than the noise floor.
+        #[arg(help = "Winner to choose instead of using the ranking", long_help)]
         #[arg(long)]
         winner: Option<String>,
         /// Why, in a sentence. It goes to the channel and the journal,
         /// which is where anyone reads back what was decided and on what
         /// grounds.
+        #[arg(help = "Reason to give the channel", long_help)]
         #[arg(long)]
         resolution: Option<String>,
     },
@@ -2478,35 +2947,43 @@ enum ContestCommand {
 #[derive(Args)]
 struct ClaimArgs {
     /// Agent id, name or unique prefix (defaults to this session).
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent name, ID or unique prefix", long_help)]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     agent: Option<String>,
     /// `kind:value`. A bare path becomes `path:<absolute>`; it need not exist yet.
+    #[arg(help = "Resource name or path", long_help)]
     resource: String,
     /// Allow other shared holders; blocks exclusive ones.
+    #[arg(help = "Allow other shared holders", long_help)]
     #[arg(long)]
     shared: bool,
     /// Seconds until the lease expires unless renewed.
     #[arg(long, default_value_t = DEFAULT_LEASE_TTL_SECS)]
     ttl: u64,
     /// What you are doing with it, for other agents to read.
+    #[arg(help = "What the resource is needed for", long_help)]
     #[arg(long)]
     note: Option<String>,
     /// Seconds to wait for the resource to free up instead of failing at once.
+    #[arg(help = "Seconds to wait for the resource", long_help)]
     #[arg(long, default_value_t = 0)]
     wait: u64,
     /// Your place in the wait queue, from -9 to 9: higher is served first,
     /// the oldest first among equals. A ring of waits is broken at the
     /// lowest, so a high priority can keep a low one waiting.
+    #[arg(help = "Priority in the wait queue", long_help)]
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     priority: i8,
     /// How much of a `quota:` resource to take. A quota is spent rather
     /// than occupied, so several agents hold one at once and what
     /// decides is whether the sum fits its capacity.
+    #[arg(help = "Amount of quota to take", long_help)]
     #[arg(long)]
     amount: Option<u64>,
     /// Who inside this session takes it, where the session runs several
     /// agents in one process (a Claude Code in-process teammate's id):
     /// kept on the lease and named in a refusal.
+    #[arg(help = "Teammate claiming the lease", long_help)]
     #[arg(long)]
     actor: Option<String>,
     /// Only a new lease will do: one you already hold is in the way like
@@ -2514,6 +2991,7 @@ struct ClaimArgs {
     /// time may use (the machine's build slot): a second worker claiming
     /// as the same agent then waits, with `--wait`, or is refused,
     /// instead of being told it holds what the first one holds.
+    #[arg(help = "Require a new lease", long_help)]
     #[arg(long)]
     fresh: bool,
 }
@@ -5845,7 +6323,7 @@ async fn run() -> Result<()> {
                 let Some(reason) = args.reason else {
                     bail!("give a reason, or --lift or --list");
                 };
-                if let Response::Pause { pause } = client
+                if let Response::Pause { pause, readiness } = client
                     .call(&Request::Pause {
                         from,
                         project,
@@ -5858,6 +6336,9 @@ async fn run() -> Result<()> {
                         "Paused: {}. Agents take no new leases until `agentdocker pause --project {} --lift`.",
                         pause.reason, pause.project
                     );
+                    if let Some(readiness) = &readiness {
+                        format::send_readiness(readiness);
+                    }
                 }
             }
         }

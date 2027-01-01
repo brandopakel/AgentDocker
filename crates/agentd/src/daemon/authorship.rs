@@ -852,9 +852,9 @@ impl Daemon {
             return unreadable(&state);
         };
         let deadline = std::time::Instant::now() + UNRECEIPTED_BUDGET;
-        let unreceipted = match state.store_read("authorship coverage", |store| {
-            store.bounded_snapshot(deadline, |_| {
-                store.unreceipted(&project, &full, UNRECEIPTED_LOOK)
+        let unreceipted = match state.store_read_with_hooks("authorship coverage", |store| {
+            store.bounded_snapshot(deadline, |snapshot| {
+                snapshot.unreceipted(&project, &full, UNRECEIPTED_LOOK)
             })
         }) {
             Some(Ok(count)) if count >= UNRECEIPTED_LOOK => Unreceipted::AtLeast { count },

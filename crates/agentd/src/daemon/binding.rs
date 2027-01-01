@@ -465,6 +465,7 @@ impl State {
             == Persisted::Committed
         {
             *self.registry.get_mut(id).expect("resolved agent") = record;
+            self.clear_settled_missed_delivery(id, now);
         }
     }
 
@@ -3195,6 +3196,420 @@ mod tests {
             assert_eq!(delivery.received.is_some(), native);
             assert!(delivery.retained.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_retained_lifecycle_pause_behind_older_chats_is_accepted_as_the_pending_head() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let Response::Agent { agent: person } = daemon
+            .handle(Request::Me {
+                workdir: Some(project.clone()),
+            })
+            .await
+        else {
+            panic!("me")
+        };
+        let mut spec = AgentSpec {
+            name: "receiver".into(),
+            runtime: "codex".into(),
+            workdir: Some(project.clone()),
+            ..Default::default()
+        };
+        spec.labels.insert("session_id".into(), "sess-pause".into());
+        let Response::Agent { agent: receiver } = daemon
+            .handle(Request::Register {
+                spec,
+                pid: Some(std::process::id()),
+                session: None,
+            })
+            .await
+        else {
+            panic!("register receiver")
+        };
+        let first = peer(&daemon, "first").await;
+        let second = peer(&daemon, "second").await;
+        assert!(matches!(
+            daemon
+                .handle(bind(&receiver, "sess-pause", me(), TOKEN))
+                .await,
+            Response::InputBound { .. }
+        ));
+
+        let chat_one = send(&daemon, &first, &receiver, "chat one").await;
+        let chat_two = send(&daemon, &second, &receiver, "chat two").await;
+        let chat_three = send(&daemon, &second, &receiver, "chat three").await;
+        assert!(matches!(
+            daemon
+                .handle(Request::Pause {
+                    from: agentdocker_core::HUMAN.into(),
+                    project: Some(project.display().to_string()),
+                    reason: "hold work".into(),
+                })
+                .await,
+            Response::Pause { .. }
+        ));
+
+        let pause_id = {
+            let state = lock(&daemon.state);
+            let raw: Vec<_> = state.inboxes[&receiver.id]
+                .iter()
+                .map(|m| (m.kind.clone(), m.id.clone()))
+                .collect();
+            assert_eq!(raw.len(), 4);
+            assert_eq!(raw[0], ("chat".into(), chat_one.clone()));
+            assert_eq!(raw[1], ("chat".into(), chat_two.clone()));
+            assert_eq!(raw[2], ("chat".into(), chat_three.clone()));
+            assert_eq!(raw[3].0, "pause");
+            raw[3].1.clone()
+        };
+
+        let birth = receiver.process_started_at.unwrap();
+        let base_at = Utc::now() - chrono::Duration::seconds(5);
+        let mut step = 0_i64;
+        let mut report = |report| {
+            step += 1;
+            Request::ReportInput {
+                agent: receiver.id.to_string(),
+                process_started_at: birth,
+                observed_at: base_at + chrono::Duration::milliseconds(step),
+                report,
+                token: Some(TOKEN.into()),
+            }
+        };
+
+        // Neither the ordered head (`pause_id`) nor the first deliverable
+        // ordinary message (`chat_one`): must be refused as `Invalid`.
+        for non_head in [&chat_two, &chat_three] {
+            assert!(matches!(
+                daemon
+                    .handle(report(InputReport::Paused {
+                        reason: "provider unloaded".into(),
+                        retained: Some(non_head.clone()),
+                    }))
+                    .await,
+                Response::Error {
+                    code: ErrorCode::Invalid,
+                    ..
+                }
+            ));
+        }
+
+        // Reverse race: `chat_one` was already offered (`HookOffered`) before
+        // `pause` arrived and moved ahead of it in `order_inbox_for_read`.
+        // Reporting `Paused { retained: Some(chat_one) }` must still succeed.
+        let accepted_ordinary = daemon
+            .handle(report(InputReport::Paused {
+                reason: "provider unloaded after offering chat_one".into(),
+                retained: Some(chat_one.clone()),
+            }))
+            .await;
+        assert!(
+            matches!(accepted_ordinary, Response::Ok),
+            "{accepted_ordinary:?}"
+        );
+        {
+            let state = lock(&daemon.state);
+            let delivery = state
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .input_delivery
+                .as_ref()
+                .unwrap();
+            assert!(delivery.paused);
+            let retained = delivery.retained_for(Some(birth)).unwrap();
+            assert_eq!(retained.message, chat_one);
+            assert_eq!(retained.from, first.id.to_string());
+        }
+        assert!(matches!(
+            daemon
+                .handle(Request::ProviderInbox {
+                    agent: receiver.id.to_string(),
+                    acknowledge: vec![chat_one],
+                    token: Some(TOKEN.into()),
+                })
+                .await,
+            Response::InputBatch { .. }
+        ));
+        assert!(matches!(
+            daemon.handle(report(InputReport::Ready)).await,
+            Response::Ok
+        ));
+
+        // Now `[pause_id, chat_two, chat_three]` remain: `chat_three` is still
+        // rejected, while retaining the lifecycle-ordered `pause_id` head
+        // succeeds and records provider-paused delivery state.
+        assert!(matches!(
+            daemon
+                .handle(report(InputReport::Paused {
+                    reason: "provider unloaded".into(),
+                    retained: Some(chat_three),
+                }))
+                .await,
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
+        let accepted = daemon
+            .handle(report(InputReport::Paused {
+                reason: "provider unloaded".into(),
+                retained: Some(pause_id.clone()),
+            }))
+            .await;
+        assert!(matches!(accepted, Response::Ok), "{accepted:?}");
+        {
+            let state = lock(&daemon.state);
+            let delivery = state
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .input_delivery
+                .as_ref()
+                .unwrap();
+            assert!(delivery.paused);
+            let retained = delivery.retained_for(Some(birth)).unwrap();
+            assert_eq!(retained.message, pause_id);
+            assert_eq!(retained.from, person.id.to_string());
+        }
+
+        // After the retained `pause` is acknowledged and cleared, `chat_two`
+        // becomes the pending head again.
+        assert!(matches!(
+            daemon
+                .handle(Request::ProviderInbox {
+                    agent: receiver.id.to_string(),
+                    acknowledge: vec![pause_id],
+                    token: Some(TOKEN.into()),
+                })
+                .await,
+            Response::InputBatch { .. }
+        ));
+        assert!(matches!(
+            daemon.handle(report(InputReport::Ready)).await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            daemon
+                .handle(report(InputReport::Paused {
+                    reason: "provider unloaded again".into(),
+                    retained: Some(chat_two),
+                }))
+                .await,
+            Response::Ok
+        ));
+    }
+
+    #[tokio::test]
+    async fn input_report_offered_suppresses_missed_boundary_until_receipt_or_pause() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        assert!(matches!(
+            daemon
+                .handle(Request::Me {
+                    workdir: Some(project.clone()),
+                })
+                .await,
+            Response::Agent { .. }
+        ));
+        let mut spec = AgentSpec {
+            name: "receiver".into(),
+            runtime: "codex".into(),
+            workdir: Some(project.clone()),
+            ..Default::default()
+        };
+        spec.labels.insert("session_id".into(), "sess-offer".into());
+        let Response::Agent { agent: receiver } = daemon
+            .handle(Request::Register {
+                spec,
+                pid: Some(std::process::id()),
+                session: None,
+            })
+            .await
+        else {
+            panic!("register receiver")
+        };
+        let first = peer(&daemon, "first").await;
+        let second = peer(&daemon, "second").await;
+        assert!(matches!(
+            daemon
+                .handle(bind(&receiver, "sess-offer", me(), TOKEN))
+                .await,
+            Response::InputBound { .. }
+        ));
+
+        let _chat_one = send(&daemon, &first, &receiver, "chat one").await;
+        let chat_two = send(&daemon, &second, &receiver, "chat two").await;
+        assert!(matches!(
+            daemon
+                .handle(Request::Pause {
+                    from: agentdocker_core::HUMAN.into(),
+                    project: Some(project.display().to_string()),
+                    reason: "hold work".into(),
+                })
+                .await,
+            Response::Pause { .. }
+        ));
+        let pause_id = lock(&daemon.state).inboxes[&receiver.id]
+            .iter()
+            .find(|m| m.kind == "pause")
+            .unwrap()
+            .id
+            .clone();
+
+        let birth = receiver.process_started_at.unwrap();
+        let base_at = Utc::now() - chrono::Duration::seconds(5);
+        let mut step = 0_i64;
+        let mut report = |report| {
+            step += 1;
+            Request::ReportInput {
+                agent: receiver.id.to_string(),
+                process_started_at: birth,
+                observed_at: base_at + chrono::Duration::milliseconds(step),
+                report,
+                token: Some(TOKEN.into()),
+            }
+        };
+
+        // Non-head message cannot be marked offered.
+        assert!(matches!(
+            daemon
+                .handle(report(InputReport::Offered { message: chat_two }))
+                .await,
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
+
+        // First miss `pause_id` on one boundary, then mark it offered: the
+        // missed boundary clears immediately and subsequent pre-receipt
+        // `Working` reports do not re-count `pause_id` as missed.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            daemon
+                .handle(Request::ReportActivity {
+                    agent: receiver.id.to_string(),
+                    observation: agentdocker_core::ActivityObservation {
+                        activity: agentdocker_core::ReportedActivity::Working,
+                        observed_at: Utc::now(),
+                        reason: None,
+                        detail: None,
+                        source: None,
+                        evidence: None,
+                        tool: None,
+                        turn_end: None,
+                    },
+                })
+                .await,
+            Response::Ok
+        ));
+        assert_eq!(
+            lock(&daemon.state)
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .missed_delivery
+                .as_ref()
+                .map(|m| (&m.message, m.consecutive)),
+            Some((&pause_id, 1))
+        );
+
+        let accepted = daemon
+            .handle(report(InputReport::Offered {
+                message: pause_id.clone(),
+            }))
+            .await;
+        assert!(matches!(accepted, Response::Ok), "{accepted:?}");
+        {
+            let state = lock(&daemon.state);
+            let rec = state.registry.get(&receiver.id).unwrap();
+            assert!(
+                rec.missed_delivery.is_none(),
+                "InputReport::Offered must clear missed_delivery for that head"
+            );
+            assert_eq!(
+                rec.offered_input.as_ref().map(|o| &o.message),
+                Some(&pause_id)
+            );
+        }
+
+        // Remove the older chats so only the offered `pause_id` sits queued,
+        // then report Working again before any InputReport::Received lands:
+        // `pause_id` must NOT be counted as missed.
+        let non_pause: Vec<_> = lock(&daemon.state).inboxes[&receiver.id]
+            .iter()
+            .filter(|m| m.id != pause_id)
+            .map(|m| m.id.clone())
+            .collect();
+        assert!(matches!(
+            daemon
+                .handle(Request::ProviderInbox {
+                    agent: receiver.id.to_string(),
+                    acknowledge: non_pause,
+                    token: Some(TOKEN.into()),
+                })
+                .await,
+            Response::InputBatch { .. }
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            daemon
+                .handle(Request::ReportActivity {
+                    agent: receiver.id.to_string(),
+                    observation: agentdocker_core::ActivityObservation {
+                        activity: agentdocker_core::ReportedActivity::Working,
+                        observed_at: Utc::now(),
+                        reason: None,
+                        detail: None,
+                        source: None,
+                        evidence: None,
+                        tool: None,
+                        turn_end: None,
+                    },
+                })
+                .await,
+            Response::Ok
+        ));
+        assert!(
+            lock(&daemon.state)
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .missed_delivery
+                .is_none(),
+            "pre-receipt Working boundary must not count offered pause as missed"
+        );
+
+        // Receipt clears `offered_input`.
+        assert!(matches!(
+            daemon
+                .handle(report(InputReport::Received {
+                    input: agentdocker_core::ReceivedInput {
+                        messages: vec![pause_id],
+                        receipt: agentdocker_core::InputReceipt::Codex {
+                            thread: "sess-offer".into(),
+                            turn: "turn-1".into(),
+                            item: "item-1".into(),
+                        },
+                    },
+                }))
+                .await,
+            Response::Ok
+        ));
+        assert!(
+            lock(&daemon.state)
+                .registry
+                .get(&receiver.id)
+                .unwrap()
+                .offered_input
+                .is_none()
+        );
     }
 
     /// A controller binds once, binds again as a no-op, reads the queue

@@ -54,7 +54,7 @@ def release_files(tag):
         archives.add(f"agentdocker-desktop-{target}{suffix}")
     return (archives | {name + ".sha256" for name in archives}
             | {f"manifest-{target}.json" for target in TARGETS}
-            | {feed_name(tag), "agentdocker.rb", "agentdocker-app.rb"})
+            | {feed_name(tag), "agentdocker.rb"})
 
 
 def check_assets(tag, directory=None, draft=None):
@@ -89,12 +89,12 @@ def publication(tag, latest):
     return tuple(map(int, requested.split("."))) > tuple(map(int, previous.split(".")))
 
 
-def signing_config(environment, required):
+def signing_config(environment):
     values = {key: environment.get(key, "") for key in SIGNING_ENV}
     # An empty export password is valid, but the variable must be supplied.
     present = [bool(values[key]) if key != "MACOS_CERTIFICATE_PASSWORD"
                else key in environment for key in SIGNING_ENV]
-    if not any(values.values()) and not required:
+    if not any(values.values()):
         return None
     if not all(present):
         raise ValueError("Mac releases need all signing/notary variables; see docs/DISTRIBUTION-SETUP.md")
@@ -121,8 +121,8 @@ def credential_command(*arguments):
 
 
 @contextmanager
-def signing(environment, required):
-    configuration = signing_config(environment, required)
+def signing(environment):
+    configuration = signing_config(environment)
     if configuration is None:
         yield []
         return
@@ -187,8 +187,9 @@ def prepare(native_manifest, output, tag, environment=None):
         arguments = ["--binary-dir", build["binary_directory"], "--output", str(payload),
                      "--version", requested, "--source", build["source_commit"], "--target", target]
         if target.endswith("apple-darwin"):
-            with signing(environment, required=not preview(tag)) as flags:
-                info = packager.package(packager.parser().parse_args([*arguments, *flags]))
+            with signing(environment) as flags:
+                args = packager.parser().parse_args([*arguments, *flags])
+                info = packager.package(args, stable=not preview(tag))
         else:
             info = packager.package(packager.parser().parse_args(arguments))
         # Run feed policy before exposing any completed release assets.

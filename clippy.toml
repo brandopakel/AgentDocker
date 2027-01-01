@@ -1,0 +1,3 @@
+# Keep suggestions at the previous minimum until the post-release
+# rewrite in AD-324. Cargo uses the rust-version in each manifest.
+msrv = "1.87.0"

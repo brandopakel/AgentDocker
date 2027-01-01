@@ -968,16 +968,16 @@ mod tests {
     /// hold: exactly, by a unique prefix, or ambiguous between two.
     #[test]
     fn a_project_is_found_among_receipts_by_seeks_not_scans() {
-        let store = Store::in_memory().unwrap();
-        let keep = |project: &str, n: u32| {
+        let mut store = Store::in_memory().unwrap();
+        let keep = |store: &Store, project: &str, n: u32| {
             let mut kept = authored("a", "refs/heads/x", &commit(n), Witness::Hook);
             kept.project = ProjectId::from(project);
             store.record_authorship(&kept, 0).unwrap();
         };
-        keep("abc111", 1);
-        keep("abc222", 2);
-        keep("def333", 3);
-        let work = |selector: &str| {
+        keep(&store, "abc111", 1);
+        keep(&store, "abc222", 2);
+        keep(&store, "def333", 3);
+        let work = |store: &mut Store, selector: &str| {
             let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let counted = std::sync::Arc::clone(&steps);
             store
@@ -1000,15 +1000,15 @@ mod tests {
         let names = |found: Vec<ProjectId>| -> Vec<String> {
             found.iter().map(|p| p.as_str().to_owned()).collect()
         };
-        assert_eq!(names(work("abc111").0), vec!["abc111"]);
-        assert_eq!(names(work("de").0), vec!["def333"]);
-        assert_eq!(names(work("abc").0), vec!["abc111", "abc222"]);
-        assert!(work("zzz").0.is_empty());
-        let (_, before) = work("de");
+        assert_eq!(names(work(&mut store, "abc111").0), vec!["abc111"]);
+        assert_eq!(names(work(&mut store, "de").0), vec!["def333"]);
+        assert_eq!(names(work(&mut store, "abc").0), vec!["abc111", "abc222"]);
+        assert!(work(&mut store, "zzz").0.is_empty());
+        let (_, before) = work(&mut store, "de");
         for n in 0..3_000 {
-            keep(&format!("abc{n:04}x"), 10 + n);
+            keep(&store, &format!("abc{n:04}x"), 10 + n);
         }
-        let (found, after) = work("de");
+        let (found, after) = work(&mut store, "de");
         assert_eq!(names(found), vec!["def333"]);
         assert!(after <= before + 20, "{before} steps, then {after}");
     }

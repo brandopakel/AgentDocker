@@ -518,7 +518,7 @@ def windows(args, stage, info):
     return app, archive, app
 
 
-def package(args, expected_build=None):
+def package(args, expected_build=None, *, stable=False):
     provenance = validate_inputs(args)
     # Callers that retained build_native's stdout must not silently substitute a
     # different directory manifest with the same commit/version/target.
@@ -534,6 +534,12 @@ def package(args, expected_build=None):
     with tempfile.TemporaryDirectory(prefix=".agentdocker-package-", dir=args.output.parent) as scratch:
         stage = Path(scratch)
         info = metadata(args)
+        # Set the policy before the app's build.json is written and signed.
+        # Local builds stay previews even if their version has no suffix.
+        if stable and args.target.endswith("apple-darwin") and info["signing"] == "local-preview":
+            if provenance["source_dirty"] is not False or "-" in args.version:
+                raise ValueError("stable Mac packages require clean, stable source")
+            info["signing"] = "ad-hoc"
         info.update({key: provenance[key] for key in ["source_tree", "source_input_sha256", "source_dirty", "state_schema"]})
         info["installation_lock"] = provenance.get("installation_lock", 0)
         info["launcher_redirect"] = provenance.get("launcher_redirect", 0)

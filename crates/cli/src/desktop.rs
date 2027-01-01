@@ -160,6 +160,7 @@ fn stable_executable(executable: &Path) -> Result<PathBuf> {
 #[derive(Args)]
 pub struct DesktopArgs {
     /// Base for per-user installation (default: your home, or LOCALAPPDATA on Windows). A trial prefix keeps all launchers and versions beneath it.
+    #[arg(help = "Directory for the user installation", long_help)]
     #[arg(long, global = true)]
     prefix: Option<PathBuf>,
     #[command(subcommand)]
@@ -169,32 +170,44 @@ pub struct DesktopArgs {
 #[derive(Subcommand)]
 enum DesktopCommand {
     /// Inspect an app/package and install it for the next launch.
+    #[command(about = "Check and install a package for the next launch", long_about)]
     Install {
         /// Extracted desktop package or Mac application bundle.
+        #[arg(help = "Extracted package or Mac app", long_help)]
         #[arg(long)]
         from: PathBuf,
         /// Print the installation paths and changes without writing anything.
+        #[arg(help = "Show the proposed installation changes", long_help)]
         #[arg(long)]
         preview: bool,
-        /// Permit an ad-hoc-signed Mac preview; public installs require Gatekeeper acceptance.
+        /// Allow a Mac app with an ad hoc signature. This skips the Gatekeeper
+        /// assessment. The app’s signature is still checked.
+        #[arg(help = "Allow an ad hoc signed Mac app", long_help)]
         #[arg(long)]
         local_preview: bool,
         /// Refuse a different payload than the reviewed SHA-256 release ID.
+        #[arg(help = "Require the reviewed release", long_help)]
         #[arg(long)]
         expect_release: Option<String>,
         /// Refuse a changed active installation (use "none" for a first install).
+        #[arg(help = "Require the expected active installation", long_help)]
         #[arg(long)]
         expect_current: Option<String>,
     },
     /// Activate the previous retained version, only with a compatible state schema.
+    #[command(about = "Switch to the previous compatible version", long_about)]
     Rollback {
         /// Print the rollback paths and changes without writing anything.
+        #[arg(help = "Show the proposed rollback", long_help)]
         #[arg(long)]
         preview: bool,
-        /// Permit an ad-hoc-signed Mac preview; public installs require Gatekeeper acceptance.
+        /// Allow a Mac app with an ad hoc signature. This skips the Gatekeeper
+        /// assessment. The app’s signature is still checked.
+        #[arg(help = "Allow an ad hoc signed Mac app", long_help)]
         #[arg(long)]
         local_preview: bool,
         /// Refuse a different payload than the reviewed SHA-256 release ID.
+        #[arg(help = "Require the reviewed release", long_help)]
         #[arg(long)]
         expect_release: Option<String>,
         /// Refuse a changed active installation.
@@ -202,53 +215,74 @@ enum DesktopCommand {
         expect_current: Option<String>,
     },
     /// Remove owned launchers and deactivate this installation; preserve running sessions and settings unless `--purge` is given. Refused while a tool is still wired (`setup --remove`) or repositories still hold footprints (`repo clean`).
+    #[command(
+        about = "Remove the launchers and deactivate this installation",
+        long_about
+    )]
     Uninstall {
         /// Print the removal plan without changing the installation.
+        #[arg(help = "Show what would be removed", long_help)]
         #[arg(long)]
         preview: bool,
         /// Remove the entire desktop store, all owned links and services, temporary files, and verified AgentDocker state home. Requires `--preview` first, then `--expect-plan <plan_id>`.
+        #[arg(help = "Remove the entire desktop installation", long_help)]
         #[arg(long)]
         purge: bool,
         /// Uninstall with the tools still wired: their hooks and MCP entries then name a program that is gone, until this is installed again or they are taken out by hand.
+        #[arg(help = "Leave tool configuration in place", long_help)]
         #[arg(long)]
         keep_setup: bool,
         /// Uninstall while repositories still hold AgentDocker footprints (witness hooks, info/exclude rules, worktrees). Under `--purge`, the `<home>/repos/` ledgers are still removed so kept footprints must be removed by hand later.
+        #[arg(help = "Leave repository files in place", long_help)]
         #[arg(long)]
         keep_repos: bool,
         /// Refuse changes since the reviewed maintenance plan (required for `--purge` without `--preview`).
+        #[arg(help = "Require the reviewed maintenance plan", long_help)]
         #[arg(long)]
         expect_plan: Option<String>,
     },
     /// Remove unused retained versions, keeping the active and rollback versions.
+    #[command(about = "Remove unused versions", long_about)]
     Prune {
         /// Keep this many additional inactive versions, newest first.
+        #[arg(help = "Extra inactive versions to keep", long_help)]
         #[arg(long, default_value_t = 0)]
         keep: usize,
         /// Print the retention plan without removing any versions.
+        #[arg(help = "Show which versions would be kept", long_help)]
         #[arg(long)]
         preview: bool,
         /// Refuse changes since the reviewed maintenance plan.
+        #[arg(help = "Require the reviewed maintenance plan", long_help)]
         #[arg(long)]
         expect_plan: Option<String>,
     },
     /// Show the active and previous retained versions without starting the daemon.
+    #[command(about = "Show the active and previous versions", long_about)]
     Status,
     /// Check the published download feed and, unless --check, download, verify and preview the newer release; --apply installs it for the next launch.
+    #[command(about = "Check for updates and preview or apply a release", long_about)]
     Update {
         /// Feed URL (https://, or file:// with --local-preview), or AGENTDOCKER_UPDATE_FEED. Without it: the latest stable release's feed, plus the preview channel when this installation is a prerelease or --local-preview is given; the newest release wins.
-        #[arg(long, env = update::FEED_ENV)]
+        #[arg(help = "Update feed URL", long_help)]
+        #[arg(long, env = update::FEED_ENV, hide_env_values = true)]
         feed: Option<String>,
         /// Only report whether a newer release exists; download nothing.
+        #[arg(help = "Only check for a newer release", long_help)]
         #[arg(long, conflicts_with = "apply")]
         check: bool,
         /// Install the verified release for the next launch instead of previewing it.
+        #[arg(help = "Install the verified release for next launch", long_help)]
         #[arg(long)]
         apply: bool,
-        /// Permit an ad-hoc-signed Mac preview and preview feeds; public updates require Gatekeeper acceptance.
+        /// Allow local files, preview feeds and Mac apps with an ad hoc signature.
+        /// Updates from the official stable feed do not need this flag.
+        #[arg(help = "Allow local previews and preview feeds", long_help)]
         #[arg(long)]
         local_preview: bool,
         /// Socket of the agentd daemon, asked only whether agents are live; never started.
-        #[arg(long, env = "AGENTDOCKER_SOCKET")]
+        #[arg(help = "Daemon socket", long_help)]
+        #[arg(long, env = "AGENTDOCKER_SOCKET", hide_env_values = true)]
         socket: Option<PathBuf>,
     },
 }
@@ -1395,6 +1429,14 @@ fn checked_command(argv: &[String], timeout: Duration) -> Result<()> {
 }
 
 fn inspect(source: &Path, local_preview: bool) -> Result<(PathBuf, Release)> {
+    inspect_with_signing(source, local_preview, None)
+}
+
+fn inspect_with_signing(
+    source: &Path,
+    allow_ad_hoc: bool,
+    expected_signing: Option<&str>,
+) -> Result<(PathBuf, Release)> {
     let source = source
         .canonicalize()
         .context("desktop source does not exist")?;
@@ -1433,6 +1475,12 @@ fn inspect(source: &Path, local_preview: bool) -> Result<(PathBuf, Release)> {
         value["format"] == 1 && value["product"] == "agentdocker",
         "unknown desktop artifact format"
     );
+    if let Some(signing) = expected_signing {
+        ensure!(
+            value["signing"] == signing,
+            "the Mac app's signing policy does not match the feed; nothing installed"
+        );
+    }
     let target = value["target"].as_str().context("missing desktop target")?;
     let compatible = if cfg!(target_os = "macos") {
         target == "universal-apple-darwin"
@@ -1491,7 +1539,7 @@ fn inspect(source: &Path, local_preview: bool) -> Result<(PathBuf, Release)> {
             ],
             Duration::from_secs(60),
         )?;
-        if !local_preview {
+        if !allow_ad_hoc {
             checked_command(
                 &[
                     "/usr/sbin/spctl".into(),

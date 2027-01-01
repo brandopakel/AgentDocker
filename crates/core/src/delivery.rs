@@ -108,9 +108,12 @@ impl State {
             Readiness::Unreachable => Self::Unreachable,
             Readiness::AwaitsCheckIn => Self::WaitsForCheckIn,
             Readiness::AwaitsChannelConsent => Self::WaitingForConsent,
-            Readiness::WaitsForPrompt | Readiness::AwaitsFirstPrompt | Readiness::StandbyEnded => {
-                Self::WaitingForPrompt
-            }
+            Readiness::WaitsForPrompt
+            | Readiness::AwaitsFirstPrompt
+            | Readiness::StandbyEnded
+            | Readiness::PauseUnreached
+            | Readiness::ResumeUnreached
+            | Readiness::WaitingTurnEnd => Self::WaitingForPrompt,
             Readiness::Ready { .. } | Readiness::StandingBy => Self::WaitingToTake,
             Readiness::HeldForTyping => Self::HeldForTyping,
             Readiness::HeldForDraft => Self::HeldForDraft,

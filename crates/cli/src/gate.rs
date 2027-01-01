@@ -38,15 +38,18 @@ const MAX_THREAD_PAGES: usize = 20;
 #[derive(clap::Args, Debug)]
 pub struct VerdictArgs {
     /// Reviewer; defaults to this agent's identity, or `user` in a human terminal.
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent giving the review", long_help)]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     agent: Option<String>,
     /// The branch reviewed.
     #[arg(required_unless_present = "supersede")]
     branch: Option<String>,
     /// A commit in the selected repository, by full ID or Git revision.
+    #[arg(help = "Full commit ID to review", long_help)]
     #[arg(long, required_unless_present = "supersede")]
     head: Option<String>,
     /// The commit an earlier review read, when you read only what came after it.
+    #[arg(help = "Commit reviewed previously", long_help)]
     #[arg(long)]
     from: Option<String>,
     // One word is required unless a verdict is being set aside; the group
@@ -59,26 +62,32 @@ pub struct VerdictArgs {
         visible_alias = "approve"
     )]
     /// Good to land at this commit (no important finding).
+    #[arg(help = "Approve this commit", long_help)]
     pass: bool,
     #[arg(long, group = "word")]
     /// Not yet; say what to change in the note.
     changes: bool,
     #[arg(long, group = "word", visible_alias = "comment")]
     /// Read, and no verdict given: neither passes nor blocks.
+    #[arg(help = "Record a review without a verdict", long_help)]
     none: bool,
     /// Findings by severity, as `important,nit,pre-existing` counts (`0,1,0`). Absent, the verdict says its counts were not stated.
+    #[arg(help = "Counts of findings by severity", long_help)]
     #[arg(long, value_parser = parse_findings)]
     findings: Option<Findings>,
     /// When your review of this branch started (an RFC 3339 time, or a duration ago such as `90m` or `2h`): the window your model evidence is read in. Absent, the window is inferred and said so.
+    #[arg(help = "When the review began", long_help)]
     #[arg(long, value_parser = parse_since)]
     since: Option<chrono::DateTime<chrono::Utc>>,
     /// Project ID, prefix or path. Defaults to this checkout, then the agent's project outside Git.
+    #[arg(help = "Project ID, prefix or path", long_help)]
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// What you checked and what you found.
     note: Option<String>,
     /// Set a verdict aside by its id so it counts at no gate (the person only): the way
     /// out when a reviewer asked for changes and is gone.
+    #[arg(help = "Set aside a previous verdict by ID", long_help)]
     #[arg(
         long,
         value_name = "VERDICT",
@@ -99,26 +108,34 @@ pub struct VerdictArgs {
 #[derive(clap::Args, Debug)]
 pub struct GateArgs {
     /// Asker; defaults to this agent's identity, or `user` in a human terminal.
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent asking for the result", long_help)]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     agent: Option<String>,
     /// A pull request (`#402` or `402`, read with `gh`) or a branch.
+    #[arg(help = "Pull request number or branch name", long_help)]
     target: String,
     /// A commit in the selected repository. Omit to read the pull request's head or the branch's head on `origin`.
+    #[arg(help = "Commit to check", long_help)]
     #[arg(long)]
     head: Option<String>,
     /// Whose approvals count, besides the person's (default: `reviewer`).
+    #[arg(help = "Role whose approvals count", long_help)]
     #[arg(long)]
     role: Option<String>,
     /// Project ID, prefix or path. Defaults to this checkout, then the agent's project outside Git.
+    #[arg(help = "Project ID, prefix or path", long_help)]
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// Additional GitHub Actions check run required on a pull request's head (repeatable; adds to `.config/agentdocker/gate.toml` on the base branch, never replaces or waives it).
+    #[arg(help = "Require an additional GitHub Actions check", long_help)]
     #[arg(long = "require-check", value_name = "NAME")]
     require_check: Vec<String>,
     /// Fix forward only the named finished failed or cancelled target runs.
+    #[arg(help = "Target runs this change repairs", long_help)]
     #[arg(long, value_name="RUN-ID", value_delimiter=',', value_parser=clap::value_parser!(u64).range(1..), conflicts_with="head")]
     repair: Vec<u64>,
     /// Also set the answer as the `agentdocker/review` commit status on GitHub.
+    #[arg(help = "Publish the review result on GitHub", long_help)]
     #[arg(long)]
     publish: bool,
     /// Print the answer as JSON.
@@ -1249,11 +1266,14 @@ pub async fn verdict(client: &Client, args: VerdictArgs) -> Result<()> {
 #[derive(clap::Args, Debug)]
 pub struct VerdictsArgs {
     /// Asker; defaults to this agent's identity, or `user` in a human terminal.
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent asking for the result", long_help)]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     agent: Option<String>,
     /// A pull request (`#402` or `402`, read with `gh`) or a branch.
+    #[arg(help = "Pull request number or branch name", long_help)]
     target: String,
     /// Project ID, prefix or path. Defaults to this checkout, then the agent's project outside Git.
+    #[arg(help = "Project ID, prefix or path", long_help)]
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// Print the verdicts as JSON.
@@ -1319,14 +1339,18 @@ pub async fn verdicts(client: &Client, args: VerdictsArgs) -> Result<()> {
 #[derive(clap::Args, Debug)]
 pub struct AuthorshipArgs {
     /// Asker; defaults to this agent's identity, or `user` in a human terminal.
-    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID")]
+    #[arg(help = "Agent asking for the result", long_help)]
+    #[arg(long = "as", env = "AGENTDOCKER_AGENT_ID", hide_env_values = true)]
     agent: Option<String>,
     /// A pull request (`#402` or `402`, read with `gh`) or a branch.
+    #[arg(help = "Pull request number or branch name", long_help)]
     target: String,
     /// Project id, root or unique prefix (default: the asker's, or this checkout's).
+    #[arg(help = "Project ID, root or unique prefix", long_help)]
     #[arg(long, value_name = "ID|PATH")]
     project: Option<String>,
     /// Start after this receipt (the `next` a page printed).
+    #[arg(help = "Start after this receipt", long_help)]
     #[arg(long)]
     after: Option<u64>,
     /// At most this many receipts (up to 200).
@@ -2096,11 +2120,16 @@ mod tests {
     fn a_report_names_head_and_its_full_ref() {
         let tmp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
             let output = std::process::Command::new("git")
                 .args(["-c", "user.email=t@example.invalid", "-c", "user.name=T"])
                 .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
                 .args(args)
                 .current_dir(tmp.path())
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
             assert!(output.status.success(), "git {args:?}: {output:?}");

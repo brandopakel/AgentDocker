@@ -42,6 +42,27 @@ class UpdateFeed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             FEED.generate([manifest])
 
+    def test_stable_mac_requires_an_explicit_consistent_signing_policy(self):
+        path, archive = self.package("aarch64-apple-darwin", signing="ad-hoc")
+        entry = FEED.generate([path])["releases"][0]
+        self.assertEqual(entry["signing"], "ad-hoc")
+        self.assertIs(entry["notarized"], False)
+        original = json.loads(path.read_text())
+        for changes in ({"notarized": True}, {"notarized": 0}, {"notarized": None},
+                        {"signing": "developer-id"}, {"signing": "local-preview"},
+                        {"signing": "unknown"}, {"source_dirty": True}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                path.write_text(json.dumps({**original, **changes}))
+                FEED.generate([path])
+        for missing in ("signing", "notarized"):
+            path.write_text(json.dumps({k: v for k, v in original.items() if k != missing}))
+            with self.assertRaises(ValueError):
+                FEED.generate([path])
+        path.write_text(json.dumps(original))
+        archive.write_bytes(b"different bytes")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            FEED.generate([path])
+
     def test_preview_mac_cannot_enter_public_feed(self):
         manifest, _ = self.package("aarch64-apple-darwin", signing="local-preview", source_dirty=True)
         with self.assertRaises(ValueError):

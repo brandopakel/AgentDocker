@@ -40,6 +40,7 @@ const POLL: Duration = Duration::from_millis(500);
 #[derive(clap::Args)]
 pub struct Args {
     /// Resume this exact persisted Codex thread UUID instead of starting a fresh thread.
+    #[arg(help = "UUID of the Codex thread to resume", long_help)]
     #[arg(long)]
     resume: Option<uuid::Uuid>,
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]

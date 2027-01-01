@@ -580,6 +580,13 @@ pub enum InputReport {
     Received {
         input: ReceivedInput,
     },
+    /// The bound receiver offered this pending queue head to an active-turn
+    /// hook and is waiting for its exact provider receipt. Not a receipt;
+    /// keeps subsequent tool boundaries from miscounting the offered head as
+    /// missed until receipt, acknowledgement, or pause settles it.
+    Offered {
+        message: MessageId,
+    },
     Paused {
         reason: String,
         /// The receiver has reserved this head and cannot prove delivery.

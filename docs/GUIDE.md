@@ -85,15 +85,26 @@ the daemon inside it — through the app's own installer, so `agentdocker deskto
 update` and rollback work from the first install; on Linux, or with
 `AGENTDOCKER_INSTALL=cli`, it puts the two commands under `~/.local/bin`. A
 release that has no desktop archive falls back to the commands and says so.
-The stable macOS app is signed with a Developer ID and notarized by Apple.
-If macOS blocks a prerelease Mac app signed ad hoc, right-click it and choose
-**Open** once.
+Installed this way, AgentDocker opens on a Mac without a security prompt.
 
-To install the app and its commands with Homebrew, run
-`brew install --cask brandopakel/tap/agentdocker-app`. For the commands alone
-on macOS or Linux, run `brew install brandopakel/tap/agentdocker`.
+With Homebrew, use `brew install brandopakel/tap/agentdocker` for the commands
+on macOS or Linux; the Mac app comes with the installer above.
 
-For source installs, the CLI and daemon declare Rust 1.87 as their minimum
+**macOS:** a copy of the app downloaded in a browser is marked by macOS as
+downloaded and will not open until you allow it once in **System Settings →
+Privacy & Security → Open Anyway**, following
+[Apple's instructions](https://support.apple.com/102445). Company policy may
+prevent that exception. The installer and Homebrew are not affected.
+
+The release workflow attaches a build provenance attestation to every archive it
+publishes.
+`gh attestation verify <archive> --repo brandopakel/AgentDocker --signer-workflow brandopakel/AgentDocker/.github/workflows/release.yml`
+confirms that an archive was built from this repository by that workflow; an
+older archive without one fails the check. The SHA-256 file beside an archive is
+published from the same place as the archive, so it catches a damaged download,
+not a replaced one.
+
+For source installs, the CLI and daemon declare Rust 1.89 as their minimum
 and the desktop app declares Rust 1.95. The checkout pins its build toolchain
 in `rust-toolchain.toml`. To install the commands from a release, replace
 `<release-tag>` with its Git tag. Use `--rev <reviewed-commit>` in place of
@@ -984,7 +995,7 @@ and `Session ended` alone when a row cannot be brought back), a live-channel
 reopen command for a live session
 started outside AgentDocker's channel, `agentdocker setup <runtime>`
 first for a session nothing of which ever reached AgentDocker, a live Codex from Launch agent, waiting out a provider
-limit, reviewing a paused delivery, or the agent's own read of its inbox. `agentdocker reconnect` and
+limit, reviewing a paused delivery, ending a working session's turn with Esc, or the agent's own read of its inbox. `agentdocker reconnect` and
 **Reconnect here** start an ended session again; no fix resubmits the
 session's initial prompt, and once its receiver is back, queued delivery offers
 the same unacknowledged message again. Provider limits remain separate from receiver
@@ -1002,6 +1013,8 @@ submitting your text, and INPUT reads **Waiting for an unsent draft in its compo
 until you send or clear the draft.
 AgentDocker types no message into any other terminal or multiplexer pane:
 other sessions take messages through their provider's own input.
+
+A working session is offered what waits for it between its tool steps. If a pause or a resume is still waiting after one step, its INPUT reads **Pause did not reach this session** or **Resume did not reach this session**; if a message at least 30 seconds old is still waiting after three steps in a row, it reads **Messages waiting until its turn ends**. What waits is kept and arrives when the turn ends. To end the turn now, press Esc in the session's terminal; for a session AgentDocker started in the background, `agentdocker attach <name>` takes you to it first.
 
 To bring an ended Claude Code, Codex, or Antigravity CLI (macOS and Linux)
 session back under its own record — keeping its agent id, name, roles, queued
@@ -1056,7 +1069,7 @@ AgentDocker.
 | `task` | The board of work. `task create "Fix login" --acceptance "SSO works" --lane ready --priority high --size m --due YYYY-MM-DD --tag auth --blocked-by AD-7 --link pr:#<n>` files a card and prints its key (`AD-12`); `--parent`, `--description` and `--blocker "waiting on legal"` say more, and `--board` files it on another board. `task create-many cards.json` files up to 50 at once, all or none, each able to name another of the batch by its `ref` as its parent or in `--blocked-by`. `task pull --as <agent>` takes the next ready card (the first in the board's pull source, free and waiting on nothing; it says how many are held or waiting when there is none), `task pull AD-12 --as <agent>` that card, from any open lane when nobody holds it; either holds it as a `task:<id>` lease (four hours; `renew` extends it, an exit releases it; a card whose hold lapsed is taken over only with `--take-over-from <holder>`; a refused pull says what it found — `free`, `named`, `held`, `lapsed`, `ended` or `archived` — and the step past it). A card that waits on something off the board (`--blocker "waiting on legal"`) is not taken while it waits; when nobody holds it and what it waited on has happened, any agent of the project takes it with `task pull AD-12 --unblock "legal signed off"`, which clears the wait and keeps those words and what it waited on as a comment on the card and a line in the journal, so nobody has to remember who filed the card or wait for you to clear it. `task move AD-12 review --comment "ready for eyes"` moves it to a lane by slug, name or category (`--after`/`--before` another card places it; anybody in the project moves a card: it stays its holder's, who is told when it was somebody else, except that a card somebody else sends back to Backlog or Ready is freed for the next taker; moving a card is not taking it, and an agent takes one nobody holds by pulling it by name; back to Ready or to Done ends the hold). `task show AD-12` is the card in full: fields, comments, history, what it waits on, and its time in each lane (a `time` line: each lane's total, `×n` for the stays, `(now)` on the lane it is in, then `pull to done` for a card that was pulled and is done, and a note when its history does not show all its time, which it then leaves out rather than guesses). `task update AD-12 --assignee bob --priority low --tag ui` edits it (`--size ""`, `--due ""`, `--parent ""`, `--no-tags`, `--no-blocked-by`, `--no-links` clear). `task comment AD-12 "…" [--reply-to <comment>]`, `task comment-edit <comment> "…"`, `task comment-delete <comment>`. `task archive AD-12`, `task unarchive AD-12`, `task archive-lane done`. `task boards`, `task board-create Sprint --template agents` (classic, agents or simple), `task board-update sprint --lanes lanes.json --pull-source approved`. `task search "logn page"` finds cards by words, slips forgiven, a key exactly. `task start AD-12 --runtime codex` starts an agent on a card nobody holds that waits on nothing, and hands it the card. With `--runtime antigravity` it starts the Antigravity CLI told the card as its first prompt, in its own worktree, standing by for messages for up to 59m30s after each turn; past that, nothing reaches it until someone types at its prompt (`agentdocker attach <name>`). It needs `agentdocker setup antigravity`, agy to trust the project (open it in agy once), and is not available on Windows; the worktree it is given is trusted for that session alone, and agy's own settings are not changed. agy asks before it runs an `agentdocker` command or one of AgentDocker's tools: answer in its terminal, or give `--allow-agentdocker-tools` on your start to let AgentDocker's own MCP tools run without asking in that session (off unless you give it; never shell commands or another server; a rule's start never has it). `task rules`, `task rule-add "Stale review" --idle review --days 14 --comment "Still waiting?"` (or `--enter LANE`; `--move LANE`, `--archive`, `--start RUNTIME [--max N]`), `task rule-off\|rule-on\|rule-rm <id>`. `task tags`, `task tag ui --color teal [--rename frontend]`, `task tag-rm ui`; `--plan` on `create` and `update` names the plan a card carries out. `task list [--board B] [--lane L] [--assignee me --as <agent>\|mine\|none] [--open] [--query words] [--tag T] [--archived] [--limit 100] [--offset N]` (a page, each card with how long it has been in its lane; it says when the board goes on and where the next page starts); `--assignee mine` is your cards together with those held by your agents — launched with `run` or `up` from your own terminal, the app's launch, or `task start` and start rules, or a Claude Code or Codex session you started yourself in a terminal app or IDE (root's install, or one whose signature verifies), or over SSH, with no agent's session anywhere above it (their records carry `launched_by=user`, so `ps --label launched_by=user` lists them; a session inside a multiplexer server such as tmux cannot be told apart from an agent's and is not counted) — and, with `--as <agent>`, that agent's own |
 | `plan` | A project's plans, specs in Markdown that cards carry out: `plan list [--all]`, `plan show <id>`, `plan new "Auth rewrite" --body spec.md` (or `-` for stdin), `plan edit <id> [--title …] [--body FILE --revision N] [--status draft\|active\|done\|archived]`. `--body` replaces the whole text, so it names the revision it was written from, which `plan show` prints on its first line (`<id>  <status>  revision <n>  <title>`): if somebody edited the plan since, nothing is written and the answer says who changed which sections; read it again and make your edit on that. If the running daemon is older than the command and would not hold the edit to its revision, the command says so and sends nothing: restart the daemon on the installed build |
 | `file` | A project's files, kept beside the work: `file list [--task AD-12]`, `file put notes.md [--task AD-12] [--name …]` (at most 4 MiB; the same name again is a new version), `file get <id> [--out PATH]`, `file link <id> AD-12 [--unlink]`, `file rm <id>` |
-| `pause` | `agentdocker pause "sleeping the laptop"` tells every agent in this directory's project to hold: they get the reason as a `pause` message and their new leases are refused until `agentdocker pause --lift`; `--project` names another project; `pause --list` lists what is paused and why |
+| `pause` | `agentdocker pause "sleeping the laptop"` tells every agent in this directory's project to hold: they get the reason as a `pause` message and their new leases are refused until `agentdocker pause --lift`; when a session cannot take the pause now, `pause` names it on stderr with its reading and the one fix, as `send` does; `--project` names another project; `pause --list` lists what is paused and why |
 
 ### Know what changed
 
@@ -2598,8 +2611,8 @@ Current behaviour that the sections above do not already state, by area.
 - The desktop app ships as `AgentDocker.app` on macOS, with its own icon,
   so the Dock and the app switcher name it properly. `agentdocker ui`
   first launches a matching sibling `agentdocker-ui`, then falls back to the
-  bundle when no sibling exists. Local preview bundles use ad-hoc signing. Public macOS
-  distribution requires Developer ID signing and notarization.
+  bundle when no sibling exists. Mac builds are ad hoc signed and not
+  notarized by Apple.
 
 ### Usage
 
@@ -2753,6 +2766,9 @@ Current behaviour that the sections above do not already state, by area.
   `secret-review`, `usage-storage`, `usage-scan`, the `codex-*` controllers)
   are hidden from the list and still work by name; each one's own help
   describes it, and the guide's reference still names them.
+
+- Use `agentdocker <command> --help` for the full description and `-h` for a
+  short list of options.
 
 - The ledger entries for one batch of file changes are written in one
   transaction, so a branch switch does not stall claims and releases.

@@ -81,6 +81,8 @@ A scheduled run of the fuzzing workflow that fails keeps one issue open, titled 
 
 A `check`, `quick` or `test` run that took the build slot from the person's daemon is recorded with it when it ends (`agentdocker gate-runs` lists them; [the contract](ARCHITECTURE.md#channels) says what a record does and does not prove). Such a run gives nextest a copy of `.config/nextest.toml` whose store is the run's own folder (and a second store under the same folder for the touched-packages half when `check` splits nextest by filterset, summing both JUnit reports on pass and keeping only the touched report when it fails first), so the counts recorded are that run's; a run that records nothing (CI, `AGENTDOCKER_CAMPAIGN_LEASE=off`, another home, no daemon, the other modes) runs the checked-in config as it is, and CI's `target/nextest/ci/junit.xml` stays where its upload expects it. Recording never changes a run's exit, and a run killed outright or stopped before the slot (a missing tool) is not recorded.
 
+`scripts/verify.sh` runs every step with standard input closed (`</dev/null`), so an unexpected prompt fails at once with its text in the log rather than waiting on a terminal nobody watches. The gate never uses the person's git identity or signing: every test and fixture script in the tree that commits, tags or merges in a scratch repository points `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` at the null device (`GIT_CONFIG_NOSYSTEM=1`), sets its own fixture author/committer identity, and disables commit and tag signing (`commit.gpgsign=false`, `tag.gpgsign=false`) with standard input closed (`tests/test_git_isolation.py` lists every site across Python, shell and Rust tests and fails on any new unisolated site). Commits an agent makes in a real checkout are untouched and continue to follow the person's git configuration.
+
 Install tools with `cargo install --locked cargo-nextest --version 0.9.143`, `cargo install --locked cargo-llvm-cov --version 0.9.0`, and `cargo install --locked cargo-fuzz --version 0.13.2`. `scripts/tool_pins.txt` is the one place these versions are set: the workflows' install steps and this paragraph must agree with it (`tests/test_tool_pins.py`). The Rust they run on is pinned the same way: `rust-toolchain.toml` at the root names one version, with `rustfmt` and `clippy`, and every Cargo run in a checkout uses it, the local gates and CI alike (rustup installs it when Cargo first runs there, or at once with `rustup toolchain install` run in the checkout). Each workflow installs that version by name with those components, and the same test fails when one names another version or leaves a component out. A new Rust release therefore changes nothing here, and cannot fail main by itself: the version is raised on purpose, in that file and in the workflows, by a pull request that is green under the new one. Fuzzing alone builds with nightly; its workflow says so for the whole job, since the toolchain file would otherwise decide its plain `cargo` calls. The same test reads that from the `env` of the job that installs nightly (the workflow's own `env` counts when the job has none; words in a comment do not) and fails when a step of that job names another toolchain in its own `env`, or when an `env` or a step of that job is written in a way it does not read (inline, or by an alias), since an override it cannot see is not the same as none. `scripts/verify.sh` looks for the tools its mode needs before it takes the build slot or compiles anything (`cargo-nextest` for `check`, `quick` and `test`; `cargo-llvm-cov` too for `coverage`; `cargo-fuzz` and the nightly toolchain for `fuzz`): a subcommand on `PATH`, in Cargo's own `bin` directory, and otherwise by asking Cargo for its version, so one reached through a Cargo alias counts, and the nightly toolchain by asking it for Cargo's version; when one is missing it names the install command, at the pinned version for a subcommand, and exits 69 with nothing built. Only the disk-budget preflight, which reads Cargo's metadata, runs before it. Add `rustup component add llvm-tools-preview` and `rustup toolchain install nightly --profile minimal`. Criterion and Proptest are workspace development dependencies, pinned transitively by Cargo.lock. Benchmarks use a stable MSRV-compatible Criterion 0.5 harness. Keep workspace and fuzz lockfiles checked in. Fuzz campaigns first require locked dependency resolution and retain before/after source, lockfile, nightly compiler and cargo-fuzz manifests, including when a target fails. A campaign fails if these change during execution. Tools are development-only and do not ship in the release binaries.
 
 CI stores JUnit, coverage, benchmark provenance/results, and fuzz reproducers. Socket campaigns select the executable paths from Cargo's JSON build output, including custom build directories and configured target triples. `benchmark-binaries.json` and `benchmark-binaries-after.json` record the daemon and workload paths and hashes; changing either executable fails the campaign. Proptest automatically records minimized failing seeds beside its source tests; commit those regressions. Do not disable or retry away a failing coordination invariant. Fuzzing complements the deterministic suite and requires nightly; nightly results are tracked separately from stable builds.
@@ -97,6 +99,45 @@ The native Codex queue fixture uses unbuffered app-server pipes for its timed
 read-only receipt queries: Python read-ahead must not hide a complete queued
 response from the next file-descriptor readiness check. Its model endpoint is a
 loopback fixture, so it does not establish real-account acceptance.
+
+## Dependency policy
+
+The `dependency policy` job in `ci.yml` checks the workspace and the separate
+fuzz workspace on pull requests and pushes to main or a batch branch.
+CI checks the Linux archive against the SHA-256 in `scripts/tool_pins.txt`
+before running cargo-deny. To reproduce the checks from source, run
+
+```sh
+cargo install --locked cargo-deny --version 0.22.3
+for manifest in Cargo.toml fuzz/Cargo.toml; do
+  cargo deny --manifest-path "$manifest" --locked --all-features \
+    --config "$(dirname "$manifest")/deny.toml" check --warn unmaintained \
+    --deny license-not-encountered advisories licenses || exit 1
+done
+```
+
+Each graph includes development dependencies and all target platforms.
+A vulnerability or soundness advisory fails the job. Unmaintained and
+yanked crates produce warnings. A missing advisory database or failed
+refresh stops the check. A new RustSec advisory can turn a previously
+green build red without a lockfile change. If a push check on main fails,
+fix it forward and use `agentdocker gate <PR> --repair <run-id>` for the
+pull request that fixes that failure.
+
+The dependency's licence expression must be satisfied by the allowlist in
+the adjacent `deny.toml`. An unlicensed crate, a required licence outside
+that list or an unused allowance fails the job. Only the person maintaining
+the project can approve adding a licence. On pull requests, GitHub's
+dependency review also checks changes against GitHub's advisory data for
+runtime, development and unknown scopes. It has read-only access and
+reports in the job summary.
+
+When the bundled SQLite version changes without a schema change, run
+`scripts/restart_smoke.py` in both directions with distinct output
+directories. Each run copies the two executables to separate directories
+under the name `agentd` so both start in daemon mode. The first run checks
+that the new build can read the old store. Exchanging the two paths checks
+that the old build can read a store written by the new one.
 
 ## Retaining failure diagnostics
 
@@ -167,7 +208,8 @@ approved pull requests merged in, which also runs the CI suite) and on demand,
 since macOS runners are few. A pull request needs approval at its head,
 zero open review threads and the required checks from the base branch's
 `.config/agentdocker/gate.toml`. The head must pass `documentation is current`,
-`fmt + clippy + test (ubuntu-latest)` and `fmt + clippy + test (macos-latest)`.
+`dependency policy`, `fmt + clippy + test (ubuntu-latest)` and
+`fmt + clippy + test (macos-latest)`.
 
 For a pull request into the default branch, the gate also checks the latest
 push attempts at its tip for CI, containers, desktop, CLI release and

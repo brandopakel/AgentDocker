@@ -56,11 +56,13 @@ pub enum When {
 pub struct Look {
     /// How it is printed: `human` for a person (what a terminal gets),
     /// `plain` as a script has always read it (what a pipe gets).
+    #[arg(help = "Output format", long_help)]
     #[arg(long, value_enum, value_name = "HOW")]
     pub format: Option<Format>,
     /// Colour in what a person reads: `auto` (at a terminal, unless
     /// NO_COLOR is set or TERM is dumb), `always` or `never`. Plain
     /// output is never coloured.
+    #[arg(help = "When to use colour", long_help)]
     #[arg(long, value_enum, value_name = "WHEN")]
     pub color: Option<When>,
 }

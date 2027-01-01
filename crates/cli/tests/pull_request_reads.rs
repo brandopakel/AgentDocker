@@ -69,15 +69,20 @@ fn serve(
 
 /// Git in `dir`, in no repository the environment names.
 fn git(dir: &Path, args: &[&str]) {
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut command = Command::new("git");
     for name in agentdocker_host::project::REPOSITORY_ENV {
         command.env_remove(name);
     }
     let status = command
         .args(["-c", "user.email=t@example.invalid", "-c", "user.name=T"])
-        .args(["-c", "commit.gpgsign=false"])
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", null_cfg)
+        .env("GIT_CONFIG_SYSTEM", null_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null())
         .status()
         .unwrap();
     assert!(status.success(), "git {args:?}");

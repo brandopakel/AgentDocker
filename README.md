@@ -36,7 +36,7 @@ The CLI and desktop app talk to a local daemon over a Unix socket. Docker and th
 
 If you know [herdr](https://github.com/herdrdev/herdr), the two are complements rather than rivals: herdr owns the terminals agents live in, AgentDocker owns what they may touch, what they changed, and who else needs to know. See [Where AgentDocker sits](docs/ARCHITECTURE.md#where-agentdocker-sits). The same goes for [Dax](https://getdax.app/) (a macOS menu-bar companion whose Shepherd window embeds herdr) and [Paprika](https://paprika.ai/) (a hosted Kanban board where agents pull cards over MCP): they say what the work is and where it lives; AgentDocker helps agents coordinate their work, surfaces conflicts, and records what happened. A herdr, tmux, screen or zellij session is recognised and shown with the agent (an agent in a herdr pane with no hooks of its own shows herdr's working, waiting or idle), and a local board of cards with acceptance text, pulled once over a `task:<id>` lease, is in the app. There is no herdr prompt/focus bridge and no Paprika card-to-lease bridge.
 
-AgentDocker runs on **macOS and Linux**, on ARM64 and x86-64. The stable Mac app is signed with a Developer ID and notarized by Apple. Windows is not released yet.
+AgentDocker runs on **macOS and Linux**, on ARM64 and x86-64. The Mac app is not notarized by Apple. Windows is not released yet.
 The app is described screen by screen in [Desktop UX](docs/DESKTOP-UX.md).
 
 ## The Docker analogy
@@ -70,9 +70,11 @@ agentdocker start --help
 agentdocker runtimes    # Claude Code, Codex and Antigravity CLI are the supported tools
 ```
 
-The installer checks the archive’s SHA-256 checksum. On macOS it installs the
-app and its commands. On Linux it installs the commands by default. The daemon
-starts on demand. See [other installation options](#other-installation-options)
+The installer checks the archive’s SHA-256 checksum. On macOS it installs
+the app and its commands.
+Installed this way, AgentDocker opens on a Mac without a security prompt.
+On Linux it installs the commands by default. The daemon starts on demand.
+See [other installation options](#other-installation-options)
 for Homebrew, prereleases and source builds.
 
 ## Quick start
@@ -156,14 +158,13 @@ and keep decisions for future sessions in [project memory](docs/ARCHITECTURE.md#
 
 ## Other installation options
 
-With Homebrew, use `brew install --cask brandopakel/tap/agentdocker-app` for the
-Mac app and its commands, or `brew install brandopakel/tap/agentdocker` for the
-commands alone on macOS or Linux.
+With Homebrew, use `brew install brandopakel/tap/agentdocker` for the commands
+on macOS or Linux; the Mac app comes with the installer above.
 
 Stable releases and prereleases provide packages for macOS and Linux on ARM64
 and x86-64. Download a prerelease from the
 [releases page](https://github.com/brandopakel/AgentDocker/releases).
-A Mac prerelease may use an ad hoc signature.
+Mac builds are ad hoc signed and not notarized by Apple.
 A prerelease refuses to roll back to an older one whose state schema differs, and
 preserves the installation when it refuses; never restore an older delivery
 ledger over already acknowledged input. Native Codex launch, managed secret
@@ -171,16 +172,25 @@ input and live daemon replacement are experimental.
 [The trial requirements](docs/LOCAL-TRIAL.md#stage-5--other-machines-and-systems)
 distinguish a preview from completed platform acceptance.
 
+The release workflow attaches a build provenance attestation to every archive it
+publishes.
+`gh attestation verify <archive> --repo brandopakel/AgentDocker --signer-workflow brandopakel/AgentDocker/.github/workflows/release.yml`
+confirms that an archive was built from this repository by that workflow; an
+older archive without one fails the check. The SHA-256 file beside an archive is
+published from the same place as the archive, so it catches a damaged download,
+not a replaced one.
+
 End users download native executables; Rust build caches are development files.
 CLI/daemon tarballs are separate from self-contained desktop archives, with no
 duplicate app copy in the CLI download. Packaging enforces a 100 MiB desktop
 payload and 40 MiB download ceiling per architecture; see
 [size and build-storage checks](docs/TESTING-AND-BENCHMARKS.md#download-size-gates).
 
-**macOS prereleases:** an unsigned prerelease is labeled as such and may need a
-per-app exception in **System Settings → Privacy & Security → Open Anyway**,
-following [Apple's instructions](https://support.apple.com/102445). Company
-policy may prevent that exception.
+**macOS:** a copy of the app downloaded in a browser is marked by macOS as
+downloaded and will not open until you allow it once in **System Settings →
+Privacy & Security → Open Anyway**, following
+[Apple's instructions](https://support.apple.com/102445). Company policy may
+prevent that exception. The installer and Homebrew are not affected.
 
 Set `AGENTDOCKER_INSTALL=cli` on the installer to get only the commands, or
 `AGENTDOCKER_INSTALL=desktop` for the desktop on Linux. Set

@@ -35,6 +35,7 @@ pub(crate) const ESC_PREFIX_WAIT_MS: i32 = 50;
 pub struct StartArgs {
     /// Start this runtime directly instead of asking which tool (`claude-code`,
     /// `codex`, `antigravity`, or their CLI names `claude`, `codex`, `agy`).
+    #[arg(help = "Start the named tool directly", long_help)]
     #[arg(long, value_name = "TOOL", conflicts_with_all = ["from_shell", "unmute"])]
     pub tool: Option<String>,
     /// Invoked from the `setup --shell` wrapper for this tool: fails open to
@@ -44,12 +45,15 @@ pub struct StartArgs {
     pub from_shell: Option<String>,
     /// Re-enable guided shell prompts for the current project (reverses
     /// "Start plain (don't ask again in this project)").
+    #[arg(help = "Restore guided prompts for this project", long_help)]
     #[arg(long, conflicts_with_all = ["tool", "from_shell"])]
     pub unmute: bool,
     /// Do not open interactive prompts; require explicit flags or print usage.
+    #[arg(help = "Skip interactive prompts", long_help)]
     #[arg(long)]
     pub no_guide: bool,
     /// Extra arguments passed straight through to the launched tool after `--`.
+    #[arg(help = "Arguments passed to the tool after --", long_help)]
     #[arg(last = true, allow_hyphen_values = true)]
     pub arguments: Vec<String>,
 }

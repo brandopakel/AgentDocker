@@ -187,26 +187,41 @@ pub struct HookArgs {
 #[derive(Subcommand, Debug)]
 pub enum HookCommand {
     /// Handle one Claude Code hook event, read as JSON from stdin.
+    #[command(about = "Handle one Claude Code hook event", long_about)]
     ClaudeCode(ClaudeCodeArgs),
     /// Bounded receipt check after a Claude Stop hook has returned.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        override_usage = "agentdocker hook claude-receipt [OPTIONS] --agent <AGENT> --pid <PID>\n       --started-at <STARTED_AT> --session <SESSION> --transcript <TRANSCRIPT>"
+    )]
     ClaudeReceipt(channel_receipt::deferred::DeferredArgs),
     /// Report Codex activity and deliver queued messages at lifecycle boundaries.
+    #[command(
+        about = "Report Codex activity and deliver queued messages",
+        long_about
+    )]
     Codex,
     /// Handle one event from the OpenCode plugin, read as JSON from stdin in
     /// Claude Code's hook shape: leases on edits, messages, the journal.
+    #[command(about = "Handle one OpenCode plugin event", long_about)]
     Opencode(ClaudeCodeArgs),
     /// Handle one Antigravity CLI hook event, read as JSON from stdin in
     /// that CLI's own shape and answered in it.
+    #[command(about = "Handle one Antigravity CLI hook event", long_about)]
     Antigravity(ClaudeCodeArgs),
     /// Add AgentDocker's hooks to a host's hooks file: this project's own,
     /// or the provider's with `--user`. Recorded with a receipt, as setup
     /// records its changes: `hook uninstall`, `setup --undo <id>` or a
     /// `setup --remove` takes them out again.
+    #[command(about = "Add AgentDocker hooks to a tool's configuration", long_about)]
     Install(InstallArgs),
     /// Take AgentDocker's hooks out of a host's hooks file, this
     /// project's own or the provider's with `--user`, leaving every other
     /// hook in it; a file `hook install` made is deleted.
+    #[command(
+        about = "Remove AgentDocker hooks from a tool's configuration",
+        long_about
+    )]
     Uninstall(InstallArgs),
     /// The git pre-commit backstop: staged paths NUL-separated on stdin;
     /// refuses the commit (exit 1) when another live agent holds one
@@ -218,21 +233,27 @@ pub enum HookCommand {
 #[derive(Args, Debug, Clone)]
 pub struct ClaudeCodeArgs {
     /// Seconds an edit lease lasts. Renewed by every edit, released on Stop.
+    #[arg(help = "Edit lease in seconds", long_help)]
     #[arg(long, default_value_t = 600)]
     pub ttl: u64,
     /// Let the session stop even when other agents' messages are waiting.
+    #[arg(help = "Allow stopping with queued messages", long_help)]
     #[arg(long)]
     pub no_wake: bool,
     /// Journal entries a starting session is handed at most.
+    #[arg(help = "Journal entries at startup", long_help)]
     #[arg(long, default_value_t = 20)]
     pub digest_entries: usize,
     /// Characters of journal a starting session is handed at most.
+    #[arg(help = "Journal characters at startup", long_help)]
     #[arg(long, default_value_t = 2000)]
     pub digest_chars: usize,
     /// New journal entries handed over with a prompt at most.
+    #[arg(help = "New journal entries per prompt", long_help)]
     #[arg(long, default_value_t = 5)]
     pub prompt_digest_entries: usize,
     /// Characters of new journal handed over with a prompt at most.
+    #[arg(help = "New journal characters per prompt", long_help)]
     #[arg(long, default_value_t = 500)]
     pub prompt_digest_chars: usize,
     /// AgentDocker's home, where the memories each session has been told
@@ -271,6 +292,7 @@ pub struct InstallArgs {
     #[arg(value_enum)]
     pub host: Host,
     /// Use the provider's user configuration root instead of this project's.
+    #[arg(help = "Use the tool's user configuration", long_help)]
     #[arg(long)]
     pub user: bool,
 }
@@ -7373,6 +7395,7 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
+            let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
             std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
@@ -7381,11 +7404,16 @@ mod tests {
                     "-c",
                     "commit.gpgsign=false",
                     "-c",
+                    "tag.gpgsign=false",
+                    "-c",
                     "init.defaultBranch=main",
                 ])
                 .args(args)
                 .env("HOME", dir.path())
+                .env("GIT_CONFIG_GLOBAL", null_cfg)
+                .env("GIT_CONFIG_SYSTEM", null_cfg)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()

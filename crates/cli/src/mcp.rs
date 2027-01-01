@@ -85,9 +85,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub struct McpArgs {
     /// Name to register this agent under (default: <runtime>-<host pid>).
     /// Ignored when AGENTDOCKER_AGENT_ID is set, since the agent already exists.
+    #[arg(help = "Name to register for this agent", long_help)]
     #[arg(long)]
     pub name: Option<String>,
     /// Runtime of the host that spawned us: claude-code, codex, cursor, gemini-cli...
+    #[arg(help = "Tool running this server", long_help)]
     #[arg(long, default_value = "mcp")]
     pub runtime: String,
     #[arg(long)]
@@ -97,6 +99,7 @@ pub struct McpArgs {
     /// Pid to register for liveness checks (default: our parent, the MCP host).
     /// The daemon takes this server's host or another of its parents; any
     /// other only from outside every agent's session.
+    #[arg(help = "Process ID to monitor", long_help)]
     #[arg(long)]
     pub pid: Option<u32>,
     /// Offer durable inbox messages through an explicitly enabled Claude channel.
@@ -104,6 +107,7 @@ pub struct McpArgs {
     /// and its channel opt-in; a session started without them gets the
     /// ordinary MCP server from this same entry. Existing sessions need a
     /// fresh launch.
+    #[arg(help = "Offer inbox messages on the Claude channel", long_help)]
     #[arg(long)]
     pub claude_channel: bool,
 }
@@ -4744,6 +4748,7 @@ mod tests {
     /// to a different repository with a commit only that repository has.
     fn review_session() -> (tempfile::TempDir, agentdocker_core::AgentRecord, String) {
         let dir = tempfile::tempdir().unwrap();
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["commit", "--allow-empty", "-qm", "session project"],
@@ -4762,9 +4767,15 @@ mod tests {
                         "-c",
                         "commit.gpgsign=false",
                         "-c",
+                        "tag.gpgsign=false",
+                        "-c",
                         "core.hooksPath=/dev/null"
                     ])
                     .args(args)
+                    .env("GIT_CONFIG_GLOBAL", null_cfg)
+                    .env("GIT_CONFIG_SYSTEM", null_cfg)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .stdin(std::process::Stdio::null())
                     .status()
                     .unwrap()
                     .success()
