@@ -37,11 +37,11 @@ def payload(source):
     return source / PAYLOAD if (source / PAYLOAD).is_dir() else source
 
 
-def rpc(path, operation):
+def rpc(path, operation, **fields):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(2)
         connection.connect(str(path))
-        connection.sendall(json.dumps({"op": operation}).encode() + b"\n")
+        connection.sendall(json.dumps({"op": operation, **fields}).encode() + b"\n")
         with connection.makefile("rb") as reply:
             return json.loads(reply.readline())
 
@@ -79,14 +79,15 @@ def trial(args):
         environment = {**os.environ, "HOME": str(account_home),
                        "AGENTDOCKER_HOME": str(root / "state"),
                        "AGENTDOCKER_SOCKET": str(root / "daemon.sock"), "AGENTDOCKER_NO_AUTOSTART": "1"}
-        for key in ["AGENTDOCKER_AGENT_ID", "AGENTDOCKER_TOKEN_FILE"]:
+        for key in ["AGENTDOCKER_AGENT_ID", "AGENTDOCKER_TOKEN_FILE", "AGENTDOCKER_EXPERIMENTAL_RELOAD",
+                    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"]:
             environment.pop(key, None)
 
-        def cli(*arguments, success=True):
+        def cli(*arguments, success=True, env=environment):
             command = [str(controller), "desktop", "--prefix", str(prefix), *map(str, arguments)]
             if arguments[0] in {"install", "rollback"} and MAC:
                 command.append("--local-preview")
-            output = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL,
+            output = subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
                                     capture_output=True, text=True, timeout=120)
             with (args.output / "operations.jsonl").open("a") as log:
                 log.write(json.dumps({"argv": command, "exit": output.returncode,
@@ -96,7 +97,54 @@ def trial(args):
                 return json.loads(output.stdout)
             assert output.returncode != 0, "unexpected successful operation"
 
-        daemon = None
+        daemon = keeper = None
+        sock = environment["AGENTDOCKER_SOCKET"]
+
+        def activate(*arguments):
+            before = rpc(sock, "ping")
+            report = cli(*arguments)["daemon"]
+            after = rpc(sock, "ping")
+            assert after["type"] == "pong"
+            if args.previous_source and "preserve_sessions" not in before.get("features", []):
+                # An older daemon has no safe restart fallback.
+                assert daemon.poll() is None and after.get("pid") == before.get("pid"), report
+                return
+            assert report.get("method") == "restart" and report["reloaded"] is True, report
+            assert before["pid"] != after["pid"] == report["serving"]["pid"], report
+            assert any(os.path.samefile(after["executable"], binaries / name)
+                       for name in ("agentd", "agentdocker")), after
+            if keeper is not None:
+                current = rpc(sock, "inspect", agent=keeper["id"])["agent"]
+                assert current["status"]["state"] == "running", current["status"]
+                for key in ("id", "pid", "process_started_at"):
+                    assert current[key] == keeper[key], key
+                os.kill(current["pid"], 0)
+                result["scenarios"].append(f"{arguments[0]} keeps the supervised session and its process")
+            result["scenarios"].append(f"{arguments[0]} restarts onto the activated binaries")
+
+        def stop_fixture():
+            # Activation may have replaced our child. Stop the daemon that
+            # actually owns this private socket and wait for its pin to drop.
+            pid = rpc(sock, "ping").get("pid", daemon.pid)
+            try:
+                if keeper is not None:
+                    rpc(sock, "stop", agent=keeper["id"])
+                    wait_for_exit(keeper["pid"])
+            finally:
+                rpc(sock, "shutdown")
+                daemon.wait(timeout=10)
+                if pid != daemon.pid:
+                    wait_for_exit(pid)
+
+        def wait_for_exit(pid):
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                assert time.monotonic() < deadline, f"fixture process {pid} did not exit"
+                time.sleep(.05)
 
         def check_bundle_commands(generation, bundle_generation=None):
             if not MAC:
@@ -201,7 +249,7 @@ def trial(args):
                 deadline = time.monotonic() + 15
                 while True:
                     try:
-                        assert rpc(environment["AGENTDOCKER_SOCKET"], "ping")["type"] == "pong"
+                        assert rpc(sock, "ping")["type"] == "pong"
                         break
                     except (OSError, AssertionError):
                         assert daemon.poll() is None and time.monotonic() < deadline, "fixture daemon did not become ready"
@@ -210,11 +258,11 @@ def trial(args):
                 preview = cli("install", "--from", second, "--preview")
                 second_id = preview["candidate"]["id"]
                 assert second_id != first_id
-                cli("install", "--from", second, "--expect-release", second_id, "--expect-current", first_id)
+                if not args.previous_source:
+                    spec = {"name": "keeper", "workdir": str(root), "command": ["sleep", "600"]}
+                    keeper = rpc(sock, "run", spec=spec)["agent"]
+                activate("install", "--from", second, "--expect-release", second_id, "--expect-current", first_id)
                 assert cli("status")["installation"]["current"]["id"] == second_id
-                assert daemon.poll() is None
-                assert rpc(environment["AGENTDOCKER_SOCKET"], "ping")["type"] == "pong"
-                result["scenarios"].append("activation keeps the existing fixture daemon responsive")
                 check_bundle_commands(second_id)
                 cli("install", "--from", first, "--expect-current", first_id, success=False)
                 cli("install", "--from", first, "--expect-release", second_id, success=False)
@@ -222,7 +270,7 @@ def trial(args):
                 result["scenarios"].append("changed preview payload and active generation are refused")
                 rollback = cli("rollback", "--preview")
                 assert rollback["candidate"]["id"] == first_id
-                cli("rollback", "--expect-release", first_id, "--expect-current", second_id)
+                activate("rollback", "--expect-release", first_id, "--expect-current", second_id)
                 assert cli("status")["installation"]["current"]["id"] == first_id
                 for name in ["agentdocker", "agentd", "agentdocker-ui"]:
                     assert (binaries / name).resolve() == root_install / "versions" / first_id / PAYLOAD / BIN / name
@@ -239,6 +287,10 @@ def trial(args):
                 if json.loads((source / META).read_text()).get("installation_lock") == 1:
                     # Real binaries, synthetic metadata generations: make the
                     # running first release neither current nor rollback.
+                    # Target another home for these two activations so the
+                    # running daemon keeps its pin on the rolled-back binaries.
+                    other = {**environment, "AGENTDOCKER_SOCKET": str(root / "other.sock"),
+                             "AGENTDOCKER_HOME": str(root / "other")}
                     extra_ids = []
                     for generation in [3, 4]:
                         extra = root / f"generation-{generation}" / PAYLOAD
@@ -251,7 +303,7 @@ def trial(args):
                         (extra / META).write_text(json.dumps(metadata, indent=2) + "\n")
                         if MAC:
                             subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(extra)], check=True)
-                        installed = cli("install", "--from", extra)
+                        installed = cli("install", "--from", extra, env=other)
                         extra_ids.append(installed["candidate"]["id"])
                         assert installed["retention"]["completed"], installed["retention"]
                         assert installed["retention"]["removed_versions"] == int(generation == 3)
@@ -277,7 +329,7 @@ def trial(args):
                     assert not second_path.exists()
                     assert len(list((root_install / "generations").iterdir())) == 1
                     assert cli("status")["installation"]["current"]["id"] == extra_ids[-1]
-                    assert rpc(environment["AGENTDOCKER_SOCKET"], "ping")["type"] == "pong"
+                    assert rpc(sock, "ping")["type"] == "pong"
                     result["scenarios"].append("automatic activation cleanup removes obsolete binaries and retains active, rollback and running or legacy binaries")
                     removal = cli("uninstall", "--preview")
                     cli("uninstall", "--expect-plan", removal["plan_id"])
@@ -285,12 +337,12 @@ def trial(args):
                     assert all(not (binaries / name).is_symlink()
                                for name in ["agentdocker", "agentd", "agentdocker-ui"])
                     assert not (prefix / "Applications/AgentDocker.app").exists()
-                    assert rpc(environment["AGENTDOCKER_SOCKET"], "ping")["type"] == "pong"
+                    assert rpc(sock, "ping")["type"] == "pong"
                     assert Path(environment["AGENTDOCKER_HOME"]).is_dir()
                     result["scenarios"].append("uninstall preserves the live daemon and its state")
                     before_exit = cli("prune", "--preview")
-                    rpc(environment["AGENTDOCKER_SOCKET"], "shutdown")
-                    daemon.wait(timeout=10)
+                    stop_fixture()
+                    daemon = None
                     if pinned:
                         cli("prune", "--expect-plan", before_exit["plan_id"], success=False)
                         result["scenarios"].append("daemon exit releases its pin and invalidates stale cleanup preview")
@@ -306,13 +358,13 @@ def trial(args):
                 result["second"] = preview["candidate"]
                 result["passed"] = True
         finally:
-            if daemon is not None and daemon.poll() is None:
+            if daemon is not None:
                 try:
-                    rpc(environment["AGENTDOCKER_SOCKET"], "shutdown")
-                    daemon.wait(timeout=10)
+                    stop_fixture()
                 except (OSError, subprocess.TimeoutExpired):
-                    os.killpg(daemon.pid, signal.SIGTERM)
-                    daemon.wait(timeout=10)
+                    if daemon.poll() is None:
+                        os.killpg(daemon.pid, signal.SIGTERM)
+                        daemon.wait(timeout=10)
             (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
             for path in args.output.iterdir():
                 path.chmod(0o600)

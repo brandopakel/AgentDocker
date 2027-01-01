@@ -274,6 +274,17 @@ class WorkflowFailureEvidence(unittest.TestCase):
                 self.assertIs(caught.exception, primary)
                 self.assertTrue(stream.write.called)
 
+    def test_workflow_stops_its_supervised_fixtures_before_daemon_shutdown(self):
+        daemon = Mock()
+        daemon.poll.return_value = None
+        with tempfile.TemporaryDirectory() as directory, patch.object(WORKFLOW, "rpc") as rpc:
+            WORKFLOW.finish_smoke(None, daemon, "socket", {}, Path(directory), time.monotonic(), None)
+        self.assertEqual([call.args[1] for call in rpc.call_args_list], [
+            {"op": "prepare_daemon_stop", "stop_agents": True},
+            {"op": "shutdown"},
+        ])
+        daemon.wait.assert_called_once()
+
     def test_secondary_cleanup_and_report_failures_keep_the_original_exception(self):
         primary = RuntimeError("original workflow refusal")
         window, daemon = Mock(), Mock()
