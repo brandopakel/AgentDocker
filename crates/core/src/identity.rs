@@ -343,30 +343,21 @@ pub fn reconnect_support(runtime: &str) -> ReconnectSupport {
 /// ("Bring back"), and the desktop app (**Reconnect here**).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconnectMode {
-    /// Foreground native live-channel launch in the person's terminal
-    /// (`codex-native` or `agentdocker agy`), folding back into the same
-    /// record, name, role, cards, and queue.
+    /// The person's terminal owns the new run, regardless of the old owner.
     ForegroundNative,
-    /// Daemon-supervised `Request::ResumeSession`, followed immediately by
-    /// `attach` in the same command (supervised records and Claude Code on an
-    /// interactive terminal).
-    SupervisedAttach,
     /// Daemon-supervised `Request::ResumeSession` only (desktop app, scripts /
     /// non-TTY callers, or explicit `--detach`).
     SupervisedDetached,
 }
 
-/// Choose the reconnect path for `record` given whether the caller is a
+/// Choose the reconnect path given whether the caller is a
 /// person's interactive terminal (`interactive_tty`) and whether `--detach`
 /// was asked for.
-pub fn reconnect_mode(record: &AgentRecord, interactive_tty: bool, detach: bool) -> ReconnectMode {
-    if !interactive_tty || detach {
-        return ReconnectMode::SupervisedDetached;
-    }
-    if !record.managed && matches!(record.spec.runtime.as_str(), "codex" | "antigravity") {
+pub fn reconnect_mode(interactive_tty: bool, detach: bool) -> ReconnectMode {
+    if interactive_tty && !detach {
         ReconnectMode::ForegroundNative
     } else {
-        ReconnectMode::SupervisedAttach
+        ReconnectMode::SupervisedDetached
     }
 }
 
@@ -812,6 +803,9 @@ pub fn reconnect_reference<'a>(
 fn resumable_without_binding(record: &AgentRecord) -> bool {
     record.host == "local"
         && !record.managed
+        // A failed terminal grant never handed the identity to a provider.
+        // Only another explicit return may claim it.
+        && (!record.terminal_reconnect || record.started_at.is_some())
         && record.container.is_none()
         && !record.spec.tty
         && !record.spec.in_pane
@@ -1449,37 +1443,12 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_mode_follows_record_ownership_and_caller() {
-        for runtime in ["claude-code", "codex", "antigravity"] {
-            let mut terminal = record("t", Some("12345678-1234-4123-8123-123456789abc"));
-            terminal.spec.runtime = runtime.into();
-            terminal.managed = false;
-            let mut managed = terminal.clone();
-            managed.managed = true;
-
-            assert_eq!(
-                reconnect_mode(&terminal, false, false),
-                ReconnectMode::SupervisedDetached
-            );
-            assert_eq!(
-                reconnect_mode(&terminal, true, true),
-                ReconnectMode::SupervisedDetached
-            );
-            assert_eq!(
-                reconnect_mode(&managed, true, false),
-                ReconnectMode::SupervisedAttach
-            );
-            assert_eq!(
-                reconnect_mode(&managed, false, false),
-                ReconnectMode::SupervisedDetached
-            );
-            let expected_terminal = if runtime == "claude-code" {
-                ReconnectMode::SupervisedAttach
-            } else {
-                ReconnectMode::ForegroundNative
-            };
-            assert_eq!(reconnect_mode(&terminal, true, false), expected_terminal);
-        }
+    fn reconnect_mode_follows_the_new_terminal() {
+        use ReconnectMode::*;
+        assert_eq!(reconnect_mode(true, false), ForegroundNative);
+        assert_eq!(reconnect_mode(true, true), SupervisedDetached);
+        assert_eq!(reconnect_mode(false, true), SupervisedDetached);
+        assert_eq!(reconnect_mode(false, false), SupervisedDetached);
     }
 
     #[test]

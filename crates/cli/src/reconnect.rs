@@ -1,15 +1,7 @@
 //! `agentdocker reconnect <name>` and `agentdocker start`'s "Bring back" path.
 //!
-//! One decision rule ([`agentdocker_core::identity::reconnect_mode`]) chooses
-//! between:
-//! - foreground native live-channel launch (`codex-native` or `agentdocker agy`)
-//!   for unmanaged Codex / Antigravity sessions on an interactive terminal,
-//!   folding back into the same record, name, role, cards, and queue;
-//! - daemon-supervised `Request::ResumeSession` followed immediately by
-//!   `attach` for Claude Code and previously supervised records on an
-//!   interactive terminal; and
-//! - daemon-supervised `Request::ResumeSession` only (printing bare `<id>` on
-//!   stdout and an attach hint on stderr) for `--detach` or non-TTY callers.
+//! The new launch decides ownership. Interactive terminals reserve the
+//! exact identity and launch locally. Detached callers leave it to agentd.
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal as _;
@@ -27,7 +19,6 @@ use agentdocker_host::provider_input::{
 };
 use agentdocker_host::runtimes::{self, Roots};
 use anyhow::{Context, Result, anyhow, bail};
-use std::future::Future;
 
 use crate::client::Client;
 
@@ -160,9 +151,7 @@ pub(crate) async fn run(client: &Client, reference: &str, options: Options) -> R
             .then(|| ended_namesake_reconnect_command(&record, &all_agents))
             .flatten();
         if agentdocker_core::readiness::claude_awaits_channel_consent(&record) {
-            let notice = agentdocker_core::readiness::claude_prompt_notice(
-                &agentdocker_core::readiness::attach_command(&record),
-            );
+            let notice = agentdocker_core::readiness::claude_prompt_for(&record);
             if let Some(cmd) = ended_namesake_cmd {
                 bail!(
                     "{notice}\nTo bring back the ended {} session instead, run: {cmd}",
@@ -212,31 +201,25 @@ pub(crate) async fn reconnect_record(
     options: Options,
 ) -> Result<()> {
     let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    reconnect_record_with_attach(
+    reconnect_on(
         client,
         record,
         all_agents,
         current_project,
         options,
         interactive_tty,
-        |id| async move { crate::attach::run(client, &id).await },
     )
     .await
 }
 
-async fn reconnect_record_with_attach<F, Fut>(
+async fn reconnect_on(
     client: &Client,
     record: AgentRecord,
     all_agents: &[AgentRecord],
     current_project: Option<&ProjectId>,
     options: Options,
     interactive_tty: bool,
-    attach: F,
-) -> Result<()>
-where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
-{
+) -> Result<()> {
     let blocker = relaunch_record_blocker(&record);
     match &blocker {
         Some(RelaunchBlocker::UnsupportedRuntime(reason)) => bail!("{reason}"),
@@ -292,7 +275,7 @@ where
         .clone()
         .ok_or_else(|| anyhow!("this session has no checkout to resume in"))?;
 
-    let mode = reconnect_mode(&record, interactive_tty, options.detach);
+    let mode = reconnect_mode(interactive_tty, options.detach);
     let now = chrono::Utc::now();
     let ended_when =
         agentdocker_core::journal::ago(now, record.finished_at.unwrap_or(record.last_seen));
@@ -329,7 +312,20 @@ where
                     "Note: no launch options were recorded for this session; bringing it back with Claude Code's defaults."
                 );
             }
-            resume_supervised_with_attach(client, &record, spec, mode, true, attach).await
+            match mode {
+                ReconnectMode::ForegroundNative => {
+                    let mut command = claude_terminal_command(client, &spec);
+                    reserve_terminal(client, &record.id, spec).await?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt as _;
+                        Err(command.exec()).context("could not start Claude Code in this terminal")
+                    }
+                    #[cfg(not(unix))]
+                    bail!("terminal reconnect is unavailable here")
+                }
+                ReconnectMode::SupervisedDetached => resume_supervised(client, &record, spec).await,
+            }
         }
         "codex" => {
             let native_required = mode == ReconnectMode::ForegroundNative;
@@ -352,7 +348,18 @@ where
                     }
                     let uuid = uuid::Uuid::parse_str(&session)
                         .context("Codex conversation id is not a valid UUID")?;
-                    let profile = record.spec.env.get("CODEX_HOME").map(PathBuf::from);
+                    let profile = record
+                        .spec
+                        .env
+                        .get("CODEX_HOME")
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            record
+                                .input_binding
+                                .as_ref()
+                                .map(|bound| PathBuf::from(&bound.provider.profile))
+                                .filter(|profile| profile.is_absolute())
+                        });
                     let args = crate::codex_input::external::launch::Args::new(
                         program,
                         Some(record.spec.name.clone()),
@@ -361,11 +368,11 @@ where
                     .with_resume(Some(uuid))
                     .with_cwd(Some(workdir))
                     .with_profile(profile);
+                    reserve_terminal(client, &record.id, plan.spec).await?;
                     crate::codex_input::external::launch::run(client.clone(), args).await
                 }
-                ReconnectMode::SupervisedAttach | ReconnectMode::SupervisedDetached => {
-                    resume_supervised_with_attach(client, &record, plan.spec, mode, false, attach)
-                        .await
+                ReconnectMode::SupervisedDetached => {
+                    resume_supervised(client, &record, plan.spec).await
                 }
             }
         }
@@ -385,11 +392,7 @@ where
                     if allow_tools {
                         let in_agent = std::env::var_os("AGENTDOCKER_AGENT_ID")
                             .is_some_and(|v| !v.is_empty())
-                            || crate::sender::resolve(client, None)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some();
+                            || !matches!(crate::sender::resolve(client, None).await, Ok(None));
                         if in_agent {
                             allow_tools = false;
                             notice_tool_approval(&record.spec.name);
@@ -401,12 +404,12 @@ where
                         workdir,
                         plan.agy_arguments,
                         allow_tools,
+                        (record.id, plan.spec),
                     )
                     .await
                 }
-                ReconnectMode::SupervisedAttach | ReconnectMode::SupervisedDetached => {
-                    resume_supervised_with_attach(client, &record, plan.spec, mode, false, attach)
-                        .await
+                ReconnectMode::SupervisedDetached => {
+                    resume_supervised(client, &record, plan.spec).await
                 }
             }
         }
@@ -426,20 +429,87 @@ fn notice_tool_approval(name: &str) {
     );
 }
 
-async fn resume_supervised_with_attach<F, Fut>(
+/// No inherited agent or provider identity crosses exec. The socket selected
+/// by this invocation takes precedence over anything saved by an old launch.
+fn claude_terminal_command(
+    client: &Client,
+    spec: &agentdocker_core::AgentSpec,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(&spec.command[0]);
+    agentdocker_host::command::without_session(&mut command);
+    command
+        .args(&spec.command[1..])
+        .current_dir(spec.workdir.as_ref().expect("validated checkout"))
+        .envs(
+            spec.env
+                .iter()
+                .filter(|(key, _)| !agentdocker_host::command::session_variable(key)),
+        )
+        .env(agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV, "1")
+        .env("AGENTDOCKER_SOCKET", client.socket_path())
+        .env("AGENTDOCKER_HOME", agentdocker_host::dirs::home());
+    for key in [
+        "AGENTDOCKER_AGENT_ID",
+        "AGENTDOCKER_AGENT_NAME",
+        "AGENTDOCKER_TOKEN_FILE",
+        "CODEX_THREAD_ID",
+        "CLAUDECODE",
+        "CLAUDE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_PARENT_SESSION_ID",
+        "CLAUDE_CODE_AGENT_ID",
+        "CLAUDE_CODE_TEAM_NAME",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// The old protocol can only create a supervised run. Never retry with it.
+pub(crate) async fn reserve_terminal(
+    client: &Client,
+    id: &agentdocker_core::AgentId,
+    spec: agentdocker_core::AgentSpec,
+) -> Result<()> {
+    let pid = std::process::id();
+    let started_at = agentdocker_host::procinfo::start_time(pid)
+        .context("cannot verify this terminal process's start time")?;
+    let request = Request::ResumeTerminal {
+        agent: id.clone(),
+        spec,
+        launcher: agentdocker_core::ProcessIdentity { pid, started_at },
+    };
+    match client.call(&request).await {
+        Ok(Response::Agent { agent })
+            if &agent.id == id
+                && agent.terminal_reconnect
+                && !agent.managed
+                && agent.pid == Some(pid)
+                && agent.process_started_at == Some(started_at)
+                && agent.status == agentdocker_core::AgentStatus::Created =>
+        {
+            Ok(())
+        }
+        Ok(_) => bail!(
+            "the daemon did not reserve the requested terminal session. Check agentdocker ps --all"
+        ),
+        Err(error) if error.to_string().contains("unknown variant") => bail!(
+            "this daemon is too old for terminal reconnect. Update agentd and run agentdocker reconnect {id} again"
+        ),
+        Err(error) => Err(error).context(
+            "terminal reconnect refused. Check agentdocker ps --all for the current session",
+        ),
+    }
+}
+
+async fn resume_supervised(
     client: &Client,
     record: &AgentRecord,
     spec: agentdocker_core::AgentSpec,
-    mode: ReconnectMode,
-    is_claude: bool,
-    attach: F,
-) -> Result<()>
-where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
-{
-    let channel_relaunch =
-        is_claude && agentdocker_core::readiness::claude_channel_flag_names_us(&spec.command);
+) -> Result<()> {
+    let channel_relaunch = record.spec.runtime == "claude-code"
+        && agentdocker_core::readiness::claude_channel_flag_names_us(&spec.command);
     match client
         .call(&Request::ResumeSession {
             agent: record.id.to_string(),
@@ -454,26 +524,21 @@ where
             {
                 notice_tool_approval(&agent.spec.name);
             }
-            match mode {
-                ReconnectMode::SupervisedAttach => attach(agent.id.to_string()).await,
-                ReconnectMode::SupervisedDetached | ReconnectMode::ForegroundNative => {
-                    println!("{}", agent.id);
-                    if channel_relaunch {
-                        eprintln!(
-                            "{}",
-                            agentdocker_core::readiness::claude_prompt_notice(
-                                &agentdocker_core::readiness::attach_command(&agent),
-                            )
-                        );
-                    } else {
-                        eprintln!(
-                            "{}",
-                            agentdocker_core::readiness::reconnected_attach_notice(&agent)
-                        );
-                    }
-                    Ok(())
-                }
+            println!("{}", agent.id);
+            if channel_relaunch {
+                eprintln!(
+                    "{}",
+                    agentdocker_core::readiness::claude_prompt_notice(
+                        &agentdocker_core::readiness::attach_command(&agent),
+                    )
+                );
+            } else {
+                eprintln!(
+                    "{}",
+                    agentdocker_core::readiness::reconnected_attach_notice(&agent)
+                );
             }
+            Ok(())
         }
         other => bail!("unexpected reply to reconnect: {other:?}"),
     }
@@ -562,11 +627,59 @@ mod tests {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn claude_exec_uses_the_selected_channel_checkout_and_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("selected.sock");
+        let client = Client::new(Some(socket.clone()));
+        let previous = AgentSpec {
+            runtime: "claude-code".into(),
+            workdir: Some(dir.path().to_owned()),
+            command: vec!["claude".into(), "--".into(), "old prompt".into()],
+            env: [
+                ("AGENTDOCKER_SOCKET".into(), "old".into()),
+                ("CLAUDE_CONFIG_DIR".into(), "profile".into()),
+                ("CLAUDE_CODE_MESSAGING_TOKEN".into(), "stale".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let me = std::env::current_exe().unwrap();
+        let spec = reconnect_claude(&previous, "selected", Path::new("claude"), &me).unwrap();
+        let cmd = claude_terminal_command(&client, &spec);
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args.iter().filter(|a| **a == "--resume").count(), 1);
+        assert!(args.windows(2).any(|w| w == ["--resume", "selected"]));
+        assert!(!args.contains(&"old prompt"));
+        assert!(agentdocker_core::readiness::claude_channel_flag_names_us(
+            &spec.command
+        ));
+        let env = cmd.get_envs().collect::<BTreeMap<_, _>>();
+        let value = |key: &str| env.get(std::ffi::OsStr::new(key)).copied().flatten();
+        assert_eq!(value("AGENTDOCKER_SOCKET"), Some(socket.as_os_str()));
+        assert_eq!(
+            value("AGENTDOCKER_HOME"),
+            Some(agentdocker_host::dirs::home().as_os_str())
+        );
+        assert_eq!(
+            value("AGENTDOCKER_CLAUDE_CHANNEL_INPUT"),
+            Some("1".as_ref())
+        );
+        assert_eq!(value("CLAUDE_CONFIG_DIR"), Some("profile".as_ref()));
+        for key in [
+            "AGENTDOCKER_AGENT_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+        ] {
+            assert_eq!(value(key), None);
+        }
+    }
+
     #[tokio::test]
-    async fn claude_supervised_attach_sends_resume_session_then_attaches_returned_id() {
+    async fn only_detached_and_non_terminal_callers_use_resume_session_even_with_an_old_daemon() {
         let root = tempfile::Builder::new()
             .prefix("ad-recon-attach-")
             .tempdir_in("/tmp")
@@ -594,11 +707,9 @@ mod tests {
         let mut resumed = ended.clone();
         resumed.status = AgentStatus::Running;
 
-        // Exercise both SupervisedAttach (interactive TTY, !detach) and SupervisedDetached (detach).
-        for detach in [false, true] {
-            let sock = root
-                .path()
-                .join(if detach { "detach.sock" } else { "attach.sock" });
+        for (interactive, detach) in [(false, false), (true, true), (true, false)] {
+            let foreground = interactive && !detach;
+            let sock = root.path().join(format!("{interactive}-{detach}.sock"));
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
             let reply_record = resumed.clone();
@@ -620,19 +731,17 @@ mod tests {
                     .read_line(&mut line)
                     .unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
-                writeln!(
-                    stream,
-                    "{}",
-                    json!({"type": "agent", "agent": reply_record})
-                )
-                .unwrap();
+                let response = if foreground {
+                    json!({"type":"error","code":"invalid","message":"malformed request: unknown variant `resume_terminal`"})
+                } else {
+                    json!({"type":"agent", "agent":reply_record})
+                };
+                writeln!(stream, "{response}").unwrap();
                 req
             });
 
             let client = Client::new(Some(sock.clone())).with_start_timeout(None);
-            let attached: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-            let attached_hook = Arc::clone(&attached);
-            let result = reconnect_record_with_attach(
+            let result = reconnect_on(
                 &client,
                 ended.clone(),
                 std::slice::from_ref(&ended),
@@ -641,16 +750,18 @@ mod tests {
                     detach,
                     ..Default::default()
                 },
-                true,
-                move |id| async move {
-                    *attached_hook.lock().unwrap() = Some(id);
-                    Ok(())
-                },
+                interactive,
             )
             .await;
-            result.unwrap();
             let req = server.join().unwrap();
-            assert_eq!(req["op"], "resume_session");
+            if foreground {
+                assert_eq!(req["op"], "resume_terminal");
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("Update agentd"), "{message}");
+            } else {
+                result.unwrap();
+                assert_eq!(req["op"], "resume_session");
+            }
             assert_eq!(req["agent"], ended.id.as_str());
             let cmd = req["spec"]["command"].as_array().unwrap();
             assert!(
@@ -662,19 +773,6 @@ mod tests {
                 req["spec"]["env"][agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV],
                 "1"
             );
-            let got_attach = attached.lock().unwrap().clone();
-            if detach {
-                assert_eq!(
-                    got_attach, None,
-                    "SupervisedDetached must not invoke attach"
-                );
-            } else {
-                assert_eq!(
-                    got_attach.as_deref(),
-                    Some(resumed.id.as_str()),
-                    "SupervisedAttach must immediately attach to the resumed agent id"
-                );
-            }
         }
     }
 }

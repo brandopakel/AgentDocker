@@ -543,6 +543,10 @@ mod unix {
 
         let mut cmd = Command::new(program);
         cmd.args(arguments)
+            .env_remove("AGENTDOCKER_AGENT_ID")
+            .env_remove("AGENTDOCKER_AGENT_NAME")
+            .env("AGENTDOCKER_SOCKET", client.socket_path())
+            .env("AGENTDOCKER_HOME", agentdocker_host::dirs::home())
             .env(
                 agentdocker_core::pty_channel::PTY_CHANNEL_WRAPPER_ENV,
                 std::process::id().to_string(),

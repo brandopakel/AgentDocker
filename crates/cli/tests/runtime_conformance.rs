@@ -4256,6 +4256,10 @@ mod unix_suite {
     }
 
     fn idle_wake_antigravity(env: &Env) {
+        agy_terminal(env, false);
+    }
+
+    fn agy_terminal(env: &Env, returning: bool) {
         let proj = env.fresh_git_project("wake-agy");
         let setup = env.cli_in(&env.machine_home, &proj, &["setup", "antigravity"]);
         assert!(
@@ -4289,8 +4293,25 @@ mod unix_suite {
             env.bin_dir.display(),
             env.daemon_bin_dir.display()
         );
-        let mut wrapper = Command::new(&env.agentdocker_exe)
-            .args(["agy"])
+        let cid = env.next_id("agy-wake-conv");
+        let mut command = Command::new(&env.agentdocker_exe);
+        let target = if returning {
+            let registered = env.rpc(json!({"op":"register",
+                "spec":{"runtime":"antigravity","name":"returning-agy","workdir":proj,"labels":{"session_id":cid}}}));
+            let id = registered["agent"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                env.rpc(json!({"op":"deregister","agent":id}))["type"],
+                "agent"
+            );
+            command
+                .args(["reconnect", &id, "--agy"])
+                .arg(env.bin_dir.join("agy"));
+            Some(id)
+        } else {
+            command.arg("agy");
+            None
+        };
+        let mut wrapper = command
             .current_dir(&proj)
             .env_clear()
             .env("HOME", &env.machine_home)
@@ -4319,7 +4340,6 @@ mod unix_suite {
         let hello = agy_tui_ctl(&ctl_sock, json!({"kind": "hello"}));
         assert!(hello["pid"].as_u64().unwrap() > 0, "{hello}");
 
-        let cid = env.next_id("agy-wake-conv");
         let started = agy_tui_ctl(
             &ctl_sock,
             json!({
@@ -4335,6 +4355,27 @@ mod unix_suite {
             &ctl_sock,
             json!({"kind": "enable_auto_wake", "cid": cid, "cwd": proj}),
         );
+
+        if let Some(expected) = target {
+            assert_eq!(id, expected);
+            assert_eq!(agent["pid"], hello["pid"]);
+            assert_eq!(agent["managed"], false);
+            assert_eq!(agent["terminal_reconnect"], true);
+            agy_tui_ctl(&ctl_sock, json!({"kind":"screen","name":"idle"}));
+            send_peer_message(env, &proj, &id, "agy-return");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let state = agy_tui_ctl(&ctl_sock, json!({"kind":"state"}));
+                if state["wake_turns"].to_string().contains("agy-return") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no wake after return: {state}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            agy_tui_ctl(&ctl_sock, json!({"kind":"exit"}));
+            assert!(wrapper.wait().unwrap().success());
+            return;
+        }
 
         // Queue a deliverable message BEFORE cycling through non-idle screens:
         // zero wake bytes may be injected on trust dialog, permission prompt,
@@ -5314,7 +5355,118 @@ mod unix_suite {
         );
     }
 
+    // Use the real terminal command and socket. The provider fixture speaks
+    // through a private test socket, leaving the person's PTY untouched.
+    fn claude_terminal_return(env: &Env) {
+        let project = env.fresh_git_project("terminal-return");
+        let sid = env.next_id("first");
+        let prior = env.rpc(json!({
+            "op":"register",
+            "spec":{"runtime":"claude-code", "name":"editor", "workdir":project,
+                "labels":{"session_id":sid}},
+        }));
+        assert_eq!(prior["type"], "agent", "{prior}");
+        let id = prior["agent"]["id"].as_str().unwrap();
+        assert_eq!(
+            env.rpc(json!({"op":"deregister","agent":id}))["type"],
+            "agent"
+        );
+        let listener = UnixListener::bind(project.join(HOOK_SOCKET)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut terminal = agentdocker_host::pty::Pty::open().unwrap();
+        let slave = terminal.take_slave().unwrap();
+        let mut launcher = Command::new(&env.agentdocker_exe)
+            .args(["reconnect", id, "--claude"])
+            .arg(env.bin_dir.join("claude"))
+            .current_dir(&env.machine_home)
+            .env_clear()
+            .env("HOME", &env.machine_home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AGENTDOCKER_HOME", &env.state_home)
+            .env("AGENTDOCKER_SOCKET", &env.socket)
+            .env("AGENTDOCKER_NO_AUTOSTART", "1")
+            .env(STANDIN_ENV, "1")
+            .env(AGENTDOCKER_EXE_ENV, &env.agentdocker_exe)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            if let Ok((stream, _)) = listener.accept() {
+                break stream;
+            }
+            if launcher.try_wait().unwrap().is_some() || Instant::now() > deadline {
+                let _ = launcher.kill();
+                let out = launcher.wait_with_output().unwrap();
+                panic!(
+                    "terminal return failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
+        let mut driver = BufReader::new(stream);
+        let mut read = |cmd: Option<Value>| {
+            if let Some(request) = cmd {
+                writeln!(driver.get_mut(), "{request}").unwrap();
+            }
+            let mut line = String::new();
+            driver.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        assert_eq!(read(None)["pid"], launcher.id(), "Claude replaces the CLI");
+        let pending = env.rpc(json!({"op":"inspect","agent":id}));
+        let record: AgentRecord = serde_json::from_value(pending["agent"].clone()).unwrap();
+        assert!(!record.managed && !record.spec.tty && record.terminal_reconnect);
+        assert_eq!(record.status, AgentStatus::Created);
+        let consent = readiness::decide(&record, Utc::now(), None);
+        assert_eq!(consent.state, State::AwaitsChannelConsent);
+        assert_eq!(consent.fix, Fix::AcceptInTerminal);
+        assert_eq!(consent.command("claude-code"), None);
+        let sent = agentdocker_core::RecipientReadiness::from_decision(&record, &consent).unwrap();
+        let decoded: agentdocker_core::RecipientReadiness =
+            serde_json::from_value(json!(sent)).unwrap();
+        assert_eq!(decoded.decision().as_ref(), Some(&consent));
+        assert_eq!(
+            consent.hint(),
+            "Its prompt is in the terminal where you brought it back."
+        );
+        let next = env.next_id("resumed");
+        let started = read(Some(json!({
+            "kind":"hook","runtime":"claude-code","cwd":project,
+            "event":{"hook_event_name":"SessionStart","session_id":next,"source":"resume","cwd":project}
+        })));
+        assert_eq!(started["status"], 0, "{started}");
+        let back = find_live_agent(env, "claude-code", &next);
+        assert_eq!(back["id"], id);
+        assert_eq!(back["status"]["state"], "running");
+        let ready = read(Some(json!({"kind":"claude_channel_start","cwd":project})));
+        assert_eq!(ready["ready"], true, "{ready}");
+        let who: Value = serde_json::from_str(
+            ready["whoami"]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(who["id"], id);
+        send_peer_message(env, &project, id, "after-return");
+        let pushed = read(Some(json!({"kind":"claude_channel_next","ack":true})));
+        assert!(
+            pushed["notification"].to_string().contains("after-return"),
+            "{pushed}"
+        );
+        writeln!(driver.get_mut(), "{}", json!({"kind":"exit"})).unwrap();
+        assert!(launcher.wait().unwrap().success());
+    }
+
     fn resume_own_record_claude_code(env: &Env) {
+        claude_terminal_return(env);
         let sid = env.next_id("claude-res");
         resume_own_record_hook(
             env,
@@ -5344,6 +5496,7 @@ mod unix_suite {
     }
 
     fn resume_own_record_antigravity(env: &Env) {
+        agy_terminal(env, true);
         let cid = env.next_id("agy-res");
         let eq_flag = format!("--conversation={cid}");
         resume_own_record_hook(env, "agy", "antigravity", &[&eq_flag], &cid, |proj| {

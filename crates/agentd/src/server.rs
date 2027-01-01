@@ -144,6 +144,7 @@ fn without_daemon_labels(request: &mut Request) {
     if let Request::Run { spec }
     | Request::RunContainer { spec, .. }
     | Request::Register { spec, .. }
+    | Request::ResumeTerminal { spec, .. }
     | Request::ResumeSession { spec, .. } = request
     {
         spec.labels.remove(agentdocker_core::agent::ROLE_LABEL);
@@ -189,6 +190,15 @@ async fn handle(daemon: Arc<Daemon>, stream: Stream) -> io::Result<()> {
         };
         let mut request = frame.request;
         without_daemon_labels(&mut request);
+        if let Request::ResumeTerminal { launcher, .. } = &request
+            && peer != Some((launcher.pid, Some(launcher.started_at)))
+        {
+            write(&mut writer, &Response::error(
+                ErrorCode::Forbidden,
+                "the reconnecting process does not match the socket peer. Run agentdocker reconnect in your own terminal",
+            )).await?;
+            continue;
+        }
         if let Some(refusal) = daemon.admit_launch(&mut request) {
             write(&mut writer, &refusal).await?;
             continue;

@@ -255,6 +255,7 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         | R::Import { .. }
         | R::Run { .. }
         | R::ResumeSession { .. }
+        | R::ResumeTerminal { .. }
         | R::RunContainer { .. }
         | R::RestartContainer { .. }
         | R::SessionAttach { .. }

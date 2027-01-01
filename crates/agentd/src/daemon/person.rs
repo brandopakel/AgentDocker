@@ -82,6 +82,7 @@ pub(crate) fn acting(request: &Request) -> Vec<String> {
     // keyboard there.
     let person = op == "role"
         || op == "attach"
+        || op == "resume_terminal"
         || (op == "me" && fields.get("workdir").is_some_and(|w| !w.is_null()))
         || text(fields.get("runtime")).as_deref() == Some(HUMAN_RUNTIME)
         || text(fields.get("spec").and_then(|spec| spec.get("runtime"))).as_deref()
@@ -840,13 +841,17 @@ impl Daemon {
     pub(crate) async fn mark_launcher(self: &Arc<Self>, peer: Option<Peer>, request: &mut Request) {
         if !matches!(
             request,
-            Request::Run { .. } | Request::RunContainer { .. } | Request::ResumeSession { .. }
+            Request::Run { .. }
+                | Request::RunContainer { .. }
+                | Request::ResumeSession { .. }
+                | Request::ResumeTerminal { .. }
         ) {
             return;
         }
         let persons = matches!(self.trace(peer, request).await, Traced::Person);
         if let Request::Run { spec }
         | Request::RunContainer { spec, .. }
+        | Request::ResumeTerminal { spec, .. }
         | Request::ResumeSession { spec, .. } = request
             && persons
         {

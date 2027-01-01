@@ -416,6 +416,10 @@ pub struct AgentRecord {
     /// `true` when agentd spawned the process, `false` when an external
     /// process registered itself.
     pub managed: bool,
+    /// This run began with a checked terminal reconnect. While Created, its
+    /// PID and birth identify the launcher, until the provider registers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_reconnect: bool,
     /// The multiplexer this agent lives in, where it lives in one. Set
     /// when it registers or is adopted; `None` for a managed agent,
     /// which lives in the daemon's own terminal.
@@ -1394,6 +1398,7 @@ impl AgentRecord {
     /// that is not launched from `spec` states its own
     /// ([`AgentRecord::state_model`]).
     pub fn begin_run(&mut self) {
+        self.terminal_reconnect = false;
         self.stop_requested = Some(false);
         self.stop_intent = None;
         self.ending = None;
@@ -1534,6 +1539,7 @@ impl AgentRecord {
             process_started_at: None,
             process_group: None,
             managed,
+            terminal_reconnect: false,
             container: None,
             owner: None,
             project: None,

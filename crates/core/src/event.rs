@@ -355,12 +355,13 @@ pub enum EventKind {
         session: String,
         pid: u32,
     },
-    /// An ended session is being brought back by this daemon as a process
-    /// it supervises, under the same record; `agent_started` follows when
-    /// the process is up, `agent_exited`/failed if it never comes.
+    /// An ended session is being brought back under its own record.
+    /// Absent on older events, which were always daemon-supervised.
     SessionRelaunched {
         agent: AgentId,
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed: Option<bool>,
     },
     ProviderAvailabilityReported {
         agent: AgentId,

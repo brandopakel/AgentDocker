@@ -2798,6 +2798,7 @@ impl Daemon {
             | Request::Register { .. }
             | Request::SessionAttach { .. }
             | Request::ResumeSession { .. }
+            | Request::ResumeTerminal { .. }
             | Request::Deregister { .. }
             | Request::Discover
             | Request::Runtimes
@@ -3176,7 +3177,15 @@ impl Daemon {
                 self.trace_starter(&attached);
                 attached
             }
-            Request::ResumeSession { agent, spec } => self.resume_session(&agent, spec).await,
+            Request::ResumeSession { agent, spec } => self.resume_session(&agent, spec, None).await,
+            Request::ResumeTerminal {
+                agent,
+                spec,
+                launcher,
+            } => {
+                self.resume_session(agent.as_str(), spec, Some(launcher))
+                    .await
+            }
             Request::Deregister { agent } => lock(&self.state).deregister(&agent),
             Request::Discover => self.discover().await,
             Request::Runtimes => self.runtimes().await,
@@ -6236,6 +6245,38 @@ impl State {
             return RunEnded::NotLive(None);
         };
         let mut record = record.clone();
+        // A terminal launcher that died before its first registration never
+        // became a participant. End just that attempt, with no lease release,
+        // channel close or leave entry on the identity it was bringing back.
+        if record.terminal_reconnect && record.status == AgentStatus::Created {
+            record.end_run(status.clone(), ending);
+            record.finished_at = Some(now);
+            record.last_seen = now;
+            let event = Event::new(
+                EventKind::AgentExited {
+                    agent: id.clone(),
+                    status,
+                    ending,
+                },
+                now,
+            );
+            return if self.commit(
+                "terminal launch failed",
+                vec![event],
+                |store, events| store.agent_transition_events(&record, events),
+                |state, _, ()| {
+                    *state
+                        .registry
+                        .get_mut(id)
+                        .expect("terminal launch retained") = record.clone();
+                },
+            ) == Persisted::Committed
+            {
+                RunEnded::Committed(record)
+            } else {
+                RunEnded::NotWritten
+            };
+        }
         let owner = match leaves {
             Leaves::Owner(run) => Some(run.clone()),
             Leaves::Recorded => record
@@ -8337,7 +8378,8 @@ impl State {
         // Folding older backlog ahead of that offer would reorder delivery.
         // Before initialization, channel ownership is also locked by provider
         // process generation so changing an agent ID cannot admit a second MCP.
-        if fresh.input_delivery.is_some()
+        if fresh.terminal_reconnect
+            || fresh.input_delivery.is_some()
             || fresh.pid.is_none()
             || fresh
                 .spec
@@ -8424,6 +8466,7 @@ impl State {
         canonical.take_stop(&fresh);
         canonical.ending = fresh.ending;
         // And with what its own launch stated of its provider and model.
+        canonical.terminal_reconnect = false;
         canonical.take_model(&fresh);
         canonical.started_at = fresh.started_at;
         canonical.finished_at = None;

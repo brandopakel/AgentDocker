@@ -3077,7 +3077,11 @@ async fn registered_as<B: Backend>(
                 Some(Placed::Checkout | Placed::Shell)
             )
         });
-        if verified {
+        // A terminal reservation names the launcher. Its first hook must
+        // register the actual provider, even when exec preserved the PID.
+        if verified
+            && !(me.terminal_reconnect && me.status == agentdocker_core::AgentStatus::Created)
+        {
             return bind_start_session(backend, input, me, pid).await;
         }
     }

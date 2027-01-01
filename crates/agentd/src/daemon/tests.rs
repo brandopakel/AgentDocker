@@ -27,6 +27,248 @@ fn spec(name: &str) -> AgentSpec {
     }
 }
 
+#[cfg(unix)]
+mod terminal_reconnect {
+    use super::*;
+    use agentdocker_core::agent::{LAUNCHED_BY_LABEL, ROLE_LABEL};
+    use agentdocker_core::{HUMAN, ProcessIdentity};
+
+    fn process(pid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            started_at: procinfo::start_time(pid).unwrap(),
+        }
+    }
+
+    async fn prior(daemon: &Arc<Daemon>, dir: &TempDir) -> AgentRecord {
+        let mut old = spec("editor");
+        old.runtime = "claude-code".into();
+        old.workdir = Some(dir.path().canonicalize().unwrap());
+        old.labels.insert("session_id".into(), "original".into());
+        old.labels.insert(ROLE_LABEL.into(), "implementer".into());
+        let Response::Agent { agent } = daemon
+            .handle(Request::Register {
+                spec: old,
+                pid: None,
+                session: None,
+            })
+            .await
+        else {
+            panic!("registration failed")
+        };
+        let peer = register(daemon, "peer", None).await;
+        assert!(matches!(
+            send(daemon, peer.id.as_str(), agent.id.as_str()).await,
+            Response::Sent { .. }
+        ));
+        claim(daemon, agent.id.as_str(), "task:editing").await;
+        let mut state = lock(&daemon.state);
+        assert_eq!(state.leases.by_holder(&agent.id).len(), 1);
+        // Simulate an earlier supervised generation with a retained lease.
+        let old = state.registry.get_mut(&agent.id).unwrap();
+        old.managed = true;
+        old.spec.tty = true;
+        old.spec.restore = true;
+        old.spec.restart = agentdocker_core::agent::RestartPolicy::Always;
+        old.status = AgentStatus::Exited { code: Some(0) };
+        old.finished_at = Some(Utc::now());
+        old.clone()
+    }
+
+    fn reserve(old: &AgentRecord, pid: u32, session: &str) -> Request {
+        let mut launch = agentdocker_host::provider_input::reconnect_claude(
+            &old.spec,
+            session,
+            std::path::Path::new("/bin/echo"),
+            std::path::Path::new("/bin/echo"),
+        )
+        .unwrap();
+        launch.labels.insert(LAUNCHED_BY_LABEL.into(), HUMAN.into());
+        Request::ResumeTerminal {
+            agent: old.id.clone(),
+            spec: launch,
+            launcher: process(pid),
+        }
+    }
+
+    fn hook(old: &AgentRecord, session: &str) -> Request {
+        let mut spec = AgentSpec {
+            runtime: old.spec.runtime.clone(),
+            workdir: old.spec.workdir.clone(),
+            ..Default::default()
+        };
+        spec.labels.insert("via".into(), "hook".into());
+        spec.labels.insert("source".into(), "resume".into());
+        spec.labels.insert("session_id".into(), session.into());
+        Request::Register {
+            spec,
+            pid: Some(std::process::id()),
+            session: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_reconnect_plain_registration_does_not_take_the_managed_id() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let old = prior(&daemon, &dir).await;
+        {
+            let mut state = lock(&daemon.state);
+            state.leases.release_all(&old.id);
+            // Supervision alone must exclude passive folding.
+            let prior = state.registry.get_mut(&old.id).unwrap();
+            prior.spec.tty = false;
+            prior.spec.restore = false;
+            prior.spec.restart = Default::default();
+        }
+        let Response::Agent { agent } = daemon.handle(hook(&old, "original")).await else {
+            panic!()
+        };
+        assert_ne!(agent.id, old.id);
+        assert_eq!(inbox(&daemon, old.id.as_str(), false).await.len(), 1);
+        assert!(matches!(
+            daemon
+                .handle(reserve(&old, std::process::id(), "original"))
+                .await,
+            Response::Error { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_reconnect_one_winner_and_a_dead_launcher_leaves_the_queue_and_lease() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let old = prior(&daemon, &dir).await;
+        let mut a = std::process::Command::new("sleep")
+            .arg("15")
+            .spawn()
+            .unwrap();
+        let mut b = std::process::Command::new("sleep")
+            .arg("15")
+            .spawn()
+            .unwrap();
+        let (first, second) = tokio::join!(
+            daemon.handle(reserve(&old, a.id(), "original")),
+            daemon.handle(reserve(&old, b.id(), "original"))
+        );
+        for child in [&mut a, &mut b] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(
+            matches!(
+                (&first, &second),
+                (Response::Agent { .. }, Response::Error { .. })
+                    | (Response::Error { .. }, Response::Agent { .. })
+            ),
+            "{first:?} {second:?}"
+        );
+        daemon.check_liveness();
+        let ended = lock(&daemon.state).registry.get(&old.id).unwrap().clone();
+        assert!(!ended.status.is_live());
+        let mut fresh = AgentRecord::new(old.spec.clone(), false, Utc::now());
+        fresh.spec.tty = false;
+        fresh.spec.restore = false;
+        fresh.spec.restart = Default::default();
+        fresh.project = old.project.clone();
+        fresh.status = AgentStatus::Running;
+        assert!(agentdocker_core::identity::resumed_session([&ended], &fresh).is_empty());
+        assert_eq!(inbox(&daemon, old.id.as_str(), false).await.len(), 1);
+        assert_eq!(lock(&daemon.state).leases.by_holder(&old.id).len(), 1);
+        let retry = daemon
+            .handle(reserve(&ended, std::process::id(), "original"))
+            .await;
+        assert!(matches!(retry, Response::Agent { .. }), "{retry:?}");
+    }
+
+    #[tokio::test]
+    async fn terminal_reconnect_hook_and_transport_converge_in_both_orders() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let old = prior(&daemon, &dir).await;
+        let pid = std::process::id();
+        let mut attempt = reserve(&old, pid, "original");
+        if let Request::ResumeTerminal { spec, .. } = &mut attempt {
+            spec.labels.clear();
+        }
+        assert!(matches!(
+            daemon.handle(attempt).await,
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        let mut prior = old.clone();
+        for (before, after, mcp_first) in [("original", "second", true), ("second", "third", false)]
+        {
+            let answer = daemon.handle(reserve(&prior, pid, before)).await;
+            let Response::Agent { agent } = answer else {
+                panic!("{answer:?}")
+            };
+            assert_eq!(agent.id, old.id);
+            assert_eq!(agent.status, AgentStatus::Created);
+            assert!(!agent.managed && !agent.spec.tty && !agent.spec.restore);
+            assert!(
+                agent.owner.is_none()
+                    && agent.process_group.is_none()
+                    && agent.input_binding.is_none()
+            );
+            assert_eq!(
+                agent.spec.restart,
+                agentdocker_core::agent::RestartPolicy::No
+            );
+            assert!(agentdocker_core::readiness::claude_awaits_channel_consent(
+                &agent
+            ));
+            let mut other = hook(&old, before);
+            if let Request::Register { spec, .. } = &mut other {
+                spec.runtime = "custom".into();
+            }
+            assert!(matches!(daemon.handle(other).await, Response::Error { .. }));
+            let transport = Request::Register {
+                spec: AgentSpec {
+                    runtime: "claude-code".into(),
+                    workdir: old.spec.workdir.clone(),
+                    ..Default::default()
+                },
+                pid: Some(pid),
+                session: None,
+            };
+            let hook_request = hook(&old, after);
+            let arrivals = if mcp_first {
+                [transport, hook_request]
+            } else {
+                [hook_request, transport]
+            };
+            for arrival in arrivals {
+                let reply = daemon.handle(arrival).await;
+                let Response::Agent { agent } = reply else {
+                    panic!("{reply:?}")
+                };
+                assert_eq!(agent.id, old.id);
+                assert_eq!(agent.spec.name, old.spec.name);
+                assert_eq!(agent.spec.labels[ROLE_LABEL], "implementer");
+            }
+            assert!(matches!(
+                daemon.handle(hook(&old, "other")).await,
+                Response::Error { .. }
+            ));
+            prior = lock(&daemon.state).registry.get(&old.id).unwrap().clone();
+            assert_eq!(prior.status, AgentStatus::Running);
+            assert_eq!(
+                agentdocker_core::identity::resumed_session_id(&prior),
+                Some(after)
+            );
+            assert_eq!(inbox(&daemon, old.id.as_str(), false).await.len(), 1);
+            assert_eq!(lock(&daemon.state).leases.by_holder(&old.id).len(), 1);
+            let mut state = lock(&daemon.state);
+            let ended = state.registry.get_mut(&old.id).unwrap();
+            ended.status = AgentStatus::Exited { code: Some(0) };
+            ended.pid = None;
+        }
+    }
+}
+
 /// `daemon status` says how each experimental switch stands, from
 /// the daemon's own file, so a bridge or hook follows the daemon's
 /// word; the reload gate reads the same switch.
@@ -3502,7 +3744,7 @@ async fn an_ended_session_is_relaunched_under_its_own_record_with_its_queue() {
     {
         kinds.push(event.kind);
     }
-    assert!(kinds.iter().any(|k| matches!(k, EventKind::SessionRelaunched { agent, session: s } if *agent == ended.id && s == session)));
+    assert!(kinds.iter().any(|k| matches!(k, EventKind::SessionRelaunched { agent, session: s, managed: Some(true) } if *agent == ended.id && s == session)));
     assert!(
         kinds
             .iter()

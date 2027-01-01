@@ -14,6 +14,182 @@ impl Drop for LaunchingGuard {
     }
 }
 
+impl State {
+    /// The terminal grant is one-shot. No lookup by conversation, no alias
+    /// merge. Claude execs in place, agy is the PTY front end's child, and
+    /// the Codex TUI is a child of the front end's lifetime helper.
+    fn bind_terminal(
+        &mut self,
+        registration: &AgentRecord,
+        authorized: Option<&acting::Authorized>,
+    ) -> Option<Response> {
+        let (pid, birth) = registration.pid.zip(registration.process_started_at)?;
+        let mut record = self
+            .registry
+            .live()
+            .find(|a| {
+                if !a.terminal_reconnect {
+                    return false;
+                }
+                if a.pid == Some(pid) && a.process_started_at == Some(birth) {
+                    return true;
+                }
+                if a.status != AgentStatus::Created || a.spec.runtime == "claude-code" {
+                    return false;
+                }
+                let Some((parent, born)) = procinfo::parent_and_birth(pid) else {
+                    return false;
+                };
+                if born != birth {
+                    return false;
+                }
+                match a.spec.runtime.as_str() {
+                    "antigravity" => Some(parent) == a.pid,
+                    "codex" => a.pid.is_some_and(|front| {
+                        procinfo::parent_and_birth(parent).is_some_and(|(ppid, _)| ppid == front)
+                            && procinfo::executable_path_of(parent).is_ok_and(|path| {
+                                procinfo::executable_path_of(front).ok() == Some(path)
+                            })
+                    }),
+                    _ => false,
+                }
+            })?
+            .clone();
+        if let Some(refusal) = authorized.and_then(|a| a.join_refusal(&record)) {
+            return Some(refusal);
+        }
+        let starting = record.status == AgentStatus::Created;
+        let session = registration
+            .spec
+            .labels
+            .get("session_id")
+            .filter(|s| !s.is_empty());
+        let selected = agentdocker_core::identity::resumed_session_id(&record);
+        let same_checkout = registration.spec.workdir == record.spec.workdir;
+        let claude_resume = starting
+            && record.spec.runtime == "claude-code"
+            && registration
+                .spec
+                .labels
+                .get("via")
+                .is_some_and(|v| v == "hook")
+            && registration
+                .spec
+                .labels
+                .get("source")
+                .is_some_and(|v| v == "resume");
+        // A wrapper is the reservation holder, never the terminal provider.
+        // The native Codex launcher also has an app-server child alongside
+        // the TUI. Only the latter was launched with this resume selector.
+        let wrong_provider = starting
+            && match record.spec.runtime.as_str() {
+                "claude-code" => record.pid != Some(pid),
+                "antigravity" => record.pid == Some(pid),
+                "codex" => {
+                    record.pid == Some(pid)
+                        || !procinfo::arguments(pid).is_some_and(|args| {
+                            args.windows(2)
+                                .any(|p| p[0] == "resume" && Some(p[1].as_str()) == selected)
+                                && args.iter().any(|arg| arg == "--remote")
+                        })
+                }
+                _ => true,
+            };
+        if wrong_provider
+            || record.spec.runtime != registration.spec.runtime
+            || record.project.as_ref().map(ProjectRef::id)
+                != registration.project.as_ref().map(ProjectRef::id)
+            || (!same_checkout && (starting || session.is_none()))
+            || !record
+                .pid
+                .is_some_and(|p| verified_live_process(p, record.process_started_at))
+            || !verified_live_process(pid, Some(birth))
+            || session.is_some_and(|s| {
+                !agentdocker_core::identity::plain_session_id(s)
+                    || (!claude_resume && selected != Some(s.as_str()))
+            })
+        {
+            return Some(Response::error(
+                ErrorCode::Conflict,
+                "the registering process does not match the terminal session. Check agentdocker ps --all",
+            ));
+        }
+        // Sessionless transports can find the reserved identity. They cannot
+        // pick a conversation on behalf of the provider.
+        let Some(session) = session.filter(|_| starting) else {
+            return Some(Response::Agent { agent: record });
+        };
+        if let Some(refusal) = self.removal_refuses_record(&record) {
+            return Some(refusal);
+        }
+        if let Some(project) = record.project.as_ref()
+            && let Some(refusal) = self.live_session_conflict(
+                &record.spec.runtime,
+                &project.id(),
+                session,
+                Some(&record.id),
+                Some(pid),
+            )
+        {
+            return Some(refusal);
+        }
+        let now = Utc::now();
+        record.pid = Some(pid);
+        record.process_started_at = Some(birth);
+        record.started_at = Some(now);
+        record.last_seen = now;
+        record.status = AgentStatus::Running;
+        record.terminal = registration.terminal.clone();
+        record.session = registration.session.clone();
+        record
+            .spec
+            .labels
+            .insert("session_id".into(), session.clone());
+        record.conversation = Some(session.clone());
+        if record.spec.runtime == "codex" {
+            // The validated relaunch plan describes a bridge. This provider
+            // actually runs in a native terminal, with its own receiver.
+            record.spec.command = registration.spec.command.clone();
+            record.spec.env = registration.spec.env.clone();
+        }
+        let event = Event::new(
+            EventKind::AgentStarted {
+                agent: record.id.clone(),
+                pid: record.pid,
+            },
+            now,
+        );
+        if self.commit(
+            "terminal registration",
+            vec![event],
+            |store, events| store.agent_transition_events(&record, events),
+            |state, _, ()| {
+                *state
+                    .registry
+                    .get_mut(&record.id)
+                    .expect("terminal launch retained") = record.clone();
+            },
+        ) != Persisted::Committed
+        {
+            return Some(self.write_failure().unwrap_or_else(|| {
+                Response::error(
+                    ErrorCode::Unavailable,
+                    "terminal registration could not be saved",
+                )
+            }));
+        }
+        if record.spec.runtime == "antigravity" {
+            self.arm_own_launch(&record.id, agentdocker_core::agent::STANDBY_LAUNCH_SECS);
+            record = self
+                .registry
+                .get(&record.id)
+                .expect("terminal launch retained")
+                .clone();
+        }
+        Some(Response::Agent { agent: record })
+    }
+}
+
 impl Daemon {
     pub(super) async fn run(self: &Arc<Self>, spec: AgentSpec) -> Response {
         self.run_trusting(spec, false).await
@@ -107,9 +283,9 @@ impl Daemon {
         self.launch(record).await
     }
 
-    /// Bring an ended session back as a process of this daemon's, under
+    /// Bring an ended session back supervised or in a person's terminal, under
     /// its own record: the same id, queue, aliases and everything else,
-    /// now supervised. The launch is checked against the record by the
+    /// under the selected ownership. The launch is checked against the record by the
     /// pure rule ([`agentdocker_core::identity::relaunch_check`]); here
     /// the host's facts are added — the old process must be gone, nothing
     /// may be subscribed on the record — and the record's return is
@@ -120,7 +296,22 @@ impl Daemon {
         self: &Arc<Self>,
         reference: &str,
         spec: AgentSpec,
+        terminal: Option<agentdocker_core::ProcessIdentity>,
     ) -> Response {
+        // The server alone sets this label after tracing the socket peer.
+        if self.person_check
+            && terminal.is_some()
+            && spec
+                .labels
+                .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
+                .map(String::as_str)
+                != Some(agentdocker_core::HUMAN)
+        {
+            return Response::error(
+                ErrorCode::Forbidden,
+                "only the person can bring a session into their terminal. Run agentdocker reconnect from your own terminal",
+            );
+        }
         if spec.command.first().is_none_or(String::is_empty) {
             return Response::error(ErrorCode::Invalid, "a relaunch needs a nonempty command");
         }
@@ -176,10 +367,40 @@ impl Daemon {
             {
                 return Some(Response::error(
                     ErrorCode::Invalid,
-                    agentdocker_core::readiness::claude_prompt_notice(
-                        &agentdocker_core::readiness::attach_command(record),
-                    ),
+                    agentdocker_core::readiness::claude_prompt_for(record),
                 ));
+            }
+            if let Some(peer) = &terminal {
+                let blocked = if record.id.as_str() != reference {
+                    Some("the selected identity changed")
+                } else if !verified_live_process(peer.pid, Some(peer.started_at)) {
+                    Some("the terminal launcher has gone away")
+                } else if record.status.is_live()
+                    || state.launching.contains_key(&record.id)
+                    || state.pending_restarts.contains_key(&record.id)
+                    || state.supervised.contains_key(&record.id)
+                {
+                    Some("the session is live, launching or restarting")
+                } else if record.owner.as_ref().is_some_and(supervisor::owner_alive)
+                    || record.process_group.is_some_and(supervisor::group_exists)
+                {
+                    Some("the previous owner or process group is still running")
+                } else if state.registry.live().any(|a| {
+                    a.pid == Some(peer.pid) && a.process_started_at == Some(peer.started_at)
+                }) {
+                    Some("that terminal process already belongs to a session")
+                } else {
+                    None
+                };
+                if let Some(reason) = blocked {
+                    return Some(Response::error(
+                        ErrorCode::Conflict,
+                        format!(
+                            "{reason}. Check agentdocker ps --all before running agentdocker reconnect {}",
+                            record.id
+                        ),
+                    ));
+                }
             }
             if let Err(reason) = agentdocker_core::identity::relaunch_check(record, &launch) {
                 return Some(Response::error(ErrorCode::Invalid, reason));
@@ -241,11 +462,12 @@ impl Daemon {
                         "the session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it",
                     ));
                 }
-                if record.spec.runtime == "codex"
-                    && let Some(ledger_refusal) = codex_ledger_pending_refusal(&home, &record.id)
-                {
-                    return Some(ledger_refusal);
-                }
+            }
+            // A delivery ledger can outlive a binding.
+            if record.spec.runtime == "codex"
+                && let Some(ledger_refusal) = codex_ledger_pending_refusal(&home, &record.id)
+            {
+                return Some(ledger_refusal);
             }
             None
         };
@@ -294,7 +516,7 @@ impl Daemon {
 
         // The record as it returns: the launch's command, environment and
         // terminal, its own name, labels, project and checkout, nothing of
-        // the old process or dead input binding, and supervised from here on.
+        // the old process or dead input binding.
         let mut record = ended.clone();
         let mut labels = ended.spec.labels.clone();
         labels.extend(spec.labels.clone());
@@ -348,12 +570,35 @@ impl Daemon {
                 }
             }
         }
-        record.managed = true;
+        record.managed = terminal.is_none();
         record.status = AgentStatus::Created;
-        // A new run, committed with `session_relaunched`.
+        // A new run, committed with `session_relaunched`. A terminal grant
+        // reserves the id through exec/startup. Only the matching provider
+        // registration may turn it into a running session.
         record.begin_run();
-        record.pid = None;
-        record.process_started_at = None;
+        record.terminal_reconnect = terminal.is_some();
+        record.pid = terminal.as_ref().map(|p| p.pid);
+        record.process_started_at = terminal.as_ref().map(|p| p.started_at);
+        if terminal.is_some() {
+            record.spec.tty = false;
+            record.spec.restart = Default::default();
+            record.restart_before_stop = None;
+            record.restarts = 0;
+            record.last_seen = Utc::now();
+            record.reported_activity = None;
+            record.adapter_contacts.clear();
+            record.queue_read = None;
+            record.session_contact = None;
+            record.first_hand_at = None;
+            record.judged = None;
+            // Keep the selected conversation for duplicate detection and
+            // another attempt after failure. A resumed Claude can report a
+            // new id. Its MCP transport must wait for the hook to vouch it.
+            record.conversation = Some(session.clone());
+            if record.spec.runtime == "claude-code" {
+                record.spec.labels.remove("session_id");
+            }
+        }
         record.process_group = None;
         record.owner = None;
         record.started_at = None;
@@ -378,6 +623,16 @@ impl Daemon {
                 hold.wait().await;
                 hold.wait().await;
             }
+        }
+        if terminal.is_some()
+            && (record.project.as_ref().map(ProjectRef::id)
+                != ended.project.as_ref().map(ProjectRef::id)
+                || record.spec.workdir != ended.spec.workdir)
+        {
+            return Response::error(
+                ErrorCode::Conflict,
+                "the checkout or project changed. Check agentdocker ps --all before reconnecting",
+            );
         }
         let had_binding = ended.input_binding.is_some();
         let committed = {
@@ -418,6 +673,7 @@ impl Daemon {
                 EventKind::SessionRelaunched {
                     agent: record.id.clone(),
                     session,
+                    managed: Some(record.managed),
                 },
                 now,
             ));
@@ -462,6 +718,9 @@ impl Daemon {
             Ok(guard) => guard,
             Err(error) => return error,
         };
+        if terminal.is_some() {
+            return Response::Agent { agent: record };
+        }
         self.launch(record).await
     }
 
@@ -773,7 +1032,8 @@ impl Daemon {
             {
                 return refusal;
             }
-            let proven = match record.pid {
+            let terminal = state.bind_terminal(&record, authorized.as_ref());
+            let proven = terminal.or_else(|| match record.pid {
                 Some(pid)
                     if record.spec.runtime == "codex"
                         && record
@@ -791,7 +1051,7 @@ impl Daemon {
                     )
                 }
                 _ => None,
-            };
+            });
             let mut response = match proven {
                 Some(response) => response,
                 None => state.insert_record_authorized(record, authorized.as_ref()),
