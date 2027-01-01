@@ -47,10 +47,18 @@ impl Prepared {
     }
 }
 
+fn supervised(count: usize) -> String {
+    match count {
+        1 => "1 supervised session".into(),
+        n => format!("{n} supervised sessions"),
+    }
+}
+
 fn legacy_check(managed: usize, stop_agents: bool) -> Result<()> {
     ensure!(
         managed == 0 || stop_agents,
-        "this older daemon would end {managed} supervised sessions. This upgrade cannot keep them running. Use agentdocker ps, then agentdocker stop <agent> for each one, or agentdocker daemon stop --stop-agents to end them all"
+        "this older daemon would end {}. This upgrade cannot keep them running. Use agentdocker ps, then agentdocker stop <agent> for each one, or agentdocker daemon stop --stop-agents to end them all",
+        supervised(managed)
     );
     Ok(())
 }
@@ -147,7 +155,7 @@ pub(crate) async fn check_activation(client: &Client) -> Result<()> {
 
 fn remaining(running: usize, managed: usize) -> String {
     let mut line = match running {
-        0 => return "No sessions are running.".into(),
+        0 => return "No sessions were running.".into(),
         1 => "Left 1 session running.".into(),
         n => format!("Left {n} sessions running."),
     };
@@ -160,10 +168,16 @@ fn remaining(running: usize, managed: usize) -> String {
     line
 }
 
-fn check_mode(mode: &str, managed: usize) -> Result<()> {
+fn check_mode(mode: &str, managed: usize, operation: Operation) -> Result<()> {
     ensure!(
         managed == 0 || mode == "process",
-        "KillMode={mode} could end {managed} supervised sessions. Run agentdocker daemon install to update the unit first"
+        "KillMode={mode} could end {}. {}",
+        supervised(managed),
+        if operation == Operation::Install {
+            "The updated unit still has an unsafe setting. Run systemctl --user cat agentd to check for an override."
+        } else {
+            "Run agentdocker daemon install to update the unit first."
+        }
     );
     Ok(())
 }
@@ -239,7 +253,7 @@ pub(super) async fn change(layout: &Layout, macos: bool, operation: Operation) -
             None
         };
         if let (Some(policy), Some(prep)) = (&policy, &prepared) {
-            check_mode(policy, prep.managed)?;
+            check_mode(policy, prep.managed, operation)?;
         }
         if operation == Operation::Remove {
             execute(&uninstall_plan(layout, macos), false)?;
@@ -298,10 +312,38 @@ mod tests {
     #[test]
     fn only_a_safe_unit_can_stop_with_live_owners() {
         for mode in ["control-group", "mixed", "", "unknown"] {
-            assert!(check_mode(mode, 1).is_err());
-            assert!(check_mode(mode, 0).is_ok());
+            assert!(check_mode(mode, 1, Operation::Restart).is_err());
+            assert!(check_mode(mode, 0, Operation::Restart).is_ok());
         }
-        assert!(check_mode("process", 2).is_ok());
+        assert!(check_mode("process", 2, Operation::Restart).is_ok());
+    }
+
+    #[test]
+    fn an_override_after_install_needs_inspection_instead_of_another_install() {
+        let error = check_mode("control-group", 1, Operation::Install)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("systemctl --user cat agentd"));
+        assert!(!error.contains("daemon install"));
+        assert!(
+            check_mode("mixed", 2, Operation::Restart)
+                .unwrap_err()
+                .to_string()
+                .contains("daemon install")
+        );
+    }
+
+    #[test]
+    fn stop_counts_describe_the_sessions_found() {
+        assert_eq!(remaining(0, 0), "No sessions were running.");
+        assert!(remaining(1, 0).starts_with("Left 1 session running."));
+        assert!(remaining(2, 1).starts_with("Left 2 sessions running."));
+        assert!(
+            legacy_check(1, false)
+                .unwrap_err()
+                .to_string()
+                .contains("would end 1 supervised session.")
+        );
     }
 
     #[test]

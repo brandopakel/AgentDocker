@@ -1767,7 +1767,9 @@ To end every supervised session and stop the daemon, run
 own terminal stay open.
 
 If an older daemon cannot hand its sessions over, AgentDocker says how many
-would end and changes nothing until you end them yourself or say to go ahead.
+would end and changes nothing. Run `agentdocker stop <agent>` for each one,
+or `agentdocker daemon stop --stop-agents` to end all supervised sessions
+and stop the daemon. Then try the upgrade again.
 On Linux, `agentdocker daemon status` shows the service's effective `KillMode`.
 Use `agentdocker daemon install` to update an older unit to `KillMode=process`.
 The supervisors still share the service's control group. Killing that group
