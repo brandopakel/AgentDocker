@@ -523,7 +523,7 @@ pub async fn spawn(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<Spaw
         relayed: 0,
     };
     if child.tty {
-        spawned.open_session();
+        spawned.open_session(None);
     }
     Ok(spawned)
 }
@@ -709,7 +709,7 @@ pub async fn reattach(daemon: &Daemon, record: &AgentRecord) -> anyhow::Result<R
         relayed: 0,
     };
     if child.tty {
-        spawned.open_session();
+        spawned.open_session(hello.terminal_size);
         // Show what it printed while nobody was looking.
         spawned
             .controller
@@ -931,7 +931,11 @@ fn remove_unowned_socket(home: &Path, agent: &AgentId) {
 }
 
 impl Spawned {
-    fn open_session(&mut self) {
+    fn open_session(&mut self, terminal_size: Option<(u16, u16)>) {
+        let size = terminal_size
+            .filter(|&(cols, rows)| cols > 0 && rows > 0)
+            .map(|(cols, rows)| (cols.min(SCREEN_COLS), rows.min(SCREEN_ROWS)))
+            .unwrap_or((80, 24));
         let (output, _) = broadcast::channel::<Vec<u8>>(256);
         let (input, keystrokes) = mpsc::channel::<Vec<u8>>(64);
         let (resize, resizes) = mpsc::channel::<(u16, u16)>(8);
@@ -941,7 +945,7 @@ impl Spawned {
             input,
             resize,
             scrollback: scrollback.clone(),
-            size: Arc::new(std::sync::Mutex::new((80, 24))),
+            size: Arc::new(std::sync::Mutex::new(size)),
             last_user_input: Arc::new(std::sync::Mutex::new(None)),
         });
         self.keystrokes = Some(keystrokes);
@@ -1892,6 +1896,7 @@ mod tests {
             }),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let (original, _peer) = agentdocker_host::ipc::pair().await.unwrap();
         let (reader, writer) = original.into_split();
@@ -1918,7 +1923,7 @@ mod tests {
             scrollback: None,
             relayed: 0,
         };
-        spawned.open_session();
+        spawned.open_session(None);
         spawned
             .session
             .as_ref()
@@ -2053,7 +2058,7 @@ mod tests {
                 scrollback: None,
                 relayed: 0,
             };
-            spawned.open_session();
+            spawned.open_session(None);
             let session = spawned.session.as_ref().unwrap();
             session.input.try_send(vec![b'x'; 65536]).unwrap();
             session.resize.try_send((100, 30)).unwrap();

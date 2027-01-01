@@ -83,6 +83,8 @@ pub(crate) fn acting(request: &Request) -> Vec<String> {
     let person = op == "role"
         || op == "attach"
         || op == "resume_terminal"
+        || (op == "prepare_daemon_stop"
+            && fields.get("stop_agents").and_then(|v| v.as_bool()) == Some(true))
         || (op == "me" && fields.get("workdir").is_some_and(|w| !w.is_null()))
         || text(fields.get("runtime")).as_deref() == Some(HUMAN_RUNTIME)
         || text(fields.get("spec").and_then(|spec| spec.get("runtime"))).as_deref()
@@ -793,6 +795,7 @@ impl Daemon {
                 || matches!(
                     request,
                     Request::Subscribe { .. }
+                        | Request::PrepareDaemonStop { stop_agents: true }
                         | Request::Attach { .. }
                         | Request::MemorySearch { .. }
                         | Request::MemoryProfile { .. }
@@ -2252,6 +2255,10 @@ mod tests {
         // Nor may it read memory as the person, who reads what is said only
         // to some roles; a read that names nobody is not the person's.
         for (name, read) in [
+            (
+                "stop-as-person",
+                r#"{"op":"prepare_daemon_stop","stop_agents":true}"#,
+            ),
             (
                 "search-as-person",
                 r#"{"op":"memory_search","from":"user","query":"deploys"}"#,

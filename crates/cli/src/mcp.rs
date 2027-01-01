@@ -6426,6 +6426,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_cannot_stop_supervised_sessions_as_the_person() {
+        let s = server(Vec::new());
+        for name in ["prepare_daemon_stop", "daemon_stop", "stop_agents"] {
+            let reply = s
+                .handle(rpc(
+                    1,
+                    "tools/call",
+                    json!({"name":name,"arguments":{"stop_agents":true}}),
+                ))
+                .await
+                .unwrap();
+            assert!(reply.to_string().contains("unknown tool"), "{reply}");
+        }
+    }
+
+    #[tokio::test]
     async fn codex_input_tools_cannot_compete_with_the_controller() {
         let mut server = server(Vec::new());
         server.mode = crate::mcp::Mode::CodexBridge;

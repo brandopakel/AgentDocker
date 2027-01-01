@@ -495,7 +495,7 @@ pub(crate) async fn reserve_terminal(
             "the daemon did not reserve the requested terminal session. Check agentdocker ps --all"
         ),
         Err(error) if error.to_string().contains("unknown variant") => bail!(
-            "this daemon is too old for terminal reconnect. Update agentd and run agentdocker reconnect {id} again"
+            "this daemon is too old for terminal reconnect. Run agentdocker daemon restart, then agentdocker reconnect {id}"
         ),
         Err(error) => Err(error).context(
             "terminal reconnect refused. Check agentdocker ps --all for the current session",
@@ -757,7 +757,7 @@ mod tests {
             if foreground {
                 assert_eq!(req["op"], "resume_terminal");
                 let message = result.unwrap_err().to_string();
-                assert!(message.contains("Update agentd"), "{message}");
+                assert!(message.contains("agentdocker daemon restart"), "{message}");
             } else {
                 result.unwrap();
                 assert_eq!(req["op"], "resume_session");

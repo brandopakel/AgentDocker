@@ -90,6 +90,7 @@ mod retention;
 mod review;
 mod roles;
 mod secret_reviews;
+mod shutdown;
 mod standby;
 mod tasks;
 mod teams;
@@ -437,6 +438,8 @@ pub fn mutates(request: &Request) -> bool {
     !matches!(
         request,
         Request::Shutdown
+            | Request::PrepareDaemonStop { .. }
+            | Request::CancelDaemonStop { .. }
             | Request::Reload
             | Request::Ping
             | Request::DaemonProcess
@@ -705,6 +708,7 @@ struct State {
     /// offer waits for this to reach zero so its final write follows every
     /// side effect it might otherwise race.
     in_flight: usize,
+    prepared_stop: Option<shutdown::Preparation>,
     /// The last write was skipped by the fence. Every existing "did it
     /// land" check reads `write_failure()`, so a skip is reported there
     /// as `transferring` until a later write lands or the offer is
@@ -1381,6 +1385,19 @@ struct SendArgs {
     idempotency_key: Option<String>,
 }
 
+// Project process evidence onto a reply, never onto the stored ending.
+// The actual launch rechecks the process group under its own reservation.
+fn refresh_lost_owner(record: &mut AgentRecord) {
+    if let Some(agentdocker_core::RunEnd::OwnerLost { .. }) = record.ending {
+        record.ending = Some(agentdocker_core::RunEnd::OwnerLost {
+            process_live: record.process_group.is_some_and(supervisor::group_exists)
+                || record
+                    .pid
+                    .is_some_and(|pid| verified_live_process(pid, record.process_started_at)),
+        });
+    }
+}
+
 impl Daemon {
     pub fn emit(&self, kind: EventKind) {
         lock(&self.state).emit(kind);
@@ -1610,6 +1627,8 @@ impl Daemon {
         }
     }
 
+    /// Legacy shutdown behaviour and clean-shutdown snapshot fixtures.
+    #[cfg(any(test, not(unix)))]
     pub async fn stop_all(self: &Arc<Self>) {
         self.stop_all_within(std::time::Duration::from_secs(8))
             .await;
@@ -1617,10 +1636,18 @@ impl Daemon {
 
     /// [`Daemon::stop_all`], waiting at most `budget` for supervised runs
     /// to end and for what follows their ends to be tidied.
+    #[cfg(any(test, not(unix)))]
     pub(crate) async fn stop_all_within(self: &Arc<Self>, budget: std::time::Duration) {
-        // Before anything stops: stopping releases leases, so what a
-        // restorable agent holds has to be written down while it holds it.
-        self.save_restore_points();
+        self.stop_supervised_within(budget, Stopper::Shutdown).await;
+    }
+
+    async fn stop_supervised_within(self: &Arc<Self>, budget: std::time::Duration, by: Stopper) {
+        // An explicit --stop-agents is final. It must not manufacture a
+        // restore point and bring the sessions straight back on next start.
+        #[cfg(any(test, not(unix)))]
+        if matches!(by, Stopper::Shutdown) {
+            self.save_restore_points();
+        }
         let managed: Vec<_> = lock(&self.state)
             .registry
             .live()
@@ -1628,18 +1655,18 @@ impl Daemon {
             .map(|a| a.id.clone())
             .collect();
         for id in managed {
+            if by == Stopper::Asked && (!self.clear_restore(&id) || !self.clear_restart(&id)) {
+                warn!(agent = %id, "could not clear restart intent. Leaving the session running");
+                continue;
+            }
             if self.container_record(&id).is_some() {
                 if let Err(error) = self.request_container_stop(&id, false) {
                     warn!(agent = %id, %error, "container shutdown intent could not be persisted");
                 }
                 continue;
             }
-            // The daemon's own stop: delivered by this daemon or not at
-            // all. An owner that outlives the shutdown is taken back by
-            // the next daemon and is sent nothing on account of it.
-            if let response @ Response::Error { .. } =
-                self.stop_for(id.as_str(), false, Stopper::Shutdown)
-            {
+            // Explicit stops remain owed if a session outlives this process.
+            if let response @ Response::Error { .. } = self.stop_for(id.as_str(), false, by) {
                 warn!(agent = %id, ?response, "managed agent did not stop during shutdown");
             }
         }
@@ -1657,8 +1684,7 @@ impl Daemon {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        // Successful live handover returns from serve() before stop_all();
-        // successor-owned sessions never reach this shutdown sweep.
+        // Neither an ordinary daemon exit nor a handover runs this sweep.
         // Recording an exit removes its supervision entry before the owner
         // receives the acknowledgement and releases its lock, and before
         // the supervision, once the owner has gone, removes the exit
@@ -2257,6 +2283,7 @@ impl Daemon {
                     owner_successor: None,
                     deferred_recovery: deferred,
                     in_flight: 0,
+                    prepared_stop: None,
                     skipped_write: false,
                     registry,
                     leases,
@@ -2597,7 +2624,7 @@ impl Daemon {
         let admitted = mutates(&request);
         let in_flight = if admitted {
             let mut state = lock(&self.state);
-            if let Some(refusal) = state.transferring() {
+            if let Some(refusal) = state.admission_refusal() {
                 return refusal;
             }
             state.in_flight += 1;
@@ -2667,7 +2694,10 @@ impl Daemon {
     /// admitted request. The guard covers its asynchronous host side effects.
     pub(crate) fn admit_background(self: &Arc<Self>) -> Result<InFlight, Box<Response>> {
         let mut state = lock(&self.state);
-        if let Some(error) = state.storage_failure().or_else(|| state.transferring()) {
+        if let Some(error) = state
+            .storage_failure()
+            .or_else(|| state.admission_refusal())
+        {
             return Err(Box::new(error));
         }
         state.in_flight += 1;
@@ -2707,7 +2737,7 @@ impl Daemon {
             .restart_endings
             .get(id)
             .is_none_or(|scheduled| *scheduled == ending);
-        if let Some(error) = state.transferring() {
+        if let Some(error) = state.admission_refusal() {
             if let Some(phase) = state.pending_restarts.get_mut(id).filter(|_| own) {
                 *phase = Phase::Refused {
                     attempt: phase.attempt(),
@@ -2734,7 +2764,7 @@ impl Daemon {
     /// meanwhile. Keep the place with [`Self::resume_writing`] once the
     /// hold is over: it gives itself back under the state lock.
     fn readmit_locked(self: &Arc<Self>, state: &mut State) -> Result<InFlight, Box<Response>> {
-        if let Some(refusal) = state.transferring() {
+        if let Some(refusal) = state.admission_refusal() {
             return Err(Box::new(refusal));
         }
         state.in_flight += 1;
@@ -2838,6 +2868,8 @@ impl Daemon {
             | Request::DeliveryQueue { .. }
             | Request::Changes { .. }
             | Request::Overlap { .. }
+            | Request::PrepareDaemonStop { .. }
+            | Request::CancelDaemonStop { .. }
             | Request::Shutdown
             | Request::Reload
             | Request::Send { .. }
@@ -3202,7 +3234,13 @@ impl Daemon {
                 project,
                 labels,
             } => self.list(all, project, labels).await,
-            Request::Inspect { agent } => lock(&self.state).inspect(&agent),
+            Request::Inspect { agent } => {
+                let mut response = lock(&self.state).inspect(&agent);
+                if let Response::Agent { agent } = &mut response {
+                    refresh_lost_owner(agent);
+                }
+                response
+            }
             Request::Restarts { agent } => lock(&self.state).restarts(agent.as_deref()),
             Request::Heartbeat { agent } => match self.resolve(&agent) {
                 Ok(id) => {
@@ -3457,6 +3495,8 @@ impl Daemon {
                 self.shutdown.notify_one();
                 Response::Ok
             }
+            Request::PrepareDaemonStop { stop_agents } => self.prepare_stop(stop_agents).await,
+            Request::CancelDaemonStop { ticket } => lock(&self.state).cancel_stop(&ticket),
             Request::Reload => self.hand_over().await,
             Request::Send {
                 from,
@@ -4776,7 +4816,7 @@ impl Daemon {
             },
         };
         let state = lock(&self.state);
-        let agents = state.registry.matching(all, project.as_ref(), &labels);
+        let mut agents = state.registry.matching(all, project.as_ref(), &labels);
         let ids: HashSet<_> = agents.iter().map(|agent| &agent.id).collect();
         let aliases = state
             .registry
@@ -4785,6 +4825,10 @@ impl Daemon {
             .filter(|(_, canonical)| ids.contains(canonical))
             .map(|(old, canonical)| (old.clone(), canonical.clone()))
             .collect();
+        drop(state);
+        for agent in &mut agents {
+            refresh_lost_owner(agent);
+        }
         Response::Agents { agents, aliases }
     }
 
@@ -4993,6 +5037,7 @@ enum Stopper {
     /// The daemon, as it shuts down. Marked on the run and owed by this
     /// daemon alone: the next one takes a surviving owner back and lets
     /// it run, and brings back what was to be restored.
+    #[cfg(any(test, not(unix)))]
     Shutdown,
 }
 
@@ -5012,6 +5057,7 @@ impl State {
         // for whatever has to send it again.
         match by {
             Stopper::Asked => agent.ask_stop(StopIntent::of(force)),
+            #[cfg(any(test, not(unix)))]
             Stopper::Shutdown => agent.mark_stopping(),
         }
         agent.last_seen = now;
@@ -5219,6 +5265,9 @@ impl State {
     /// failure is latched (nothing here is trustworthy to hand over) or
     /// while another offer is open.
     fn offer_transfer(&mut self, successor_pid: u32) -> Result<Transfer, Box<Response>> {
+        if let Some(error) = self.preparing_stop() {
+            return Err(Box::new(error));
+        }
         if let Some(error) = self.write_failure() {
             return Err(Box::new(error));
         }

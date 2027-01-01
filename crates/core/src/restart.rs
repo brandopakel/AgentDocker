@@ -33,7 +33,11 @@ pub enum Due {
 /// agent the daemon does not restart (registered, or a container), and
 /// for an ending its policy does not restart.
 pub fn due(record: &AgentRecord) -> Option<Due> {
-    if !record.managed || record.container.is_some() || record.status.is_live() {
+    if !record.managed
+        || record.container.is_some()
+        || record.status.is_live()
+        || matches!(record.ending, Some(crate::RunEnd::OwnerLost { .. }))
+    {
         return None;
     }
     let policy = record.spec.restart;

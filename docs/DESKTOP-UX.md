@@ -1306,10 +1306,9 @@ is older* chip whose detail gives both versions, and **Restart…** beside it;
 or an update is ready to install (a download icon and *Update
 &lt;version&gt;*). A healthy service says nothing and takes no room. The restart's
 confirmation, an amber strip across the bottom with **Restart** and **Cancel**,
-asks *Restart the background service?* with what a restart costs as counts:
-how many sessions AgentDocker itself launched stop (and how many start again).
-Sessions started in a terminal keep running and reconnect, and the strip says
-nothing of them. What a service says of itself (its version and where it runs
+asks *Restart AgentDocker's daemon? Your sessions keep running. Messages wait
+until it is back.* On macOS and Linux the daemon resumes supervision of the
+same processes. Sessions in a person's own terminal stay open. What a service says of itself (its version and where it runs
 from, whether it keeps conversations) is asked again on every connection:
 *Service is older* is said of the service that answers now, never of one that
 has been replaced, and while none answers the window goes on showing what the

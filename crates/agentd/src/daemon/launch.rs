@@ -375,16 +375,23 @@ impl Daemon {
                     Some("the selected identity changed")
                 } else if !verified_live_process(peer.pid, Some(peer.started_at)) {
                     Some("the terminal launcher has gone away")
-                } else if record.status.is_live()
-                    || state.launching.contains_key(&record.id)
-                    || state.pending_restarts.contains_key(&record.id)
-                    || state.supervised.contains_key(&record.id)
+                } else if record.status.is_live() {
+                    Some("the session is still running")
+                } else if state.launching.contains_key(&record.id) {
+                    Some("the session is starting")
+                } else if state.pending_restarts.contains_key(&record.id) {
+                    Some("the session is restarting")
+                } else if state.supervised.contains_key(&record.id) {
+                    Some("the previous supervisor is still attached")
+                } else if record.owner.as_ref().is_some_and(supervisor::owner_alive) {
+                    Some("the previous supervisor is still running")
+                } else if record.process_group.is_some_and(supervisor::group_exists) {
+                    Some("the previous process group is still running")
+                } else if record
+                    .pid
+                    .is_some_and(|pid| verified_live_process(pid, record.process_started_at))
                 {
-                    Some("the session is live, launching or restarting")
-                } else if record.owner.as_ref().is_some_and(supervisor::owner_alive)
-                    || record.process_group.is_some_and(supervisor::group_exists)
-                {
-                    Some("the previous owner or process group is still running")
+                    Some("the previous process is still running")
                 } else if state.registry.live().any(|a| {
                     a.pid == Some(peer.pid) && a.process_started_at == Some(peer.started_at)
                 }) {

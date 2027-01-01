@@ -454,6 +454,7 @@ pub(crate) async fn serve(launch: Launch) -> anyhow::Result<i32> {
             child: Some(child.clone()),
             activated: false,
             output_offset: 0,
+            terminal_size: None,
         }),
         launch,
         output: Arc::new(std::sync::Mutex::new(Output {
@@ -968,6 +969,11 @@ async fn controller(stream: Stream, shared: Arc<Shared>, epoch: u64) -> anyhow::
     let hello = {
         let mut hello = lock(&shared.hello).clone();
         hello.output_offset = lock(&shared.output).next;
+        #[cfg(unix)]
+        if let Some(terminal) = shared.terminal.as_deref() {
+            hello.terminal_size =
+                agentdocker_host::pty::window_size(std::os::fd::AsRawFd::as_raw_fd(terminal));
+        }
         hello
     };
     send(&mut writer, &hello).await?;

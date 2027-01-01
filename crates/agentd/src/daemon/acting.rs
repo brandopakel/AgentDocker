@@ -291,6 +291,8 @@ pub(crate) fn acting_agent(request: &mut Request) -> Option<&mut String> {
         | R::Restarts { .. }
         | R::Changes { .. }
         | R::Shutdown
+        | R::PrepareDaemonStop { .. }
+        | R::CancelDaemonStop { .. }
         | R::Reload
         | R::PeekInput { .. }
         | R::SecretReviews { .. }

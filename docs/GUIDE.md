@@ -1749,13 +1749,42 @@ does.
 
 ### Daemon replacement
 
+On macOS and Linux, `agentdocker daemon restart` restarts the daemon. Your
+sessions keep running. A session AgentDocker started for you (a supervised
+session) keeps its process and terminal while the daemon is away. When it
+returns it takes charge of that same session again. A session running in
+your own terminal stays there. To tell which you have, look at `managed`
+in `agentdocker inspect <agent>`. It is `true` for a supervised session.
+
+During a restart a command waits or says the daemon is restarting. Messages
+already queued stay queued. If a send fails because the daemon is away,
+try again when it returns.
+
+`agentdocker daemon stop` leaves your sessions running too. A later command
+can start the daemon again. To end one session use `agentdocker stop <agent>`.
+To end every supervised session and stop the daemon, run
+`agentdocker daemon stop --stop-agents` yourself. Sessions running in your
+own terminal stay open.
+
+If an older daemon cannot hand its sessions over, AgentDocker says how many
+would end and changes nothing until you end them yourself or say to go ahead.
+On Linux, `agentdocker daemon status` shows the service's effective `KillMode`.
+Use `agentdocker daemon install` to update an older unit to `KillMode=process`.
+The supervisors still share the service's control group. Killing that group
+with `systemctl --user kill agentd`, changing the unit, or hitting a memory
+limit or an out-of-memory kill can end sessions. Logging out can also end
+them if the user manager stops at logout without lingering.
+
+If `agentdocker ps` says a session's supervisor is gone, it cannot receive
+messages. Wait for the previous process to exit if it is still running.
+When you can bring the session back, use the `agentdocker reconnect` command
+shown by `ps`. Windows keeps its existing daemon behaviour.
+
 `agentdocker daemon reload` requires `[experimental] reload = true` in the running
 daemon's `agentd.toml` (or `AGENTDOCKER_EXPERIMENTAL_RELOAD=1` in its environment);
 without that gate it returns `unavailable` and leaves the daemon and agents running.
 The gated implementation transfers coordinator ownership to a checked successor
 while session owners retain managed processes and I/O. The gate is experimental.
-Ordinary daemon stop/start is a separate operation: stopping terminates managed
-agents.
 
 ### Secret review administration
 

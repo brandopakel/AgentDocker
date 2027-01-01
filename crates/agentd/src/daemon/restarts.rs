@@ -1126,6 +1126,37 @@ mod tests {
     /// reads, in one commit with its event; a second stop does not replace
     /// it, and the daemon's own shutdown clears nothing.
     #[tokio::test]
+    async fn only_an_explicit_stop_all_cancels_a_due_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon =
+            Arc::new(Daemon::open(dir.path().join("state"), dir.path().join("sock")).unwrap());
+        let record = ended_record(
+            "awaiting-restart",
+            agentdocker_core::RestartPolicy::OnFailure { max: 3 },
+        );
+        let id = record.id.clone();
+        assert!(matches!(
+            lock(&daemon.state).insert_record(record),
+            Response::Agent { .. }
+        ));
+        for stop_agents in [false, true] {
+            let Response::DaemonStopPrepared { ticket, .. } = daemon
+                .handle(Request::PrepareDaemonStop { stop_agents })
+                .await
+            else {
+                panic!("prepare")
+            };
+            let due =
+                agentdocker_core::restart::due(lock(&daemon.state).registry.get(&id).unwrap());
+            assert_eq!(due.is_some(), !stop_agents);
+            assert!(matches!(
+                daemon.handle(Request::CancelDaemonStop { ticket }).await,
+                Response::Ok
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn a_stop_keeps_the_policy_it_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let daemon =

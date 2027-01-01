@@ -1,12 +1,9 @@
-//! Snapshot restore: what a restarted daemon brings back.
+//! Recovery after a restart. Take supervised runs back from their owners
+//! before serving requests. Only a missing run with an explicit restore
+//! policy is eligible for snapshot recovery. A lost supervisor without a
+//! report always needs a person's decision.
 //!
-//! `agentd` going down takes its managed agents with it — they are its
-//! children and its shutdown SIGTERMs them. Until now that was the end of
-//! them: the records stayed, the processes did not, and the next `ps`
-//! showed a column of exited agents.
-//!
-//! A restarted daemon can do better, because everything needed is already
-//! stored. A managed agent's record carries its command, directory,
+//! A managed agent's record carries its command, directory,
 //! environment and whether it wanted a terminal, so the process can be
 //! started again. More usefully, everything *about* the agent is keyed by
 //! its id — the read set, the journal cursor, its checkpoints, the leases
@@ -263,8 +260,12 @@ impl Daemon {
         });
         // Gone, with no report of its own at the address (one would have
         // been read as its exit): nobody is left to let go.
-        let _ =
-            state.end_supervised_leaving(supervision, AgentStatus::Failed { reason }, None, false);
+        let _ = state.end_supervised_leaving(
+            supervision,
+            AgentStatus::Failed { reason },
+            Some(agentdocker_core::RunEnd::OwnerLost { process_live: true }),
+            false,
+        );
     }
 
     /// Let go the owners the store still holds as owed their leave
@@ -410,17 +411,21 @@ impl Daemon {
     /// Never fatal: an agent whose command or directory has gone is
     /// recorded as failed and the rest still come back.
     pub async fn restore_agents(self: &Arc<Self>) {
-        // Not `live()`: how the last daemon ended decides what the store
-        // says. A clean shutdown stopped these agents, so their records
-        // read `exited`; a crash wrote nothing, so they still read
-        // `running`. Either way the process is gone and the agent asked
-        // to come back, which is the whole of the question.
+        // Recover earlier daemons' restore points. A retained owner is
+        // already attached or retrying. An owner whose exit is unknown
+        // needs an explicit reconnect, never a second automatic launch.
         let candidates: Vec<AgentRecord> = {
             let state = lock(&self.state);
             state
                 .registry
                 .all()
-                .filter(|a| a.managed && a.spec.restore && a.container.is_none())
+                .filter(|a| {
+                    a.managed
+                        && a.spec.restore
+                        && a.container.is_none()
+                        && !(a.status.is_live() && a.owner.is_some())
+                        && !matches!(a.ending, Some(agentdocker_core::RunEnd::OwnerLost { .. }))
+                })
                 .cloned()
                 .collect()
         };
@@ -1256,6 +1261,23 @@ mod tests {
     /// while the record is live and carries that run: not after it was
     /// replaced, and not a second time after its end was recorded (the
     /// ended record still carries the owner and the child).
+    #[tokio::test]
+    async fn a_reused_owner_pid_is_lost_and_never_reattached() {
+        let dir = TempDir::new().unwrap();
+        let mut owner = a_living_owner();
+        owner.started_at -= chrono::Duration::seconds(90);
+        let (daemon, id) = holding(&dir, &owner);
+        daemon.reattach_owners().await;
+        let state = lock(&daemon.state);
+        let record = state.registry.get(&id).unwrap();
+        assert_eq!(
+            record.ending,
+            Some(agentdocker_core::RunEnd::OwnerLost { process_live: true })
+        );
+        assert!(!record.status.is_live());
+        assert!(!state.supervised.contains_key(&id));
+    }
+
     #[tokio::test]
     async fn an_owner_is_reported_lost_once_and_only_for_the_run_on_the_record() {
         let dir = TempDir::new().unwrap();
@@ -2424,6 +2446,7 @@ mod tests {
             }),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let mut line = serde_json::to_vec(&hello).unwrap();
         line.push(b'\n');
@@ -2595,6 +2618,7 @@ mod tests {
             child: Some(child),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let mut line = serde_json::to_vec(&hello).unwrap();
         line.push(b'\n');
@@ -2895,6 +2919,7 @@ mod tests {
                     child: Some(identity.clone()),
                     activated: true,
                     output_offset: 0,
+                    terminal_size: None,
                 };
                 for text in [
                     serde_json::to_string(&hello).unwrap(),
@@ -3123,6 +3148,7 @@ mod tests {
             child: Some(child.clone()),
             activated: true,
             output_offset: 0,
+            terminal_size: None,
         };
         let mut line = serde_json::to_vec(&hello).unwrap();
         line.push(b'\n');

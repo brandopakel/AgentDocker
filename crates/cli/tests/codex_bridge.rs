@@ -822,6 +822,13 @@ fn an_existing_codex_session_is_fed_through_its_native_queue_with_a_proved_recei
         bound["agent"]["input_binding"]["provider"]["session"], "thread-1",
         "{bound}"
     );
+    // The receiver and the native terminal must both survive replacement,
+    // without a hook or a typed prompt to reconnect them.
+    drop(daemon);
+    let daemon = fixture::RunningDaemon::start(&home, &socket);
+    let current = fixture::rpc(&socket, inspect.clone()).unwrap();
+    assert_eq!(current["agent"]["pid"], pid);
+    assert_eq!(current["agent"]["managed"], false);
     let sent = fixture::rpc(
         &socket,
         json!({"op": "send", "from": "user", "to": agent, "kind": "chat",

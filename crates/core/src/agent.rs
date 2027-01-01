@@ -372,6 +372,11 @@ pub enum RunEnd {
     /// Its process was ended by this signal, as the owner that waited
     /// for it saw.
     Signal { signal: i32 },
+    /// The previous run's owner disappeared without a final report.
+    OwnerLost {
+        /// True until the serving daemon confirms the previous run is gone.
+        process_live: bool,
+    },
     /// Its process was found gone, by a look that did not see it end.
     FoundGone,
     /// Its program never began: the launch failed before exec.
@@ -388,6 +393,8 @@ impl RunEnd {
     pub fn words(self) -> String {
         match self {
             Self::Signal { signal } => format!("ended by signal {signal}"),
+            Self::OwnerLost { process_live: false } => "not receiving messages: its supervisor is gone".to_owned(),
+            Self::OwnerLost { process_live: true } => "not receiving messages: its supervisor is gone. Wait for the previous process to exit before reconnecting".to_owned(),
             Self::FoundGone => "ended, found gone".to_owned(),
             Self::NeverStarted => "never started".to_owned(),
             Self::Deregistered => "deregistered".to_owned(),
@@ -1507,6 +1514,7 @@ impl AgentRecord {
     /// left, and a failure keeps its own reason.
     pub fn ended_words(&self) -> String {
         match (self.ending, &self.status) {
+            (Some(end @ RunEnd::OwnerLost { .. }), AgentStatus::Failed { .. }) => end.words(),
             (Some(ending), AgentStatus::Exited { .. }) if ending != RunEnd::Unknown => {
                 ending.words()
             }

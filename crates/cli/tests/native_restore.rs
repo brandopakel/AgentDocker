@@ -67,6 +67,16 @@ impl RunningDaemon {
     }
 
     fn stop(&mut self) {
+        let result = rpc(
+            &self.socket,
+            json!({"op":"prepare_daemon_stop","stop_agents":true}),
+        )
+        .unwrap();
+        assert_eq!(result["type"], "daemon_stop_prepared", "{result}");
+        self.leave_owners();
+    }
+
+    fn leave_owners(&mut self) {
         let _ = rpc(&self.socket, json!({"op":"shutdown"}));
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.child.try_wait().unwrap().is_none() {
@@ -83,6 +93,10 @@ impl RunningDaemon {
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
+            let _ = rpc(
+                &self.socket,
+                json!({"op":"prepare_daemon_stop","stop_agents":true}),
+            );
             let _ = rpc(&self.socket, json!({"op":"shutdown"}));
             let deadline = Instant::now() + Duration::from_secs(10);
             while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
@@ -205,6 +219,80 @@ fn release_and_check_survivors(socket: &Path, work: &Path, agents: &[Fixture]) {
         let inspected = rpc(socket, json!({"op":"inspect", "agent":id})).unwrap();
         assert_eq!(&inspected["agent"]["pid"], pid);
         assert_eq!(inspected["agent"]["status"]["state"], "running");
+    }
+}
+
+#[test]
+fn a_terminal_reservation_must_name_the_socket_peer() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let daemon = RunningDaemon::start(&dir.path().join("home"), &socket);
+    let pid = daemon.child.id();
+    let request = agentdocker_core::Request::ResumeTerminal {
+        agent: agentdocker_core::AgentId::generate(),
+        spec: agentdocker_core::AgentSpec::default(),
+        launcher: agentdocker_core::ProcessIdentity {
+            pid,
+            started_at: agentdocker_host::procinfo::start_time(pid).unwrap(),
+        },
+    };
+    let refused = rpc(&socket, json!(request)).unwrap();
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("socket peer"));
+}
+
+#[test]
+fn a_plain_stop_keeps_the_terminal_and_batch_and_an_agent_cannot_end_them_all() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let socket = root.join("daemon.sock");
+    let home = root.join("state");
+    let mut daemon = RunningDaemon::start(&home, &socket);
+    let agents = start_batch_and_terminal(&home, &socket, &root);
+    let cli = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agentdocker"));
+        c.env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AGENTDOCKER_HOME", &home)
+            .env("AGENTDOCKER_SOCKET", &socket)
+            .args(["daemon", "stop"]);
+        c
+    };
+    let denied = cli()
+        .env("AGENTDOCKER_AGENT_ID", &agents[0].1)
+        .arg("--stop-agents")
+        .output()
+        .unwrap();
+    assert!(
+        !denied.status.success()
+            && String::from_utf8_lossy(&denied.stderr).contains("only the person"),
+        "{denied:?}"
+    );
+    // Model a service manager stopping its own coordinator first. The
+    // same children must survive this signal and a subsequent plain stop.
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &daemon.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.child.wait().unwrap().success());
+    daemon = RunningDaemon::start(&home, &socket);
+    let stopped = cli().output().unwrap();
+    assert!(
+        stopped.status.success() && String::from_utf8_lossy(&stopped.stdout).contains("2 sessions"),
+        "{stopped:?}"
+    );
+    assert!(daemon.child.wait().unwrap().success());
+    daemon = RunningDaemon::start(&home, &socket);
+    release_and_check_survivors(&socket, &root, &agents);
+    daemon.stop();
+    let _again = RunningDaemon::start(&home, &socket);
+    for (_, id, _, _) in &agents {
+        let result = rpc(&socket, json!({"op":"inspect","agent":id})).unwrap();
+        assert_ne!(result["agent"]["status"]["state"], "running", "{result}");
     }
 }
 
@@ -510,6 +598,12 @@ fn enabled_reload_hands_real_processes_to_a_successor_and_leaves() {
     followed.wait_for_marker(&socket, &work, "marker-3");
     // The third daemon is nobody's child here; stop it over the socket and
     // wait for it to take the socket path down with it.
+    let stopped = rpc(
+        &socket,
+        json!({"op":"prepare_daemon_stop","stop_agents":true}),
+    )
+    .unwrap();
+    assert_eq!(stopped["type"], "daemon_stop_prepared", "{stopped}");
     let response = rpc(&socket, json!({"op":"shutdown"})).unwrap();
     assert_eq!(response["type"], "ok", "{response}");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -613,7 +707,7 @@ impl Followed {
 }
 
 #[test]
-fn restored_first_instruction_can_coordinate_and_its_first_edit_is_observed() {
+fn reattached_first_instruction_can_coordinate_and_its_first_edit_is_observed() {
     let tmp = tempfile::Builder::new()
         .prefix("ad-restore-")
         .tempdir_in("/tmp")
@@ -629,7 +723,7 @@ fn restored_first_instruction_can_coordinate_and_its_first_edit_is_observed() {
     let response = rpc(&socket, json!({"op":"run", "spec": {
         "name":"first-instruction", "workdir":work, "restore":true,
         "command":["sh", "-c",
-          "\"$1\" inspect \"$AGENTDOCKER_AGENT_ID\" >/dev/null || exit 81; printf coordinated > first-edit; exec sleep 30",
+          "\"$1\" inspect \"$AGENTDOCKER_AGENT_ID\" >/dev/null || exit 81; printf coordinated > first-edit; while ! test -e daemon-back; do sleep 0.05; done; \"$1\" inspect \"$AGENTDOCKER_AGENT_ID\" >/dev/null || exit 82; printf coordinated > first-edit; exec sleep 30",
           "fixture", env!("CARGO_BIN_EXE_agentdocker")]
     }})).unwrap();
     assert_eq!(response["type"], "agent", "{response}");
@@ -677,7 +771,7 @@ fn restored_first_instruction_can_coordinate_and_its_first_edit_is_observed() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    daemon.stop();
+    daemon.leave_owners();
     std::fs::write(work.join("first-edit"), "while-down").unwrap();
     // Legacy modes are migrated when the same installation is reopened.
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -687,6 +781,7 @@ fn restored_first_instruction_can_coordinate_and_its_first_edit_is_observed() {
     )
     .unwrap();
     daemon = RunningDaemon::start(&home, &socket);
+    std::fs::write(work.join("daemon-back"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let changes = rpc(
@@ -715,7 +810,7 @@ fn restored_first_instruction_can_coordinate_and_its_first_edit_is_observed() {
         std::thread::sleep(Duration::from_millis(30));
     }
     let restored = rpc(&socket, json!({"op":"inspect", "agent":id})).unwrap();
-    assert_ne!(restored["agent"]["pid"].as_u64(), Some(old_pid));
+    assert_eq!(restored["agent"]["pid"].as_u64(), Some(old_pid));
     for directory in [&home, &home.join("logs")] {
         assert_eq!(std::fs::metadata(directory).unwrap().mode() & 0o777, 0o700);
     }
@@ -769,7 +864,7 @@ fn service_install_preview_does_not_create_state_or_write_service_files() {
 }
 
 #[test]
-fn native_launch_and_restore_use_the_owning_daemon_context() {
+fn native_launch_and_reattachment_use_the_owning_daemon_context() {
     let temporary = tempfile::Builder::new()
         .prefix("ad-context-")
         .tempdir_in("/tmp")
@@ -787,7 +882,7 @@ fn native_launch_and_restore_use_the_owning_daemon_context() {
             "AGENTDOCKER_TOKEN_FILE":root.join("unrelated-token"),
             "AGENTDOCKER_NO_AUTOSTART":"0"},
         "command":["sh", "-c",
-            "test \"$AGENTDOCKER_HOME\" = \"$2\" || exit 71; test \"$AGENTDOCKER_SOCKET\" = \"$3\" || exit 72; test \"${AGENTDOCKER_TOKEN_FILE+x}\" != x || exit 73; test \"$AGENTDOCKER_NO_AUTOSTART\" = 1 || exit 74; \"$1\" inspect \"$AGENTDOCKER_AGENT_ID\" >/dev/null || exit 75; printf passed > context; exec sleep 30",
+            "test \"$AGENTDOCKER_HOME\" = \"$2\" || exit 71; test \"$AGENTDOCKER_SOCKET\" = \"$3\" || exit 72; test \"${AGENTDOCKER_TOKEN_FILE+x}\" != x || exit 73; test \"$AGENTDOCKER_NO_AUTOSTART\" = 1 || exit 74; \"$1\" inspect \"$AGENTDOCKER_AGENT_ID\" >/dev/null || exit 75; printf passed > context; while ! test -e daemon-back; do sleep 0.05; done; \"$1\" inspect \"$AGENTDOCKER_AGENT_ID\" >/dev/null || exit 76; printf passed > context; exec sleep 30",
             "fixture", env!("CARGO_BIN_EXE_agentdocker"),home,socket]
     }})).unwrap();
     assert_eq!(response["type"], "agent", "{response}");
@@ -795,9 +890,10 @@ fn native_launch_and_restore_use_the_owning_daemon_context() {
     let first_pid = response["agent"]["pid"].as_u64().unwrap();
     for restored in [false, true] {
         if restored {
-            daemon.stop();
+            daemon.leave_owners();
             std::fs::remove_file(work.join("context")).unwrap();
             daemon = RunningDaemon::start(&home, &socket);
+            std::fs::write(work.join("daemon-back"), "").unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while !std::fs::read_to_string(work.join("context")).is_ok_and(|value| value == "passed") {
@@ -809,7 +905,7 @@ fn native_launch_and_restore_use_the_owning_daemon_context() {
             std::thread::sleep(Duration::from_millis(20));
         }
         if restored {
-            assert_ne!(
+            assert_eq!(
                 rpc(&socket, json!({"op":"inspect", "agent":id})).unwrap()["agent"]["pid"].as_u64(),
                 Some(first_pid)
             );
