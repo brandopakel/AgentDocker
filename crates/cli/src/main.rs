@@ -7731,7 +7731,7 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                     .unwrap_or("-")
                     .to_owned(),
                 a.spec.runtime.clone(),
-                a.spec.model.clone().unwrap_or_else(|| "-".to_owned()),
+                a.effective_model().unwrap_or("-").to_owned(),
                 {
                     let known =
                         agentdocker_core::restart::Outlook::known_for(restarts.get(&a.id), a);
@@ -9889,5 +9889,77 @@ mod ps_table_tests {
                 command: "agentdocker reconnect 3333aaaa4444".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn ps_model_column_prefers_reported_model_over_launch_spec_and_prints_dash_when_unknown() {
+        use agentdocker_core::evidence::{ReportSource, ReportedModel};
+
+        let now = at("2026-01-02T03:04:05Z");
+        let make =
+            |id, name, spec_model: Option<&str>, session: &str, reported: Option<(&str, &str)>| {
+                let mut agent = record(id, name, "2026-01-02T03:00:00Z");
+                agent.spec.model = spec_model.map(str::to_owned);
+                agent
+                    .spec
+                    .labels
+                    .insert("session_id".into(), session.into());
+                agent.reported_model = reported.map(|(s, m)| ReportedModel {
+                    session: s.into(),
+                    model: m.into(),
+                    turn: "turn-1".into(),
+                    observed_at: now,
+                    source: ReportSource::ClaudeHook,
+                });
+                agent
+            };
+
+        let agents = vec![
+            make(
+                "id-reported",
+                "reported-only",
+                None,
+                "s1",
+                Some(("s1", "claude-opus-4-6")),
+            ),
+            make("id-spec", "spec-only", Some("opus"), "s2", None),
+            make(
+                "id-both",
+                "reported-wins",
+                Some("sonnet"),
+                "s3",
+                Some(("s3", "claude-opus-4-6")),
+            ),
+            make(
+                "id-none",
+                "neither",
+                None,
+                "s4",
+                Some(("s-former", "stale-model")),
+            ),
+        ];
+        let restarts = BTreeMap::new();
+        let made = agent_table(
+            &Fleet {
+                agents: &agents,
+                unadopted: &[],
+                activity: &[],
+                input_sources: &agents,
+                aliases: &BTreeMap::new(),
+                tokens: &HashMap::new(),
+                restarts: &restarts,
+            },
+            now,
+            false,
+        );
+        let model_col = made
+            .headers
+            .iter()
+            .position(|header| *header == "MODEL")
+            .expect("MODEL column");
+        assert_eq!(made.rows[0][model_col], "claude-opus-4-6");
+        assert_eq!(made.rows[1][model_col], "opus");
+        assert_eq!(made.rows[2][model_col], "claude-opus-4-6");
+        assert_eq!(made.rows[3][model_col], "-");
     }
 }

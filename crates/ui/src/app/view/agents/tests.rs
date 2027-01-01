@@ -90,12 +90,69 @@ fn every_runtime_says_its_own_tool_and_decision_without_guessing_a_model() {
             "{}",
             runtime.name
         );
-        assert!(!view.reads("launch-choice") && !view.reads("earlier-turn"));
+        assert!(
+            view.reads("launch-choice") && !view.reads("earlier-turn"),
+            "{}",
+            runtime.name
+        );
         assert!(
             view.control(&format!("session-standing-{}", agent.id))
                 .is_some()
         );
+        agent.spec.model = None;
+        let without_spec = check(&mut app, &agent, decision.state, Lamp::Amber);
+        assert!(
+            !without_spec.reads("launch-choice") && !without_spec.reads("earlier-turn"),
+            "{}",
+            runtime.name
+        );
     }
+}
+
+#[test]
+fn agents_view_model_prefers_reported_over_launch_spec_and_blanks_unknown() {
+    let app = window();
+    let make = |spec_model: Option<&str>, session_id: &str, reported: Option<(&str, &str)>| {
+        let mut agent = session("codex");
+        agent.spec.model = spec_model.map(str::to_owned);
+        agent
+            .spec
+            .labels
+            .insert("session_id".into(), session_id.into());
+        agent.reported_model = reported.map(|(s, m)| ReportedModel {
+            session: s.into(),
+            model: m.into(),
+            turn: "one".into(),
+            source: ReportSource::CodexHook,
+            observed_at: Utc::now(),
+        });
+        agent
+    };
+
+    // 1. Reported model only.
+    let reported_only = make(None, "s1", Some(("s1", "gpt-5.4")));
+    let view = seen(app.session_row(
+        &reported_only,
+        Layout::Table,
+        Utc::now(),
+        Colors::new(false),
+    ));
+    assert!(view.reads("gpt-5.4"));
+
+    // 2. Launch spec model only.
+    let spec_only = make(Some("o3"), "s2", None);
+    let view = seen(app.session_row(&spec_only, Layout::Table, Utc::now(), Colors::new(false)));
+    assert!(view.reads("o3"));
+
+    // 3. Both set and differing: reported wins.
+    let both = make(Some("o3"), "s3", Some(("s3", "gpt-5.4")));
+    let view = seen(app.session_row(&both, Layout::Table, Utc::now(), Colors::new(false)));
+    assert!(view.reads("gpt-5.4") && !view.reads("o3"));
+
+    // 4. Neither known (stale other-session report ignored): empty cell.
+    let neither = make(None, "s4", Some(("s-former", "stale-model")));
+    let view = seen(app.session_row(&neither, Layout::Table, Utc::now(), Colors::new(false)));
+    assert!(!view.reads("stale-model"));
 }
 
 #[test]
