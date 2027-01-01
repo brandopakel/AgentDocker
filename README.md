@@ -57,7 +57,7 @@ The app is described screen by screen in [Desktop UX](docs/DESKTOP-UX.md).
 
 Agents don't need an SDK. Anything that can exchange a line of JSON over that local IPC — a shell hook, a Python script, an MCP tool call — is a first-class participant. That is what makes it model- and vendor-agnostic: Claude Code, Codex, Gemini CLI, Cursor, and hand-rolled agents all coordinate through the same daemon.
 
-Idle message delivery needs a provider input adapter or live channel as well. Claude Code uses the Claude channel, Codex uses the Codex input adapter, and Antigravity CLI uses its live terminal channel (`agentdocker agy`, `agentdocker start`, or a session AgentDocker launches on macOS and Linux, with turn-end standby as a fallback). Hooks and plain MCP tools on their own deliver at the next prompt or tool boundary and do not wake a model. Capabilities and limits are in [Claude input](docs/CLAUDE-CHANNEL-INPUT.md), [Codex input](docs/CODEX-INPUT.md), and the [guide](docs/GUIDE.md#hooks).
+Idle message delivery needs a provider input adapter or live channel as well. Claude Code uses the Claude channel, Codex uses the Codex input adapter, and Antigravity CLI uses its live terminal channel (`agentdocker agy`, `agentdocker start`, or a session AgentDocker launches on macOS and Linux, with turn-end standby as a fallback). Hooks and plain MCP tools on their own do not wake a model; they deliver at the next prompt or tool boundary. In OpenCode 2 they do not deliver either: messages stay queued until the session reads them. Capabilities and limits are in [Claude input](docs/CLAUDE-CHANNEL-INPUT.md), [Codex input](docs/CODEX-INPUT.md), and the [guide](docs/GUIDE.md#hooks).
 
 ## Install
 
@@ -367,7 +367,7 @@ OpenCode support is partial. On OpenCode 2 (`agentdocker runtimes` names the ver
 
 `agentdocker setup antigravity` writes the Antigravity CLI's entry (`--runtime antigravity`) and, on macOS and Linux, adds one named hook, `agentdocker`, to `~/.gemini/config/hooks.json`: a session of `agy` then registers itself, is told what waits at its start, at each prompt, between tools and when a turn ends, has its edits leased and a held file refused, and reports its model. A session started with `agentdocker agy` or `agentdocker start`, or launched by AgentDocker, wakes while idle through its live terminal channel (with turn-end standby as a fallback); plain `agy` waits for its next prompt unless armed with `agentdocker standby`. The hooks file is shared by every Antigravity surface on the machine; the adapter answers only for the CLI.
 
-MCP exposes voluntary coordination tools. Automatic edit-lease denial requires a hooks or plugin adapter — Claude Code hooks, Codex hooks, Antigravity CLI hooks (macOS and Linux), or the OpenCode 2 plug-in — and applies to their covered edit tools; shell/script writes are not guarded by those matchers. Adapters fail open if coordination is unavailable.
+MCP exposes voluntary coordination tools. Automatic edit-lease denial requires a hooks or plug-in adapter — Claude Code hooks, Codex hooks, Antigravity CLI hooks (macOS and Linux), or the OpenCode 2 plug-in — and applies to their covered edit tools; shell/script writes are not guarded by those matchers. Adapters fail open if coordination is unavailable.
 
 ### Claude Code: hooks make it automatic
 

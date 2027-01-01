@@ -382,8 +382,6 @@ pub struct HookInput {
     #[serde(default)]
     pub opencode_missing: Vec<agentdocker_core::runtime::opencode::Surface>,
     #[serde(default)]
-    pub opencode_version: Option<String>,
-    #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
     pub tool_input: Option<Value>,
@@ -713,14 +711,6 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 let mut output = output.unwrap_or_else(|| json!({}));
                 output["agentdocker"] =
                     json!({ "agent": agent, "delivered": delivered, "told": told });
-                if input.opencode_v2
-                    && input.hook_event_name == "SessionStart"
-                    && let Some(note) = agentdocker_core::runtime::opencode::version_note(
-                        input.opencode_version.as_deref(),
-                    )
-                {
-                    output["agentdocker"]["versionNote"] = json!(note);
-                }
                 let bytes = format!("{output}\n");
                 let flush_deadline = budgets.stdout_deadline(deadline);
                 if write_output_before(1, bytes.as_bytes(), flush_deadline).is_ok()

@@ -315,7 +315,7 @@ pub fn reconnect_support_on(runtime: &str, windows: bool) -> ReconnectSupport {
             "The person's own record cannot be reconnected.".to_owned(),
         ),
         "opencode" => ReconnectSupport::Unsupported(
-            "AgentDocker cannot bring back an OpenCode session yet. Start a new one with `agentdocker start` (it can take the ended session's cards with `agentdocker task pull <card> --take-over-from <name>`), or resume it directly with `opencode --session <id>` in its project folder.".to_owned(),
+            "AgentDocker cannot bring back an OpenCode session. In its project folder, run `opencode --session <id>`: it comes back under the same record.".to_owned(),
         ),
         other => {
             if let Some(spec) = crate::runtime::spec(other) {
@@ -1421,6 +1421,10 @@ mod tests {
                         );
                         if spec.name == "antigravity" && windows {
                             assert!(reason.contains("Windows"), "{reason}");
+                        } else if spec.name == "opencode" {
+                            assert!(reason.contains("opencode --session <id>"), "{reason}");
+                            assert!(!reason.contains("agentdocker start"), "{reason}");
+                            assert!(!reason.contains("--take-over-from"), "{reason}");
                         } else {
                             assert!(
                                 reason.contains(spec.label)

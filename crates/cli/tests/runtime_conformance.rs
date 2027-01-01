@@ -3208,14 +3208,37 @@ mod unix_suite {
             }} catch (err) {{
               refused = String(err.message || err);
             }}
+            const patch = (hunks) => ({{
+              sessionID: {sid}, tool: "patch",
+              input: {{ patchText: "*** Begin Patch\n" + hunks + "\n*** End Patch" }}
+            }});
+            const mixed = patch("*** Add File: free.txt\n+free\n*** Update File:  README.md  \n@@\n+held");
+            const denied = [];
+            for (const call of [patch("*** Add File: README.md\n+held"),
+                                patch("*** Delete File: README.md"), mixed]) {{
+              try {{
+                await hooks.tool["execute.before"](call);
+                denied.push(null);
+              }} catch (err) {{
+                denied.push(err.message);
+              }}
+            }}
             const rel = await rpc({{ op: "release", agent: {peer}, lease: {lease_id} }});
             await hooks.tool["execute.before"]({{ sessionID: "child", tool: "edit", input: {{ path: {target} }} }});
+            await hooks.tool["execute.before"](mixed);
+            const fs = await import("node:fs");
+            fs.writeFileSync("free.txt", "free\n");
+            fs.appendFileSync("README.md", "held\n");
+            await hooks.tool["execute.after"]({{ ...mixed, status: "completed" }});
             const listed = await rpc({{ op: "list", all: false }});
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
             const leases = await rpc({{ op: "leases", agent: me.id }});
+            const observed = await rpc({{ op: "reads", agent: me.id }});
             console.log(JSON.stringify({{
               ok: true,
               refused,
+              denied,
+              paths: observed.reads.map(mark => mark.path),
               root: me.id,
               released: rel.type,
               pidMatches: me?.pid === process.pid,
@@ -3235,6 +3258,23 @@ mod unix_suite {
                 .is_some_and(|msg| msg.contains("peer editing target")),
             "opencode JS plugin must throw on held lease: {first}"
         );
+        let denied = first["denied"].as_array().unwrap();
+        assert_eq!(denied.len(), 3);
+        for reason in denied {
+            assert!(
+                reason
+                    .as_str()
+                    .is_some_and(|s| s.contains("peer editing target")),
+                "add, delete and mixed patches must each refuse the held path: {first}"
+            );
+        }
+        let paths = first["paths"].as_array().unwrap();
+        for file in ["free.txt", "README.md"] {
+            assert!(
+                paths.contains(&json!(proj.join(file).canonicalize().unwrap())),
+                "a successful patch must observe {file}: {first}"
+            );
+        }
         assert_eq!(first["released"], "lease", "{first}");
         assert_eq!(first["pidMatches"], true, "{first}");
         // A child edits under its root's lease. A separate actor is only

@@ -47,7 +47,16 @@ async function rootOf(ctx, sessionID) {
 }
 
 function translate(tool, input) {
-  if (tool === "apply_patch") return ["apply_patch", { command: input?.patchText }]
+  if (tool === "patch") {
+    // OpenCode trims hunk paths. Normalize only the headers passed to
+    // AgentDocker, never the patch the provider will actually apply.
+    const text = input?.patchText
+    const command = typeof text === "string" && text.split("\n").map(line => {
+      const header = /^(\*\*\* (?:Update File|Add File|Delete File|Move to): )(.+)$/.exec(line.trim())
+      return header ? header[1] + header[2].trim() : line
+    }).join("\n")
+    return ["apply_patch", { command }]
+  }
   if (tool === "edit" || tool === "write" || tool === "read") {
     return [tool[0].toUpperCase() + tool.slice(1), { file_path: input?.path }]
   }
@@ -68,9 +77,8 @@ export default {
         opencode_missing: missing, ...fields })
     function register(id) {
       if (!sessions.has(id)) {
-        const answer = send(id, "SessionStart", { opencode_version: version })
+        const answer = send(id, "SessionStart")
         if (!answer?.agentdocker?.agent) return
-        if (answer.agentdocker.versionNote) console.warn(answer.agentdocker.versionNote)
         sessions.set(id, { orientation: answer })
       }
       return sessions.get(id)

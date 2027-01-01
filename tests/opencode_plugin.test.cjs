@@ -10,7 +10,7 @@ const source = fs.readFileSync(path.join(__dirname, "../crates/cli/opencode/agen
   .replace('import { spawnSync } from "node:child_process"', "")
   .replace("export default", "globalThis.plugin =")
 
-async function run({ version, missing, pre, parents = {}, note } = {}) {
+async function run({ version, missing, pre, parents = {} } = {}) {
   const calls = []
   const warnings = []
   const sandbox = {
@@ -25,7 +25,7 @@ async function run({ version, missing, pre, parents = {}, note } = {}) {
       return {
         status: 0,
         stdout: JSON.stringify({
-          agentdocker: { agent: "fixture", versionNote: note, told: [{ agent: "fixture" }] },
+          agentdocker: { agent: "fixture", told: [{ agent: "fixture" }] },
           hookSpecificOutput: { additionalContext: "orientation for " + event.session_id },
         }),
       }
@@ -38,13 +38,13 @@ async function run({ version, missing, pre, parents = {}, note } = {}) {
 
 const edit = { tool: "write", sessionID: "root", input: { path: "note.txt" } }
 
-test("newer v2 keeps working and gives one note per session", async () => {
-  const h = await run({ version: "2.9.1", note: "newer than tested" })
+test("newer v2 keeps working without writing to the server console", async () => {
+  const h = await run({ version: "2.9.1" })
   assert.equal((await h.prompt("root"))[0].text, "orientation for root")
   await h.step("root")
   await h.tool["execute.before"](edit)
   await h.prompt("root")
-  assert.deepEqual(h.warnings, ["newer than tested"])
+  assert.deepEqual(h.warnings, [])
   assert.equal(h.of("ModelReport")[0].model, "local/tiny:latest")
   assert.equal(h.of("PreToolUse")[0].tool_input.file_path, "note.txt")
   h.dispose()
@@ -106,9 +106,22 @@ test("only successful tool operations refresh observations", async () => {
   await after({ ...edit, status: "failed" })
   await after({ ...edit, tool: "read", status: "completed" })
   await after({ ...edit, status: "completed" })
-  await h.tool["execute.before"]({ sessionID: "root", tool: "apply_patch", input: { patchText: "patch" } })
   assert.deepEqual(h.of("PostToolUse").map(e => e.tool_name), ["Read", "Write"])
-  assert.equal(h.of("PreToolUse")[0].tool_input.command, "patch")
+  h.dispose()
+})
+
+test("patch maps OpenCode paths to the lease matcher without changing the input", async () => {
+  const h = await run()
+  const patchText = "*** Begin Patch\n*** Update File:  one.txt  \n*** Move to: two.txt  \n@@\n-old\n+new\n*** End Patch"
+  const call = { sessionID: "root", tool: "patch", input: { patchText } }
+  await h.tool["execute.before"](call)
+  await h.tool["execute.after"]({ ...call, status: "completed" })
+  for (const name of ["PreToolUse", "PostToolUse"]) {
+    const [event] = h.of(name)
+    assert.equal(event.tool_name, "apply_patch")
+    assert.equal(event.tool_input.command, "*** Begin Patch\n*** Update File: one.txt\n*** Move to: two.txt\n@@\n-old\n+new\n*** End Patch")
+  }
+  assert.equal(call.input.patchText, patchText)
   h.dispose()
 })
 

@@ -146,7 +146,7 @@ impl Gap {
                 let effects = [
                     (Surface::Before, "Edits are not checked"),
                     (Surface::After, "Completed file operations are not recorded"),
-                    (Surface::Events, "No model or turn end is reported"),
+                    (Surface::Events, "This session's model is not reported, and its automatic holds on files last until they expire instead of ending with its turn"),
                     (Surface::Prompt, "Prompts are not reported"),
                     (Surface::Context, "Session context is not supplied"),
                     (Surface::Unknown, "Edit checks and model reports are unverified"),
@@ -161,13 +161,18 @@ impl Gap {
             && runtime
                 .is_none_or(|r| r.hooks != Wiring::Wired && !other_major(r.version.as_deref()))
         {
-            "Run agentdocker setup opencode, then restart OpenCode so it loads AgentDocker's plugin.".to_owned()
+            "Run agentdocker setup opencode, then restart OpenCode so it loads AgentDocker's plug-in.".to_owned()
         } else if matches!(self, Self::NoHooks)
             && runtime.is_some_and(|r| {
                 numeric(TESTED) < version_text(r.version.as_deref()).and_then(numeric)
             })
         {
             "This OpenCode is newer than AgentDocker's plug-in was tested with. `agentdocker runtimes` names the tested version. Update AgentDocker when a newer one is out.".to_owned()
+        } else if matches!(self, Self::NoHooks)
+            && runtime
+                .is_some_and(|r| r.hooks == Wiring::Wired && !other_major(r.version.as_deref()))
+        {
+            "Restart OpenCode so it loads AgentDocker's plug-in. If OpenCode still hasn't reported its hooks, run `agentdocker setup opencode`.".to_owned()
         } else {
             format!("Update AgentDocker if a newer one is out, or use OpenCode {TESTED}.")
         };
@@ -194,6 +199,24 @@ mod tests {
             assert_eq!(other_major(Some(version)), !version.starts_with("2."));
         }
         assert_eq!(version_note(Some("untrusted\ntext")), version_note(None));
+    }
+
+    #[test]
+    fn opencode_wired_without_contact_suggests_restart_before_setup() {
+        for version in [Some(TESTED), Some("2.6.0"), None] {
+            let installed = RuntimeInfo {
+                hooks: Wiring::Wired,
+                version: version.map(str::to_owned),
+                ..Default::default()
+            };
+            let words = Gap::NoHooks.words(Some(&installed));
+            let (before, after) = words.split_once("Restart OpenCode").unwrap();
+            assert!(!before.contains("setup"), "{words}");
+            assert!(after.contains("agentdocker setup opencode"), "{words}");
+            assert!(!words.contains("Update AgentDocker"), "{words}");
+        }
+        let events = Gap::Missing(vec![Surface::Events]).words(None);
+        assert!(events.contains("automatic holds on files last until they expire"));
     }
 
     #[test]

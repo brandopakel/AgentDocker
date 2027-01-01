@@ -476,8 +476,10 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     assert!(!output.status.success());
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("OpenCode"), "{err}");
-    assert!(err.contains("agentdocker start"), "{err}");
-    assert!(err.contains("opencode --session"), "{err}");
+    assert!(err.contains("opencode --session <id>"), "{err}");
+    assert!(err.contains("same record"), "{err}");
+    assert!(!err.contains("agentdocker start"), "{err}");
+    assert!(!err.contains("--take-over-from"), "{err}");
     assert!(
         !err.contains("AD-"),
         "no card keys in binary refusal: {err}"
