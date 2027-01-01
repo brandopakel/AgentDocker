@@ -167,7 +167,7 @@ class DesktopRelease(unittest.TestCase):
         for item in restricted:
             self.assertEqual(publish.count(item), 1)
             self.assertNotIn(item, before + after)
-            for manual in ("desktop.yml", "mac-install.yml"):
+            for manual in ("desktop.yml", "mac-install.yml", "tap-check.yml"):
                 self.assertNotIn(item, (workflows / manual).read_text())
         pin = "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
         attest = publish.index(pin)
