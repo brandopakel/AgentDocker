@@ -84,8 +84,7 @@ pub enum Owner {
     /// The recorded process is alive and is the one recorded: alive by its
     /// pid, and started when the record says. A hint, not a lock test.
     Live { pid: u32, started_at: DateTime<Utc> },
-    /// The recorded process is positively gone: no process has its pid, or
-    /// the one that has it started at another time.
+    /// The recorded process has exited, or its pid has been reused.
     Gone { pid: u32 },
     /// No lock file: no daemon has taken the lock here.
     None,
@@ -150,8 +149,7 @@ pub fn owner_record(path: &Path) -> Result<Option<OwnerRecord>, String> {
 pub enum Liveness {
     /// Alive, and started when recorded.
     Live,
-    /// Positively gone: no process has the pid, or the one that has it
-    /// started at another time.
+    /// Positively gone, including a process still awaiting collection by its parent.
     Gone,
     /// Nothing certain: alive with no birth recorded, or a birth that
     /// cannot be read, or whether the pid lives cannot be told.
@@ -161,7 +159,7 @@ pub enum Liveness {
 /// [`Liveness`] of the process recorded as `pid`, started at `started_at`.
 /// No such process proves it gone even without a birth.
 pub fn liveness(pid: u32, started_at: Option<DateTime<Utc>>) -> Liveness {
-    match alive(pid) {
+    match crate::procinfo::live_pid(pid) {
         Some(false) => Liveness::Gone,
         None => Liveness::Unknown {
             why: format!("whether pid {pid} lives cannot be told"),
@@ -198,22 +196,6 @@ pub fn owner(path: &Path) -> Owner {
             Liveness::Gone => Owner::Gone { pid: record.pid },
             Liveness::Unknown { why } => Owner::Unknown { why },
         },
-    }
-}
-
-/// Whether a process has this pid: `kill(pid, 0)`, which delivers nothing.
-/// `None` when it cannot be told.
-fn alive(pid: u32) -> Option<bool> {
-    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
-    // SAFETY: signal 0 checks for the process without sending anything.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return Some(true);
-    }
-    match io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => Some(false),
-        // Someone else's process: it exists.
-        Some(libc::EPERM) => Some(true),
-        _ => None,
     }
 }
 
@@ -780,6 +762,43 @@ mod tests {
                 "{unreachable:?}"
             );
         }
+    }
+
+    // Model a long-lived parent waiting for a restart before it collects
+    // the old daemon. Its child's PID is reserved until the final wait.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_exited_but_unreaped_owner_does_not_block_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("agentd.lock");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started_at = crate::procinfo::start_time(pid);
+        let record = OwnerRecord { pid, started_at };
+        std::fs::write(&lock, record.line()).unwrap();
+        let before = owner(&lock);
+        child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let after = loop {
+            let observed = owner(&lock);
+            if matches!(observed, Owner::Gone { .. }) || Instant::now() >= deadline {
+                break observed;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let alive = crate::procinfo::alive(pid);
+        child.wait().unwrap();
+        assert!(matches!(before, Owner::Live { .. }), "{before:?}");
+        assert!(!alive);
+        assert_eq!(after, Owner::Gone { pid });
+        let observation = Observation {
+            endpoint: Endpoint::Absent,
+            owner: after,
+        };
+        assert_eq!(next(&observation), Next::Spawn);
     }
 
     /// The owner record is read without creating anything: a hint about a
