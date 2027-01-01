@@ -603,9 +603,11 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
     if returning && let Err(error) = result {
         // The parent owns the person's one error line. Keep the detail in
         // one private diagnostic file after the failed directory goes away.
-        if let Ok(mut log) =
-            dirs::private_file(&dirs::home().join("codex-reconnect.log"), true, false)
-            && log.set_len(0).is_ok()
+        if let Ok(mut log) = dirs::private_file(
+            &dirs::home().join(agentdocker_core::paths::CODEX_RECONNECT_LOG_FILE),
+            true,
+            false,
+        ) && log.set_len(0).is_ok()
         {
             let _ = writeln!(log, "{error:#}");
             if let Ok(detail) = dirs::open_private_snapshot(&receiver_log) {

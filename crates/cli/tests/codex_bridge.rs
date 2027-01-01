@@ -2070,7 +2070,10 @@ fn terminal_reconnect_binds_the_codex_tui() {
             std::fs::write(&file, &bad).unwrap();
             exercise_native_launcher(&root, &mut daemon, Some(id), false, true);
             let failed = ended();
-            let diagnostic = std::fs::read_to_string(home.join("codex-reconnect.log")).unwrap();
+            let diagnostic = std::fs::read_to_string(
+                home.join(agentdocker_core::paths::CODEX_RECONNECT_LOG_FILE),
+            )
+            .unwrap();
             assert!(
                 diagnostic.contains("retained queue cannot be reopened"),
                 "{diagnostic}"
