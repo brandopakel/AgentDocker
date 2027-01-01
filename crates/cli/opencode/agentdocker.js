@@ -51,9 +51,15 @@ function translate(tool, input) {
     // OpenCode trims hunk paths. Normalize only the headers passed to
     // AgentDocker, never the patch the provider will actually apply.
     const text = input?.patchText
+    let updating = false
     const command = typeof text === "string" && text.split("\n").map(line => {
-      const header = /^(\*\*\* (?:Update File|Add File|Delete File|Move to): )(.+)$/.exec(line.trim())
-      return header ? header[1] + header[2].trim() : line
+      // Inside an update a leading space marks context, even if the
+      // rest of the line looks exactly like a file header.
+      const candidate = updating ? line.trimEnd() : line.trim()
+      const header = /^\*\*\* (Update File|Add File|Delete File|Move to): (.+)$/s.exec(candidate)
+      if (!header) return line
+      if (header[1] !== "Move to") updating = header[1] === "Update File"
+      return "*** " + header[1] + ": " + header[2].trim()
     }).join("\n")
     return ["apply_patch", { command }]
   }

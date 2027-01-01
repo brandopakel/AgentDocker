@@ -125,6 +125,22 @@ test("patch maps OpenCode paths to the lease matcher without changing the input"
   h.dispose()
 })
 
+test("header-like update context stays content, even after a move", async () => {
+  const h = await run()
+  const patchText = [
+    "*** Begin Patch", "  *** Add File:  first  ", "+text", "  *** Update File:  guide  ",
+    "*** Move to:  new-guide  ", "@@", " *** Delete File: untouched", "-old", "+new",
+    "*** Add File:  last  ", "+text", "*** End Patch",
+  ].join("\n")
+  await h.tool["execute.before"]({ sessionID: "root", tool: "patch", input: { patchText } })
+  const headers = h.of("PreToolUse")[0].tool_input.command.split("\n").filter(line => line.startsWith("*** "))
+  assert.deepEqual(headers, [
+    "*** Begin Patch", "*** Add File: first", "*** Update File: guide",
+    "*** Move to: new-guide", "*** Add File: last", "*** End Patch",
+  ])
+  h.dispose()
+})
+
 test("only root assistant steps report model names, never settings or URLs", async () => {
   const h = await run()
   await h.prompt("root")
