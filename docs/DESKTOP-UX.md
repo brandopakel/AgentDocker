@@ -40,6 +40,8 @@ begins again, or when it is dismissed, and none clears another: launching an
 agent does not clear the warning that the workspace could not be saved and
 that changes in this window will not be kept.
 
+A live session whose receiver version was removed shows **Receiver version removed** beside its delivery state and asks you to reopen the session with the current installation. The warning clears when the version is available again or the session ends.
+
 After a send, **Queued · N sessions need attention** appears when recipients
 have missing or stale input receivers, paused delivery, ended sessions or provider
 limits. **Details** beside it (read aloud as *Delivery details*) lists them, one

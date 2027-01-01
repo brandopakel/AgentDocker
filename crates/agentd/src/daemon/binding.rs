@@ -173,9 +173,14 @@ impl Daemon {
             }
             state
                 .registry
-                .list(true)
-                .into_iter()
-                .filter_map(|r| r.input_binding.clone().map(|b| (r.id.clone(), b)))
+                .all()
+                // Even after exit an unbound child may need its timeout
+                // and termination. Only live records can start a receiver.
+                .filter_map(|r| {
+                    let binding = r.input_binding.as_ref()?;
+                    (r.status.is_live() || binding.restart.launched.is_some())
+                        .then(|| (r.id.clone(), binding.clone()))
+                })
                 .collect()
         };
         for (id, binding) in bindings {
@@ -188,6 +193,7 @@ impl Daemon {
                         || state
                             .registry
                             .get(&id)
+                            .filter(|r| r.status.is_live())
                             .and_then(|r| r.input_binding.as_ref())
                             != Some(&binding)
                     {
@@ -281,9 +287,15 @@ impl Daemon {
                         || state
                             .registry
                             .get(&id)
+                            .filter(|r| r.status.is_live())
                             .and_then(|r| r.input_binding.as_ref())
                             != Some(&binding)
                     {
+                        continue;
+                    }
+                    // The pin pass just checked this executable. A removed
+                    // release cannot start. Keep the retry budget intact.
+                    if state.controller_release_missing(&id, &launch) {
                         continue;
                     }
                     let spawned = state
@@ -336,35 +348,60 @@ impl Daemon {
             // Held pins stay held; new ones are the successor's to take.
             return;
         }
-        let wanted: Vec<(AgentId, ControllerLaunch)> = state
+        let wanted: HashMap<_, _> = state
             .registry
-            .list(true)
-            .into_iter()
+            .live()
             .filter_map(|r| {
-                r.input_binding
-                    .as_ref()
-                    .and_then(|b| b.launch.clone())
-                    .filter(|_| !state.controller_pins.contains_key(&r.id))
-                    .map(|launch| (r.id.clone(), launch))
+                let launch = r.input_binding.as_ref()?.launch.as_ref()?;
+                Some((r.id.clone(), launch.executable.clone()))
             })
             .collect();
-        for (id, launch) in wanted {
-            if let Err(error) = state.pin_controller(&id, &launch) {
-                warn!(agent = %id, %error, "could not pin the controller's release");
+        state
+            .controller_pins
+            .retain(|id, _| wanted.contains_key(id));
+        state
+            .controller_pin_warnings
+            .retain(|id, _| wanted.contains_key(id));
+        for (id, executable) in wanted {
+            match state.pin_executable_for(&id, &executable) {
+                Ok(()) => {
+                    if let Some(warning) = state.controller_pin_warnings.get_mut(&id) {
+                        *warning = None;
+                    }
+                }
+                Err(error) => {
+                    let missing =
+                        (error.kind() == std::io::ErrorKind::NotFound).then_some(executable);
+                    if state
+                        .controller_pin_warnings
+                        .insert(id.clone(), missing)
+                        .is_none()
+                    {
+                        warn!(agent = %id, %error, "could not pin the controller's release");
+                    }
+                }
             }
         }
-        let managed: HashSet<AgentId> = state
-            .registry
-            .list(true)
-            .into_iter()
-            .filter(|r| r.input_binding.as_ref().is_some_and(|b| b.launch.is_some()))
-            .map(|r| r.id.clone())
-            .collect();
-        state.controller_pins.retain(|id, _| managed.contains(id));
     }
 }
 
 impl State {
+    fn controller_release_missing(&self, id: &AgentId, launch: &ControllerLaunch) -> bool {
+        self.controller_pin_warnings
+            .get(id)
+            .and_then(Option::as_ref)
+            == Some(&launch.executable)
+    }
+
+    pub(super) fn show_controller_warning(&self, agent: &mut AgentRecord) {
+        agent.controller_release_missing = agent.status.is_live()
+            && agent
+                .input_binding
+                .as_ref()
+                .and_then(|b| b.launch.as_ref())
+                .is_some_and(|launch| self.controller_release_missing(&agent.id, launch));
+    }
+
     /// Who consumes this agent's input, when it is not the caller: the
     /// bound controller, or the daemon's own bridge.
     pub(super) fn input_owner(&self, id: &AgentId) -> Option<Response> {
@@ -505,10 +542,14 @@ impl State {
         id: &AgentId,
         launch: &ControllerLaunch,
     ) -> Result<(), std::io::Error> {
+        self.pin_executable_for(id, &launch.executable)
+    }
+
+    fn pin_executable_for(&mut self, id: &AgentId, executable: &Path) -> std::io::Result<()> {
         if self.controller_pins.contains_key(id) {
             return Ok(());
         }
-        match agentdocker_host::installation::pin_executable(&launch.executable) {
+        match agentdocker_host::installation::pin_executable(executable) {
             Ok(Some(pin)) => {
                 self.controller_pins.insert(id.clone(), pin);
                 Ok(())
@@ -1647,6 +1688,105 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removed_controller_release_warns_once_only_while_live() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let log = dir.path().join("warnings.log");
+        let writer = std::fs::File::create(&log).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(writer))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let warnings = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("could not pin the controller's release")
+                .count()
+        };
+        let root = dir.path().join(".local/share/agentdocker/desktop");
+        let version = "a".repeat(64);
+        let executable = root.join("versions").join(&version).join("agentdocker");
+        let pin = agentdocker_host::installation::pin_path(&root, &version).unwrap();
+        for (name, ended) in [("past", true), ("present", false)] {
+            let record = provider(&daemon, name, name).await;
+            assert!(matches!(
+                daemon.handle(bind(&record, name, me(), TOKEN)).await,
+                Response::InputBound { .. }
+            ));
+            // Restore a previously valid descriptor after its version was pruned.
+            lock(&daemon.state)
+                .registry
+                .get_mut(&record.id)
+                .unwrap()
+                .input_binding
+                .as_mut()
+                .unwrap()
+                .launch = Some(ControllerLaunch {
+                executable: executable.clone(),
+                ..descriptor(&dir)
+            });
+            if ended {
+                daemon.mark_exited(&record.id, AgentStatus::Exited { code: Some(0) });
+            }
+            daemon.pin_controllers();
+            for _ in 0..4 {
+                daemon.tend_controllers();
+            }
+            let Response::Agent { agent } = daemon
+                .handle(Request::Inspect {
+                    agent: record.id.to_string(),
+                })
+                .await
+            else {
+                panic!("inspect")
+            };
+            assert_eq!(agent.controller_release_missing, !ended);
+            assert!(!lock(&daemon.state).controller_pins.contains_key(&record.id));
+            if ended {
+                assert_eq!(warnings(), 0);
+                assert!(!pin.exists(), "an ended record tried to acquire a pin");
+                continue;
+            }
+            assert_eq!(warnings(), 1);
+            let Response::Agents { agents, .. } =
+                daemon.list(false, None, Default::default()).await
+            else {
+                panic!("list")
+            };
+            let row = agents.iter().find(|a| a.id == record.id).unwrap();
+            let ready = agentdocker_core::readiness::State::Ready { receiving: true };
+            assert!(ready.words(row, Utc::now()).contains("Reopen this session"));
+            assert!(
+                !lock(&daemon.state)
+                    .registry
+                    .get(&record.id)
+                    .unwrap()
+                    .controller_release_missing
+            );
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::fs::write(&executable, b"restored").unwrap();
+            daemon.pin_controllers();
+            assert!(lock(&daemon.state).controller_pins.contains_key(&record.id));
+            let Response::Agent { agent } = daemon
+                .handle(Request::Inspect {
+                    agent: record.id.to_string(),
+                })
+                .await
+            else {
+                panic!("inspect restored")
+            };
+            assert!(!agent.controller_release_missing);
+            daemon.mark_exited(&record.id, AgentStatus::Exited { code: Some(0) });
+            daemon.pin_controllers();
+            assert!(!lock(&daemon.state).controller_pins.contains_key(&record.id));
+            assert_eq!(warnings(), 1);
         }
     }
 
