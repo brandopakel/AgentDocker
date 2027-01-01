@@ -61,8 +61,7 @@ Idle message delivery needs a provider input adapter or live channel as well. Cl
 
 ## Install
 
-On macOS or Linux, install the latest stable [release](https://github.com/brandopakel/AgentDocker/releases)
-and check that it includes the guided launcher.
+On macOS or Linux, install the latest stable [release](https://github.com/brandopakel/AgentDocker/releases).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/brandopakel/AgentDocker/main/install.sh | sh
@@ -72,12 +71,11 @@ agentdocker runtimes    # Claude Code, Codex and Antigravity CLI are the support
 ```
 
 The installer checks the archive’s SHA-256 checksum. On macOS it installs
-the desktop app and its commands when a desktop archive is available.
+the app and its commands.
 Installed this way, AgentDocker opens on a Mac without a security prompt.
 On Linux it installs the commands by default. The daemon starts on demand.
-If `start` is unknown, check the release notes for a build with guided start
-before continuing. [Other installation options](#other-installation-options)
-include prereleases and building from source.
+See [other installation options](#other-installation-options)
+for Homebrew, prereleases and source builds.
 
 ## Quick start
 
@@ -163,8 +161,9 @@ and keep decisions for future sessions in [project memory](docs/ARCHITECTURE.md#
 With Homebrew, use `brew install brandopakel/tap/agentdocker` for the commands
 on macOS or Linux; the Mac app comes with the installer above.
 
-Stable packages target macOS and Linux on ARM64 and x86-64. Download a prerelease
-explicitly from the [releases page](https://github.com/brandopakel/AgentDocker/releases).
+Stable releases and prereleases provide packages for macOS and Linux on ARM64
+and x86-64. Download a prerelease from the
+[releases page](https://github.com/brandopakel/AgentDocker/releases).
 Mac builds are ad hoc signed and not notarized by Apple.
 A prerelease refuses to roll back to an older one whose state schema differs, and
 preserves the installation when it refuses; never restore an older delivery
