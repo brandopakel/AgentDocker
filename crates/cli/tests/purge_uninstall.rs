@@ -694,6 +694,8 @@ fn d1_purge_refuses_held_daemon_lock() {
     let lock_path = paths::daemon_lock(&state_home, &socket);
     dirs::private_file(&lock_path, true, false).unwrap();
     let held_daemon = lock::try_exclusive(&lock_path).unwrap().unwrap();
+    let restart_path = paths::daemon_restart_lock(&socket);
+    dirs::private_file(&restart_path, true, false).unwrap();
 
     let prev_with_lock = run_cli(
         &user_home,
@@ -740,8 +742,36 @@ fn d1_purge_refuses_held_daemon_lock() {
     );
     assert!(install.version_dir.exists());
 
-    // Drop daemon lock -> purge now succeeds.
+    // A coordinator that has exited may already be coming back.
     drop(held_daemon);
+    let restarting = lock::try_exclusive_existing(&restart_path)
+        .unwrap()
+        .unwrap();
+    let blocked = run_cli(
+        &user_home,
+        &state_home,
+        &socket,
+        &tmpdir,
+        &[
+            "desktop",
+            "--prefix",
+            prefix_str,
+            "uninstall",
+            "--purge",
+            "--expect-plan",
+            &lock_plan_id,
+        ],
+        &[],
+    );
+    assert_ne!(blocked.code, 0);
+    assert!(
+        blocked.stderr.contains("restart is in progress"),
+        "{}",
+        blocked.stderr
+    );
+    assert!(install.version_dir.exists());
+    assert!(restart_path.exists());
+    drop(restarting);
     let applied = run_cli(
         &user_home,
         &state_home,

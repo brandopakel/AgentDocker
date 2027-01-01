@@ -30,6 +30,17 @@ impl State {
     }
 
     pub(super) fn cancel_stop(&mut self, ticket: &str) -> Response {
+        let result = self.release_stop(ticket);
+        if matches!(result, Response::Ok) {
+            self.emit(EventKind::DaemonStopCancelled);
+            if let Some(error) = self.storage_failure() {
+                return error;
+            }
+        }
+        result
+    }
+
+    fn release_stop(&mut self, ticket: &str) -> Response {
         if self
             .prepared_stop
             .as_ref()
@@ -67,7 +78,7 @@ impl Daemon {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    state.cancel_stop(&ticket);
+                    state.release_stop(&ticket);
                     return Response::error(
                         ErrorCode::Backpressure,
                         "the daemon is still finishing work. Try again when the launch or write finishes",
@@ -94,7 +105,7 @@ impl Daemon {
                 .collect();
             for id in waiting {
                 if !self.clear_restore(&id) || !self.clear_restart(&id) {
-                    lock(&self.state).cancel_stop(&ticket);
+                    lock(&self.state).release_stop(&ticket);
                     return Response::error(
                         ErrorCode::StorageUnavailable,
                         "could not cancel a supervised restart. Check agentdocker ps",
@@ -106,7 +117,7 @@ impl Daemon {
         let running = state.registry.live().count();
         let managed = state.registry.live().filter(|a| a.managed).count();
         if stop_agents && managed != 0 {
-            state.cancel_stop(&ticket);
+            state.release_stop(&ticket);
             return Response::error(
                 ErrorCode::Conflict,
                 format!(
@@ -122,6 +133,16 @@ impl Daemon {
             return Response::unavailable("the stop request expired. Try again");
         };
         prepared.until = Instant::now() + HOLD;
+        state.emit(EventKind::DaemonStopPrepared {
+            stop_agents,
+            running,
+            managed,
+            hold_secs: HOLD.as_secs(),
+        });
+        if let Some(error) = state.storage_failure() {
+            state.release_stop(&ticket);
+            return error;
+        }
         Response::DaemonStopPrepared {
             ticket,
             running,
@@ -139,18 +160,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let daemon = Arc::new(Daemon::open(dir.path().into(), dir.path().join("sock")).unwrap());
         for cancel in [true, false] {
+            let mut events = daemon.subscribe_events();
             let Response::DaemonStopPrepared { ticket, .. } = daemon
                 .handle(Request::PrepareDaemonStop { stop_agents: false })
                 .await
             else {
                 panic!("prepare")
             };
+            assert!(matches!(
+                events.try_recv().unwrap().kind,
+                EventKind::DaemonStopPrepared {
+                    stop_agents: false,
+                    running: 0,
+                    managed: 0,
+                    hold_secs: 30
+                }
+            ));
             assert!(daemon.admit_background().is_err());
             assert!(daemon.offer_transfer(123).is_err());
             if cancel {
                 assert!(matches!(
                     daemon.handle(Request::CancelDaemonStop { ticket }).await,
                     Response::Ok
+                ));
+                assert!(matches!(
+                    events.try_recv().unwrap().kind,
+                    EventKind::DaemonStopCancelled
                 ));
             } else {
                 lock(&daemon.state).prepared_stop.as_mut().unwrap().until = Instant::now();

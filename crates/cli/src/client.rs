@@ -184,7 +184,7 @@ impl Client {
     /// process lock disappears on crash, including a killed restart client.
     #[cfg(unix)]
     pub(crate) fn hold_restart(&self, home: &Path) -> Result<agentdocker_host::lock::Lock> {
-        let path = paths::daemon_lock(home, &self.socket).with_extension("restart.lock");
+        let path = paths::daemon_restart_lock(&self.socket);
         prepare_home(home, &path)?;
         let _ = dirs::private_file(&path, true, false)?;
         agentdocker_host::lock::try_exclusive_present(&path)?
@@ -198,7 +198,7 @@ impl Client {
         hold: &agentdocker_host::lock::Lock,
         timeout: Duration,
     ) -> Result<()> {
-        let lock = paths::daemon_lock(home, &self.socket).with_extension("restart.lock");
+        let lock = paths::daemon_restart_lock(&self.socket);
         anyhow::ensure!(hold.is_at(&lock)?, "lost the daemon restart lock");
         self.start_inner(home, timeout, true, || spawn_agentd(&self.socket, home))
             .await?;
@@ -286,7 +286,7 @@ impl Client {
                 {
                     prepare_home(home, &lock_path)?;
                     if !restart_held && starting.is_none() {
-                        starting = Some(agentdocker_host::lock::try_shared(&lock_path.with_extension("restart.lock"))?
+                        starting = Some(agentdocker_host::lock::try_shared(&paths::daemon_restart_lock(&self.socket))?
                             .context("the daemon is restarting. Nothing was sent. Try again when it returns")?);
                         // The manager may have completed its restart between
                         // the last observation and our shared lock.

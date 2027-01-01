@@ -5679,17 +5679,13 @@ mod tests {
         });
         service.confirm_restart = true;
         let strip = seen(app.daemon_notice(c).expect("the strip"));
+        let question = "Restart AgentDocker's daemon? Your sessions keep running. Messages wait until it is back.";
         assert!(
-            strip
-                .texts
-                .iter()
-                .any(|t| t == "Restart the background service?"),
-            "nothing launched: the question alone: {:?}",
+            strip.texts.iter().any(|t| t == question),
+            "{:?}",
             strip.texts
         );
-        for gone in ["keep running", "on their own", "started in a terminal"] {
-            assert!(!strip.reads(gone), "no reassurance: {gone}");
-        }
+        let without_sessions = strip.texts;
         let mut launched = AgentRecord::new(
             AgentSpec {
                 name: "launched".into(),
@@ -5703,13 +5699,10 @@ mod tests {
         launched.status = AgentStatus::Running;
         app.agents.push(launched);
         let strip = seen(app.daemon_notice(c).expect("the strip"));
-        assert!(
-            strip
-                .reads("Restart the background service? 1 launched session stops, 1 starts again."),
-            "{:?}",
-            strip.texts
+        assert_eq!(
+            strip.texts, without_sessions,
+            "a supervised session keeps running too"
         );
-        assert!(!strip.reads("keep running"));
         app.link.serving().unwrap().confirm_restart = false;
 
         let project = ProjectRef::directory("/fixture/alpha");
