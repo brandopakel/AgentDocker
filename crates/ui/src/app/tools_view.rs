@@ -1699,14 +1699,127 @@ impl App {
                 .padding(16),
             );
         }
-        column![
-            appearance,
-            terminal,
-            installation,
-            form_section("Fonts", fonts, c)
-        ]
-        .spacing(20)
-        .into()
+        let dock_section = crate::agent_dock::offered().then(|| {
+            let dock = &s.dock;
+            let show_label = if cfg!(target_os = "macos") {
+                "Show AgentDocker’s dock"
+            } else {
+                "Show the dock"
+            };
+            let mut rows = vec![setting(
+                show_label,
+                switch(
+                    "dock-enabled",
+                    if dock.enabled {
+                        "Hide AgentDocker’s dock"
+                    } else {
+                        "Show AgentDocker’s dock"
+                    },
+                    dock.enabled,
+                    Some(Message::DockEnabled(!dock.enabled)),
+                    c,
+                ),
+            )];
+            if dock.enabled {
+                rows.extend([
+                    setting(
+                        "Which screen",
+                        ghost(
+                            "dock-screen",
+                            self.dock_screen_label(),
+                            Some(Message::DockScreen(self.next_dock_screen())),
+                        ),
+                    ),
+                    setting(
+                        "Hide in full screen",
+                        switch(
+                            "dock-hide-fullscreen",
+                            if dock.hide_in_fullscreen {
+                                "Show the dock in full-screen apps"
+                            } else {
+                                "Hide the dock in full-screen apps"
+                            },
+                            dock.hide_in_fullscreen,
+                            Some(Message::DockHideInFullscreen(!dock.hide_in_fullscreen)),
+                            c,
+                        ),
+                    ),
+                    setting(
+                        "Step back when nothing needs you",
+                        switch(
+                            "dock-step-back",
+                            if dock.step_back_at_rest {
+                                "Keep the dock expanded at rest"
+                            } else {
+                                "Step back to a small pill at rest"
+                            },
+                            dock.step_back_at_rest,
+                            Some(Message::DockStepBack(!dock.step_back_at_rest)),
+                            c,
+                        ),
+                    ),
+                    setting(
+                        "Questions",
+                        switch(
+                            "dock-auto-questions",
+                            if dock.auto_open_questions {
+                                "Stop opening the dock for questions"
+                            } else {
+                                "Open the dock for questions"
+                            },
+                            dock.auto_open_questions,
+                            Some(Message::DockAutoOpenQuestions(!dock.auto_open_questions)),
+                            c,
+                        ),
+                    ),
+                    setting(
+                        "Prompts in a terminal",
+                        switch(
+                            "dock-auto-prompts",
+                            if dock.auto_open_prompts {
+                                "Stop opening the dock for prompts in a terminal"
+                            } else {
+                                "Open the dock for prompts in a terminal"
+                            },
+                            dock.auto_open_prompts,
+                            Some(Message::DockAutoOpenPrompts(!dock.auto_open_prompts)),
+                            c,
+                        ),
+                    ),
+                    setting(
+                        "Messages held",
+                        switch(
+                            "dock-auto-held-messages",
+                            if dock.auto_open_held_messages {
+                                "Stop opening the dock for held messages"
+                            } else {
+                                "Open the dock for held messages"
+                            },
+                            dock.auto_open_held_messages,
+                            Some(Message::DockAutoOpenHeldMessages(
+                                !dock.auto_open_held_messages,
+                            )),
+                            c,
+                        ),
+                    ),
+                ]);
+            }
+            form_section(
+                if cfg!(target_os = "macos") {
+                    "AgentDocker’s dock"
+                } else {
+                    "Dock"
+                },
+                rows_body(rows, c),
+                c,
+            )
+        });
+        let mut sections: Vec<Element<'_, Message>> = vec![appearance];
+        if let Some(section) = dock_section {
+            sections.push(section);
+        }
+        sections.extend([terminal, installation, form_section("Fonts", fonts, c)]);
+        column(sections).spacing(20).into()
     }
 
     /// A terminal palette as a swatch: a small preview drawn in its own

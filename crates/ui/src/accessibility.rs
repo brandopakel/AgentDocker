@@ -333,8 +333,8 @@ thread_local! { static ADAPTER:std::cell::RefCell<Option<accesskit_windows::Subc
 #[cfg(target_os = "linux")]
 thread_local! { static ADAPTER:std::cell::RefCell<Option<accesskit_unix::Adapter>>=const { std::cell::RefCell::new(None) }; }
 
-pub fn install(id: window::Id) -> Task<Message> {
-    window::run(id, |window| {
+pub fn install(id: window::Id, reveal: bool) -> Task<Message> {
+    let task = window::run(id, |window| {
         #[cfg(target_os = "macos")]
         {
             use raw_window_handle::RawWindowHandle;
@@ -379,8 +379,12 @@ pub fn install(id: window::Id) -> Task<Message> {
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let _ = window;
     })
-    .discard()
-    .chain(window::set_mode(id, window::Mode::Windowed))
+    .discard();
+    if reveal {
+        task.chain(window::set_mode(id, window::Mode::Windowed))
+    } else {
+        task
+    }
 }
 
 pub fn update(id: window::Id, mut update: Snapshot, scale: f64) -> Task<Message> {

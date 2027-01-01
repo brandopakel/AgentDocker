@@ -1159,6 +1159,9 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        if self.shell.hidden {
+            return iced::widget::Space::new().into();
+        }
         self.shell.motion.begin(self);
         let c = Colors::new(self.shell.catalog.dark);
         let narrow = self.narrow();
@@ -2171,7 +2174,7 @@ impl App {
 
     /// An agent's roles, in its palette's order, each with its definition
     /// when the palette has it.
-    fn held_roles<'a>(
+    pub(super) fn held_roles<'a>(
         &'a self,
         agent: &'a AgentRecord,
     ) -> Vec<(&'a str, Option<&'a agentdocker_core::RoleDef>)> {

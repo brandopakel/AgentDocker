@@ -240,6 +240,72 @@ impl Palette {
     }
 }
 
+/// Which display AgentDocker's dock sits on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockScreen {
+    /// The system's primary display (the default, and the fallback when a
+    /// named display is disconnected).
+    #[default]
+    Primary,
+    /// A specific display remembered by its OS display id and label so it
+    /// re-attaches when reconnected.
+    Display { id: u32, name: String },
+}
+
+/// Settings for AgentDocker's dock (its own group in Settings).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockSettings {
+    /// Show AgentDocker's dock while the app runs (replaces the menu-bar item
+    /// on macOS; turning it off restores the menu-bar item unchanged).
+    pub enabled: bool,
+    /// Which screen the dock sits at the top centre of.
+    pub screen: DockScreen,
+    /// Omit the dock from full-screen spaces.
+    pub hide_in_fullscreen: bool,
+    /// Collapse to the quiet pill when nothing needs the person.
+    pub step_back_at_rest: bool,
+    /// Auto-open for questions (`Need::Question`).
+    pub auto_open_questions: bool,
+    /// Auto-open for prompts in a tool's terminal (`Need::Prompt`).
+    pub auto_open_prompts: bool,
+    /// Auto-open for held messages (`Need::Delivery`).
+    pub auto_open_held_messages: bool,
+}
+
+impl Default for DockSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            screen: DockScreen::Primary,
+            hide_in_fullscreen: true,
+            step_back_at_rest: true,
+            auto_open_questions: true,
+            auto_open_prompts: true,
+            auto_open_held_messages: true,
+        }
+    }
+}
+
+impl DockSettings {
+    pub fn clamped(mut self) -> Self {
+        if let DockScreen::Display { id, name } = &mut self.screen {
+            if *id == 0 {
+                self.screen = DockScreen::Primary;
+            } else {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    *name = format!("Display {id}");
+                } else {
+                    *name = trimmed.chars().take(120).collect();
+                }
+            }
+        }
+        self
+    }
+}
+
 /// What the reader has chosen, and what is stored between runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -258,6 +324,8 @@ pub struct Settings {
     /// A menu-bar item with the mark and the count the dock shows; with
     /// it on, closing the window keeps the app running (macOS).
     pub menu_bar_item: bool,
+    /// Settings for AgentDocker's dock.
+    pub dock: DockSettings,
 }
 
 impl Default for Settings {
@@ -269,6 +337,7 @@ impl Default for Settings {
             roomy: false,
             notify_finished: true,
             menu_bar_item: true,
+            dock: DockSettings::default(),
         }
     }
 }
@@ -287,6 +356,7 @@ impl Settings {
         if Palette::named(&self.palette).name != self.palette {
             self.palette = PALETTES[0].name.to_owned();
         }
+        self.dock = self.dock.clamped();
         self
     }
 
@@ -361,6 +431,18 @@ mod tests {
             roomy: true,
             notify_finished: true,
             menu_bar_item: false,
+            dock: DockSettings {
+                enabled: false,
+                screen: DockScreen::Display {
+                    id: 2,
+                    name: "Studio Display".into(),
+                },
+                hide_in_fullscreen: false,
+                step_back_at_rest: false,
+                auto_open_questions: true,
+                auto_open_prompts: false,
+                auto_open_held_messages: true,
+            },
         };
         chosen.save(dir.path());
         assert_eq!(Settings::load(dir.path()), chosen);
@@ -380,6 +462,11 @@ mod tests {
         assert!(
             recovered.menu_bar_item,
             "a file from before the menu bar item keeps it on, the default"
+        );
+        assert_eq!(
+            recovered.dock,
+            DockSettings::default(),
+            "a file from before the dock starts with the dock defaults"
         );
     }
 

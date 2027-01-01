@@ -507,6 +507,13 @@ pub(super) struct State {
     /// What the menu-bar item last showed (`Some(None)` is taken down), so
     /// it is touched only on a change.
     pub status_item: Option<Option<usize>>,
+    /// Transient interaction state for AgentDocker's dock.
+    pub dock_ui: crate::agent_dock::model::DockUiState,
+    /// What AgentDocker's dock last drew (`Some(None)` is taken down), so
+    /// platform updates happen only when the derived view model changes.
+    pub dock_shown: Option<Option<crate::agent_dock::model::DockViewModel>>,
+    /// Whether `Window → Focus dock` was added to macOS's menu bar.
+    pub dock_menu_installed: bool,
     /// The window was closed to the menu bar: it exists, hidden, until
     /// the item is clicked or the app is activated again.
     pub hidden: bool,
@@ -749,6 +756,10 @@ pub const WAIT_GRACE: Duration = Duration::from_secs(2);
 /// The same sweep while it does not: nobody reads those labels, and each
 /// tick paints the whole window.
 pub const UNFOCUSED_SWEEP: Duration = Duration::from_secs(30);
+/// While the main window is closed to AgentDocker's dock or the menu-bar item,
+/// no clock-dependent labels are on view; daemon events and native callbacks
+/// arrive through `Wake`, so housekeeping runs only every five minutes.
+pub const HIDDEN_SWEEP: Duration = Duration::from_secs(300);
 
 /// Each conversation and session keeps its own draft; receipts clear only an
 /// untouched submission.
@@ -1537,6 +1548,15 @@ pub enum Message {
     Roomy(bool),
     NotifyFinished(bool),
     MenuBarItem(bool),
+    DockEnabled(bool),
+    DockScreen(crate::theme::DockScreen),
+    DockHideInFullscreen(bool),
+    DockStepBack(bool),
+    DockAutoOpenQuestions(bool),
+    DockAutoOpenPrompts(bool),
+    DockAutoOpenHeldMessages(bool),
+    DockAction(crate::agent_dock::model::DockAction),
+    FocusDock,
     /// The menu-bar item was clicked: the window comes back, or comes to
     /// the front. A panel on the item would hang off this message.
     StatusItemClicked,
@@ -1797,6 +1817,8 @@ impl App {
             // looking at the window.
             iced::time::every(if self.smoke.is_some() {
                 Duration::from_millis(100)
+            } else if self.shell.hidden {
+                HIDDEN_SWEEP
             } else if self.shell.unfocused {
                 UNFOCUSED_SWEEP
             } else {
@@ -1941,6 +1963,9 @@ impl App {
                 if crate::status_item::take_click() {
                     tasks.push(self.update(Message::StatusItemClicked));
                 }
+                for dock_action in crate::agent_dock::take_actions() {
+                    tasks.push(self.update(Message::DockAction(dock_action)));
+                }
                 for action in crate::accessibility::take_actions() {
                     tasks.push(self.update(action));
                 }
@@ -2073,8 +2098,11 @@ impl App {
             }
             Message::Window(id) => {
                 self.shell.window = Some(id);
+                if self.smoke.is_none() && !self.shell.hidden {
+                    self.shell.unfocused = !crate::agent_dock::app_is_active();
+                }
                 tasks.push(
-                    crate::accessibility::install(id)
+                    crate::accessibility::install(id, !self.shell.hidden)
                         .chain(crate::accessibility::geometry(id))
                         .chain(window::scale_factor(id).map(Message::WindowScale)),
                 );
@@ -4523,6 +4551,49 @@ impl App {
                 self.shell.catalog.appearance = Some(self.settings.clone());
                 self.shell.changed();
             }
+            Message::DockEnabled(on) => {
+                self.settings.dock.enabled = on;
+                self.shell.catalog.appearance = Some(self.settings.clone());
+                self.shell.changed();
+            }
+            Message::DockScreen(screen) => {
+                self.settings.dock.screen = screen;
+                self.shell.catalog.appearance = Some(self.settings.clone());
+                self.shell.changed();
+            }
+            Message::DockHideInFullscreen(on) => {
+                self.settings.dock.hide_in_fullscreen = on;
+                self.shell.catalog.appearance = Some(self.settings.clone());
+                self.shell.changed();
+            }
+            Message::DockStepBack(on) => {
+                self.settings.dock.step_back_at_rest = on;
+                self.shell.catalog.appearance = Some(self.settings.clone());
+                self.shell.changed();
+            }
+            Message::DockAutoOpenQuestions(on) => {
+                self.settings.dock.auto_open_questions = on;
+                self.shell.catalog.appearance = Some(self.settings.clone());
+                self.shell.changed();
+            }
+            Message::DockAutoOpenPrompts(on) => {
+                self.settings.dock.auto_open_prompts = on;
+                self.shell.catalog.appearance = Some(self.settings.clone());
+                self.shell.changed();
+            }
+            Message::DockAutoOpenHeldMessages(on) => {
+                self.settings.dock.auto_open_held_messages = on;
+                self.shell.catalog.appearance = Some(self.settings.clone());
+                self.shell.changed();
+            }
+            Message::DockAction(action) => {
+                tasks.push(self.handle_dock_action(action));
+            }
+            Message::FocusDock => {
+                if self.dock_wanted() {
+                    crate::agent_dock::focus();
+                }
+            }
             Message::StatusItemClicked => tasks.push(self.raise_window()),
             Message::DismissError(source) => {
                 self.shell.alerts.clear(source);
@@ -4805,7 +4876,7 @@ impl App {
             && (!self.shell.save_enabled
                 || (!self.shell.saving && self.shell.generation == self.shell.saved_generation))
         {
-            if !self.menu_bar_item_wanted() {
+            if !self.keeps_running_when_closed() {
                 return iced::exit();
             }
             // Closed to the menu bar: the window keeps its state out of
@@ -5025,28 +5096,39 @@ impl App {
             self.shell.dock_badge = Some(waiting);
             crate::dock::badge(waiting);
         }
-        // The menu-bar item says the same number, and is taken down when
-        // the setting is off (the window then closes as it always has).
+        // The menu-bar item says the same number while AgentDocker's dock is
+        // off; with the dock on, the dock replaces the menu-bar item on macOS.
         let shown = self.menu_bar_item_wanted().then_some(waiting);
         if self.shell.status_item != Some(shown) {
             self.shell.status_item = Some(shown);
             crate::status_item::sync(shown);
         }
-        tasks.push(match self.shell.window {
-            Some(id) if self.smoke.is_none() => crate::accessibility::collect_and_update(
-                id,
-                f64::from(self.scale_factor() * self.shell.dpi.max(1.0)),
-            ),
-            _ => crate::accessibility::collect(),
-        });
+        if !self.shell.dock_menu_installed && self.dock_wanted() {
+            crate::agent_dock::install_menu_item();
+            self.shell.dock_menu_installed = true;
+        }
+        self.sync_agent_dock();
+        if !self.shell.hidden {
+            tasks.push(match self.shell.window {
+                Some(id) if self.smoke.is_none() => crate::accessibility::collect_and_update(
+                    id,
+                    f64::from(self.scale_factor() * self.shell.dpi.max(1.0)),
+                ),
+                _ => crate::accessibility::collect(),
+            });
+        }
         Task::batch(tasks)
     }
 
     /// Whether the menu-bar item is on: the platform draws one, the person
-    /// has not turned it off, and this is not a smoke run (whose window
-    /// stays beneath theirs and must not put anything in their menu bar).
+    /// has not turned it off, AgentDocker's dock is not replacing it, and
+    /// this is not a smoke run (whose window stays beneath theirs and must
+    /// not put anything in their menu bar).
     pub(super) fn menu_bar_item_wanted(&self) -> bool {
-        crate::status_item::offered() && self.settings.menu_bar_item && self.smoke.is_none()
+        crate::status_item::offered()
+            && self.settings.menu_bar_item
+            && !self.dock_wanted()
+            && self.smoke.is_none()
     }
 
     /// Bring the window to the front: back from hidden (closed to the menu
@@ -9701,6 +9783,9 @@ mod tests {
     fn closing_goes_to_the_menu_bar_only_while_the_item_is_on() {
         let (mut app, _, _) = app();
         app.shell.window = Some(window::Id::unique());
+        // With AgentDocker's dock switched off, the menu-bar item does its
+        // original job unchanged.
+        let _ = app.update(Message::DockEnabled(false));
         let _ = app.update(Message::Tick);
         let offered = crate::status_item::offered();
         assert_eq!(
@@ -9753,6 +9838,116 @@ mod tests {
         assert_eq!(app.shell.status_item, Some(offered.then_some(0)));
     }
 
+    /// AgentDocker's dock replaces the menu-bar item while on, keeps the app
+    /// running when the main window closes, restores the menu-bar item when
+    /// switched off, answers questions via the same daemon request, and pauses
+    /// live projects with per-project refusal reporting.
+    #[test]
+    fn dock_handover_window_lifecycle_answers_and_pause_everything() {
+        use crate::agent_dock::model::{DockAction, PAUSE_REASON};
+        let (mut app, commands, _) = app();
+        app.shell.window = Some(window::Id::unique());
+        app.link.connected(super::link::Report::Stream);
+        let _ = app.update(Message::Tick);
+        let dock_offered = crate::agent_dock::offered();
+        assert_eq!(app.dock_wanted(), dock_offered);
+        assert!(
+            !app.menu_bar_item_wanted(),
+            "dock replaces menu-bar item while on"
+        );
+        assert_eq!(app.shell.status_item, Some(None));
+
+        // Closing the window hides it while the dock stays.
+        let _ = app.update(Message::Event(iced::Event::Window(
+            window::Event::CloseRequested,
+        )));
+        if dock_offered {
+            assert!(app.shell.hidden);
+            assert!(!app.shell.closing);
+            let _ = app.update(Message::DockAction(DockAction::FocusMainWindow));
+            assert!(!app.shell.hidden, "dock action brings the window back");
+        } else {
+            assert!(app.shell.closing);
+            app.shell.closing = false;
+        }
+
+        // Switching dock off restores the menu-bar item where offered.
+        let _ = app.update(Message::DockEnabled(false));
+        assert_eq!(app.shell.dock_shown, Some(None));
+        assert_eq!(
+            app.shell.status_item,
+            Some(crate::status_item::offered().then_some(0))
+        );
+        let _ = app.update(Message::DockEnabled(true));
+
+        // Pause everything sends one Request::Pause per live project with the
+        // exact dock reason and records any per-project refusal inline.
+        let p_alpha = agentdocker_core::ProjectRef::directory("/work/alpha");
+        let p_beta = agentdocker_core::ProjectRef::directory("/work/beta");
+        let mut a1 = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "a1".into(),
+                runtime: "codex".into(),
+                ..Default::default()
+            },
+            false,
+            Utc::now(),
+        );
+        a1.id = "a1".into();
+        a1.status = agentdocker_core::AgentStatus::Running;
+        a1.project = Some(p_alpha.clone());
+        let mut a2 = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "a2".into(),
+                runtime: "claude-code".into(),
+                ..Default::default()
+            },
+            false,
+            Utc::now(),
+        );
+        a2.id = "a2".into();
+        a2.status = agentdocker_core::AgentStatus::Running;
+        a2.project = Some(p_beta.clone());
+        app.agents = vec![a1, a2];
+        let _ = app.update(Message::DockAction(DockAction::OpenPauseAll));
+        let _ = app.update(Message::DockAction(DockAction::ConfirmPauseAll));
+
+        let mut paused = Vec::new();
+        for cmd in commands.try_iter() {
+            if let Cmd::Pause { request, reason } = cmd {
+                assert_eq!(reason, PAUSE_REASON);
+                paused.push(request);
+            }
+        }
+        assert_eq!(paused.len(), 2, "one pause per project with live agents");
+        let refused = paused[0].clone();
+        app.complete_pause(refused.clone(), Err("permission denied".into()));
+        let model = app.build_dock_model();
+        let refused_row = model
+            .pause_all
+            .projects
+            .iter()
+            .find(|p| p.root == refused.project)
+            .unwrap();
+        assert_eq!(refused_row.error.as_deref(), Some("permission denied"));
+
+        // `--background` keeps the main window hidden only while the dock or
+        // menu-bar item keeps the app alive.
+        let (mut bg_on, _, _) = tests::app();
+        bg_on.settings.dock.enabled = true;
+        bg_on = bg_on.with_background(true);
+        assert_eq!(bg_on.shell.hidden, bg_on.keeps_running_when_closed());
+
+        let (mut bg_off, _, _) = tests::app();
+        bg_off.settings.dock.enabled = false;
+        bg_off.settings.menu_bar_item = false;
+        bg_off = bg_off.with_background(true);
+        assert!(
+            !bg_off.shell.hidden,
+            "without dock or menu-bar item, --background still reveals the window"
+        );
+    }
+
     /// Close without saving is a choice for one close. Closed to the menu
     /// bar instead of quit, the window comes back; a later close with new
     /// draft text waits for its flush and is blocked by its failure as a
@@ -9798,7 +9993,8 @@ mod tests {
         let _ = app.update(Message::DraftsSaved(2, Err("disk full".into())));
         assert!(app.shell.drafts.close_blocked && !app.shell.closing && !app.shell.hidden);
 
-        // With the item off the same gate holds before the exit.
+        // With both dock and menu-bar item off the same gate holds before the exit.
+        let _ = app.update(Message::DockEnabled(false));
         let _ = app.update(Message::MenuBarItem(false));
         let _ = app.update(Message::RetryDraftSave);
         let _ = app.update(Message::DraftsSaved(2, Ok(())));

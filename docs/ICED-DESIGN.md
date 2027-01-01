@@ -613,8 +613,26 @@ names a state, and motion shows a change or continuing work.
   notifications, roomier rows, the menu bar item (macOS only; a switch read
   aloud as what pressing it does, *Remove the menu bar item* or *Show the
   menu bar item*), update checks and preview builds, terminal
-  colours as preview swatches with an accent ring. Fonts opens the bundled
-  licence in place. The terminal
+  colours as preview swatches with an accent ring. A dedicated
+  **AgentDocker's dock** section on macOS carries its on/off switch, display
+  picker, full-screen and resting switches, and the three auto-open switches
+  (*Questions*, *Prompts in a terminal*, *Messages held*). Fonts opens the bundled
+  licence in place.
+- **AgentDocker's dock** (`agent_dock/model.rs`, `agent_dock/macos.rs`,
+  `app/agent_dock.rs`). One pure, `PartialEq` `DockViewModel` derives avatars
+  (using `agentdocker_core::model_maker` and `Logo`), standing badges with
+  project-pause overlays, attention ordering with hover/open-card order lock,
+  top-edge card pointer geometry, and the accessibility tree with no timestamps
+  or ticking strings. When the derived view model equals the previous frame's,
+  no native redraw is scheduled. On macOS, a main-thread-only (`MainThreadMarker`)
+  non-activating transparent `NSPanel` draws directly from `DockViewModel` at
+  `NSStatusWindowLevel`, centres below `NSScreen::safeAreaInsets()` on notched
+  displays, traces each card and its top-edge pointer as one closed path so the
+  hairline and WindowServer shadow follow both, exposes native
+  `NSAccessibility` toolbar/button/list/group elements with one-shot
+  announcements, and routes every interaction back through `App::update` on the
+  main thread without touching files outside `AGENTDOCKER_HOME` or opening any
+  network listener. The terminal
   pane has a header (agent over its folder in mono, a *Live*, *Scrolled back*
   or *Ended* chip and a small Detach) above the grid on its palette's ground,
   and no key footer;
