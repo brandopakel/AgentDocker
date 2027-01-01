@@ -95,13 +95,9 @@ impl App {
         if !roles.is_empty() {
             facts.push(roles.join(", "));
         }
-        // The launch choice can differ from the model of the latest
-        // root turn. An earlier conversation's report belongs to it.
-        let report = agentdocker_core::evidence::ReportedModel::of_session(agent);
-        let model = report
-            .as_ref()
-            .map(|r| r.model.as_str())
-            .filter(|m| agentdocker_core::model_choice::plain_choice(m));
+        // Prefer the latest root-turn report for this conversation, falling
+        // back to the launch spec's model when none has been reported.
+        let model = agent.effective_model();
         if let Some(model) = model {
             facts.push(model.to_owned());
         }

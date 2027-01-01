@@ -1478,6 +1478,27 @@ impl AgentRecord {
         Ok(true)
     }
 
+    /// The model this session is running, shared by `ps`, the app's Agents
+    /// view, and AgentDocker's dock: the current conversation's reported
+    /// model when one is known, the model named at launch when none has been
+    /// reported, and `None` only when neither is known. An earlier
+    /// conversation's report is ignored, unvalidated values are rejected
+    /// (`plain_choice`), and when both are present the reported model wins.
+    pub fn effective_model(&self) -> Option<&str> {
+        if let Some(session) = self.spec.labels.get("session_id")
+            && let Some(reported) = self.reported_model.as_ref()
+            && &reported.session == session
+            && crate::model_choice::plain_choice(&reported.model)
+        {
+            return Some(reported.model.as_str());
+        }
+        self.spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && crate::model_choice::plain_choice(model))
+    }
+
     /// The stop of `run`, a fresh run folded into this record, as that
     /// run's record has it: whether one was asked of it, and how hard.
     /// What was asked of the run this record held before is not the new
@@ -2097,6 +2118,75 @@ mod tests {
                 .get("reported_model")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn effective_model_prefers_current_session_report_then_spec_model() {
+        use crate::evidence::{ReportSource, ReportedModel};
+        let born = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let make =
+            |spec_model: Option<&str>, session: Option<&str>, reported: Option<(&str, &str)>| {
+                let mut labels = BTreeMap::new();
+                if let Some(s) = session {
+                    labels.insert("session_id".to_owned(), s.to_owned());
+                }
+                let mut record = AgentRecord::new(
+                    AgentSpec {
+                        runtime: "claude-code".into(),
+                        model: spec_model.map(str::to_owned),
+                        labels,
+                        ..AgentSpec::default()
+                    },
+                    false,
+                    born,
+                );
+                record.reported_model = reported.map(|(s, m)| ReportedModel {
+                    session: s.into(),
+                    model: m.into(),
+                    turn: "turn-1".into(),
+                    observed_at: born,
+                    source: ReportSource::ClaudeHook,
+                });
+                record
+            };
+
+        // 1. Reported model only.
+        assert_eq!(
+            make(None, Some("s1"), Some(("s1", "claude-opus-4-6"))).effective_model(),
+            Some("claude-opus-4-6")
+        );
+        // 2. Launch spec model only (no report, or report from another conversation).
+        assert_eq!(
+            make(Some("opus"), Some("s1"), None).effective_model(),
+            Some("opus")
+        );
+        assert_eq!(
+            make(Some("opus"), Some("s2"), Some(("s1", "claude-sonnet-4-6"))).effective_model(),
+            Some("opus")
+        );
+        // 3. Both set and differing: reported wins.
+        assert_eq!(
+            make(Some("opus"), Some("s1"), Some(("s1", "claude-opus-4-6"))).effective_model(),
+            Some("claude-opus-4-6")
+        );
+        // 4. Neither known (including empty/whitespace spec, stale report, or
+        // unvalidated launch spec values: control characters, >64 chars, leading '-').
+        assert_eq!(make(None, Some("s1"), None).effective_model(), None);
+        assert_eq!(make(Some("  "), Some("s1"), None).effective_model(), None);
+        assert_eq!(
+            make(None, Some("s2"), Some(("s1", "claude-sonnet-4-6"))).effective_model(),
+            None
+        );
+        assert_eq!(
+            make(Some("x\u{001b}[2J"), Some("s1"), None).effective_model(),
+            None
+        );
+        let too_long = "a".repeat(65);
+        assert_eq!(
+            make(Some(&too_long), Some("s1"), None).effective_model(),
+            None
+        );
+        assert_eq!(make(Some("-bad"), Some("s1"), None).effective_model(), None);
     }
 
     #[test]
