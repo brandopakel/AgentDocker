@@ -589,9 +589,51 @@ impl Startup<'_> {
 pub async fn run(client: Client, args: Args) -> Result<()> {
     let options = native_arguments(&args.arguments, args.resume.is_some())?;
     let Some(invitation) = std::env::var_os(lifetime::ENV) else {
-        return lifetime::supervise(&client, args.resolved.then(|| args.owner_arguments())).await;
+        return lifetime::supervise(
+            &client,
+            args.resolved.then(|| args.owner_arguments()),
+            args.resume.is_some(),
+        )
+        .await;
     };
-    let mut owner = lifetime::connect(&invitation).await?;
+    let owner = lifetime::connect(&invitation).await?;
+    let returning = args.resume.is_some();
+    let receiver_log = owner.directory.join("receiver.log");
+    let result = run_owner(client, args, options, owner).await;
+    if returning && let Err(error) = result {
+        // The parent owns the person's one error line. Keep the detail in
+        // one private diagnostic file after the failed directory goes away.
+        if let Ok(mut log) =
+            dirs::private_file(&dirs::home().join("codex-reconnect.log"), true, false)
+            && log.set_len(0).is_ok()
+        {
+            let _ = writeln!(log, "{error:#}");
+            if let Ok(detail) = dirs::open_private_snapshot(&receiver_log) {
+                let _ = std::io::copy(&mut std::io::Read::take(detail, 64 * 1024), &mut log);
+            }
+        }
+        return Err(ReportedToLauncher.into());
+    }
+    result
+}
+
+#[derive(Debug)]
+pub(crate) struct ReportedToLauncher;
+
+impl std::fmt::Display for ReportedToLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex reconnect failed")
+    }
+}
+
+impl std::error::Error for ReportedToLauncher {}
+
+async fn run_owner(
+    client: Client,
+    args: Args,
+    options: Vec<String>,
+    mut owner: lifetime::Connection,
+) -> Result<()> {
     let program = args
         .program
         .canonicalize()
@@ -694,6 +736,9 @@ pub async fn run(client: Client, args: Args) -> Result<()> {
                 wait_binding(&client, &binding, None).await?;
             } else {
                 receiver = Some(bind(&client,&binding,&directory).await?);
+            }
+            if resume.is_some() {
+                let _ = dirs::create_private_file(&directory.join("ready"));
             }
             if let Some(role) = args.role.as_ref() {
                 let replace: Vec<agentdocker_core::AgentId> = args

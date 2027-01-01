@@ -560,6 +560,10 @@ pub struct AgentRecord {
     /// while one is bound. See [`crate::InputBinding`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_binding: Option<crate::InputBinding>,
+    /// Proof carried across a native terminal reservation until the daemon
+    /// accepts its replacement. Never a queue consumer or restart target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_codex_input: Option<Box<crate::InputBinding>>,
     /// When each queued message was first offered to a legacy reader (a
     /// hook's delivery queue, an inbox read, a subscription backlog), kept
     /// so a controller that binds later knows which messages may already
@@ -1585,6 +1589,7 @@ impl AgentRecord {
             queue_read: None,
             session_contact: None,
             input_binding: None,
+            retired_codex_input: None,
             legacy_offers: Default::default(),
             judged: None,
             team: None,

@@ -153,13 +153,25 @@ pub(super) async fn disconnected(stream: &mut TcpStream) -> Result<()> {
 pub(super) async fn supervise(
     client: &crate::client::Client,
     arguments: Option<Vec<std::ffi::OsString>>,
+    reconnect: bool,
 ) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let parent = dirs::home().join(agentdocker_core::paths::CODEX_NATIVE_DIR);
     dirs::ensure_private_dir(&parent)?;
-    let directory = parent.join(uuid::Uuid::new_v4().simple().to_string());
-    dirs::ensure_private_dir(&directory)?;
-    let directory = directory.canonicalize()?;
+    // Only this process's freshly created directory is disposable. The
+    // child group is retired first (declared below this guard).
+    let attempt = tempfile::Builder::new()
+        .prefix(&uuid::Uuid::new_v4().simple().to_string())
+        .rand_bytes(0)
+        .tempdir_in(&parent)?;
+    let directory = attempt.path().canonicalize()?;
+    dirs::secure_state_dir(&directory)?;
+    let attempt = if reconnect {
+        Some(attempt)
+    } else {
+        let _ = attempt.keep();
+        None
+    };
     // Both participants own revocation. The child still revokes after front-end
     // death; the front end can revoke even if its child dies before binding.
     let _capability = tempfile::TempPath::try_from_path(directory.join("capability"))?;
@@ -209,6 +221,11 @@ pub(super) async fn supervise(
         .await
         .context("native lifetime owner cleanup did not finish")??;
     let exited = child.finish().await?;
+    if let Some(attempt) = attempt
+        && (exited.success() && result.is_ok() || attempt.path().join("ready").exists())
+    {
+        let _ = attempt.keep();
+    }
     ensure!(exited.success(), "native lifetime owner cleanup failed");
     result
 }

@@ -682,7 +682,17 @@ pub async fn run(client: Client, socket: Option<PathBuf>, args: Args) -> Result<
         return Ok(());
     }
     let agent = identity(&client, &binding).await?;
-    let mut ledger = Ledger::open(&home, binding.clone(), agent.input_binding.as_ref())?;
+    let ledger = if agent.terminal_reconnect && agent.input_binding.is_none() {
+        ensure!(
+            agent.conversation.as_ref() == Some(&binding.provider.session)
+                && binding.remote.is_some()
+                && !binding.control,
+            "terminal conversation changed"
+        );
+        Ledger::for_terminal(&home, binding.clone(), agent.retired_codex_input.as_deref())?
+    } else {
+        Ledger::open(&home, binding.clone(), agent.input_binding.as_ref())?
+    };
     let hooks = hooks::Listener::bind(&home, &binding.agent, "hook")?;
     let resolve = resolve::Listener::bind(&home, &binding.agent, "resolve")?;
     // Prove the read-only native queue/history APIs before suppressing legacy
@@ -707,7 +717,7 @@ pub async fn run(client: Client, socket: Option<PathBuf>, args: Args) -> Result<
             .context("controller process birth is unavailable")?,
     };
     let launch = bootstrap::launch(&binding)?;
-    loop {
+    let accepted = loop {
         ensure!(alive(&binding), "provider exited before input binding");
         let request = Request::BindInput {
             agent: binding.agent.clone(),
@@ -728,7 +738,7 @@ pub async fn run(client: Client, socket: Option<PathBuf>, args: Args) -> Result<
                         && accepted.controller == controller,
                     "daemon did not accept exact native queue ownership"
                 );
-                break;
+                break accepted;
             }
             Ok(Ok(Response::Error { .. })) => {
                 bail!("daemon refused native queue binding; existing ownership is retained")
@@ -738,7 +748,8 @@ pub async fn run(client: Client, socket: Option<PathBuf>, args: Args) -> Result<
         }
         // The token was persisted before the first attempt. A lost successful
         // reply can safely retry this idempotent bind in the same process.
-    }
+    };
+    let mut ledger = ledger.after_bind(binding.clone(), &accepted)?;
     while alive(&binding) {
         let result = async {
             let mut provider = connect_provider(&binding).await?;

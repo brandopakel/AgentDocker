@@ -1151,6 +1151,26 @@ collector reconciles samples scanned before the label becomes available.
 
 ## Owned native launcher
 
+The terminal picker and `agentdocker reconnect` reserve the same agent.
+For a returning Codex terminal the daemon keeps the retired provider and
+controller identities and token digest separate from the live binding.
+Legacy delivery waits. Under the private queue lock the receiver validates
+the saved token and history, then proves the resumed server and conversation.
+The daemon checks the registered process and birth, session, profile,
+socket, checkout and prior process death. A pending attempt, unacknowledged
+readback, competing owner or mismatched credential stops the return.
+
+When an earlier attempt already cleared the binding, there is no saved
+digest. Recovery then requires the same reserved terminal and conversation,
+the matching private queue and token, the prior provider gone and the
+returning receiver holding the exclusive controller lock. The daemon records
+this recovery in the event stream and project journal. Only after it accepts
+the new controller does the receiver publish the new generation and resume
+delivery. Completed receipts, manual readbacks and the failure marker stay
+with the queue. A failed startup removes its own temporary launch directory
+after the children exit. The last reconnect diagnostic is kept privately
+in `codex-reconnect.log` in the daemon home.
+
 The native shared-server path accepts a private version-2 birth receipt for a
 launcher that observed an empty dedicated server and then its sole TUI creating a
 new thread. Initial history admission requires both children still belong to that

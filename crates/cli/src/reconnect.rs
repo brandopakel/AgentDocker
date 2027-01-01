@@ -245,7 +245,8 @@ async fn reconnect_on(
             }
             RelaunchBlocker::UncertainDelivery => {
                 bail!(
-                    "this session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it"
+                    "This session has unconfirmed messages. Run agentdocker inspect {} to check delivery before reconnecting.",
+                    record.id
                 );
             }
             RelaunchBlocker::MissingConversation => {
@@ -258,7 +259,9 @@ async fn reconnect_on(
                 bail!("this session's conversation id is not a plain identifier");
             }
             RelaunchBlocker::InvalidCodexConversation => {
-                bail!("this Codex session's conversation id is not a valid UUID");
+                bail!(
+                    "Codex cannot open this saved conversation. Run agentdocker ps --all to choose another session."
+                );
             }
             RelaunchBlocker::MissingWorkdir => {
                 bail!("this session has no checkout to resume in");
@@ -357,6 +360,7 @@ async fn reconnect_on(
                             record
                                 .input_binding
                                 .as_ref()
+                                .or(record.retired_codex_input.as_deref())
                                 .map(|bound| PathBuf::from(&bound.provider.profile))
                                 .filter(|profile| profile.is_absolute())
                         });
@@ -368,8 +372,18 @@ async fn reconnect_on(
                     .with_resume(Some(uuid))
                     .with_cwd(Some(workdir))
                     .with_profile(profile);
-                    reserve_terminal(client, &record.id, plan.spec).await?;
+                    reserve_terminal(client, &record.id, plan.spec).await.map_err(|error| {
+                        let detail = format!("{error:#}");
+                        if detail.contains("message") || detail.contains("delivery") {
+                            anyhow!("Codex has unconfirmed messages. Run agentdocker inspect {} to check delivery before reconnecting.", record.id)
+                        } else if detail.contains("unknown variant") || detail.contains("too old") {
+                            anyhow!("This daemon needs an update. Run agentdocker daemon restart, then agentdocker reconnect {}.", record.id)
+                        } else {
+                            anyhow!("This Codex session is unavailable. Run agentdocker ps --all to check whether it is still running.")
+                        }
+                    })?;
                     crate::codex_input::external::launch::run(client.clone(), args).await
+                        .map_err(|_| anyhow!("Codex could not reopen this conversation and its messages. Run agentdocker inspect {} before trying again.", record.id))
                 }
                 ReconnectMode::SupervisedDetached => {
                     resume_supervised(client, &record, plan.spec).await

@@ -390,6 +390,14 @@ mod fixture {
         }
     }
 
+    impl RunningDaemon {
+        pub fn restart(&mut self, home: &Path) {
+            rpc(&self.socket, json!({"op":"shutdown"})).unwrap();
+            assert!(self.child.wait().unwrap().success());
+            *self = Self::start(home, &self.socket);
+        }
+    }
+
     impl Drop for RunningDaemon {
         fn drop(&mut self) {
             if self.child.try_wait().ok().flatten().is_none() {
@@ -1998,18 +2006,137 @@ mod native {
 /// the receiver's output is its own log's, never the screen's.
 #[cfg(unix)]
 fn the_native_launcher_writes_nothing_over_the_codex_screen() {
-    exercise_native_launcher(false);
+    let root = fixture::root();
+    let mut daemon =
+        fixture::RunningDaemon::start(&root.path().join("home"), &root.path().join("agentd.sock"));
+    exercise_native_launcher(&root, &mut daemon, None, false, false);
 }
 
 #[cfg(unix)]
 fn terminal_reconnect_binds_the_codex_tui() {
-    exercise_native_launcher(true);
+    for (restart, cleared) in [(false, false), (true, false), (false, true)] {
+        let root = fixture::root();
+        let socket = root.path().join("agentd.sock");
+        let home = root.path().join("home");
+        let mut daemon = fixture::RunningDaemon::start(&home, &socket);
+        let prior = exercise_native_launcher(&root, &mut daemon, None, restart, false);
+        let id = prior["id"].as_str().unwrap();
+        let inspect = json!({"op":"inspect","agent":id});
+        let ended = || {
+            fixture::wait_for(
+                &socket,
+                inspect.clone(),
+                Duration::from_secs(8),
+                "terminal exit",
+                |v| {
+                    v["agent"]["status"]["state"] != "running"
+                        && v["agent"]["status"]["state"] != "created"
+                },
+            )
+        };
+        let old = ended();
+        assert!(old["agent"]["input_binding"]["token_sha256"].is_string());
+        std::fs::remove_file(root.path().join("quit")).unwrap();
+        let file = home.join("codex-queue").join(id).join("delivery.json");
+        let snapshot = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+        let mut saved = snapshot();
+        saved["completed"] = json!([{"message":"already-read","receipt":{
+            "thread":NATIVE_SESSION,"turn":"old-turn","item":"old-item"}}]);
+        saved["manual_reads"] = json!([{
+            "id":"manual-audit", "message":"manual-message", "hook_request":"manual-hook",
+            "input_sha256":"1".repeat(64), "confirmation":"2".repeat(64),
+            "provider":saved["binding"]["provider"],
+            "operator":saved["binding"]["provider"]["process"],
+            "at":chrono::Utc::now(), "note":"Read in the prior terminal",
+            "journaled":true, "acknowledged":true
+        }]);
+        saved["failed_turn"] = json!("stopped-turn");
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        if cleared {
+            // State left by a previous version that lost the binding.
+            let reply = fixture::rpc(
+                &socket,
+                json!({"op":"unbind_input","agent":id,"token":saved["token"]}),
+            )
+            .unwrap();
+            assert_eq!(reply["type"], "ok", "{reply}");
+            assert!(ended()["agent"]["input_binding"].is_null());
+        } else if !restart {
+            // A mismatched token must fail without consuming the old proof.
+            let mut bad = saved.clone();
+            bad["token"] = json!("abcdef0123456789abcdef0123456789");
+            let bad = serde_json::to_vec(&bad).unwrap();
+            std::fs::write(&file, &bad).unwrap();
+            exercise_native_launcher(&root, &mut daemon, Some(id), false, true);
+            let failed = ended();
+            let diagnostic = std::fs::read_to_string(home.join("codex-reconnect.log")).unwrap();
+            assert!(
+                diagnostic.contains("retained queue cannot be reopened"),
+                "{diagnostic}"
+            );
+            assert_eq!(
+                failed["agent"]["retired_codex_input"]["token_sha256"],
+                prior["input_binding"]["token_sha256"]
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), bad);
+            assert_eq!(
+                std::fs::read_dir(home.join("codex-native"))
+                    .unwrap()
+                    .count(),
+                1
+            );
+            std::fs::write(&file, &bytes).unwrap();
+        }
+        let back = exercise_native_launcher(&root, &mut daemon, Some(id), false, false);
+        assert_eq!(back["id"], prior["id"]);
+        assert!(back["retired_codex_input"].is_null());
+        assert_eq!(
+            back["input_binding"]["token_sha256"],
+            prior["input_binding"]["token_sha256"]
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            home.join(agentdocker_core::paths::STATE_DB_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (recovered, missing): (String, bool) = db.query_row(
+            "SELECT json_extract(json, '$.kind.agent'), json_extract(json, '$.kind.missing_binding')
+             FROM events WHERE json_extract(json, '$.kind.event') = 'codex_queue_recovered'",
+             [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        assert_eq!(recovered, id);
+        assert_eq!(missing, cleared);
+        if cleared {
+            let notes: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM journal WHERE summary LIKE 'Recovered the Codex queue%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(notes, 1);
+        }
+        let after = snapshot();
+        for field in ["token", "completed", "manual_reads", "failed_turn"] {
+            assert_eq!(after[field], saved[field], "{field}");
+        }
+        assert_eq!(
+            after["binding"]["provider"],
+            back["input_binding"]["provider"]
+        );
+    }
 }
 
 #[cfg(unix)]
-fn exercise_native_launcher(returning: bool) {
+fn exercise_native_launcher(
+    root: &tempfile::TempDir,
+    daemon: &mut fixture::RunningDaemon,
+    returning: Option<&str>,
+    restart: bool,
+    expect_failure: bool,
+) -> Value {
     use std::process::{Command, Stdio};
-    let root = fixture::root();
     let home = root.path().join("home");
     let socket = root.path().join("agentd.sock");
     let checkout = root.path().join("checkout");
@@ -2018,32 +2145,13 @@ fn exercise_native_launcher(returning: bool) {
     std::fs::create_dir_all(&codex_home).unwrap();
     let checkout = checkout.canonicalize().unwrap();
     let codex_home = codex_home.canonicalize().unwrap();
-    let daemon = fixture::RunningDaemon::start(&home, &socket);
     let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
     let terminal = root.path().join("terminal");
     let screen = std::fs::File::create(&terminal).unwrap();
     let mut cli = Command::new(env!("CARGO_BIN_EXE_agentdocker"));
     cli.arg("--socket").arg(&socket);
     let mut pty = None;
-    let expected = if returning {
-        let mut prior = Command::new("sleep").arg("20").spawn().unwrap();
-        let registered = fixture::rpc(&socket, json!({
-            "op":"register", "pid":prior.id(), "spec":{"name":"native","runtime":"codex","workdir":checkout,
-            "labels":{"session_id":NATIVE_SESSION},"env":{"CODEX_HOME":codex_home}}
-        })).unwrap();
-        prior.kill().unwrap();
-        prior.wait().unwrap();
-        let id = registered["agent"]["id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{registered}"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fixture::rpc(&socket, json!({"op":"inspect","agent":id})).unwrap()["agent"]["status"]
-            ["state"]
-            == "running"
-        {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    let expected = if let Some(id) = returning {
         let mut outer = agentdocker_host::pty::Pty::open().unwrap();
         let slave = outer.take_slave().unwrap();
         cli.args(["reconnect", id, "--codex"])
@@ -2079,6 +2187,25 @@ fn exercise_native_launcher(returning: bool) {
         .spawn()
         .unwrap();
     let shown = || std::fs::read_to_string(&terminal).unwrap_or_default();
+    if expect_failure {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while launch.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "failed launch did not return");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!launch.wait().unwrap().success());
+        let text = shown();
+        let errors: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("Error:"))
+            .collect();
+        assert_eq!(errors.len(), 1, "{text}");
+        assert!(errors[0].contains("agentdocker inspect"), "{text}");
+        for internal in ["receiver", "ledger", "binding", "lifetime"] {
+            assert!(!text.contains(internal), "{text}");
+        }
+        return Value::Null;
+    }
     // Ready as the daemon tells it: the receiver bound the agent's queue.
     let deadline = Instant::now() + Duration::from_secs(45);
     let agent = loop {
@@ -2107,6 +2234,15 @@ fn exercise_native_launcher(returning: bool) {
     let id = agent["id"].as_str().unwrap().to_owned();
     // Whatever the launcher would say once ready has had its chance.
     std::thread::sleep(Duration::from_millis(500));
+    if restart {
+        daemon.restart(&home);
+        let live = fixture::rpc(&socket, json!({"op":"inspect","agent":id})).unwrap();
+        assert_eq!(live["agent"]["pid"], agent["pid"]);
+        assert_eq!(
+            live["agent"]["input_binding"]["provider"],
+            agent["input_binding"]["provider"]
+        );
+    }
     std::fs::write(root.path().join("quit"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
@@ -2134,7 +2270,7 @@ fn exercise_native_launcher(returning: bool) {
             agent["input_binding"]["provider"]["process"]["pid"]
         );
         drop(pty);
-        return;
+        return agent;
     }
     let begins = shown
         .find(native::STARTED)
@@ -2160,7 +2296,7 @@ fn exercise_native_launcher(returning: bool) {
         "{logged}"
     );
     assert!(launches[0].join("receiver.log").exists());
-    drop(daemon);
+    agent
 }
 
 #[cfg(not(unix))]

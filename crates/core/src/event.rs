@@ -282,6 +282,12 @@ pub enum EventKind {
         controller: crate::ProcessIdentity,
         resumed: bool,
     },
+    /// An ended Codex terminal returned on its own record, carrying its queue.
+    CodexQueueRecovered {
+        agent: AgentId,
+        /// An older terminal reservation had already cleared the old binding.
+        missing_binding: bool,
+    },
     /// The binding ended; legacy readers may consume the queue again.
     InputUnbound {
         agent: AgentId,
@@ -1360,6 +1366,7 @@ impl EventKind {
         "agent_pty_channel_updated",
         "input_held_for_typing",
         "input_bound",
+        "codex_queue_recovered",
         "input_unbound",
         "input_controller_ended",
         "input_controller_launched",

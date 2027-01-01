@@ -449,15 +449,12 @@ impl Daemon {
                     "the session's process is still running; exit it first",
                 ));
             }
-            if let Some(binding) = &record.input_binding {
-                if binding::is_running(&binding.provider.process)
-                    || binding::is_running(&binding.controller)
-                    || binding
-                        .restart
-                        .launched
-                        .as_ref()
-                        .is_some_and(binding::is_running)
-                {
+            if let Some(binding) = record
+                .input_binding
+                .as_ref()
+                .or(record.retired_codex_input.as_deref())
+            {
+                if binding::prior_running(binding) {
                     return Some(Response::error(
                         ErrorCode::Conflict,
                         "a process of the prior generation is still running; exit it first",
@@ -612,6 +609,12 @@ impl Daemon {
         record.finished_at = None;
         record.session = None;
         record.terminal = None;
+        if record.terminal_reconnect
+            && record.spec.runtime == "codex"
+            && let Some(prior) = record.input_binding.take()
+        {
+            record.retired_codex_input = Some(Box::new(prior));
+        }
         record.input_binding = None;
         record.pty_channel = None;
         record.input_delivery = None;
@@ -1484,6 +1487,10 @@ fn codex_ledger_pending_refusal(home: &std::path::Path, agent: &AgentId) -> Opti
             "the session's Codex delivery ledger could not be parsed; review its delivery before reconnecting",
         ));
     };
+    pending_input(&value)
+}
+
+pub(super) fn pending_input(value: &serde_json::Value) -> Option<Response> {
     let Some(object) = value.as_object() else {
         return Some(Response::error(
             ErrorCode::Conflict,

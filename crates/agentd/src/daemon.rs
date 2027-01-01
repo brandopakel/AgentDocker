@@ -3419,14 +3419,7 @@ impl Daemon {
                 controller,
                 token,
                 launch,
-            } => lock(&self.state).bind_input(
-                &agent,
-                provider,
-                controller,
-                &token,
-                launch,
-                Utc::now(),
-            ),
+            } => lock(&self.state).bind_input(&agent, provider, controller, &token, launch, self),
             Request::UpgradeController {
                 agent,
                 provider,

@@ -33,11 +33,9 @@ impl State {
     /// app view reads this way.
     pub(super) fn readable_inbox(&mut self, reference: &str) -> Result<(), Box<Response>> {
         let id = self.resolve(reference)?;
-        if self
-            .registry
-            .get(&id)
-            .is_some_and(|r| r.input_binding.is_some())
-            && let Some(owner) = self.input_owner(&id)
+        if self.registry.get(&id).is_some_and(|r| {
+            r.input_binding.is_some() || (r.terminal_reconnect && r.spec.runtime == "codex")
+        }) && let Some(owner) = self.input_owner(&id)
         {
             return Err(Box::new(owner));
         }
