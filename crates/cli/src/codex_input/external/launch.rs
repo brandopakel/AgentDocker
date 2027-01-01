@@ -1038,7 +1038,26 @@ mod tests {
         procinfo::end(process.pid, process.started_at, false).unwrap();
         let observed = async {
             timeout(Duration::from_secs(5), async {
-                while procinfo::start_time(process.pid) == Some(process.started_at) {
+                // A zombie has no live start time but is still our child. Observe
+                // without taking the exit status away from wait_terminal.
+                loop {
+                    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+                    // SAFETY: waitid can write one siginfo_t. We only use its return code.
+                    let result = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            process.pid,
+                            info.as_mut_ptr(),
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        )
+                    };
+                    if result == -1 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() == Some(libc::ECHILD) {
+                            break;
+                        }
+                        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
