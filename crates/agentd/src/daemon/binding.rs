@@ -1691,105 +1691,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn removed_controller_release_warns_once_only_while_live() {
-        let dir = TempDir::new().unwrap();
-        let daemon = open(&dir);
-        let log = dir.path().join("warnings.log");
-        let writer = std::fs::File::create(&log).unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(writer))
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let warnings = || {
-            std::fs::read_to_string(&log)
-                .unwrap()
-                .matches("could not pin the controller's release")
-                .count()
-        };
-        let root = dir.path().join(".local/share/agentdocker/desktop");
-        let version = "a".repeat(64);
-        let executable = root.join("versions").join(&version).join("agentdocker");
-        let pin = agentdocker_host::installation::pin_path(&root, &version).unwrap();
-        for (name, ended) in [("past", true), ("present", false)] {
-            let record = provider(&daemon, name, name).await;
-            assert!(matches!(
-                daemon.handle(bind(&record, name, me(), TOKEN)).await,
-                Response::InputBound { .. }
-            ));
-            // Restore a previously valid descriptor after its version was pruned.
-            lock(&daemon.state)
-                .registry
-                .get_mut(&record.id)
-                .unwrap()
-                .input_binding
-                .as_mut()
-                .unwrap()
-                .launch = Some(ControllerLaunch {
-                executable: executable.clone(),
-                ..descriptor(&dir)
-            });
-            if ended {
-                daemon.mark_exited(&record.id, AgentStatus::Exited { code: Some(0) });
-            }
-            daemon.pin_controllers();
-            for _ in 0..4 {
-                daemon.tend_controllers();
-            }
-            let Response::Agent { agent } = daemon
-                .handle(Request::Inspect {
-                    agent: record.id.to_string(),
-                })
-                .await
-            else {
-                panic!("inspect")
-            };
-            assert_eq!(agent.controller_release_missing, !ended);
-            assert!(!lock(&daemon.state).controller_pins.contains_key(&record.id));
-            if ended {
-                assert_eq!(warnings(), 0);
-                assert!(!pin.exists(), "an ended record tried to acquire a pin");
-                continue;
-            }
-            assert_eq!(warnings(), 1);
-            let Response::Agents { agents, .. } =
-                daemon.list(false, None, Default::default()).await
-            else {
-                panic!("list")
-            };
-            let row = agents.iter().find(|a| a.id == record.id).unwrap();
-            let ready = agentdocker_core::readiness::State::Ready { receiving: true };
-            assert!(ready.words(row, Utc::now()).contains("Reopen this session"));
-            assert!(
-                !lock(&daemon.state)
-                    .registry
-                    .get(&record.id)
-                    .unwrap()
-                    .controller_release_missing
-            );
-            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-            std::fs::write(&executable, b"restored").unwrap();
-            daemon.pin_controllers();
-            assert!(lock(&daemon.state).controller_pins.contains_key(&record.id));
-            let Response::Agent { agent } = daemon
-                .handle(Request::Inspect {
-                    agent: record.id.to_string(),
-                })
-                .await
-            else {
-                panic!("inspect restored")
-            };
-            assert!(!agent.controller_release_missing);
-            daemon.mark_exited(&record.id, AgentStatus::Exited { code: Some(0) });
-            daemon.pin_controllers();
-            assert!(!lock(&daemon.state).controller_pins.contains_key(&record.id));
-            assert_eq!(warnings(), 1);
-        }
-    }
-
     fn binding_of(daemon: &Arc<Daemon>, id: &AgentId) -> InputBinding {
         lock(&daemon.state)
             .registry
@@ -1949,6 +1850,105 @@ mod tests {
             ));
             let record = state.registry.get(&receiver.id).unwrap();
             assert_eq!(readiness::decide(record, stale, None).state, State::Silent);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removed_controller_release_warns_once_only_while_live() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let log = dir.path().join("warnings.log");
+        let writer = std::fs::File::create(&log).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(writer))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let warnings = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("could not pin the controller's release")
+                .count()
+        };
+        let root = dir.path().join(".local/share/agentdocker/desktop");
+        let version = "a".repeat(64);
+        let executable = root.join("versions").join(&version).join("agentdocker");
+        let pin = agentdocker_host::installation::pin_path(&root, &version).unwrap();
+        for (name, ended) in [("past", true), ("present", false)] {
+            let record = provider(&daemon, name, name).await;
+            assert!(matches!(
+                daemon.handle(bind(&record, name, me(), TOKEN)).await,
+                Response::InputBound { .. }
+            ));
+            // Restore a previously valid descriptor after its version was pruned.
+            lock(&daemon.state)
+                .registry
+                .get_mut(&record.id)
+                .unwrap()
+                .input_binding
+                .as_mut()
+                .unwrap()
+                .launch = Some(ControllerLaunch {
+                executable: executable.clone(),
+                ..descriptor(&dir)
+            });
+            if ended {
+                daemon.mark_exited(&record.id, AgentStatus::Exited { code: Some(0) });
+            }
+            daemon.pin_controllers();
+            for _ in 0..4 {
+                daemon.tend_controllers();
+            }
+            let Response::Agent { agent } = daemon
+                .handle(Request::Inspect {
+                    agent: record.id.to_string(),
+                })
+                .await
+            else {
+                panic!("inspect")
+            };
+            assert_eq!(agent.controller_release_missing, !ended);
+            assert!(!lock(&daemon.state).controller_pins.contains_key(&record.id));
+            if ended {
+                assert_eq!(warnings(), 0);
+                assert!(!pin.exists(), "an ended record tried to acquire a pin");
+                continue;
+            }
+            assert_eq!(warnings(), 1);
+            let Response::Agents { agents, .. } =
+                daemon.list(false, None, Default::default()).await
+            else {
+                panic!("list")
+            };
+            let row = agents.iter().find(|a| a.id == record.id).unwrap();
+            let ready = agentdocker_core::readiness::State::Ready { receiving: true };
+            assert!(ready.words(row, Utc::now()).contains("Reopen this session"));
+            assert!(
+                !lock(&daemon.state)
+                    .registry
+                    .get(&record.id)
+                    .unwrap()
+                    .controller_release_missing
+            );
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::fs::write(&executable, b"restored").unwrap();
+            daemon.pin_controllers();
+            assert!(lock(&daemon.state).controller_pins.contains_key(&record.id));
+            let Response::Agent { agent } = daemon
+                .handle(Request::Inspect {
+                    agent: record.id.to_string(),
+                })
+                .await
+            else {
+                panic!("inspect restored")
+            };
+            assert!(!agent.controller_release_missing);
+            daemon.mark_exited(&record.id, AgentStatus::Exited { code: Some(0) });
+            daemon.pin_controllers();
+            assert!(!lock(&daemon.state).controller_pins.contains_key(&record.id));
+            assert_eq!(warnings(), 1);
         }
     }
 
