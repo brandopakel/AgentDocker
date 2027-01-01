@@ -94,6 +94,7 @@ fn meant(requests: Vec<Value>) -> Vec<Value> {
         .map(|mut request| {
             if let Some(fields) = request.as_object_mut() {
                 fields.remove("handover_retry");
+                fields.remove("startup_retry");
             }
             request
         })

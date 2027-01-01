@@ -33,7 +33,7 @@ pub struct RequestFrame {
     pub startup_retry: bool,
 }
 
-/// Encode a current client request, advertising the explicit handover error.
+/// Encode a current client request, advertising both explicit retry errors.
 pub fn request_json(request: &Request) -> serde_json::Result<String> {
     let mut frame = serde_json::to_value(request)?;
     frame

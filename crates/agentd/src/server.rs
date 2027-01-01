@@ -244,16 +244,19 @@ async fn handle_gated(
         let mut starting = false;
         if let Some(rx) = &mut gate {
             let probe = matches!(request, Request::Ping | Request::DaemonProcess);
-            let mut phase = *rx.borrow_and_update();
-            if !probe && phase == Startup::Waiting {
-                phase = tokio::select! {
+            let phase = if probe {
+                *rx.borrow_and_update()
+            } else {
+                // An accepted connection might first be polled after recovery.
+                // Even then a client that gave up must win over the open gate.
+                tokio::select! {
                     biased;
                     () = claim_eof(&mut reader) => return Ok(()),
-                    changed = rx.changed() => {
-                        if changed.is_err() { Startup::Failed } else { *rx.borrow_and_update() }
+                    phase = rx.wait_for(|phase| *phase != Startup::Waiting) => {
+                        phase.map(|phase| *phase).unwrap_or(Startup::Failed)
                     }
-                };
-            }
+                }
+            };
             match phase {
                 Startup::Ready => gate = None,
                 Startup::Waiting => starting = true,
