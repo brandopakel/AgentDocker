@@ -1,32 +1,10 @@
-// AgentDocker for OpenCode: leases on edits, peer messages, the project
-// journal and memory, and a wake-up when a message arrives while the session
-// is idle.
-//
-// Written by `agentdocker setup opencode`. Each OpenCode event is handed to
-// `agentdocker hook opencode` in Claude Code's hook shape, so the rules are
-// the same ones Claude Code sessions follow: an edit to a file another agent
-// holds is refused with the holder and its note, reads are recorded for
-// staleness, a new session is told the project's memory, messages reach the
-// model at the next turn, and the turn's end gives back what was taken for
-// it. If AgentDocker cannot be reached, OpenCode carries on as if this plugin
-// were not here.
-//
-// A message leaves AgentDocker's queue only after the turn that carried it
-// completed: the hook lists what its answer contains, and this plugin reports
-// those back (`Delivered`) at the next `session.idle`. A turn that fails, or
-// a wake-up OpenCode refuses, reports nothing, so its messages are offered
-// again.
-import { spawn, spawnSync } from "node:child_process"
+// AgentDocker OpenCode 2 server plug-in.
+// Installed by agentdocker setup opencode. The server runs this plug-in once
+// per location, not once per terminal or per conversation. Never use its PID
+// alone to pick a recipient. No network client or idle delivery lives here.
+import { spawnSync } from "node:child_process"
 
 const AGENTDOCKER = "__AGENTDOCKER__"
-
-// OpenCode's tools, as the hook knows them, and the input it reads.
-const TOOLS = {
-  edit: (args) => ["Edit", { file_path: args.filePath }],
-  write: (args) => ["Write", { file_path: args.filePath }],
-  read: (args) => ["Read", { file_path: args.filePath }],
-  apply_patch: (args) => ["apply_patch", { command: args.patchText }],
-}
 
 function hook(event) {
   const run = spawnSync(AGENTDOCKER, ["hook", "opencode"], {
@@ -34,280 +12,165 @@ function hook(event) {
     encoding: "utf8",
     timeout: 8000,
   })
-  if (run.status !== 0 || !run.stdout || !run.stdout.trim()) return null
+  if (run.error?.code === "ETIMEDOUT" && event.hook_event_name === "PreToolUse") {
+    throw new Error("AgentDocker could not confirm the edit lease. Try again.")
+  }
+  if (run.status !== 0 || !run.stdout?.trim()) return
   try {
     return JSON.parse(run.stdout)
   } catch {
-    return null
+    return
   }
 }
 
-function context(answer) {
-  return answer?.hookSpecificOutput?.additionalContext ?? null
+// A local provider may include credentials in its URL. Only forward the two
+// name fields, subject to the daemon's plain-choice length and alphabet.
+function label(model) {
+  const { providerID, id } = model ?? {}
+  const valid = s => typeof s === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(s)
+  if (!valid(providerID) || typeof id !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_.:/-]*$/.test(id)
+      || id.includes("//") || id.includes(":/")) return
+  const name = providerID + "/" + id
+  if (name.length <= 64) return name
 }
 
-// The messages an answer carries: `{agent, messages: [ids]}` entries.
-function carried(answer) {
-  const delivered = answer?.agentdocker?.delivered
-  return Array.isArray(delivered) ? delivered : []
+async function rootOf(ctx, sessionID) {
+  const seen = new Set()
+  let id = sessionID
+  while (id && !seen.has(id) && seen.size < 32) {
+    seen.add(id)
+    const info = await ctx.session.get({ sessionID: id })
+    if (info?.id !== id || info.location?.directory !== ctx.location.directory) return
+    if (info.parentID === undefined) return id
+    id = info.parentID
+  }
 }
 
-function ids(entries) {
-  return entries.flatMap((entry) => entry.messages ?? [])
+function translate(tool, input) {
+  if (tool === "apply_patch") return ["apply_patch", { command: input?.patchText }]
+  if (tool === "edit" || tool === "write" || tool === "read") {
+    return [tool[0].toUpperCase() + tool.slice(1), { file_path: input?.path }]
+  }
 }
 
-// What an answer told of the project's memory: `{agent, start, memories}`
-// entries, handed back with `Delivered` once a turn carried them.
-function tellings(answer) {
-  const told = answer?.agentdocker?.told
-  return Array.isArray(told) ? told : []
-}
+export default {
+  id: "agentdocker",
+  async setup(ctx) {
+    const version = ctx.app?.version
+    if (typeof version !== "string" || !/^2\./.test(version) || !ctx.location?.directory) return
+    // Without get, even a valid-looking id may belong to a child. Never
+    // attribute an edit, model or prompt to a guessed root.
+    if (typeof ctx.session?.get !== "function") return
+    const missing = []
+    const sessions = new Map()
+    const send = (session_id, hook_event_name, fields = {}) =>
+      hook({ session_id, hook_event_name, cwd: ctx.location.directory, opencode_v2: true,
+        opencode_missing: missing, ...fields })
+    function register(id) {
+      if (!sessions.has(id)) {
+        const answer = send(id, "SessionStart", { opencode_version: version })
+        if (!answer?.agentdocker?.agent) return
+        if (answer.agentdocker.versionNote) console.warn(answer.agentdocker.versionNote)
+        sessions.set(id, { orientation: answer })
+      }
+      return sessions.get(id)
+    }
 
-export const AgentDocker = async ({ directory, client }) => {
-  // What each session is told on every call (who it is, who else is here,
-  // the journal, the project's memory: all the session start says before
-  // its waiting messages); context waiting for the next request; what
-  // requests carried whose turn has not completed; the session's agent; and
-  // the watch that wakes an idle session.
-  const orientation = new Map()
-  const pending = new Map()
-  const inflight = new Map()
-  // What the current turn has been told, repeated in each of its requests
-  // (OpenCode builds the system prompt again for every model call, a tool
-  // call's included) and dropped when the turn ends.
-  const turn = new Map()
-  // What of memory the session start told, until a turn completes with its
-  // orientation, which every request carries. A prompt's recall leaves the
-  // context with its turn, so it is never reported told and a later prompt
-  // may be told it again.
-  const starts = new Map()
-  const agents = new Map()
-  const watches = new Map()
-  // Sessions idle since their last turn, a wake-up being submitted, and the
-  // pending restart of a watch that ended while its session stayed idle.
-  const idle = new Set()
-  const waking = new Set()
-  const retries = new Map()
-  // Bumped when a session's turn errors or the session goes: a wake-up
-  // submitted before then and accepted after carries nothing into flight.
-  const generation = new Map()
-  const base = (session, name) => ({ hook_event_name: name, session_id: session, cwd: directory })
-
-  // Keep an answer's context until a request carries it. A message can be
-  // offered again before it is acknowledged; it is told once.
-  const queue = (session, answer) => {
-    const text = context(answer)
-    // Only messages whose text goes to the model can be acknowledged.
-    const entries = text ? carried(answer) : []
-    if (!text) return
-    const waiting = pending.get(session) ?? []
-    const known = new Set([
-      ...ids(waiting.flatMap((w) => w.entries)),
-      ...ids(inflight.get(session) ?? []),
-    ])
-    if (entries.length && ids(entries).every((id) => known.has(id))) return
-    pending.set(session, [...waiting, { text, entries }])
-  }
-
-  const learn = (session, answer) => {
-    const agent = answer?.agentdocker?.agent
-    if (agent) agents.set(session, agent)
-  }
-
-  const deliver = (session) => {
-    const done = inflight.get(session) ?? []
-    const told = starts.get(session) ?? []
-    inflight.delete(session)
-    starts.delete(session)
-    if (done.length || told.length) hook({ ...base(session, "Delivered"), delivered: done, told })
-  }
-
-  const stopWatch = (session) => {
-    const child = watches.get(session)
-    watches.delete(session)
-    child?.kill()
-    clearTimeout(retries.get(session)?.timer)
-    retries.delete(session)
-  }
-
-  // A turn is starting: nothing wakes the session until it is idle again.
-  const busy = (session) => {
-    idle.delete(session)
-    stopWatch(session)
-  }
-
-  // Resume an idle session with what is waiting for it. One wake-up at a
-  // time per session: the watch and its catch-up can both notice the same
-  // message. What the prompt carries is only submitted until OpenCode
-  // accepts it: a turn that ends meanwhile does not acknowledge it, and a
-  // refusal drops it (the messages stay queued). Accepted, it is in flight
-  // and acknowledged when a turn after that completes.
-  const wake = async (session) => {
-    if (!idle.has(session) || waking.has(session)) return false
-    waking.add(session)
-    try {
-      const answer = hook({ ...base(session, "Stop"), stop_hook_active: false })
-      learn(session, answer)
-      if (answer?.decision !== "block" || !answer.reason) return false
-      busy(session)
-      const entries = carried(answer)
-      const submitted = generation.get(session) ?? 0
+    // Probe the hooks independently. Losing step events costs the model
+    // report, but does not turn off the pre-edit check.
+    async function attach(owner, name, callback) {
       try {
-        // The SDK resolves a refused request with `{ error }` unless asked to
-        // throw; either way a refusal is not an acceptance.
-        const result = await client.session.promptAsync({
-          path: { id: session },
-          body: { parts: [{ type: "text", text: answer.reason }] },
-          throwOnError: true,
-        })
-        if (result?.error) throw result.error
-        // Accepted too late to count: its turn already failed, so the
-        // messages stay queued and are offered again.
-        if ((generation.get(session) ?? 0) !== submitted) return true
-        inflight.set(session, [...(inflight.get(session) ?? []), ...entries])
-        return true
+        await owner.hook(name, callback)
       } catch {
-        idle.add(session)
-        watch(session)
-        return false
+        missing.push(name)
       }
-    } finally {
-      waking.delete(session)
     }
-  }
-
-  // While idle, a message addressed to this session's agent wakes it: the
-  // watch prints a line for each message that arrives, and one is enough. A
-  // watch that ends while the session is still idle (the daemon restarted,
-  // say) is started again, waiting longer each time up to half a minute.
-  const watch = (session, delay = 1000) => {
-    const agent = agents.get(session)
-    if (!agent || !idle.has(session) || watches.has(session)) return
-    const child = spawn(AGENTDOCKER, ["watch", "--as", agent], {
-      stdio: ["ignore", "pipe", "ignore"],
+    await attach(ctx.session, "prompt", async ({ sessionID, prompt }) => {
+      if (await rootOf(ctx, sessionID) !== sessionID) return
+      const session = register(sessionID)
+      if (session) session.prompt = send(sessionID, "UserPromptSubmit", { prompt: prompt.text })
     })
-    watches.set(session, child)
-    const ended = () => {
-      if (watches.get(session) !== child) return
-      watches.delete(session)
-      if (!idle.has(session) || retries.has(session)) return
-      const timer = setTimeout(() => {
-        retries.delete(session)
-        watch(session, Math.min(delay * 2, 30000))
-      }, delay)
-      retries.set(session, { timer })
-    }
-    child.on("error", ended)
-    child.on("exit", ended)
-    child.stdout.on("data", () => {
-      if (watches.get(session) === child) wake(session)
-    })
-    // A message that arrived while the watch was starting is already queued.
-    setTimeout(() => {
-      if (watches.get(session) === child) wake(session)
-    }, 1000)
-  }
-
-  return {
-    "tool.execute.before": async (input, output) => {
-      busy(input.sessionID)
-      const map = TOOLS[input.tool]
-      if (!map) return
-      const [tool_name, tool_input] = map(output.args ?? {})
-      const answer = hook({ ...base(input.sessionID, "PreToolUse"), tool_name, tool_input })
-      const decision = answer?.hookSpecificOutput
-      if (decision?.permissionDecision === "deny") {
-        // Throwing refuses the tool call; the model reads why.
-        throw new Error(decision.permissionDecisionReason)
-      }
-    },
-
-    "tool.execute.after": async (input) => {
-      const map = TOOLS[input.tool]
-      const [tool_name, tool_input] = map ? map(input.args ?? {}) : [input.tool, {}]
-      queue(input.sessionID, hook({ ...base(input.sessionID, "PostToolUse"), tool_name, tool_input }))
-    },
-
-    // Every message the person sends starts a turn: messages that arrived
-    // since the last one go with it, and so do the project's memories that
-    // bear on what the person wrote (its own text, not text OpenCode added).
-    "chat.message": async (input, output) => {
-      const session = input.sessionID
+    await attach(ctx.session, "context", async ({ sessionID, system }) => {
+      if (await rootOf(ctx, sessionID) !== sessionID) return
+      const session = register(sessionID)
       if (!session) return
-      busy(session)
-      turn.delete(session)
-      const prompt = (output?.parts ?? [])
-        .filter((part) => part?.type === "text" && !part.synthetic && !part.ignored)
-        .map((part) => part.text)
-        .filter((text) => typeof text === "string" && text.trim())
-        .join("\n")
-      queue(session, hook({ ...base(session, "UserPromptSubmit"), ...(prompt ? { prompt } : {}) }))
-    },
-
-    "experimental.chat.system.transform": async (input, output) => {
-      const session = input.sessionID
-      if (!session) return
-      if (!orientation.has(session)) {
-        const answer = hook(base(session, "SessionStart"))
-        learn(session, answer)
-        // Orientation is repeated on every request; the messages waiting at
-        // the start are told once, like any other delivery. A failed or empty
-        // SessionStart is never cached so the next request retries orientation.
-        const start = context(answer) ?? ""
-        if (start) {
-          starts.set(session, tellings(answer))
-          const cut = start.indexOf("\nMessages waiting (")
-          orientation.set(session, cut < 0 ? start : start.slice(0, cut))
-          queue(session, {
-            hookSpecificOutput: { additionalContext: cut < 0 ? null : start.slice(cut + 1) },
-            agentdocker: answer?.agentdocker,
-          })
+      session.told = []
+      for (const answer of [session.orientation, session.prompt]) {
+        const text = answer?.hookSpecificOutput?.additionalContext
+        if (text) {
+          system.push({ type: "text", text })
+          session.told.push(...(answer.agentdocker?.told ?? []))
         }
       }
-      const told = orientation.get(session)
-      if (told) output.system.push(told)
-      const carried = turn.get(session) ?? []
-      const waiting = pending.get(session)
-      if (waiting?.length) {
-        const text = waiting
-          .map((w) => w.text)
-          .filter(Boolean)
-          .join("\n\n")
-        if (text) carried.push(text)
-        turn.set(session, carried)
-        pending.delete(session)
-        // In a request now; acknowledged once its turn completes.
-        inflight.set(session, [...(inflight.get(session) ?? []), ...waiting.flatMap((w) => w.entries)])
-      }
-      for (const text of carried) output.system.push(text)
-    },
+    })
 
-    event: async ({ event }) => {
-      const session = event?.properties?.sessionID ?? event?.properties?.info?.id
-      if (!session) return
-      if (event.type === "session.idle") {
-        // The turn completed, so what it carried was delivered. Then the
-        // turn's end gives automatic leases back, and waiting messages wake
-        // the session at once or, when none are waiting, when one arrives.
-        deliver(session)
-        turn.delete(session)
-        idle.add(session)
-        if (!(await wake(session))) watch(session)
-      } else if (event.type === "session.error") {
-        // The turn did not complete: nothing it carried is acknowledged,
-        // so AgentDocker offers those messages again, and a wake-up still
-        // waiting for OpenCode's answer is void. The start's orientation is
-        // in every request, so it is reported with the next turn that
-        // completes.
-        inflight.delete(session)
-        turn.delete(session)
-        generation.set(session, (generation.get(session) ?? 0) + 1)
-      } else if (event.type === "session.deleted") {
-        busy(session)
-        hook(base(session, "SessionEnd"))
-        generation.set(session, (generation.get(session) ?? 0) + 1)
-        for (const map of [orientation, pending, inflight, agents, starts, turn]) map.delete(session)
+    async function toolCall(data, before) {
+      const mapped = translate(data.tool, data.input)
+      if (!mapped || (before && data.tool === "read") || (!before && data.status !== "completed")) return
+      const [tool_name, tool_input] = mapped
+      const root = await rootOf(ctx, data.sessionID)
+      if (!root || !(tool_input.file_path || tool_input.command)) {
+        if (before) throw new Error("AgentDocker could not identify the session or file for this edit.")
+        return
       }
-    },
-  }
+      register(root)
+      const answer = send(root, before ? "PreToolUse" : "PostToolUse", {
+        tool_name, tool_input, agent_id: data.sessionID === root ? undefined : data.sessionID,
+      })
+      const decision = answer?.hookSpecificOutput
+      if (before && decision?.permissionDecision === "deny") {
+        throw new Error(decision.permissionDecisionReason)
+      }
+    }
+    await attach(ctx.tool, "execute.before", data => toolCall(data, true))
+    await attach(ctx.tool, "execute.after", data => toolCall(data, false))
+
+    // Step events carry a resolved model and assistant message id. Ignore
+    // metadata requests and steps for other sessions sharing this server.
+    let events
+    let closed = false
+    async function consume() {
+      events = ctx.event.subscribe()[Symbol.asyncIterator]()
+      while (!closed) {
+        const { value: event, done } = await events.next()
+        if (closed) return
+        if (done) break
+        const id = event.data?.sessionID
+        const session = sessions.get(id)
+        if (!session) continue
+        switch (event.type) {
+          case "session.step.started": {
+            const model = label(event.data.model)
+            const model_turn = event.data.assistantMessageID
+            if (model && typeof model_turn === "string") send(id, "ModelReport", { model, model_turn })
+            break
+          }
+          case "session.execution.succeeded":
+          case "session.execution.interrupted":
+          case "session.execution.failed": {
+            const unfinished = event.type !== "session.execution.succeeded"
+            // Only acknowledge memory that made it into a completed turn.
+            // This plug-in never drains or acknowledges inbox messages.
+            if (!unfinished && session.told?.length) send(id, "Delivered", { told: session.told })
+            session.told = session.prompt = undefined
+            send(id, "Stop", { stop_hook_active: true, unfinished })
+            break
+          }
+          case "session.deleted":
+            sessions.delete(id)
+            send(id, "SessionEnd")
+            break
+        }
+      }
+    }
+    void consume().catch(() => {
+      if (!closed) missing.push("event.subscribe")
+    })
+    return () => {
+      closed = true
+      void events?.return?.()
+      for (const id of sessions.keys()) send(id, "SessionEnd")
+      sessions.clear()
+    }
+  },
 }

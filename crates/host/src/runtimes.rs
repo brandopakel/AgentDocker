@@ -221,7 +221,11 @@ pub fn inspect(spec: &RuntimeSpec, roots: &Roots, marker: &str) -> std::io::Resu
         } else {
             Wiring::Unsupported
         },
-        hooks: hooks_wiring_file(spec, &hook_config_path(spec, roots), marker),
+        hooks: if spec.name == "opencode" {
+            opencode_wiring(roots)
+        } else {
+            hooks_wiring_file(spec, &hook_config_path(spec, roots), marker)
+        },
         hooks_missing: hooks_missing_file(spec, &hook_config_path(spec, roots), marker),
         running: 0,
         support_tier: spec.support_tier(),
@@ -413,8 +417,25 @@ fn which_in(paths: &[PathBuf], name: &str) -> Option<PathBuf> {
     command::find_program(paths, name)
 }
 
+pub const OPENCODE_HEADER: &str = "// AgentDocker OpenCode 2 server plug-in.";
+
+pub fn opencode_plugin_path(roots: &Roots) -> PathBuf {
+    roots.home.join(".config/opencode/plugins/agentdocker.js")
+}
+
+/// Detect the installed generation. Presence alone cannot prove a hook
+/// ran: the former V1 module is in the same place.
+pub fn opencode_wiring(roots: &Roots) -> Wiring {
+    match health::read_configuration(&opencode_plugin_path(roots)) {
+        Ok(raw) if raw.lines().next() == Some(OPENCODE_HEADER) => Wiring::Wired,
+        Ok(_) => Wiring::Missing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Wiring::Missing,
+        Err(_) => Wiring::Unverified,
+    }
+}
+
 /// The first line of `<cli> --version`, trimmed to something table-sized.
-fn version_of(cli: &Path, home: &Path) -> Option<String> {
+pub fn version_of(cli: &Path, home: &Path) -> Option<String> {
     let argv = vec![cli.to_string_lossy().into_owned(), "--version".to_owned()];
     let output = command::run(home, &argv, VERSION_TIMEOUT).ok()?;
     if !output.success {

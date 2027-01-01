@@ -1,7 +1,5 @@
-//! The OpenCode plugin `agentdocker setup opencode` installs: OpenCode's
-//! counterpart of the Claude Code hooks (leases on edits, messages, the
-//! journal and the project's memory, idle wake-up), run by OpenCode from its
-//! global plugin directory.
+//! OpenCode's server plug-in installs globally. It registers root sessions,
+//! observes model steps and coordinates edits. Delivery requires the TUI.
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +10,7 @@ const STAMP: &str = "// agentdocker-source-sha256: ";
 
 /// OpenCode loads every module in `~/.config/opencode/plugins/` at startup.
 pub fn path(roots: &Roots) -> PathBuf {
-    roots.home.join(".config/opencode/plugins/agentdocker.js")
+    agentdocker_host::runtimes::opencode_plugin_path(roots)
 }
 
 /// The plugin as installed: the source with this executable's path, and a
@@ -41,6 +39,10 @@ mod tests {
         let installed = document(Path::new("/Applications/Agent Docker/agentdocker"));
         assert!(
             installed.contains(r#"const AGENTDOCKER = "/Applications/Agent Docker/agentdocker""#)
+        );
+        assert_eq!(
+            installed.lines().next(),
+            Some(agentdocker_host::runtimes::OPENCODE_HEADER)
         );
         assert!(!installed.contains("__AGENTDOCKER__"));
         assert!(unmodified_install(&installed));

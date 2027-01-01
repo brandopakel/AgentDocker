@@ -527,7 +527,7 @@ setup** use saved plans. Ordinary `agentdocker setup <runtime>` also saves an
 undo receipt and prints its ID; `setup --show ID` reviews it and `setup --undo ID`
 reverses only unchanged configuration. `setup --remove [runtime…]` takes
 AgentDocker's wiring out of every tool (or the ones named) without a receipt:
-MCP entries and hooks that run AgentDocker, its skills and OpenCode plugin while
+MCP entries and hooks that run AgentDocker, its skills and OpenCode 2 plug-in while
 still as installed, and the shell block; everything else in those files stays,
 and it saves a receipt `setup --undo` puts back. `--remove --preview` saves the
 plan to review and `--apply` first. A removal also reaches every file a setup
@@ -1136,7 +1136,7 @@ AgentDocker.
 | Command | What it does |
 |---|---|
 | `runtimes [--json]` | Agent tools installed here, each tool's conformance tier (`SUPPORT`: `supported`, `partial: lacks …`, or `none`; `--json` includes `support_tier` and `missing_capabilities`), and whether we are wired in; UNREGISTERED counts that tool's processes nobody registered (what `discover` lists), not its sessions — `ps` shows those; browser extensions per profile, with the note that their sessions never appear; any unfinished setup attempt (`never written`, `partly written`, or `partly undone`) is noted beneath the table with the receipt ID and recovery command (`unfinished_setup` in `--json`); anything the inventory could not read within its bounds is listed as `inventory incomplete` rather than passed off as absent, and so is a browser whose data the system will not let it list (macOS asks the person before a program reads another app's data); the rest of the table is still shown |
-| `setup` | Wire us in: MCP registration, hooks for Claude Code, Codex and Antigravity CLI (macOS and Linux), the OpenCode plugin, and the portable coordination skill. Plain `agentdocker setup` that stops before saving a plan records a `refused` receipt shown by `setup --list` and `setup --show` with the reason it stopped and the command that continues from there, and `setup --health` surfaces unfinished attempts even while the daemon is down. Docker Agent keeps its MCP servers in each agent's YAML, so `setup docker-agent --agent <file>` adds the toolset to that file's default agent (`root`, else the first) and `setup --remove docker-agent --agent <file>` takes it out; `--git-hook` plans the pre-commit backstop for this repository (below) |
+| `setup` | Wire us in: MCP registration, hooks for Claude Code, Codex and Antigravity CLI (macOS and Linux), the OpenCode 2 plug-in, and the portable coordination skill. Plain `agentdocker setup` that stops before saving a plan records a `refused` receipt shown by `setup --list` and `setup --show` with the reason it stopped and the command that continues from there, and `setup --health` surfaces unfinished attempts even while the daemon is down. Docker Agent keeps its MCP servers in each agent's YAML, so `setup docker-agent --agent <file>` adds the toolset to that file's default agent (`root`, else the first) and `setup --remove docker-agent --agent <file>` takes it out; `--git-hook` plans the pre-commit backstop for this repository (below) |
 | `skill` | Print the portable coordination `SKILL.md`, the one `setup` installs for the providers that take one, without connecting to a daemon |
 | `ui` | Open the desktop app |
 | `attach <agent>` | Connect this terminal to an agent's; Ctrl-] detaches. Only the agent's own output is shown while attached; dropped output or a replaced daemon is said once you detach or it ends |
@@ -1280,9 +1280,11 @@ A runtime is listed as `supported` in `agentdocker runtimes` and on the desktop 
 | Runtime | Support tier | Missing capabilities |
 |---|---|---|
 | `claude-code`, `codex`, `antigravity` (`agy`, macOS and Linux) | `supported` | none (`antigravity` on Windows has no hooks or Unix PTY channel, so on Windows it reads `partial` lacking `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch`, `resume own record`) |
-| `opencode` | `partial` | `model report`, `managed launch` (its plugin provides edit leases, mid-turn messages, unbounded `watch` + `promptAsync` idle wake, and resume own record) |
+| `opencode` | `partial` | `mid-turn messages`, `idle wake`, `managed launch` |
 | `gemini-cli`, `cursor`, `windsurf`, `claude-desktop` (macOS), `docker-agent` | `partial` | `model report`, `edit leases`, `mid-turn messages`, `idle wake`, `managed launch`, `resume own record` |
 | `copilot`, `vscode`, `aider`, `goose`, `amp`, `codex-desktop`, `chatgpt`, `claude-browser`, `chatgpt-browser` | `none` | inventory only (`claude-browser` and `chatgpt-browser` join project messaging when paired through `agentdocker connector`) |
+
+OpenCode support is partial. On OpenCode 2 (`agentdocker runtimes` names the version AgentDocker was tested with), a session reports its model and its edits are checked against other agents' holds. Messages stay queued: ask the session to read its messages (`agentdocker inbox`). AgentDocker does not wake or launch an OpenCode session, or bring one back with `agentdocker reconnect`; resuming it with OpenCode's own command keeps its record. OpenCode 1.x is not covered.
 
 ## Hooks
 
@@ -1325,7 +1327,7 @@ session's own turn end every one of the session's. They are what let the daemon 
 begin and end, what it is about to edit, what it changed, and what it
 should be told before it starts — the journal since it last looked, the
 project's memory, and anything it read that has gone stale. Codex's
-`SessionStart` hook, Antigravity CLI's hooks, and the OpenCode plugin tell a new session the
+`SessionStart` hook, Antigravity CLI's hooks, and the OpenCode 2 plug-in tell a new session the
 project's memory too. Before an edit, `PreToolUse` refuses
 one to a file changed since the session read it, and claims an exclusive edit lease
 for the session (`Stop` gives those edit leases back when the turn ends; a lease the
@@ -1339,7 +1341,7 @@ Reads and observe-only hooks always fail open, and if `agentd` is unreachable (f
 example with `AGENTDOCKER_NO_AUTOSTART=1` and no running daemon), edits still proceed
 rather than locking you out. If a cold `SessionStart` misses its budget before
 delivering orientation, the turn's next prompt hook (`UserPromptSubmit` in Claude
-Code and Codex, `PreInvocation` in `agy`, or the next request in OpenCode) delivers
+Code and Codex, `PreInvocation` in `agy`, or the next request in OpenCode 2) delivers
 the orientation once instead. A folder observation
 remembers children that were deleted; reread their absence before writing
 one back. A target that was and remains absent, or whose content is unchanged
@@ -1467,7 +1469,7 @@ without asking in that session alone (off by default; never shell commands or
 another server, and `agy`'s own settings are not changed).
 
 Those refusals exist only where an adapter runs: Claude Code's hooks, the
-OpenCode plugin, Codex's hooks, the Antigravity CLI's hooks. An agent with none (Gemini CLI, a shell
+OpenCode 2 plug-in, Codex's hooks, the Antigravity CLI's hooks. An agent with none (Gemini CLI, a shell
 script, you at the keyboard) can still commit over a held path. `agentdocker
 setup --git-hook`, run inside a repository, plans a backstop in its git
 `pre-commit` hook — a marked block in POSIX `sh`, keeping any hook you already
@@ -2464,7 +2466,7 @@ Current behaviour that the sections above do not already state, by area.
     - **Codex:** `agentdocker codex --resume <thread-id>` (or plain `codex resume <thread-id>`, `codex resume --last`, bare `codex resume`).
     - **Antigravity CLI (`agy`, macOS and Linux):** `agentdocker agy -- --conversation=<conversation-id>` or `agentdocker agy -- --conversation <conversation-id>` (also plain `agy --conversation=<id>`, `--resume <id>`, `-r <id>`, `--continue` / `-c`). A stale transient PTY binding left by an ended `agentdocker agy` wrapper is verified dead and cleared automatically on resume, and if the session switched conversations before ending, pass the conversation it finished on. Because Antigravity only runs hooks during a turn, a plain resumed interactive session (started without `-p` or `agentdocker agy`'s resume prompt) stays unbound until you send a first prompt — type `ready` (or any prompt) to have it take back its record. Until that first prompt, the ended record continues to read `Session ended` in `ps --all` and the desktop app rather than `Waiting for its first prompt · type "ready"`, and the live process appears as `unadopted` (`Not connected`) in `ps` (do not run `agentdocker adopt` on it, or it will register without its session id and leave the earlier record separate).
   - **If the conversation is already live in another process (`claude-code`, `codex`, `antigravity`):** AgentDocker refuses to register the second process or reconnect over it (`live_session` conflict), naming the live session and pointing you to `agentdocker attach <name>` (or back to that session when it is unmanaged) rather than asking you to stop it first. Its deferred MCP server stops polling and refuses tool calls without creating a sessionless record. A named resume (`--resume <id>`, `--conversation <id>`) also appears as `duplicate` in `ps` (excluded from `agentdocker adopt`); a bare `--resume` picker or `--continue` resume is told inside the session when refused and remains listed as unregistered in `ps`.
-  - **OpenCode:** `opencode --session <session-id>` (or `-s <id>`, `--continue` / `-c`) with AgentDocker's OpenCode plugin installed (`agentdocker reconnect` refuses and points to `agentdocker start`, `--take-over-from`, or `opencode --session <id>`).
+  - **OpenCode 2:** `opencode --session <session-id>` (or `-s <id>`, `--continue` / `-c`) with AgentDocker's OpenCode 2 plug-in installed (`agentdocker reconnect` refuses and points to `agentdocker start`, `--take-over-from`, or `opencode --session <id>`).
   - **MCP-only runtimes (`gemini-cli`, `cursor`, `windsurf`, `claude-desktop`, `docker-agent`) and `antigravity` on Windows:** they lack a hooks or plugin adapter that vouches for provider session identity, so a restarted session always joins as a fresh record (`missing_capabilities` includes `resume own record`), and `agentdocker reconnect` refuses naming the tool and what works instead (`agentdocker start` and `agentdocker task pull <card> --take-over-from <name>`).
   - **Fresh launches:** starting without a resume flag registers immediately with no wait. On a resumed launch whose MCP server wins the race against `SessionStart`, the MCP server stays unbound (still answering `initialize`, `ping`, and `tools/list`) until the hook registers. When hooks are installed, a `tools/call` before the hook finishes waits for the runtime's `SessionStart` budget and then returns a retryable error instead of splitting the record; when hooks are not installed, it registers sessionless after a short grace period (or after the channel vouch window).
   - **If a session still came back sessionless (as a new record):** check `agentdocker setup --health` and install hooks with `agentdocker setup <runtime>` so future resumes fold automatically. To keep working in the new session right away, assign its role from your own terminal (`agentdocker role --as <new-agent> <role>`) and take over any open cards (`agentdocker task pull <card> --as <new-agent> --take-over-from <old-agent>`). To repair an older duplicate record left offline for the same process and session, stop the daemon and sessions and run `agentdocker identity-repair`.
@@ -2683,7 +2685,7 @@ Current behaviour that the sections above do not already state, by area.
 
 - **Project memory.** Agents and you can keep short facts for a project —
   a convention, a decision, where something lives — with `add_memory` or
-  `agentdocker memory add`. Every new Claude Code, Codex, Antigravity CLI and OpenCode
+  `agentdocker memory add`. Every new Claude Code, Codex, Antigravity CLI and OpenCode 2
   session in the project is told them as it starts, the standing ones
   first and then the newest, as context for the model, never typed into
   its terminal; a standing one there is no room to tell in full is named
@@ -2696,7 +2698,7 @@ Current behaviour that the sections above do not already state, by area.
   any agent of the project may, so tidying memory does not wait for
   whoever wrote it, or for you) or forgotten. Each prompt you type is also told
   the few memories that answer it: each once a session in Claude Code, Codex and
-  Antigravity CLI, and in OpenCode again with each prompt it answers, since OpenCode
+  Antigravity CLI, and in OpenCode 2 again with each prompt it answers, since OpenCode
   keeps a prompt's context only for that prompt's turn. After a session is
   compacted it is told again the memories that answer what you last asked.
   One kept for some roles only

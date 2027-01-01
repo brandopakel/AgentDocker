@@ -369,14 +369,15 @@ const MCP_ONLY_NO_DISCOVERY: &[Capability] = &[
     Capability::TruthfulStatus,
 ];
 
+pub mod opencode;
+
 const OPENCODE_CAPABILITIES: &[Capability] = &[
     Capability::Discovery,
     Capability::SetupAndRemoval,
     Capability::SelfRegistration,
+    Capability::ModelReport,
     Capability::Roles,
     Capability::EditLeases,
-    Capability::MidTurnMessages,
-    Capability::IdleWake,
     Capability::TruthfulStatus,
     Capability::ResumeOwnRecord,
 ];
@@ -1262,6 +1263,18 @@ impl RuntimeInfo {
         format!("agentdocker setup {}", self.name)
     }
 
+    fn partial_details(&self) -> String {
+        let mut detail = self.missing_capabilities_words();
+        if self.name == "opencode" {
+            detail.push_str(", guided start, reconnect, verified listener authentication");
+            if let Some(note) = opencode::version_note(self.version.as_deref()) {
+                detail.push_str(". ");
+                detail.push_str(&note);
+            }
+        }
+        detail
+    }
+
     /// Comma-separated labels of [`Self::missing_capabilities`].
     pub fn missing_capabilities_words(&self) -> String {
         self.missing_capabilities
@@ -1278,7 +1291,7 @@ impl RuntimeInfo {
             SupportTier::Supported => "supported".to_owned(),
             SupportTier::Partial if self.missing_capabilities.is_empty() => "partial".to_owned(),
             SupportTier::Partial => {
-                format!("partial: lacks {}", self.missing_capabilities_words())
+                format!("partial: lacks {}", self.partial_details())
             }
             SupportTier::InventoryOnly => "none".to_owned(),
         }
@@ -1290,7 +1303,7 @@ impl RuntimeInfo {
             SupportTier::Supported => "Supported".to_owned(),
             SupportTier::Partial if self.missing_capabilities.is_empty() => "Partial".to_owned(),
             SupportTier::Partial => {
-                format!("Partial · lacks {}", self.missing_capabilities_words())
+                format!("Partial · lacks {}", self.partial_details())
             }
             SupportTier::InventoryOnly => "None".to_owned(),
         }
@@ -1537,7 +1550,11 @@ mod tests {
             assert_eq!(oc.support_tier_on(os), SupportTier::Partial);
             assert_eq!(
                 oc.missing_capabilities_on(os),
-                vec![Capability::ModelReport, Capability::ManagedLaunch]
+                vec![
+                    Capability::MidTurnMessages,
+                    Capability::IdleWake,
+                    Capability::ManagedLaunch
+                ]
             );
         }
         for r in RUNTIMES {

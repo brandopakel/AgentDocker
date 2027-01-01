@@ -221,7 +221,12 @@ impl RecipientReadiness {
             SendIssue::PauseUnreached => State::PauseUnreached,
             SendIssue::ResumeUnreached => State::ResumeUnreached,
             SendIssue::WaitingTurnEnd => State::WaitingTurnEnd,
-            SendIssue::NoReceiver if self.fix == Some(Fix::WaitForCheckIn) => State::AwaitsCheckIn,
+            SendIssue::NoReceiver
+                if self.fix == Some(Fix::WaitForCheckIn)
+                    || (self.runtime == "opencode" && self.fix == Some(Fix::ReadInbox)) =>
+            {
+                State::AwaitsCheckIn
+            }
             SendIssue::NoReceiver if self.fix == Some(Fix::TypeFirstPrompt) => {
                 State::AwaitsFirstPrompt
             }
@@ -747,13 +752,17 @@ mod tests {
             );
             assert!(!guidance.contains("reconnect"), "{runtime}: {guidance}");
         }
-        // OpenCode is woken by its plugin; one that never reached
-        // AgentDocker is told how to get it.
+        // Only the agent should take its queue. The person can peek.
         let mut opencode = agent("opencode");
         let guidance = RecipientReadiness::for_agent(&opencode, opencode.created_at, None)
             .unwrap()
             .guidance();
-        assert!(guidance.contains("woken for it when idle"), "{guidance}");
+        assert!(
+            guidance.contains("OpenCode messages stay queued"),
+            "{guidance}"
+        );
+        assert!(guidance.contains("inbox --peek --as"), "{guidance}");
+        assert!(!guidance.contains("the next time"), "{guidance}");
         assert!(!guidance.contains("setup"), "one fix, not two: {guidance}");
         opencode.started_at = Some(opencode.created_at);
         let later = opencode.created_at + crate::input::FIRST_CONTACT_GRACE;

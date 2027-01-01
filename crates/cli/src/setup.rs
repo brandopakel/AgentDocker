@@ -61,6 +61,12 @@ pub async fn run(client: &Client, names: &[String], agent: Option<&Path>) -> Res
         let Some(spec) = spec(&runtime.name) else {
             continue;
         };
+        if runtime.name == "opencode"
+            && let Some(note) =
+                agentdocker_core::runtime::opencode::version_note(runtime.version.as_deref())
+        {
+            eprintln!("{note}");
+        }
         if runtime.in_browser() {
             eprintln!(
                 "{}: works inside the browser; there is nothing on this machine to set up for it",
@@ -154,9 +160,10 @@ pub async fn run(client: &Client, names: &[String], agent: Option<&Path>) -> Res
                 dry_run,
             )?;
         }
-        // OpenCode's hooks are its plugin: without it an edit to a held file
-        // is not refused and messages never reach the session.
-        if spec.name == "opencode" {
+        // OpenCode 2 loads the server hook from its plug-in directory.
+        if spec.name == "opencode"
+            && !agentdocker_core::runtime::opencode::other_major(runtime.version.as_deref())
+        {
             let path = crate::opencode_plugin::path(&roots);
             install_document(
                 spec.name,

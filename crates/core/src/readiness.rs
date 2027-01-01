@@ -735,7 +735,11 @@ fn state(
         InputReadiness::Unreachable => State::Unreachable,
         // No process here whose receiver could be waited for: it reads
         // when it is next used, not at a prompt of ours.
-        InputReadiness::Unverified if agent.via_connector() || agent.session_absent(now) => {
+        InputReadiness::Unverified
+            if agent.via_connector()
+                || agent.session_absent(now)
+                || agent.spec.runtime == "opencode" =>
+        {
             State::AwaitsCheckIn
         }
         // Armed, and no longer listening: said as that, not as a session
@@ -873,6 +877,7 @@ fn fix_among<'a>(
         }
         State::ProviderBlocked(_) => Fix::WaitForProvider,
         State::Paused => Fix::ReviewDelivery,
+        State::AwaitsCheckIn if runtime == "opencode" => Fix::ReadInbox,
         State::AwaitsCheckIn => Fix::WaitForCheckIn,
         State::AwaitsFirstPrompt => Fix::TypeFirstPrompt,
         State::AwaitsChannelConsent if agent.terminal_reconnect => Fix::AcceptInTerminal,
@@ -911,8 +916,6 @@ fn fix_among<'a>(
                         standby_bound_secs: None,
                     })
                     .unwrap_or(Fix::LaunchLive),
-                // Its plugin wakes it and reports no receiver to wait for.
-                "opencode" => Fix::None,
                 "antigravity" => Fix::None,
                 _ => Fix::ReadInbox,
             }
@@ -1108,6 +1111,9 @@ impl Decision {
             Fix::Reconnect { command, .. } => format!(
                 "Bring it back on its live channel by running this in a terminal: {command}."
             ),
+            Fix::ReadInbox if runtime == "opencode" => format!(
+                "Ask it to read its messages (`agentdocker inbox`). To look without taking them, run `agentdocker inbox --peek --as {id}`."
+            ),
             Fix::ReadInbox => format!(
                 "It takes them when the agent reads its inbox: agentdocker inbox --as {id}, watch --as {id} or the MCP read_inbox tool."
             ),
@@ -1131,6 +1137,7 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
         State::Unreachable => format!(
             "Nothing of this {name} session has reached AgentDocker, so it can't take messages; they are kept."
         ),
+        State::AwaitsCheckIn if runtime == "opencode" => "OpenCode messages stay queued.".into(),
         State::AwaitsCheckIn => {
             "It reads messages only when it checks in; they are kept until then.".into()
         }
@@ -1148,7 +1155,6 @@ pub(crate) fn why(state: State, runtime: &str) -> String {
             "antigravity" => format!(
                 "This {name} session takes messages at its next prompt or while it stands by."
             ),
-            "opencode" => "An OpenCode session with AgentDocker's plugin takes this at its next turn, and is woken for it when idle.".into(),
             other => format!("A {other} session cannot be woken by a message."),
         },
         State::Ready { .. } => "It takes messages now.".into(),
@@ -1334,6 +1340,7 @@ mod tests {
                         "silent" => State::Silent,
                         "unreachable" => State::Unreachable,
                         "awaits_check_in" => State::AwaitsCheckIn,
+                        "waits_for_prompt" if runtime == "opencode" => State::AwaitsCheckIn,
                         "waits_for_prompt" => State::WaitsForPrompt,
                         "held_for_typing" => State::HeldForTyping,
                         "held_for_draft" => State::HeldForDraft,
@@ -1346,6 +1353,7 @@ mod tests {
                         }
                         (State::ProviderBlocked(_), ..) => Fix::WaitForProvider,
                         (State::Paused, ..) => Fix::ReviewDelivery,
+                        (State::AwaitsCheckIn, "opencode", _) => Fix::ReadInbox,
                         (State::AwaitsCheckIn, ..) => Fix::WaitForCheckIn,
                         (State::Ended, "claude-code" | "codex", true) => reconnect_by_id(&agent),
                         (State::Ended, "antigravity", true) if !cfg!(windows) => {
@@ -1382,7 +1390,7 @@ mod tests {
                                 command: format!("agentdocker standby {} 8h", agent.spec.name),
                             }
                         }
-                        (_, "opencode" | "antigravity", _) => Fix::None,
+                        (_, "antigravity", _) => Fix::None,
                         _ => Fix::ReadInbox,
                     };
                     assert_eq!(decision.fix, expected, "{runtime} {name} known={known}");

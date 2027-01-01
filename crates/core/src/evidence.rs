@@ -88,6 +88,8 @@ pub enum ReportSource {
     ClaudeHook,
     /// Codex's `UserPromptSubmit` hook, at a root turn.
     CodexHook,
+    /// The OpenCode server plug-in's root assistant step.
+    OpencodePlugin,
     /// The Antigravity CLI's `PreInvocation` hook, at a turn's first call
     /// to the model.
     AntigravityHook,
@@ -102,6 +104,7 @@ impl ReportSource {
         match self {
             ReportSource::ClaudeHook => "claude_hook",
             ReportSource::CodexHook => "codex_hook",
+            ReportSource::OpencodePlugin => "opencode_plugin",
             ReportSource::AntigravityHook => "antigravity_hook",
             ReportSource::Unknown => "unknown",
         }
@@ -115,6 +118,7 @@ impl ReportSource {
         match runtime {
             "claude-code" => ReportSource::ClaudeHook,
             "codex" => ReportSource::CodexHook,
+            "opencode" => ReportSource::OpencodePlugin,
             "antigravity" => ReportSource::AntigravityHook,
             _ => ReportSource::Unknown,
         }

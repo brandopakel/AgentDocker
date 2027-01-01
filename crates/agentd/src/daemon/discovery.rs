@@ -166,6 +166,17 @@ impl Daemon {
                 .filter(|p| p.runtime == runtime.name)
                 .count();
         }
+        if let Some(info) = runtimes.iter_mut().find(|r| r.name == "opencode") {
+            use agentdocker_core::runtime::opencode;
+            let now = chrono::Utc::now();
+            let state = lock(&self.state);
+            for issue in state.registry.live().filter_map(|a| opencode::gap(a, now)) {
+                issue.apply(info);
+            }
+            if opencode::other_major(info.version.as_deref()) {
+                opencode::Gap::NoHooks.apply(info);
+            }
+        }
         Response::Runtimes { runtimes }
     }
 

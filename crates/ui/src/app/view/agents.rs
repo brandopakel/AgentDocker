@@ -138,6 +138,10 @@ impl App {
                 None => " · Not delivered".to_owned(),
             });
         }
+        if let Some(gap) = agentdocker_core::runtime::opencode::gap(agent, Utc::now()) {
+            let info = self.runtimes.iter().find(|r| r.name == "opencode");
+            words.push_str(&format!(" · {}", gap.words(info)));
+        }
         facts.push(words.clone());
         let spoken = format!(
             "{name} · {}\n{}{}",
