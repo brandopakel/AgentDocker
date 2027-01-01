@@ -508,7 +508,7 @@ returns to Current. Nothing is deleted when a row moves to Earlier.
 On **Agents**, each row shows the ring with the first role initial, name and
 meter, then the roles, tool, model, held card, nine-tile standing
 word and message signal. The model comes from the latest root turn reported
-for this conversation, falling back to the launch spec's model when none has
+for this conversation, falling back to the model named at launch when none has
 been reported; when both are present and differ, the reported model is shown,
 and without either the cell stays empty. Details keeps the model and effort
 chosen at launch.

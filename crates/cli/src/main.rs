@@ -9914,6 +9914,7 @@ mod ps_table_tests {
                 agent
             };
 
+        let too_long = "a".repeat(65);
         let agents = vec![
             make(
                 "id-reported",
@@ -9937,6 +9938,9 @@ mod ps_table_tests {
                 "s4",
                 Some(("s-former", "stale-model")),
             ),
+            make("id-ctrl", "invalid-ctrl", Some("x\u{001b}[2J"), "s5", None),
+            make("id-long", "invalid-long", Some(&too_long), "s6", None),
+            make("id-dash", "invalid-dash", Some("-bad"), "s7", None),
         ];
         let restarts = BTreeMap::new();
         let made = agent_table(
@@ -9961,5 +9965,8 @@ mod ps_table_tests {
         assert_eq!(made.rows[1][model_col], "opus");
         assert_eq!(made.rows[2][model_col], "claude-opus-4-6");
         assert_eq!(made.rows[3][model_col], "-");
+        assert_eq!(made.rows[4][model_col], "-");
+        assert_eq!(made.rows[5][model_col], "-");
+        assert_eq!(made.rows[6][model_col], "-");
     }
 }
