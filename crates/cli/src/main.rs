@@ -7709,6 +7709,7 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
             })
         })
         .collect();
+    let opencode = std::cell::OnceCell::new();
     let mut rows: Vec<Vec<String>> = agents
         .iter()
         .zip(&decisions)
@@ -7755,7 +7756,22 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                         {
                             format!("{} · {command}", decision.state.label())
                         }
-                        _ => decision.state.words(a, now),
+                        _ => {
+                            let mut words = decision.state.words(a, now);
+                            if let Some(issue) = agentdocker_core::runtime::opencode::gap(a, now) {
+                                let info = opencode.get_or_init(|| {
+                                    let spec = agentdocker_core::runtime::spec("opencode")?;
+                                    agentdocker_host::runtimes::inspect(
+                                        spec,
+                                        &agentdocker_host::runtimes::Roots::from_env(),
+                                        "agentdocker",
+                                    )
+                                    .ok()
+                                });
+                                words.push_str(&format!(" · {}", issue.words(info.as_ref())));
+                            }
+                            words
+                        }
                     }
                 },
                 doing(&a.id),

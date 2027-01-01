@@ -1174,6 +1174,11 @@ mod unix_suite {
                 capability: Capability::ModelReport,
                 run: model_report_antigravity,
             },
+            ConformanceCase {
+                runtime: "opencode",
+                capability: Capability::ModelReport,
+                run: model_report_opencode,
+            },
             // Row 5: Roles
             ConformanceCase {
                 runtime: "claude-code",
@@ -1252,11 +1257,6 @@ mod unix_suite {
                 capability: Capability::MidTurnMessages,
                 run: mid_turn_antigravity,
             },
-            ConformanceCase {
-                runtime: "opencode",
-                capability: Capability::MidTurnMessages,
-                run: mid_turn_opencode,
-            },
             // Row 8: IdleWake
             ConformanceCase {
                 runtime: "claude-code",
@@ -1272,11 +1272,6 @@ mod unix_suite {
                 runtime: "antigravity",
                 capability: Capability::IdleWake,
                 run: idle_wake_antigravity,
-            },
-            ConformanceCase {
-                runtime: "opencode",
-                capability: Capability::IdleWake,
-                run: idle_wake_opencode,
             },
             // Row 9: ManagedLaunch
             ConformanceCase {
@@ -1461,13 +1456,13 @@ mod unix_suite {
         oc.capabilities = Capability::ALL;
         oc.linux_capabilities = None;
         let err = verify_catalog_coverage(&mutated, &cases, std::env::consts::OS)
-            .expect_err("declaring ModelReport on opencode without a test case must fail");
+            .expect_err("declaring MidTurnMessages on opencode without a test case must fail");
         assert!(
-            err.contains("opencode") && err.contains("model report"),
+            err.contains("opencode") && err.contains("mid-turn messages"),
             "{err}"
         );
 
-        // Likewise, dropping IdleWake for a Supported runtime (antigravity) or Partial
+        // Likewise, dropping IdleWake for a Supported runtime (antigravity) or ModelReport for a Partial
         // runtime (opencode) MUST fail the gate.
         let fewer_agy: Vec<ConformanceCase> = cases
             .iter()
@@ -1484,12 +1479,12 @@ mod unix_suite {
         let fewer: Vec<ConformanceCase> = cases
             .iter()
             .copied()
-            .filter(|c| !(c.runtime == "opencode" && c.capability == Capability::IdleWake))
+            .filter(|c| !(c.runtime == "opencode" && c.capability == Capability::ModelReport))
             .collect();
         let err = verify_catalog_coverage(RUNTIMES, &fewer, std::env::consts::OS)
             .expect_err("dropping a Partial runtime's case must fail");
         assert!(
-            err.contains("opencode") && err.contains("idle wake"),
+            err.contains("opencode") && err.contains("model report"),
             "{err}"
         );
     }
@@ -2348,6 +2343,7 @@ mod unix_suite {
         .unwrap();
         assert_eq!(info.mcp, Wiring::Wired);
         assert!(plugin_path.is_file(), "OpenCode JS plugin installed");
+        assert_eq!(info.hooks, Wiring::Wired);
 
         let rem = isolated_setup_cli(env, &home, &state, &["setup", "--remove", "opencode"]);
         assert!(
@@ -2528,12 +2524,13 @@ mod unix_suite {
         let raw_js = include_str!("../opencode/agentdocker.js");
         let exe_quoted = serde_json::to_string(&env.agentdocker_exe.to_string_lossy()).unwrap();
         let plugin_js = raw_js.replace("\"__AGENTDOCKER__\"", &exe_quoted);
-        let plugin_path = plugin_dir.join("agentdocker.js");
+        let plugin_path = plugin_dir.join("agentdocker.mjs");
         std::fs::write(&plugin_path, plugin_js).unwrap();
         let runner = format!(
             r#"
             import net from "node:net";
-            import {{ AgentDocker }} from {};
+            import plugin from {};
+            import trace from {};
             const rpc = (req) => new Promise((resolve, reject) => {{
               const sock = net.createConnection(process.env.AGENTDOCKER_SOCKET, () => {{
                 sock.write(JSON.stringify(req) + "\n");
@@ -2553,6 +2550,11 @@ mod unix_suite {
             {}
             "#,
             serde_json::to_string(&plugin_path.to_string_lossy()).unwrap(),
+            serde_json::to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/opencode_trace.cjs"
+            ))
+            .unwrap(),
             script_body
         );
         let path_env = format!(
@@ -2596,16 +2598,12 @@ mod unix_suite {
         let sid = env.next_id("oc-sess");
         let script = format!(
             r#"
-            const hooks = await AgentDocker({{
-              directory: {dir},
-              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
-            }});
-            const out = {{ system: [] }};
-            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, out);
+            const hooks = await trace(plugin, {dir});
+            const system = await hooks.prompt({sid});
             const listed = await rpc({{ op: "list", all: false }});
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
-            await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
-            console.log(JSON.stringify({{ systemLen: out.system.length, me }}));
+            await hooks.event("session.deleted", {{ sessionID: {sid} }});
+            console.log(JSON.stringify({{ systemLen: system.length, me }}));
             "#,
             dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
             sid = serde_json::to_string(&sid).unwrap(),
@@ -2613,6 +2611,11 @@ mod unix_suite {
         let res = run_opencode_js(env, &proj, &script);
         assert!(res["systemLen"].as_u64().unwrap() >= 1);
         assert_eq!(res["me"]["spec"]["runtime"], "opencode", "{res}");
+        assert_eq!(
+            res["me"]["adapter_contacts"]["hooks"]["process_started_at"],
+            res["me"]["process_started_at"],
+            "{res}"
+        );
         assert_eq!(res["me"]["status"]["state"], "running", "{res}");
     }
 
@@ -2634,6 +2637,36 @@ mod unix_suite {
     }
 
     // --- Row 4: ModelReport ---
+
+    fn model_report_opencode(env: &Env) {
+        let proj = env.fresh_git_project("model-opencode");
+        let sid = env.next_id("oc-model");
+        let script = format!(
+            r#"
+            const hooks = await trace(plugin, {dir}, {{ child: {sid} }});
+            const report = async () => (await rpc({{ op: "list", all: false }}))
+              .agents.find(a => a.spec.labels.session_id === {sid}).reported_model;
+            await hooks.prompt({sid});
+            const before = await report();
+            await hooks.step({sid});
+            await hooks.step("child", "ignored");
+            const first = await report();
+            await hooks.step({sid}, "large", "msg_second");
+            const second = await report();
+            hooks.dispose();
+            console.log(JSON.stringify({{ before, first, second }}));
+            "#,
+            dir = serde_json::to_string(&proj).unwrap(),
+            sid = serde_json::to_string(&sid).unwrap(),
+        );
+        let res = run_opencode_js(env, &proj, &script);
+        assert!(res["before"].is_null(), "{res}");
+        assert_eq!(res["first"]["model"], "local/tiny:latest", "{res}");
+        assert_eq!(res["first"]["source"], "opencode_plugin", "{res}");
+        assert_eq!(res["second"]["model"], "local/large", "{res}");
+        assert_eq!(res["second"]["session"], sid, "{res}");
+        assert_eq!(res["second"]["turn"], "msg_second", "{res}");
+    }
 
     fn model_report_claude_code(env: &Env) {
         let proj = env.fresh_git_project("model-claude");
@@ -3168,30 +3201,45 @@ mod unix_suite {
         // waiting on the daemon's 1s liveness sweep.
         let session_script = format!(
             r#"
-            const hooks = await AgentDocker({{
-              directory: {dir},
-              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
-            }});
+            const hooks = await trace(plugin, {dir}, {{ child: "parent", parent: {sid} }});
             let refused = null;
             try {{
-              await hooks["tool.execute.before"](
-                {{ sessionID: {sid}, tool: "edit" }},
-                {{ args: {{ filePath: {target} }} }}
-              );
+              await hooks.tool["execute.before"]({{ sessionID: {sid}, tool: "edit", input: {{ path: {target} }} }});
             }} catch (err) {{
               refused = String(err.message || err);
             }}
+            const patch = (hunks) => ({{
+              sessionID: {sid}, tool: "patch",
+              input: {{ patchText: "*** Begin Patch\n" + hunks + "\n*** End Patch" }}
+            }});
+            const mixed = patch("*** Add File: free.txt\n+free\n*** Update File:  README.md  \n@@\n+held");
+            const denied = [];
+            for (const call of [patch("*** Add File: README.md\n+held"),
+                                patch("*** Delete File: README.md"), mixed]) {{
+              try {{
+                await hooks.tool["execute.before"](call);
+                denied.push(null);
+              }} catch (err) {{
+                denied.push(err.message);
+              }}
+            }}
             const rel = await rpc({{ op: "release", agent: {peer}, lease: {lease_id} }});
-            await hooks["tool.execute.before"](
-              {{ sessionID: {sid}, tool: "edit" }},
-              {{ args: {{ filePath: {target} }} }}
-            );
+            await hooks.tool["execute.before"]({{ sessionID: "child", tool: "edit", input: {{ path: {target} }} }});
+            await hooks.tool["execute.before"](mixed);
+            const fs = await import("node:fs");
+            fs.writeFileSync("free.txt", "free\n");
+            fs.appendFileSync("README.md", "held\n");
+            await hooks.tool["execute.after"]({{ ...mixed, status: "completed" }});
             const listed = await rpc({{ op: "list", all: false }});
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
             const leases = await rpc({{ op: "leases", agent: me.id }});
+            const observed = await rpc({{ op: "reads", agent: me.id }});
             console.log(JSON.stringify({{
               ok: true,
               refused,
+              denied,
+              paths: observed.reads.map(mark => mark.path),
+              root: me.id,
               released: rel.type,
               pidMatches: me?.pid === process.pid,
               leases: leases.leases
@@ -3210,8 +3258,28 @@ mod unix_suite {
                 .is_some_and(|msg| msg.contains("peer editing target")),
             "opencode JS plugin must throw on held lease: {first}"
         );
+        let denied = first["denied"].as_array().unwrap();
+        assert_eq!(denied.len(), 3);
+        for reason in denied {
+            assert!(
+                reason
+                    .as_str()
+                    .is_some_and(|s| s.contains("peer editing target")),
+                "add, delete and mixed patches must each refuse the held path: {first}"
+            );
+        }
+        let paths = first["paths"].as_array().unwrap();
+        for file in ["free.txt", "README.md"] {
+            assert!(
+                paths.contains(&json!(proj.join(file).canonicalize().unwrap())),
+                "a successful patch must observe {file}: {first}"
+            );
+        }
         assert_eq!(first["released"], "lease", "{first}");
         assert_eq!(first["pidMatches"], true, "{first}");
+        // A child edits under its root's lease. A separate actor is only
+        // assigned to a member of a known team roster.
+        assert_eq!(first["leases"][0]["holder"], first["root"], "{first}");
         assert!(
             !first["leases"].as_array().unwrap().is_empty(),
             "opencode JS plugin must acquire path lease: {first}"
@@ -3219,18 +3287,12 @@ mod unix_suite {
 
         let restart_script = format!(
             r#"
-            const hooks = await AgentDocker({{
-              directory: {dir},
-              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
-            }});
-            await hooks["tool.execute.before"](
-              {{ sessionID: {sid}, tool: "edit" }},
-              {{ args: {{ filePath: {target} }} }}
-            );
+            const hooks = await trace(plugin, {dir});
+            await hooks.tool["execute.before"]({{ sessionID: {sid}, tool: "edit", input: {{ path: {target} }} }});
             const listed = await rpc({{ op: "list", all: false }});
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
             const leases = await rpc({{ op: "leases", agent: me.id }});
-            await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
+            await hooks.event("session.deleted", {{ sessionID: {sid} }});
             console.log(JSON.stringify({{
               ok: true,
               pidMatches: me?.pid === process.pid,
@@ -3984,113 +4046,6 @@ mod unix_suite {
         let first = boundary();
         assert!(first.contains("mid-turn-for-agy"), "{first}");
         assert_mid_turn_priority_and_missed_boundaries(env, &proj, &id, boundary);
-    }
-
-    fn mid_turn_opencode(env: &Env) {
-        let proj = env.fresh_git_project("mid-opencode");
-        let sid = env.next_id("oc-mid");
-        let sender = env.rpc(json!({
-            "op": "register",
-            "spec": {"name": env.next_id("peer"), "runtime": "custom", "workdir": proj}
-        }));
-        let sender_id = sender["agent"]["id"].as_str().unwrap().to_owned();
-
-        // Check 1: Inside a live OpenCode plugin session, verify `tool.execute.after` +
-        // `experimental.chat.system.transform` injects a mid-turn message into `next.system`,
-        // AND `pause` precedes an older queued ordinary message on OpenCode's own plugin path.
-        let script = format!(
-            r#"
-            const hooks = await AgentDocker({{
-              directory: {dir},
-              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
-            }});
-            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, {{ system: [] }});
-            const listed = await rpc({{ op: "list", all: false }});
-            const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
-            await rpc({{
-              op: "send",
-              from: {sender},
-              to: me.id,
-              kind: "chat",
-              payload: {{ text: "mid-turn-for-opencode" }}
-            }});
-            await hooks["tool.execute.after"]({{
-              sessionID: {sid},
-              tool: "read",
-              args: {{ filePath: {readme} }}
-            }});
-            const next = {{ system: [] }};
-            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, next);
-            console.log(JSON.stringify({{ id: me.id, system: next.system }}));
-            "#,
-            dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
-            sid = serde_json::to_string(&sid).unwrap(),
-            sender = serde_json::to_string(&sender_id).unwrap(),
-            readme = serde_json::to_string(&proj.join("README.md").to_string_lossy()).unwrap(),
-        );
-        let res = run_opencode_js(env, &proj, &script);
-        assert!(
-            res["system"].to_string().contains("mid-turn-for-opencode"),
-            "{res}"
-        );
-
-        // Checks 2 & 3 on an OpenCode session through its own `hook opencode` `PostToolUse`
-        // + `Delivered` turn-completion cycle (verifying `legacy_offers` clears
-        // `missed_delivery` at `PostToolUse` before `session.idle` acknowledges!).
-        let mut drv = env.spawn_driver("opencode", &[], &proj);
-        let sid2 = env.next_id("oc-mid-2");
-        drv.ask(&json!({
-            "kind": "hook",
-            "runtime": "opencode",
-            "cwd": proj,
-            "event": {"hook_event_name": "SessionStart", "session_id": sid2, "cwd": proj}
-        }));
-        let oc_agent = find_live_agent(env, "opencode", &sid2);
-        let oc_id = oc_agent["id"].as_str().unwrap().to_owned();
-        let boundary = || {
-            let mid = drv.ask(&json!({
-                "kind": "hook",
-                "runtime": "opencode",
-                "cwd": proj,
-                "event": {
-                    "hook_event_name": "PostToolUse",
-                    "session_id": sid2,
-                    "cwd": proj,
-                    "tool_name": "Read",
-                    "tool_input": {"file_path": proj.join("README.md")},
-                }
-            }));
-            let out = mid["stdout"].as_str().unwrap().to_owned();
-            if let Ok(parsed) = serde_json::from_str::<Value>(&out)
-                && let Some(delivered) = parsed["agentdocker"]["delivered"].as_array()
-                && !delivered.is_empty()
-            {
-                // Complete the OpenCode plugin's `Delivered` callback for clean next checks,
-                // AFTER inspecting right at PostToolUse that legacy_offers already cleared
-                // missed_delivery mid-turn!
-                let mid_rec: AgentRecord = serde_json::from_value(
-                    env.rpc(json!({"op": "inspect", "agent": oc_id}))["agent"].clone(),
-                )
-                .unwrap();
-                assert!(
-                    mid_rec.missed_delivery.is_none(),
-                    "OpenCode PostToolUse legacy_offers must clear missed_delivery before session.idle: {mid_rec:?}"
-                );
-                drv.ask(&json!({
-                    "kind": "hook",
-                    "runtime": "opencode",
-                    "cwd": proj,
-                    "event": {
-                        "hook_event_name": "Delivered",
-                        "session_id": sid2,
-                        "cwd": proj,
-                        "delivered": delivered,
-                    }
-                }));
-            }
-            out
-        };
-        assert_mid_turn_priority_and_missed_boundaries(env, &proj, &oc_id, boundary);
     }
 
     // --- Row 8: IdleWake ---
@@ -4860,75 +4815,6 @@ mod unix_suite {
         assert_eq!(status.code(), Some(0), "wrapper must propagate clean exit");
     }
 
-    fn idle_wake_opencode(env: &Env) {
-        let proj = env.fresh_git_project("wake-opencode");
-        let sid = env.next_id("oc-wake");
-        let sender = env.rpc(json!({
-            "op": "register",
-            "spec": {"name": env.next_id("peer"), "runtime": "custom", "workdir": proj}
-        }));
-        let sender_id = sender["agent"]["id"].as_str().unwrap().to_owned();
-
-        // Inside one live Node process, register via SessionStart, simulate a
-        // cancelled turn (`session.error`), go idle (`session.idle` starts
-        // `agentdocker watch`), send a message over the daemon socket, and
-        // assert `client.session.promptAsync` receives the wake with zero typed line.
-        let wake_script = format!(
-            r#"
-            let wokenText = null;
-            let resolveWake;
-            const woke = new Promise((r) => {{ resolveWake = r; }});
-            const hooks = await AgentDocker({{
-              directory: {dir},
-              client: {{
-                session: {{
-                  promptAsync: async (req) => {{
-                    wokenText = req?.body?.parts?.[0]?.text ?? "";
-                    resolveWake(wokenText);
-                    return {{}};
-                  }}
-                }}
-              }}
-            }});
-            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, {{ system: [] }});
-            const listed = await rpc({{ op: "list", all: false }});
-            const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
-            // Simulate a cancelled/aborted turn, then enter idle watch.
-            await hooks.event({{ event: {{ type: "session.error", properties: {{ sessionID: {sid} }} }} }});
-            await hooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: {sid} }} }} }});
-            setTimeout(() => {{
-              rpc({{
-                op: "send",
-                from: {sender},
-                to: me.id,
-                kind: "chat",
-                payload: {{ text: "wake-opencode-while-idle" }}
-              }});
-            }}, 150);
-            const result = await Promise.race([
-              woke,
-              new Promise((_, rej) => setTimeout(() => rej(new Error("opencode watch did not wake")), 8000))
-            ]);
-            await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
-            console.log(JSON.stringify({{ woken: result, standby: me.standby ?? null }}));
-            "#,
-            dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
-            sid = serde_json::to_string(&sid).unwrap(),
-            sender = serde_json::to_string(&sender_id).unwrap(),
-        );
-        let res = run_opencode_js(env, &proj, &wake_script);
-        assert!(
-            res["standby"].is_null(),
-            "OpenCode uses watch + promptAsync, not standby: {res}"
-        );
-        assert!(
-            res["woken"]
-                .as_str()
-                .is_some_and(|t| t.contains("wake-opencode-while-idle")),
-            "{res}"
-        );
-    }
-
     // --- Row 9: ManagedLaunch ---
 
     fn create_ready_card(env: &Env, proj: &Path, title: &str) -> String {
@@ -5316,7 +5202,43 @@ mod unix_suite {
         );
     }
 
-    fn truthful_status_opencode(_env: &Env) {
+    fn truthful_status_opencode(env: &Env) {
+        // No wake or mid-turn offer until the terminal plug-in can verify the composer.
+        let proj = env.fresh_git_project("held-opencode");
+        let sid = env.next_id("oc-held");
+        let sender = env.rpc(json!({
+            "op": "register",
+            "spec": {"name": env.next_id("peer"), "runtime": "custom", "workdir": proj}
+        }));
+        let script = format!(
+            r#"
+            const hooks = await trace(plugin, {dir});
+            await hooks.prompt({sid});
+            const me = (await rpc({{op: "list", all: false}})).agents.find(a => a.spec.labels.session_id === {sid});
+            await rpc({{op: "send", from: {sender}, to: me.id, kind: "chat", payload: {{ text: "keep-in-queue" }} }});
+            await hooks.tool["execute.after"]({{ sessionID: {sid}, tool: "read", input: {{ path: "README.md" }}, status: "completed" }});
+            const mid = await hooks.context({sid});
+            await hooks.event("session.execution.succeeded", {{sessionID: {sid}}});
+            const next = await hooks.prompt({sid});
+            const inbox = await rpc({{ op: "inbox", agent: me.id, drain: false }});
+            hooks.dispose();
+            console.log(JSON.stringify({{ mid, next, inbox }}));
+            "#,
+            dir = serde_json::to_string(&proj).unwrap(),
+            sid = serde_json::to_string(&sid).unwrap(),
+            sender = sender["agent"]["id"],
+        );
+        let res = run_opencode_js(env, &proj, &script);
+        for key in ["mid", "next"] {
+            assert!(!res[key].to_string().contains("keep-in-queue"), "{res}");
+        }
+        assert!(
+            res["inbox"]["messages"]
+                .to_string()
+                .contains("keep-in-queue"),
+            "{res}"
+        );
+
         let now = Utc::now();
         let birth = now - ChronoDuration::minutes(10);
         let mut oc = AgentRecord::new(
@@ -5348,8 +5270,8 @@ mod unix_suite {
         assert_eq!(
             readiness::decide(&oc, now, None),
             readiness::Decision {
-                state: State::WaitsForPrompt,
-                fix: Fix::None,
+                state: State::AwaitsCheckIn,
+                fix: Fix::ReadInbox,
             }
         );
     }
@@ -5735,12 +5657,8 @@ mod unix_suite {
         let name = env.next_id("keep-oc");
         let script1 = format!(
             r#"
-            const hooks = await AgentDocker({{
-              directory: {dir},
-              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
-            }});
-            const out = {{ system: [] }};
-            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, out);
+            const hooks = await trace(plugin, {dir}, {{}}, "2.9.0", ["tool.hook"]);
+            const system = await hooks.prompt({sid});
             const listed = await rpc({{ op: "list", all: false }});
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
             await rpc({{ op: "rename", agent: me.id, name: {name} }});
@@ -5758,15 +5676,11 @@ mod unix_suite {
 
         let script2 = format!(
             r#"
-            const hooks = await AgentDocker({{
-              directory: {dir},
-              client: {{ session: {{ promptAsync: async () => ({{}}) }} }}
-            }});
-            const out = {{ system: [] }};
-            await hooks["experimental.chat.system.transform"]({{ sessionID: {sid} }}, out);
+            const hooks = await trace(plugin, {dir});
+            const system = await hooks.prompt({sid});
             const listed = await rpc({{ op: "list", all: false }});
             const me = listed.agents.find((a) => a.spec?.labels?.session_id === {sid});
-            await hooks.event({{ event: {{ type: "session.deleted", properties: {{ sessionID: {sid} }} }} }});
+            await hooks.event("session.deleted", {{ sessionID: {sid} }});
             console.log(JSON.stringify({{ me }}));
             "#,
             dir = serde_json::to_string(&proj.to_string_lossy()).unwrap(),
@@ -5775,6 +5689,10 @@ mod unix_suite {
         let second = run_opencode_js(env, &proj, &script2);
         assert_eq!(second["me"]["id"], id, "{second}");
         assert_eq!(second["me"]["spec"]["name"], name, "{second}");
+        assert_eq!(
+            second["me"]["spec"]["labels"]["opencode_missing"], "",
+            "{second}"
+        );
         assert_eq!(
             second["me"]["spec"]["labels"]["role"], "reviewer",
             "{second}"
@@ -5795,7 +5713,7 @@ mod unix_suite {
             "antigravity must graduate to supported on Unix: {text}"
         );
         assert!(
-            text.contains("partial: lacks model report, managed launch"),
+            text.contains("partial: lacks mid-turn messages, idle wake, managed launch, guided start, reconnect, verified listener authentication"),
             "{text}"
         );
 
@@ -5811,7 +5729,11 @@ mod unix_suite {
         assert_eq!(by_name("opencode").support_tier, SupportTier::Partial);
         assert_eq!(
             by_name("opencode").missing_capabilities,
-            vec![Capability::ModelReport, Capability::ManagedLaunch]
+            vec![
+                Capability::MidTurnMessages,
+                Capability::IdleWake,
+                Capability::ManagedLaunch
+            ]
         );
         for mcp_only in ["gemini-cli", "cursor", "windsurf", "docker-agent"] {
             assert!(

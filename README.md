@@ -57,7 +57,7 @@ The app is described screen by screen in [Desktop UX](docs/DESKTOP-UX.md).
 
 Agents don't need an SDK. Anything that can exchange a line of JSON over that local IPC — a shell hook, a Python script, an MCP tool call — is a first-class participant. That is what makes it model- and vendor-agnostic: Claude Code, Codex, Gemini CLI, Cursor, and hand-rolled agents all coordinate through the same daemon.
 
-Idle message delivery needs a provider input adapter or live channel as well. Claude Code uses the Claude channel, Codex uses the Codex input adapter, Antigravity CLI uses its live terminal channel (`agentdocker agy`, `agentdocker start`, or a session AgentDocker launches on macOS and Linux, with turn-end standby as a fallback), and the OpenCode plugin wakes an idle session through OpenCode itself. Hooks and plain MCP tools on their own deliver at the next prompt or tool boundary and do not wake a model. Capabilities and limits are in [Claude input](docs/CLAUDE-CHANNEL-INPUT.md), [Codex input](docs/CODEX-INPUT.md), and the [guide](docs/GUIDE.md#hooks).
+Idle message delivery needs a provider input adapter or live channel as well. Claude Code uses the Claude channel, Codex uses the Codex input adapter, and Antigravity CLI uses its live terminal channel (`agentdocker agy`, `agentdocker start`, or a session AgentDocker launches on macOS and Linux, with turn-end standby as a fallback). Hooks and plain MCP tools on their own do not wake a model; they deliver at the next prompt or tool boundary. In OpenCode 2 they do not deliver either: messages stay queued until the session reads them. Capabilities and limits are in [Claude input](docs/CLAUDE-CHANNEL-INPUT.md), [Codex input](docs/CODEX-INPUT.md), and the [guide](docs/GUIDE.md#hooks).
 
 ## Install
 
@@ -349,7 +349,7 @@ args = ["mcp", "--runtime", "codex"]
 # Cursor (.cursor/mcp.json) / Gemini CLI (~/.gemini/settings.json) / Antigravity CLI (~/.gemini/config/mcp_config.json) / anything else
 { "mcpServers": { "agentdocker": { "command": "agentdocker", "args": ["mcp", "--runtime", "cursor"] } } }
 
-# OpenCode (~/.config/opencode/opencode.json): its own shape
+# OpenCode 2 (~/.config/opencode/opencode.json): its own shape
 { "mcp": { "agentdocker": { "type": "local", "command": ["agentdocker", "mcp", "--runtime", "opencode"], "enabled": true } } }
 
 # Docker Agent (docker agent / cagent): in each agent's YAML; `agentdocker setup docker-agent --agent <file>` writes it with the full path
@@ -361,11 +361,13 @@ agents:
         args: ["mcp", "--runtime", "docker-agent"]
 ```
 
-`agentdocker setup opencode` writes that entry (a file with comments is left for you to edit) and installs the AgentDocker plugin at `~/.config/opencode/plugins/agentdocker.js`, OpenCode's counterpart of the Claude Code hooks below: an edit, write or patch to a file another agent holds is refused with the holder and its note, reads are recorded, messages and the journal reach the model, the turn's end gives back automatic leases, and a message that arrives while the session is idle wakes it (through OpenCode's own `session.promptAsync`, no consent flag needed). A message leaves the queue only after the turn that carried it completes, so an interrupted turn loses nothing. An edited plugin is never overwritten; restart OpenCode after setup so it loads the plugin.
+`agentdocker setup opencode` writes that entry (a file with comments is left for you to edit) and installs the AgentDocker plug-in at `~/.config/opencode/plugins/agentdocker.js`. An edited plug-in is never overwritten. Restart OpenCode 2 after setup so it loads the plug-in.
+
+OpenCode support is partial. On OpenCode 2 (`agentdocker runtimes` names the version AgentDocker was tested with), a session reports its model and its edits are checked against other agents' holds. Messages stay queued: ask the session to read its messages (`agentdocker inbox`). AgentDocker does not wake or launch an OpenCode session, or bring one back with `agentdocker reconnect`; resuming it with OpenCode's own command keeps its record. OpenCode 1.x is not covered.
 
 `agentdocker setup antigravity` writes the Antigravity CLI's entry (`--runtime antigravity`) and, on macOS and Linux, adds one named hook, `agentdocker`, to `~/.gemini/config/hooks.json`: a session of `agy` then registers itself, is told what waits at its start, at each prompt, between tools and when a turn ends, has its edits leased and a held file refused, and reports its model. A session started with `agentdocker agy` or `agentdocker start`, or launched by AgentDocker, wakes while idle through its live terminal channel (with turn-end standby as a fallback); plain `agy` waits for its next prompt unless armed with `agentdocker standby`. The hooks file is shared by every Antigravity surface on the machine; the adapter answers only for the CLI.
 
-MCP exposes voluntary coordination tools. Automatic edit-lease denial requires a hooks or plugin adapter — Claude Code hooks, Codex hooks, Antigravity CLI hooks (macOS and Linux), or the OpenCode plugin — and applies to their covered edit tools; shell/script writes are not guarded by those matchers. Adapters fail open if coordination is unavailable.
+MCP exposes voluntary coordination tools. Automatic edit-lease denial requires a hooks or plug-in adapter — Claude Code hooks, Codex hooks, Antigravity CLI hooks (macOS and Linux), or the OpenCode 2 plug-in — and applies to their covered edit tools; shell/script writes are not guarded by those matchers. Adapters fail open if coordination is unavailable.
 
 ### Claude Code: hooks make it automatic
 
@@ -449,11 +451,11 @@ agentdocker stale --as reader src/lib.rs
 agentdocker reads --as reader
 ```
 
-`stale` exits unsuccessfully when recorded content changed, including uncommitted edits that leave HEAD unchanged. Observe and reread the reported paths before editing. The Claude Code and Antigravity CLI hooks and the OpenCode plugin do this automatically. Codex's hook leases the files a patch touches but does not record reads or check for stale content, so a Codex session, like an MCP-only client, uses `observe_paths` and `check_stale` explicitly. Read sets persist across daemon restarts and stay specific to the agent's physical checkout.
+`stale` exits unsuccessfully when recorded content changed, including uncommitted edits that leave HEAD unchanged. Observe and reread the reported paths before editing. The Claude Code and Antigravity CLI hooks and the OpenCode 2 plug-in do this automatically. Codex's hook leases the files a patch touches but does not record reads or check for stale content, so a Codex session, like an MCP-only client, uses `observe_paths` and `check_stale` explicitly. Read sets persist across daemon restarts and stay specific to the agent's physical checkout.
 
 ### The journal
 
-Where the ledger records every file change, the journal records what happened and why, one line per release, note, commit, arrival, or handoff, per project. Every reader has a cursor, so `agentdocker journal --new` shows what you have not looked at yet, a starting Claude Code, Antigravity CLI or OpenCode session is handed what it missed (a Codex session is told the project's memory and brief, not the journal), and a resumed session is not told everything twice.
+Where the ledger records every file change, the journal records what happened and why, one line per release, note, commit, arrival, or handoff, per project. Every reader has a cursor, so `agentdocker journal --new` shows what you have not looked at yet, a starting Claude Code, Antigravity CLI or OpenCode 2 session is handed what it missed (a Codex session is told the project's memory and brief, not the journal), and a resumed session is not told everything twice.
 
 ### Worktrees and overlap
 
@@ -559,7 +561,7 @@ Five crates:
 - `crates/core` — `agentdocker-core`: the data model, the wire protocol, and the pure coordination logic (`LeaseTable`, `Registry`, topic matching, the journal, handoff bundles, the runtime table). Coordination operations are pure and take `now`; host environment defaults live in `agentdocker_host::dirs`.
 - `crates/host` — host filesystem, process, Git, runtime-inventory and container-engine inspection shared by the executables.
 - `crates/agentd` — the daemon: Unix-socket server, process supervisor with log capture, broadcast bus, inbox queues, lease reaper, project watcher, agent discovery, event stream, SQLite write-through store so state survives restarts.
-- `crates/cli` — `agentdocker`: a thin client over the same protocol, plus the adapters: `agentdocker mcp` (stdio MCP server) and `agentdocker hook` (Claude Code, Codex, Antigravity CLI, OpenCode, and git pre-commit hooks).
+- `crates/cli` — `agentdocker`: a thin client over the same protocol, plus the adapters: `agentdocker mcp` (stdio MCP server) and `agentdocker hook` (Claude Code, Codex, Antigravity CLI, OpenCode 2, and git pre-commit hooks).
 - `crates/ui` — `agentdocker-ui`: the native Iced desktop over the same socket. Projects combine discovered sessions with pinned folders and restore the last selection. Messages keeps archived conversations, questions, threads and separate drafts (Inbox when the daemon does not report conversations). Tools reviews integration setup; Settings holds appearance and installation. Each project includes sessions, channels, activity, coordination, a working VT terminal, and bundled CLI commands. `agentdocker ui` opens it.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) covers the protocol, lease semantics, delivery guarantees, and the engineering design.

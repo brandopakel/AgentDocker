@@ -164,6 +164,59 @@ fn runtimes_reads_the_daemons_own_machine_and_notes_a_closed_browser() {
 }
 
 #[test]
+fn opencode_one_shows_its_limits_in_runtimes_and_setup_before_writing() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = tmp.path().join("home");
+    let machine = tmp.path().join("machine");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&machine).unwrap();
+    let cli = bin.join("opencode");
+    std::fs::write(&cli, "#!/bin/sh\necho 'opencode v1.9.0'\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = RunningDaemon::start(&home, &tmp.path().join("d.sock"), &machine, &bin);
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &machine)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("AGENTDOCKER_HOME", &home)
+            .env("AGENTDOCKER_SOCKET", &daemon.socket)
+            .env("AGENTDOCKER_NO_AUTOSTART", "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        assert!(!machine.join(".config/opencode").exists());
+        text
+    };
+    let runtimes = run(&["runtimes"]);
+    let row = runtimes
+        .lines()
+        .find(|l| l.starts_with("opencode"))
+        .unwrap();
+    for expected in ["partial", "model report", "edit leases"] {
+        assert!(row.contains(expected), "{row}");
+    }
+    let preview = run(&["setup", "opencode", "--preview"]);
+    for output in [row, &preview] {
+        assert!(
+            output.contains("OpenCode 1.9.0 is older than tested"),
+            "{output}"
+        );
+        assert!(
+            output.contains(agentdocker_core::runtime::opencode::TESTED),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn runtimes_reports_unfinished_setup_from_daemon_in_json_and_table() {
     let tmp = tempfile::Builder::new()
         .prefix("ad-rt-setup-")

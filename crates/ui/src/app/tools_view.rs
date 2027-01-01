@@ -3455,7 +3455,7 @@ mod tests {
         assert!(pos("Antigravity CLI") < pos("OpenCode"));
         assert!(pos("OpenCode") < pos("Aider"));
         assert!(view.reads("Supported"));
-        assert!(view.reads("Partial · lacks model report, managed launch"));
+        assert!(view.reads("Partial · lacks mid-turn messages, idle wake, managed launch, guided start, reconnect, verified listener authentication"));
         assert!(view.reads("None"));
     }
 

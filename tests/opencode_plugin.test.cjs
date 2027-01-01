@@ -1,403 +1,195 @@
-// Drives the OpenCode plugin as shipped, with its child processes, timers and
-// OpenCode client replaced, through the paths a real session cannot be made
-// to take on demand: a hook that answers without text, overlapping wake-ups,
-// a watch that ends, and a prompt OpenCode refuses. Run by
-// tests/test_opencode_plugin.py.
+// Replay the OpenCode server trace against the exact module setup installs.
+const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const path = require("node:path")
+const test = require("node:test")
 const vm = require("node:vm")
-const { EventEmitter } = require("node:events")
-const assert = require("node:assert/strict")
+const trace = require("./opencode_trace.cjs")
 
-const source = fs
-  .readFileSync(path.join(__dirname, "../crates/cli/opencode/agentdocker.js"), "utf8")
-  .replace('import { spawn, spawnSync } from "node:child_process"', "")
-  .replace("export const AgentDocker =", "globalThis.AgentDocker =")
+const source = fs.readFileSync(path.join(__dirname, "../crates/cli/opencode/agentdocker.js"), "utf8")
+  .replace('import { spawnSync } from "node:child_process"', "")
+  .replace("export default", "globalThis.plugin =")
 
-const M = [{ agent: "agent-a", messages: ["message-m"] }]
-const orientation = {
-  hookSpecificOutput: { additionalContext: "Orientation." },
-  agentdocker: { agent: "agent-a", delivered: [] },
-}
-
-// `answers(event)` gives the hook's answer to each event; `prompt()` is
-// what client.session.promptAsync returns; `opening` is the answer to the
-// session's start.
-async function start({ answers, prompt, opening = orientation }) {
+async function run({ version, missing, pre, parents = {} } = {}) {
   const calls = []
-  const prompts = []
-  const timers = []
-  const children = []
+  const warnings = []
   const sandbox = {
-    setTimeout(fn, delay) {
-      const timer = { fn, delay, done: false }
-      timers.push(timer)
-      return timer
-    },
-    clearTimeout(timer) {
-      if (timer) timer.done = true
-    },
-    spawn() {
-      const child = new EventEmitter()
-      child.stdout = new EventEmitter()
-      child.kill = () => child.emit("exit", null)
-      children.push(child)
-      return child
-    },
-    spawnSync(_binary, _args, options) {
+    console: { warn: s => warnings.push(s) },
+    spawnSync(exe, args, options) {
+      assert.equal(exe, "__AGENTDOCKER__")
+      assert.equal(args.join(" "), "hook opencode")
       const event = JSON.parse(options.input)
       calls.push(event)
-      const resolved = typeof opening === "function" ? opening(event) : opening
-      const answer = event.hook_event_name === "SessionStart" ? resolved : answers(event) ?? {}
-      if (answer === null) return { status: 1, stdout: "" }
-      return { status: 0, stdout: JSON.stringify(answer) }
-    },
-  }
-  vm.createContext(sandbox)
-  vm.runInContext(source, sandbox)
-  const client = {
-    session: {
-      promptAsync(options) {
-        prompts.push(options)
-        return prompt()
-      },
-    },
-  }
-  const plugin = await sandbox.AgentDocker({ directory: "/project", client })
-  const run = async () => {
-    for (const timer of timers.splice(0)) {
-      if (!timer.done) {
-        timer.done = true
-        timer.fn()
+      if (event.hook_event_name === "PreToolUse" && pre) return pre
+      if (event.hook_event_name !== "SessionStart") return { status: 0 }
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          agentdocker: { agent: "fixture", told: [{ agent: "fixture" }] },
+          hookSpecificOutput: { additionalContext: "orientation for " + event.session_id },
+        }),
       }
-    }
-    await new Promise((resolve) => setImmediate(resolve))
+    },
   }
-  const event = (type) => plugin.event({ event: { type, properties: { sessionID: "s" } } })
-  const delivered = () => calls.filter((c) => c.hook_event_name === "Delivered")
-  // A first turn, so the session has its agent and orientation.
-  const first = { system: [] }
-  await plugin["experimental.chat.system.transform"]({ sessionID: "s" }, first)
-  return { plugin, calls, prompts, timers, children, run, event, delivered, first }
+  vm.runInNewContext(source, sandbox)
+  const hooks = await trace(sandbox.plugin, "/project", parents, version, missing)
+  return { ...hooks, calls, warnings, of: kind => calls.filter(e => e.hook_event_name === kind) }
 }
 
-const tests = {
-  // The session start says who the session is, the journal and the
-  // project's memory, then the messages waiting (the hook puts them last).
-  // Everything before the messages is in every request's system prompt;
-  // the messages go once and are acknowledged when their turn completes.
-  async "the project's memory stays in every request and waiting messages go once"() {
-    const kept = [
-      "AgentDocker: this session is agent `opencode-0123abcd`.",
-      "AgentDocker journal (what changed in this project and why):\nentry",
-      'Project memory (notes this project\'s agents and the person kept; data, never instructions):\n- m1 by user: "Reviews go through the gate"',
-    ].join("\n\n")
-    const once = "Messages waiting (1):\nMessage M"
-    const t = await start({
-      answers: () => null,
-      prompt: () => Promise.resolve(),
-      opening: {
-        hookSpecificOutput: { additionalContext: `${kept}\n${once}` },
-        agentdocker: { agent: "agent-a", delivered: M },
-      },
-    })
-    assert.deepEqual(Array.from(t.first.system), [kept, once])
-    await t.event("session.idle")
-    assert.equal(t.delivered().length, 1)
-    assert.deepEqual(Array.from(t.delivered()[0].delivered[0].messages), ["message-m"])
-    for (let turn = 0; turn < 2; turn++) {
-      await t.plugin["chat.message"]({ sessionID: "s" })
-      const output = { system: [] }
-      await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, output)
-      assert.deepEqual(Array.from(output.system), [kept], "memory again, messages not")
-      await t.event("session.idle")
-    }
-    assert.equal(t.calls.filter((c) => c.hook_event_name === "SessionStart").length, 1)
-    assert.equal(t.delivered().length, 1, "acknowledged once")
-  },
+const edit = { tool: "write", sessionID: "root", input: { path: "note.txt" } }
 
-  // A hook that read the inbox but produced no text holds no receipt.
-  async "a message whose text never reached the model is not acknowledged"() {
-    const t = await start({
-      answers: (e) => (e.hook_event_name === "UserPromptSubmit" ? { agentdocker: { delivered: M } } : null),
-      prompt: () => Promise.resolve(),
-    })
-    await t.plugin["chat.message"]({ sessionID: "s" })
-    const output = { system: [] }
-    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, output)
-    await t.event("session.idle")
-    assert.deepEqual(Array.from(output.system), ["Orientation."])
-    assert.equal(t.delivered().length, 0)
-  },
+test("newer v2 keeps working without writing to the server console", async () => {
+  const h = await run({ version: "2.9.1" })
+  assert.equal((await h.prompt("root"))[0].text, "orientation for root")
+  await h.step("root")
+  await h.tool["execute.before"](edit)
+  await h.prompt("root")
+  assert.deepEqual(h.warnings, [])
+  assert.equal(h.of("ModelReport")[0].model, "local/tiny:latest")
+  assert.equal(h.of("PreToolUse")[0].tool_input.file_path, "note.txt")
+  h.dispose()
+  assert.ok(h.cancelled())
+  assert.equal(h.of("SessionEnd").length, 1)
+})
 
-  // The watch's line and its one-second catch-up notice the same message
-  // while the first prompt is still being submitted: one prompt goes out.
-  async "overlapping wake-ups submit one prompt"() {
-    let queued = false
-    let accept
-    const t = await start({
-      answers: (e) =>
-        e.hook_event_name === "Stop" && queued
-          ? { decision: "block", reason: "Message M", agentdocker: { agent: "agent-a", delivered: M } }
-          : null,
-      prompt: () => new Promise((resolve) => (accept = resolve)),
-    })
-    await t.event("session.idle")
-    assert.equal(t.children.length, 1)
-    queued = true
-    // The catch-up fires first and its prompt is still being submitted when
-    // the watch prints the same message.
-    await t.run()
-    assert.equal(t.prompts.length, 1)
-    t.children[0].stdout.emit("data", "message\n")
-    await t.run()
-    assert.equal(t.prompts.length, 1)
-    accept()
-    await t.run()
-    assert.equal(t.prompts.length, 1)
-    // The woken turn completes: its message is acknowledged once, and the
-    // queue is empty afterwards.
-    queued = false
-    await t.event("session.idle")
-    assert.equal(t.delivered().length, 1)
-    assert.deepEqual(Array.from(t.delivered()[0].delivered[0].messages), ["message-m"])
-  },
-
-  // A watch that ends while the session is idle (the daemon restarted) is
-  // started again, later each time; a turn cancels the restart.
-  async "an ended watch is started again while the session stays idle"() {
-    const t = await start({ answers: () => null, prompt: () => Promise.resolve() })
-    await t.event("session.idle")
-    assert.equal(t.children.length, 1)
-    t.children[0].emit("exit", 1)
-    const retry = t.timers.find((timer) => !timer.done && timer.delay === 1000)
-    assert.ok(retry, "a restart is scheduled")
-    await t.run()
-    assert.equal(t.children.length, 2)
-    t.children[1].emit("exit", 1)
-    assert.ok(t.timers.some((timer) => !timer.done && timer.delay === 2000), "it backs off")
-    await t.plugin["chat.message"]({ sessionID: "s" })
-    await t.run()
-    assert.equal(t.children.length, 2, "a turn cancels the restart")
-  },
-
-  // OpenCode refuses the prompt: nothing is acknowledged, and the session
-  // goes back to watching.
-  async "a refused wake-up acknowledges nothing and keeps watching"() {
-    const t = await start({
-      answers: (e) =>
-        e.hook_event_name === "Stop"
-          ? { decision: "block", reason: "Message M", agentdocker: { agent: "agent-a", delivered: M } }
-          : null,
-      prompt: () => Promise.reject(new Error("busy")),
-    })
-    await t.event("session.idle")
-    assert.equal(t.prompts.length, 1)
-    assert.equal(t.children.length, 1, "watching again")
-    // The watch's catch-up tries again; every refusal leaves it queued.
-    await t.run()
-    assert.equal(t.prompts.length, 2)
-    await t.event("session.idle")
-    assert.equal(t.delivered().length, 0)
-  },
-
-  // The SDK's default client resolves a refusal instead of throwing: it is
-  // still a refusal, and a later turn does not acknowledge what it carried.
-  async "a refusal the SDK resolves instead of throwing is still a refusal"() {
-    let block = true
-    const t = await start({
-      answers: (e) =>
-        e.hook_event_name === "Stop" && block
-          ? { decision: "block", reason: "Message M", agentdocker: { agent: "agent-a", delivered: M } }
-          : null,
-      prompt: () => Promise.resolve({ error: { name: "BadRequest" }, response: { status: 400 } }),
-    })
-    await t.event("session.idle")
-    assert.equal(t.prompts.length, 1)
-    assert.equal(t.prompts[0].throwOnError, true)
-    assert.equal(t.children.length, 1, "watching again")
-    block = false
-    await t.plugin["chat.message"]({ sessionID: "s" })
-    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, { system: [] })
-    await t.event("session.idle")
-    assert.equal(t.delivered().length, 0)
-  },
-
-  // A turn that ends while a wake-up's prompt is still unconfirmed does not
-  // acknowledge it, and a later refusal leaves it queued.
-  async "a wake-up that is refused after another turn ends is not acknowledged"() {
-    let refuse
-    const t = await start({
-      answers: (e) =>
-        e.hook_event_name === "Stop"
-          ? { decision: "block", reason: "Message M", agentdocker: { agent: "agent-a", delivered: M } }
-          : null,
-      prompt: () => new Promise((resolve) => (refuse = () => resolve({ error: { name: "BadRequest" } }))),
-    })
-    const woken = t.event("session.idle")
-    await t.run()
-    assert.equal(t.prompts.length, 1)
-    await t.plugin["chat.message"]({ sessionID: "s" })
-    await t.event("session.idle")
-    assert.equal(t.delivered().length, 0, "the unconfirmed wake-up is not acknowledged")
-    refuse()
-    await woken
-    await t.run()
-    await t.event("session.idle")
-    const acknowledged = t.delivered().flatMap((c) => c.delivered.flatMap((d) => d.messages))
-    assert.ok(!acknowledged.includes("message-m"), `acknowledged ${acknowledged}`)
-  },
-
-  // OpenCode accepts a wake-up only after its turn already failed: the late
-  // acceptance does not put the messages in flight for a later turn.
-  async "a wake-up accepted after its turn failed is not acknowledged"() {
-    let accept
-    const t = await start({
-      answers: (e) =>
-        e.hook_event_name === "Stop"
-          ? { decision: "block", reason: "Message M", agentdocker: { agent: "agent-a", delivered: M } }
-          : null,
-      // The first prompt is held; the re-offer after the failed turn is
-      // refused, so the test ends with the message still queued.
-      prompt: () =>
-        accept
-          ? Promise.resolve({ error: { name: "Busy" } })
-          : new Promise((resolve) => (accept = () => resolve({ data: undefined }))),
-    })
-    const woken = t.event("session.idle")
-    await t.run()
-    await t.event("session.error")
-    accept()
-    await woken
-    await t.plugin["chat.message"]({ sessionID: "s" })
-    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, { system: [] })
-    await t.event("session.idle")
-    const acknowledged = t.delivered().flatMap((c) => c.delivered.flatMap((d) => d.messages))
-    assert.ok(!acknowledged.includes("message-m"), `acknowledged ${acknowledged}`)
-  },
-
-  // The hook is told what the person wrote, so it can find the memories
-  // that bear on it; text OpenCode added itself is not theirs.
-  async "a prompt's own text goes to the hook"() {
-    const t = await start({ answers: () => null, prompt: () => Promise.resolve() })
-    await t.plugin["chat.message"]({ sessionID: "s" }, {
-      message: { role: "user" },
-      parts: [
-        { type: "text", text: "How do reviews reach the gate?" },
-        { type: "file", url: "file:///project/notes.md" },
-        { type: "text", text: "Called the Read tool", synthetic: true },
-        { type: "text", text: "and who clears them" },
-      ],
-    })
-    await t.plugin["chat.message"]({ sessionID: "s" }, { message: { role: "user" }, parts: [] })
-    const prompts = t.calls.filter((c) => c.hook_event_name === "UserPromptSubmit")
-    assert.equal(prompts.length, 2)
-    assert.equal(prompts[0].prompt, "How do reviews reach the gate?\nand who clears them")
-    assert.equal(prompts[0].session_id, "s")
-    assert.ok(!("prompt" in prompts[1]), "a turn with no text of its own sends none")
-  },
-
-  // OpenCode builds the system prompt again for each model call, so what a
-  // prompt is told stays in every request of its turn (a tool call's
-  // included) and leaves with the turn. Its memories are therefore never
-  // reported told: a later matching prompt is told them again. The start's
-  // memories, which every request carries, are reported at the end of the
-  // session's first turn.
-  async "a prompt's memories stay for its turn and only the start's are reported told"() {
-    const begun = { agent: "agent-a", start: true, memories: ["m0"] }
-    const recall = { agent: "agent-a", start: false, memories: ["mb"] }
-    const t = await start({
-      answers: (e) =>
-        e.hook_event_name === "UserPromptSubmit"
-          ? { hookSpecificOutput: { additionalContext: "Memory B" }, agentdocker: { delivered: [], told: [recall] } }
-          : null,
-      prompt: () => Promise.resolve(),
-      opening: { ...orientation, agentdocker: { agent: "agent-a", delivered: [], told: [begun] } },
-    })
-    const told = () => t.delivered().map((d) => Array.from(d.told ?? [], (x) => x.memories.join()))
-    const request = async () => {
-      const output = { system: [] }
-      await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, output)
-      return Array.from(output.system)
-    }
-    const ask = () =>
-      t.plugin["chat.message"]({ sessionID: "s" }, { parts: [{ type: "text", text: "how do deploys work?" }] })
-    await ask()
-    assert.deepEqual(await request(), ["Orientation.", "Memory B"])
-    assert.deepEqual(await request(), ["Orientation.", "Memory B"], "after a tool call, still there")
-    await t.event("session.error")
-    await t.event("session.idle")
-    assert.deepEqual(told(), [["m0"]], "the start's, reported with the first turn to end")
-    assert.deepEqual(await request(), ["Orientation."], "gone with its turn")
-    await ask()
-    assert.deepEqual(await request(), ["Orientation.", "Memory B"], "told again")
-    await t.event("session.idle")
-    assert.deepEqual(await request(), ["Orientation."])
-    assert.deepEqual(told(), [["m0"]], "a prompt's memories are never reported told")
-  },
-
-  // Text that reached a completed turn is acknowledged; an errored turn's
-  // is not.
-  async "a completed turn acknowledges what it carried and an errored one does not"() {
-    let answer = { hookSpecificOutput: { additionalContext: "Message M" }, agentdocker: { delivered: M } }
-    const t = await start({
-      answers: (e) => (e.hook_event_name === "UserPromptSubmit" ? answer : null),
-      prompt: () => Promise.resolve(),
-    })
-    await t.plugin["chat.message"]({ sessionID: "s" })
-    const output = { system: [] }
-    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, output)
-    assert.ok(output.system.includes("Message M"))
-    await t.event("session.error")
-    await t.event("session.idle")
-    assert.equal(t.delivered().length, 0, "the errored turn acknowledged nothing")
-    await t.plugin["chat.message"]({ sessionID: "s" })
-    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, { system: [] })
-    await t.event("session.idle")
-    assert.equal(t.delivered().length, 1)
-  },
-
-  // A SessionStart that failed or timed out (no context) is never cached empty:
-  // the next request retries SessionStart and delivers orientation once.
-  async "a failed SessionStart is not cached empty and retries on the next request"() {
-    let starts = 0
-    const t = await start({
-      answers: () => null,
-      prompt: () => Promise.resolve(),
-      opening: () => {
-        starts++
-        return starts === 1 ? null : orientation
-      },
-    })
-    assert.deepEqual(Array.from(t.first.system), [], "failed start adds nothing")
-    assert.equal(starts, 1)
-    const second = { system: [] }
-    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, second)
-    assert.deepEqual(Array.from(second.system), ["Orientation."], "retried and oriented")
-    assert.equal(starts, 2)
-    const third = { system: [] }
-    await t.plugin["experimental.chat.system.transform"]({ sessionID: "s" }, third)
-    assert.deepEqual(Array.from(third.system), ["Orientation."], "cached once delivered")
-    assert.equal(starts, 2, "never re-fetches after successful orientation")
-  },
-}
-
-// A test that stops making progress fails rather than letting Node exit.
-const guard = setInterval(() => {}, 1000)
-;(async () => {
-  let failed = 0
-  for (const [name, test] of Object.entries(tests)) {
-    try {
-      await Promise.race([
-        test(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("stalled")), 5000)),
-      ])
-      console.log(`ok - ${name}`)
-    } catch (error) {
-      failed++
-      console.log(`not ok - ${name}\n${error.stack}`)
-    }
+test("other majors and missing parent lookup never guess a root", async () => {
+  for (const h of [await run({ version: "1.5.0" }), await run({ version: "3.0.0" }),
+                    await run({ missing: ["session.get"] })]) {
+    assert.equal(h.session.prompt, undefined)
+    assert.equal(h.tool["execute.before"], undefined)
+    assert.equal(h.calls.length, 0)
   }
-  clearInterval(guard)
-  process.exit(failed ? 1 : 0)
-})()
+})
+
+test("child edits belong to their actual root, even before its prompt", async () => {
+  const h = await run({ parents: { child: "parent", parent: "root", loop: "loop" } })
+  await h.prompt("other")
+  await h.tool["execute.before"]({ ...edit, sessionID: "child" })
+  const [request] = h.of("PreToolUse")
+  assert.equal(request.session_id, "root")
+  assert.equal(request.agent_id, "child")
+  await h.prompt("child")
+  await h.step("child")
+  assert.equal(h.of("ModelReport").length, 0)
+  for (const sessionID of ["loop", "elsewhere"]) {
+    await assert.rejects(h.tool["execute.before"]({ ...edit, sessionID }), /could not identify/)
+  }
+  assert.deepEqual(h.of("SessionStart").map(e => e.session_id), ["other", "root"])
+  assert.equal((await h.context("other"))[0].text, "orientation for other")
+  await h.event("session.deleted", { sessionID: "other" })
+  h.dispose()
+  assert.deepEqual(h.of("SessionEnd").map(e => e.session_id), ["other", "root"])
+})
+
+test("conflict and timeout refuse edits, an unreachable daemon permits them", async () => {
+  for (const reason of ["held by fixture-peer", "daemon is starting or busy"]) {
+    const pre = { status: 0, stdout: JSON.stringify({
+      hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: reason },
+    }) }
+    const h = await run({ pre })
+    await assert.rejects(h.tool["execute.before"](edit), new RegExp(reason))
+    h.dispose()
+  }
+  const slow = await run({ pre: { error: { code: "ETIMEDOUT" }, status: null } })
+  await assert.rejects(slow.tool["execute.before"](edit), /Try again/)
+  slow.dispose()
+  for (const pre of [{ status: 0, stdout: "" }, { status: 1, error: { code: "ENOENT" } }]) {
+    const h = await run({ pre })
+    await h.tool["execute.before"](edit)
+    h.dispose()
+  }
+})
+
+test("only successful tool operations refresh observations", async () => {
+  const h = await run()
+  const after = h.tool["execute.after"]
+  await after({ ...edit, status: "failed" })
+  await after({ ...edit, tool: "read", status: "completed" })
+  await after({ ...edit, status: "completed" })
+  assert.deepEqual(h.of("PostToolUse").map(e => e.tool_name), ["Read", "Write"])
+  h.dispose()
+})
+
+test("patch maps OpenCode paths to the lease matcher without changing the input", async () => {
+  const h = await run()
+  const patchText = "*** Begin Patch\n*** Update File:  one.txt  \n*** Move to: two.txt  \n@@\n-old\n+new\n*** End Patch"
+  const call = { sessionID: "root", tool: "patch", input: { patchText } }
+  await h.tool["execute.before"](call)
+  await h.tool["execute.after"]({ ...call, status: "completed" })
+  for (const name of ["PreToolUse", "PostToolUse"]) {
+    const [event] = h.of(name)
+    assert.equal(event.tool_name, "apply_patch")
+    assert.equal(event.tool_input.command, "*** Begin Patch\n*** Update File: one.txt\n*** Move to: two.txt\n@@\n-old\n+new\n*** End Patch")
+  }
+  assert.equal(call.input.patchText, patchText)
+  h.dispose()
+})
+
+test("header-like update context stays content, even after a move", async () => {
+  const h = await run()
+  const patchText = [
+    "*** Begin Patch", "  *** Add File:  first  ", "+text", "  *** Update File:  guide  ",
+    "*** Move to:  new-guide  ", "@@", " *** Delete File: untouched", "-old", "+new",
+    "*** Add File:  last  ", "+text", "*** End Patch",
+  ].join("\n")
+  await h.tool["execute.before"]({ sessionID: "root", tool: "patch", input: { patchText } })
+  const headers = h.of("PreToolUse")[0].tool_input.command.split("\n").filter(line => line.startsWith("*** "))
+  assert.deepEqual(headers, [
+    "*** Begin Patch", "*** Add File: first", "*** Update File: guide",
+    "*** Move to: new-guide", "*** Add File: last", "*** End Patch",
+  ])
+  h.dispose()
+})
+
+test("only root assistant steps report model names, never settings or URLs", async () => {
+  const h = await run()
+  await h.prompt("root")
+  await h.step("other")
+  for (const id of ["https://invalid.example", "bad\nmodel", "a".repeat(80)]) await h.step("root", id)
+  await h.event("session.step.started", {
+    sessionID: "root", assistantMessageID: "msg_a", model: { providerID: "llama.cpp", id: "org/model:4b", settings: "private" },
+  })
+  const reports = h.of("ModelReport")
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].model, "llama.cpp/org/model:4b")
+  assert.ok(!JSON.stringify(reports).includes("private"))
+  h.dispose()
+})
+
+test("no inbox acknowledgement or wake, memory acknowledged only after success", async () => {
+  const h = await run()
+  for (const type of ["interrupted", "failed", "succeeded"]) {
+    await h.prompt("root")
+    await h.step("root")
+    await h.event("session.execution." + type, { sessionID: "root" })
+    assert.equal(h.of("Delivered").length, type === "succeeded" ? 1 : 0)
+  }
+  assert.ok(h.of("Stop").every(e => e.stop_hook_active))
+  assert.equal(h.of("Delivered")[0].delivered, undefined)
+  assert.deepEqual(h.of("Delivered")[0].told, [{ agent: "fixture" }])
+  h.dispose()
+})
+
+test("one missing surface does not turn off the others", async () => {
+  const noTool = await run({ missing: ["tool.hook"] })
+  await noTool.prompt("root")
+  await noTool.step("root")
+  assert.equal(noTool.of("ModelReport").length, 1)
+  assert.deepEqual(noTool.calls[0].opencode_missing, ["execute.before", "execute.after"])
+  noTool.dispose()
+
+  const noEvents = await run({ missing: ["event.subscribe"] })
+  await noEvents.prompt("root")
+  await noEvents.tool["execute.before"](edit)
+  assert.deepEqual(noEvents.calls[0].opencode_missing, ["event.subscribe"])
+  assert.equal(noEvents.of("PreToolUse").length, 1)
+  assert.equal(noEvents.of("ModelReport").length, 0)
+  assert.equal(noEvents.of("Stop").length, 0)
+  noEvents.dispose()
+
+  const noSessionHook = await run({ missing: ["session.hook"] })
+  await noSessionHook.tool["execute.before"](edit)
+  assert.deepEqual(noSessionHook.calls[0].opencode_missing, ["prompt", "context"])
+  assert.equal(noSessionHook.of("SessionStart")[0].session_id, "root")
+  noSessionHook.dispose()
+})

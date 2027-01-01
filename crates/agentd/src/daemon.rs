@@ -8526,6 +8526,15 @@ impl State {
         canonical.reported_activity = fresh.reported_activity.clone();
         canonical.first_hand_at = fresh.first_hand_at;
         canonical.adapter_contacts = fresh.adapter_contacts.clone();
+        // Registration folds durable labels, but a plug-in's missing
+        // surfaces belong only to the new server process.
+        if canonical.spec.runtime == "opencode" {
+            let key = agentdocker_core::runtime::opencode::MISSING;
+            canonical.spec.labels.insert(
+                key.into(),
+                fresh.spec.labels.get(key).cloned().unwrap_or_default(),
+            );
+        }
         canonical.queue_read = fresh.queue_read.clone();
         canonical.provider_availability = None;
         canonical.standby = fresh.standby.clone().or_else(|| {

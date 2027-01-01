@@ -209,6 +209,9 @@ impl State {
             || record.spec.runtime == agentdocker_core::HUMAN_RUNTIME
             || !contact.current_for(record.process_started_at, now)
             || (adapter == agentdocker_core::AdapterKind::Hooks
+                // RuntimeSpec::hooks names a hook configuration file.
+                // OpenCode reports the same contact from a server plug-in.
+                && record.spec.runtime != "opencode"
                 && !agentdocker_core::runtime::RUNTIMES
                     .iter()
                     .any(|runtime| runtime.name == record.spec.runtime && runtime.hooks))

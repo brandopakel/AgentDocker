@@ -371,6 +371,16 @@ pub struct HookInput {
     /// `clear`, `compact`, `model`).
     #[serde(default)]
     pub model: Option<String>,
+    /// Resolved assistant step from the OpenCode server. A request for
+    /// a title or a subagent is never a root turn.
+    #[serde(default)]
+    pub model_turn: Option<String>,
+    /// The V2 server lacks the TUI state needed for delivery. Leave
+    /// envelopes in the queue, including those waiting at SessionStart.
+    #[serde(default)]
+    pub opencode_v2: bool,
+    #[serde(default)]
+    pub opencode_missing: Vec<agentdocker_core::runtime::opencode::Surface>,
     #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
@@ -620,6 +630,11 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             let budget = budgets.coordination(budget_kind);
             let client = client.with_start_timeout(Some(budgets.autostart_for(budget_kind)));
             let deadline = tokio::time::Instant::now() + budget;
+            if input.hook_event_name == "ModelReport" {
+                let _ =
+                    tokio::time::timeout_at(deadline, report_opencode_step(&client, &input)).await;
+                return Ok(());
+            }
             if input.hook_event_name == "Delivered" {
                 // What those turns told of memory is the session's now.
                 if let Some(home) = &opts.memory_home {
@@ -683,7 +698,8 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
             } else {
                 None
             };
-            // The session's agent, for the plugin's idle watch.
+            // Acknowledges registration for the server plug-in. A legacy
+            // installed copy also uses this id to watch the inbox.
             let agent = if !timed_out
                 && matches!(input.hook_event_name.as_str(), "SessionStart" | "Stop")
             {
@@ -703,10 +719,11 @@ pub async fn run(client: Client, args: HookArgs) -> Result<()> {
                 {
                     let _ = tokio::time::timeout_at(
                         flush_deadline,
-                        crate::emission::record(
+                        report_hook_completion(
                             &client,
-                            agent.id.as_str(),
-                            agentdocker_core::usage::emission::Channel::Hook,
+                            agent,
+                            None,
+                            chrono::Utc::now(),
                             bytes.len(),
                         ),
                     )
@@ -1430,6 +1447,44 @@ async fn maybe_report_claude_model<B: Backend>(
         observed_at,
     };
     let _ = backend.call(report).await;
+}
+
+/// Look up the existing live root by its server PID, birth, checkout
+/// and session. Reporting a step cannot register or revive an agent.
+async fn report_opencode_step<B: Backend>(backend: &B, input: &HookInput) -> Result<()> {
+    let (Some(model), Some(turn)) = (&input.model, &input.model_turn) else {
+        return Ok(());
+    };
+    if !input.opencode_v2
+        || input.agent_id.is_some()
+        || !agentdocker_core::model_choice::plain_choice(model)
+        || !turn.starts_with("msg_")
+        || input.session_id.is_empty()
+    {
+        return Ok(());
+    }
+    let observed_at = chrono::Utc::now();
+    let Some(agent) = session_agent(backend, input).await? else {
+        return Ok(());
+    };
+    if agent.spec.runtime != "opencode"
+        || agent.pid != host_pid()
+        || agent.process_started_at.is_none()
+        || agent.spec.labels.get("session_id") != Some(&input.session_id)
+    {
+        return Ok(());
+    }
+    backend
+        .call(Request::ReportModel {
+            agent: agent.id.to_string(),
+            session: input.session_id.clone(),
+            process_started_at: agent.process_started_at,
+            turn: turn.clone(),
+            model: model.clone(),
+            observed_at,
+        })
+        .await?;
+    Ok(())
 }
 
 /// An OpenCode answer and the messages it carries. The inbox is read before
@@ -3096,6 +3151,13 @@ async fn registered_as<B: Backend>(
     if let Some(source) = &input.source {
         labels.insert("source".to_owned(), source.clone());
     }
+    if input.runtime() == "opencode" && input.opencode_v2 {
+        use agentdocker_core::runtime::opencode;
+        labels.insert(
+            opencode::MISSING.to_owned(),
+            opencode::label(&input.opencode_missing),
+        );
+    }
     // The configuration directory this session uses, resolved in the
     // environment Claude Code gave its hook: where its team files are.
     if input.runtime() == RUNTIME
@@ -3385,7 +3447,7 @@ async fn drain_inbox<B: Backend>(
     me: &AgentRecord,
     input: &HookInput,
 ) -> Result<Vec<Envelope>> {
-    if input.agent_id.is_some() {
+    if input.agent_id.is_some() || (input.runtime() == "opencode" && input.opencode_v2) {
         return Ok(Vec::new());
     }
     match backend
@@ -10069,6 +10131,34 @@ mod tests {
             .unwrap();
         assert!(reason.contains("Retry the edit"), "{reason}");
         assert!(reason.contains("agentdocker daemon status"), "{reason}");
+
+        // The OpenCode server hook must distinguish an unanswered claim
+        // on a busy daemon from a daemon it could not reach at all.
+        let server = HookInput {
+            runtime: Some("opencode"),
+            opencode_v2: true,
+            ..write_input.clone()
+        };
+        let (slow, expired) = run_bounded_claude_code(
+            &Slow,
+            &server,
+            &opts(),
+            tokio::time::Instant::now() + budget,
+            budget,
+        )
+        .await;
+        assert!(expired);
+        assert_eq!(opencode_answer(slow, vec![]).0.as_ref(), Some(&denied));
+        let (offline, expired) = run_bounded_claude_code(
+            &Unreachable,
+            &server,
+            &opts(),
+            tokio::time::Instant::now() + budget,
+            budget,
+        )
+        .await;
+        assert!(!expired);
+        assert!(opencode_answer(offline, vec![]).0.is_none());
 
         // Antigravity translates the same deny into `{decision: "deny", reason}`.
         let agy_event = antigravity::Event {

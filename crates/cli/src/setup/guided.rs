@@ -1694,7 +1694,22 @@ fn prepare_for(
         reason: None,
         next_command: None,
     };
+    let mut skip_opencode = false;
     for runtime in targets {
+        if runtime.name == "opencode" {
+            // Setup normally omits version probes. Probe only the selected
+            // tool here, before queuing any change to its plug-in.
+            use agentdocker_core::runtime::opencode;
+            let version = runtime.version.clone().or_else(|| {
+                runtime
+                    .cli
+                    .as_deref()
+                    .and_then(|cli| runtimes::version_of(cli, &roots.home))
+            });
+            plan.notes
+                .extend(opencode::version_note(version.as_deref()));
+            skip_opencode = opencode::other_major(version.as_deref());
+        }
         let spec = RUNTIMES
             .iter()
             .find(|spec| spec.name == runtime.name)
@@ -1840,6 +1855,7 @@ fn prepare_for(
     // written and undone like a skill: never over a copy someone edited.
     for runtime in &inventory {
         if runtime.name != "opencode"
+            || skip_opencode
             || (names.is_empty() && !runtime.installed())
             || (!names.is_empty() && !names.contains(&runtime.name))
         {
@@ -3898,6 +3914,46 @@ mod tests {
             zdotdir: None,
             versions: false,
             hook_stamps: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_preview_probes_only_the_selected_tool_and_preserves_provider_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut roots = roots(tmp.path());
+        roots.path.push(tmp.path().to_owned());
+        let cli = tmp.path().join("opencode");
+        let config = tmp.path().join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let provider =
+            r#"{"providers":{"local":{"settings":{"baseURL":"http://localhost:1234"}}}}"#;
+        std::fs::write(&config, provider).unwrap();
+        for (version, install, note) in [
+            ("1.9.0", false, "older than tested"),
+            ("2.6.1", true, "older than tested"),
+            ("2.9.0", true, "newer than tested"),
+            ("3.0.0", false, "newer than tested"),
+        ] {
+            std::fs::write(&cli, format!("#!/bin/sh\necho 'opencode v{version}'\n")).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let plan = prepare_install(&roots, &["opencode".into()], Path::new("/bin/agentdocker"))
+                .unwrap();
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|n| n.contains(note) && n.contains(version)),
+                "{:?}",
+                plan.notes
+            );
+            assert_eq!(plan.changes.iter().any(|c| c.channel == "plugin"), install);
+            let change = plan.changes.iter().find(|c| c.path == config).unwrap();
+            let value: Value = serde_json::from_str(change.after.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                value["providers"],
+                serde_json::from_str::<Value>(provider).unwrap()["providers"]
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), provider);
         }
     }
 
