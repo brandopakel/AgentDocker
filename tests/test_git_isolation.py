@@ -45,15 +45,18 @@ SCRATCH_GIT_MUTATORS = (
     "tests/containers/workspace.py",
     "tests/test_build_storage.py",
     "tests/test_gate_record.py",
+    "tests/test_homebrew_tap.py",
     "tests/test_touched_crates.py",
     "tests/test_verify_campaign.py",
 )
 
 # Production files that run mutating git commands in the person's real
-# checkout: these must never override global/system config or force signing off.
+# checkout or in CI publication: these must never override global/system
+# config or force signing off.
 PRODUCTION_GIT_MUTATORS = (
     "crates/agentd/src/daemon/review.rs",
     "crates/agentd/src/daemon/worktrees.rs",
+    "packaging/homebrew/publish_tap.py",
 )
 
 ISOLATION_MARKERS = (

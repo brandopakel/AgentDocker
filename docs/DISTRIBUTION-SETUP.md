@@ -123,8 +123,14 @@ brew install agentdocker
 ```
 
 The workflow validates the formula and publishes the download assets before
-updating `Formula/agentdocker.rb` on the tap for a new stable release. If the
-tap update fails, the job warns and leaves the formula attached to the run.
+updating `Formula/agentdocker.rb` on the tap for the newest stable release.
+Preview releases and older maintenance releases keep their downloadable
+formula asset and leave the tap unchanged. When a tap is configured
+(`HOMEBREW_TAP_REPOSITORY` is set) and a newest stable release cannot read or
+push to it — or `HOMEBREW_TAP_TOKEN` is missing — the `Publish Homebrew after
+release assets` job fails (`exit 1`) so the workflow does not read complete,
+while the GitHub release itself and its `agentdocker.rb` asset remain
+published.
 
 Replacing the token, when it expires: make a *fine-grained* personal
 access token at
@@ -139,6 +145,78 @@ gh secret set HOMEBREW_TAP_TOKEN
 Typed at the prompt, or piped. Not `--body "<the token>"`: an argument
 is visible to every process on the machine while the command runs, and
 it stays in the shell history afterwards.
+
+Prove that `HOMEBREW_TAP_TOKEN` can write to `HOMEBREW_TAP_REPOSITORY` before
+tagging a stable release — and right after replacing the token — without
+changing the tap:
+
+```sh
+gh workflow run tap-check.yml --ref main
+```
+
+**Check Homebrew tap** (`.github/workflows/tap-check.yml`) runs on `main` only
+and performs a `git push --dry-run` against the tap's default branch via
+`packaging/homebrew/publish_tap.py check`. It fails on a missing, expired,
+revoked or read-only token while leaving the tap unchanged.
+
+## Release checklist
+
+### Before pushing a stable tag
+
+1. Run **Native desktop** (`.github/workflows/desktop.yml`) manually on the
+   release branch with `stable_mac_check` selected to confirm ad hoc Mac
+   packaging without credentials.
+2. Run **Clean Mac install** (`.github/workflows/mac-install.yml`) from `main`
+   with the latest prerelease tag (`formula` off).
+3. Run **Check Homebrew tap** (`gh workflow run tap-check.yml --ref main`) to
+   prove `HOMEBREW_TAP_TOKEN` can write to `HOMEBREW_TAP_REPOSITORY` before
+   publication. If it fails, replace `HOMEBREW_TAP_TOKEN` and rerun until green
+   before pushing the tag.
+
+### After pushing a stable tag
+
+1. Wait for `.github/workflows/release.yml` — including `Publish Homebrew after
+   release assets` — to finish green and verify the published assets and
+   attestations.
+2. Run **Clean Mac install** from `main` with the new stable tag and `formula`
+   selected so both the direct installer and Homebrew are verified on both Mac
+   architectures.
+
+### Copying the formula to the tap by hand
+
+If `Publish Homebrew after release assets` fails after the release assets are
+published, the GitHub release remains live while the tap stays on the previous
+version.
+
+- **Who does it:** the repository maintainer with write access to
+  `brandopakel/homebrew-tap` (updating the public tap is an outward-facing
+  push and is never performed unilaterally without maintainer authorization).
+- **How:**
+  1. Download the verified `agentdocker.rb` asset and the four CLI `.sha256`
+     files from the published release into a temporary directory and check
+     Ruby syntax and checksums:
+     ```sh
+     tmp=$(mktemp -d)
+     gh release download "v<version>" --repo brandopakel/AgentDocker \
+       --pattern 'agentdocker.rb' --pattern 'agentdocker-*.tar.gz.sha256' --dir "$tmp"
+     ruby -c "$tmp/agentdocker.rb"
+     ```
+     Confirm that the version and all four SHA-256 values in `agentdocker.rb`
+     match the downloaded `.sha256` files.
+  2. Clone `brandopakel/homebrew-tap`, copy `agentdocker.rb` into
+     `Formula/agentdocker.rb`, review the diff, commit and push to the default
+     branch:
+     ```sh
+     git clone https://github.com/brandopakel/homebrew-tap.git "$tmp/tap"
+     cp "$tmp/agentdocker.rb" "$tmp/tap/Formula/agentdocker.rb"
+     git -C "$tmp/tap" diff Formula/agentdocker.rb
+     git -C "$tmp/tap" add Formula/agentdocker.rb
+     git -C "$tmp/tap" commit -m "agentdocker v<version>"
+     git -C "$tmp/tap" push
+     ```
+  3. Replace `HOMEBREW_TAP_TOKEN` if expired or mis-scoped, verify it with
+     `gh workflow run tap-check.yml --ref main`, and run **Clean Mac install**
+     from `main` with `v<version>` and `formula` selected.
 
 ## Every route, one installation
 
