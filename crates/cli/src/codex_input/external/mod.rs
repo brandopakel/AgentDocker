@@ -682,7 +682,7 @@ pub async fn run(client: Client, socket: Option<PathBuf>, args: Args) -> Result<
         return Ok(());
     }
     let agent = identity(&client, &binding).await?;
-    let ledger = if agent.terminal_reconnect && agent.input_binding.is_none() {
+    let ledger = if agent.awaiting_codex_input && agent.input_binding.is_none() {
         ensure!(
             agent.conversation.as_ref() == Some(&binding.provider.session)
                 && binding.remote.is_some()

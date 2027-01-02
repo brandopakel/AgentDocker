@@ -76,6 +76,8 @@ fn terminal_queue(
     dirs::check_private_dir(&dir)?;
     let file = dirs::open_private_snapshot(&dir.join("delivery.json"))?;
     let mut bytes = Vec::new();
+    // Read while holding daemon state so the reservation cannot change
+    // during acceptance. Match the native ledger's 8 MiB MAX_STATE.
     const LIMIT: u64 = 8 * 1024 * 1024;
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= LIMIT, "oversized Codex queue");
@@ -91,6 +93,8 @@ fn terminal_queue(
     let launch = launch.context("missing Codex launch")?;
     ensure!(
         !record.managed
+            && record.terminal_reconnect
+            && record.spec.runtime == "codex"
             && record.status == AgentStatus::Running
             && record.conversation.as_ref() == Some(&provider.session)
             && old["agent"].as_str() == Some(record.id.as_str())
@@ -472,7 +476,7 @@ impl State {
                 since: Some(binding.bound_at),
             });
         }
-        if record.terminal_reconnect && record.spec.runtime == "codex" && record.status.is_live() {
+        if record.awaiting_codex_input && record.status.is_live() {
             return Some(Response::error(
                 ErrorCode::Unavailable,
                 "Codex is reconnecting. Messages are waiting for it.",
@@ -741,10 +745,7 @@ impl State {
         }
         let digest = token_digest(token);
         #[cfg(unix)]
-        let recovered = if record.terminal_reconnect
-            && record.spec.runtime == "codex"
-            && record.input_binding.is_none()
-        {
+        let recovered = if record.awaiting_codex_input && record.input_binding.is_none() {
             match terminal_queue(daemon, record, &provider, launch.as_ref(), &digest) {
                 Ok(recovered) => recovered,
                 Err(error) => {
@@ -847,6 +848,7 @@ impl State {
             .collect();
         binding.uncertain.retain(|m| queued.contains(m));
         record.input_binding = Some(binding.clone());
+        record.awaiting_codex_input = false;
         let missing_binding = record.retired_codex_input.take().is_none();
         let event = Event::new(
             EventKind::InputBound {
@@ -1809,6 +1811,7 @@ mod tests {
         let mut state = lock(&daemon.state);
         let current = state.registry.get_mut(&record.id).unwrap();
         current.terminal_reconnect = true;
+        current.awaiting_codex_input = true;
         current.retired_codex_input = current.input_binding.take().map(Box::new);
         current.spec.workdir = Some(dir.path().into());
         current.input_delivery = None;
@@ -1829,6 +1832,12 @@ mod tests {
                 .legacy_ack_allowed(record.id.as_str(), &["held".to_owned().into()])
                 .is_err()
         );
+        // The same terminal after a successful bind and explicit unbind.
+        let current = state.registry.get_mut(&record.id).unwrap();
+        current.awaiting_codex_input = false;
+        current.retired_codex_input = None;
+        assert!(current.terminal_reconnect);
+        assert!(state.readable_inbox(record.id.as_str()).is_ok());
     }
 
     fn binding_of(daemon: &Arc<Daemon>, id: &AgentId) -> InputBinding {

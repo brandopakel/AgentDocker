@@ -463,7 +463,7 @@ impl Daemon {
                 if !binding.uncertain.is_empty() {
                     return Some(Response::error(
                         ErrorCode::Conflict,
-                        "the session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it",
+                        "Codex has an unconfirmed message. Run agentdocker ps --all to check the session and review delivery before reconnecting.",
                     ));
                 }
             }
@@ -609,8 +609,8 @@ impl Daemon {
         record.finished_at = None;
         record.session = None;
         record.terminal = None;
-        if record.terminal_reconnect
-            && record.spec.runtime == "codex"
+        record.awaiting_codex_input = record.terminal_reconnect && record.spec.runtime == "codex";
+        if record.awaiting_codex_input
             && let Some(prior) = record.input_binding.take()
         {
             record.retired_codex_input = Some(Box::new(prior));
@@ -1477,14 +1477,14 @@ fn codex_ledger_pending_refusal(home: &std::path::Path, agent: &AgentId) -> Opti
         Err(_) => {
             return Some(Response::error(
                 ErrorCode::Conflict,
-                "cannot read the session's Codex delivery ledger to verify no message is pending; review its delivery before reconnecting",
+                "Codex could not read the saved message history. Run agentdocker ps --all and check the session before trying again.",
             ));
         }
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Some(Response::error(
             ErrorCode::Conflict,
-            "the session's Codex delivery ledger could not be parsed; review its delivery before reconnecting",
+            "Codex could not read the saved message history. Run agentdocker ps --all and check the session before trying again.",
         ));
     };
     pending_input(&value)
@@ -1494,7 +1494,7 @@ pub(super) fn pending_input(value: &serde_json::Value) -> Option<Response> {
     let Some(object) = value.as_object() else {
         return Some(Response::error(
             ErrorCode::Conflict,
-            "the session's Codex delivery ledger is malformed; review its delivery before reconnecting",
+            "Codex could not read the saved message history. Run agentdocker ps --all and check the session before trying again.",
         ));
     };
     if object
@@ -1503,14 +1503,14 @@ pub(super) fn pending_input(value: &serde_json::Value) -> Option<Response> {
     {
         return Some(Response::error(
             ErrorCode::Conflict,
-            "the session has a pending or unconfirmed message in its Codex delivery ledger; review its delivery before reconnecting",
+            "Codex has an unconfirmed message. Run agentdocker ps --all to check the session and review delivery before reconnecting.",
         ));
     }
     if let Some(manual_reads) = object.get("manual_reads") {
         let Some(entries) = manual_reads.as_array() else {
             return Some(Response::error(
                 ErrorCode::Conflict,
-                "the session's Codex delivery ledger is malformed; review its delivery before reconnecting",
+                "Codex could not read the saved message history. Run agentdocker ps --all and check the session before trying again.",
             ));
         };
         if entries
@@ -1519,7 +1519,7 @@ pub(super) fn pending_input(value: &serde_json::Value) -> Option<Response> {
         {
             return Some(Response::error(
                 ErrorCode::Conflict,
-                "the session has an unacknowledged manual readback in its Codex delivery ledger; review its delivery before reconnecting",
+                "Codex has an unconfirmed message. Run agentdocker ps --all to check the session and review delivery before reconnecting.",
             ));
         }
     }

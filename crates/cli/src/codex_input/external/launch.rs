@@ -586,38 +586,76 @@ impl Startup<'_> {
     }
 }
 
+fn record_failure(error: &anyhow::Error, receiver_log: Option<&Path>) {
+    if let Ok(mut log) = dirs::private_file(
+        &dirs::home().join(agentdocker_core::paths::CODEX_RECONNECT_LOG_FILE),
+        true,
+        false,
+    ) && log.set_len(0).is_ok()
+    {
+        let _ = writeln!(log, "{error:#}");
+        if let Some(path) = receiver_log
+            && let Ok(detail) = dirs::open_private_snapshot(path)
+        {
+            let _ = std::io::copy(&mut std::io::Read::take(detail, 64 * 1024), &mut log);
+        }
+    }
+}
+
 pub async fn run(client: Client, args: Args) -> Result<()> {
-    let options = native_arguments(&args.arguments, args.resume.is_some())?;
+    let returning = args.resume.is_some();
+    let options = native_arguments(&args.arguments, returning).inspect_err(|error| {
+        if returning {
+            record_failure(error, None);
+        }
+    })?;
     let Some(invitation) = std::env::var_os(lifetime::ENV) else {
-        return lifetime::supervise(
+        // Before the child takes over there is no launcher log. Record
+        // listener, directory and spawn errors here, once.
+        let mut handed_off = false;
+        let result = lifetime::supervise(
             &client,
             args.resolved.then(|| args.owner_arguments()),
-            args.resume.is_some(),
+            returning,
+            &mut handed_off,
         )
         .await;
+        if returning
+            && !handed_off
+            && let Err(error) = &result
+        {
+            record_failure(error, None);
+        }
+        return result;
     };
     let owner = lifetime::connect(&invitation).await?;
-    let returning = args.resume.is_some();
     let receiver_log = owner.directory.join("receiver.log");
+    let ready = owner.directory.join("ready");
     let result = run_owner(client, args, options, owner).await;
     if returning && let Err(error) = result {
+        // A session that ran can still end unsuccessfully. Do not report
+        // a startup failure or overwrite the last startup diagnostic.
+        if ready.exists() {
+            return Err(ReportedToLauncher.into());
+        }
         // The parent owns the person's one error line. Keep the detail in
         // one private diagnostic file after the failed directory goes away.
-        if let Ok(mut log) = dirs::private_file(
-            &dirs::home().join(agentdocker_core::paths::CODEX_RECONNECT_LOG_FILE),
-            true,
-            false,
-        ) && log.set_len(0).is_ok()
-        {
-            let _ = writeln!(log, "{error:#}");
-            if let Ok(detail) = dirs::open_private_snapshot(&receiver_log) {
-                let _ = std::io::copy(&mut std::io::Read::take(detail, 64 * 1024), &mut log);
-            }
-        }
+        record_failure(&error, Some(&receiver_log));
         return Err(ReportedToLauncher.into());
     }
     result
 }
+
+#[derive(Debug)]
+pub(crate) struct SessionEnded;
+
+impl std::fmt::Display for SessionEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex reopened, then the session ended unexpectedly. Run agentdocker ps --all to check its status.")
+    }
+}
+
+impl std::error::Error for SessionEnded {}
 
 #[derive(Debug)]
 pub(crate) struct ReportedToLauncher;
@@ -740,7 +778,7 @@ async fn run_owner(
                 receiver = Some(bind(&client,&binding,&directory).await?);
             }
             if resume.is_some() {
-                let _ = dirs::create_private_file(&directory.join("ready"));
+                dirs::create_private_file(&directory.join("ready"))?;
             }
             if let Some(role) = args.role.as_ref() {
                 let replace: Vec<agentdocker_core::AgentId> = args

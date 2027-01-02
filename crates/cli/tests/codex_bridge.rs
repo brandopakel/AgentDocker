@@ -1994,7 +1994,11 @@ mod native {
         });
         writeln!(screen, "{ENDED}").unwrap();
         screen.flush().unwrap();
-        0
+        if fixture.join("late-exit").exists() {
+            7
+        } else {
+            0
+        }
     }
 }
 
@@ -2094,6 +2098,7 @@ fn terminal_reconnect_binds_the_codex_tui() {
         let back = exercise_native_launcher(&root, &mut daemon, Some(id), false, false);
         assert_eq!(back["id"], prior["id"]);
         assert!(back["retired_codex_input"].is_null());
+        assert!(back["awaiting_codex_input"].is_null());
         assert_eq!(
             back["input_binding"]["token_sha256"],
             prior["input_binding"]["token_sha256"]
@@ -2128,6 +2133,15 @@ fn terminal_reconnect_binds_the_codex_tui() {
             after["binding"]["provider"],
             back["input_binding"]["provider"]
         );
+        if !restart && !cleared {
+            ended();
+            let log = home.join(agentdocker_core::paths::CODEX_RECONNECT_LOG_FILE);
+            let previous = std::fs::read(&log).unwrap();
+            std::fs::remove_file(root.path().join("quit")).unwrap();
+            std::fs::write(root.path().join("late-exit"), "").unwrap();
+            exercise_native_launcher(&root, &mut daemon, Some(id), false, false);
+            assert_eq!(std::fs::read(&log).unwrap(), previous);
+        }
     }
 }
 
@@ -2203,7 +2217,11 @@ fn exercise_native_launcher(
             .filter(|line| line.starts_with("Error:"))
             .collect();
         assert_eq!(errors.len(), 1, "{text}");
-        assert!(errors[0].contains("agentdocker inspect"), "{text}");
+        assert!(errors[0].contains("agentdocker inspect native"), "{text}");
+        assert!(
+            errors[0].contains("saved conversation and checkout"),
+            "{text}"
+        );
         for internal in ["receiver", "ledger", "binding", "lifetime"] {
             assert!(!text.contains(internal), "{text}");
         }
@@ -2264,7 +2282,13 @@ fn exercise_native_launcher(
     };
     let shown = shown();
     if let Some(expected) = expected {
-        assert!(status.success(), "{status:?}: {shown}");
+        if root.path().join("late-exit").exists() {
+            assert!(!status.success(), "{status:?}: {shown}");
+            assert!(shown.contains("session ended unexpectedly"), "{shown}");
+            assert!(!shown.contains("could not reopen"), "{shown}");
+        } else {
+            assert!(status.success(), "{status:?}: {shown}");
+        }
         assert_eq!(id, expected);
         assert_eq!(agent["managed"], false);
         assert_eq!(agent["terminal_reconnect"], true);

@@ -154,6 +154,7 @@ pub(super) async fn supervise(
     client: &crate::client::Client,
     arguments: Option<Vec<std::ffi::OsString>>,
     reconnect: bool,
+    handed_off: &mut bool,
 ) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let parent = dirs::home().join(agentdocker_core::paths::CODEX_NATIVE_DIR);
@@ -209,6 +210,7 @@ pub(super) async fn supervise(
                     anyhow::bail!("native lifetime owner exited before binding");
                 },
             };
+            *handed_off = true;
             drop(listener);
             child.exited().await?;
             // On graceful stop, EOF asks the owner to execute the same bounded
@@ -217,17 +219,22 @@ pub(super) async fn supervise(
             Ok(())
         } => result,
     };
-    timeout(Duration::from_secs(30), child.exited())
-        .await
-        .context("native lifetime owner cleanup did not finish")??;
-    let exited = child.finish().await?;
+    let outcome = async {
+        timeout(Duration::from_secs(30), child.exited())
+            .await
+            .context("native lifetime owner cleanup did not finish")??;
+        let exited = child.finish().await?;
+        ensure!(exited.success(), "native lifetime owner cleanup failed");
+        result
+    }
+    .await;
     if let Some(attempt) = attempt
-        && (exited.success() && result.is_ok() || attempt.path().join("ready").exists())
+        && attempt.path().join("ready").exists()
     {
         let _ = attempt.keep();
+        return outcome.map_err(|_| super::SessionEnded.into());
     }
-    ensure!(exited.success(), "native lifetime owner cleanup failed");
-    result
+    outcome
 }
 
 #[cfg(unix)]

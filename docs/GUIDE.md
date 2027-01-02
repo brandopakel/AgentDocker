@@ -1036,8 +1036,13 @@ For Claude Code, Codex and the Antigravity CLI, `agentdocker reconnect` and **Br
 When you bring Codex back in your terminal, its saved conversation keeps the
 same agent and queue, including earlier delivery receipts. If AgentDocker
 cannot verify the conversation or a message is still unconfirmed, it keeps
-the queue and stops the attempt. Run `agentdocker inspect <agent>` to check
-the session before trying again.
+the queue and stops the attempt. In `agentdocker inspect <name>`, check that
+the saved conversation and working directory belong to the session you meant.
+For an unconfirmed message, use **Review delivery** while the session can
+still answer. If it has already ended and cannot confirm delivery, keep its
+files intact. Check the conversation in Codex before deciding whether to
+send the message again in a new session. A session that reopened and then
+ended unexpectedly is reported separately from a failed reconnect.
 
 Until Claude's channel connects, `agentdocker ps` reads **Waiting for you to
 accept Claude's prompt**. If you brought it back in your terminal, the line

@@ -656,7 +656,9 @@ pub enum Request {
     /// again as a no-op, and a restarted controller with the same token
     /// resumes the binding. A Codex terminal reservation carries its
     /// previous generation as `AgentRecord::retired_codex_input` until
-    /// this request verifies the retained queue. Answers `input_bound`.
+    /// this request verifies the retained queue. The first bind clears
+    /// `awaiting_codex_input`, so a later unbind restores legacy access.
+    /// Answers `input_bound`.
     BindInput {
         agent: String,
         provider: crate::ProviderGeneration,
