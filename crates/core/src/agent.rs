@@ -616,6 +616,10 @@ pub struct AgentRecord {
     /// acknowledgement, or a new process generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offered_input: Option<OfferedInput>,
+    /// Observed on list and inspect only. The session may still be
+    /// receiving even though its receiver can no longer restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controller_release_missing: bool,
 }
 
 /// Queue head reserved and offered by a bound external receiver on an active-turn
@@ -1595,6 +1599,7 @@ impl AgentRecord {
             pty_channel: None,
             missed_delivery: None,
             offered_input: None,
+            controller_release_missing: false,
         }
     }
 }

@@ -465,6 +465,8 @@ pub enum Request {
     Remove {
         agent: String,
     },
+    /// List and Inspect include `controller_release_missing` on a live
+    /// session when its receiver release has disappeared.
     List {
         #[serde(default)]
         all: bool,

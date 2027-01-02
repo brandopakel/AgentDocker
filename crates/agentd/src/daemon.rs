@@ -832,6 +832,9 @@ struct State {
     /// from is not pruned while the controller is dead and waiting to be
     /// started again.
     controller_pins: HashMap<AgentId, agentdocker_host::lock::Lock>,
+    /// Once per daemon and session. A path means that exact launch is
+    /// still missing. None keeps the warning suppressed after recovery.
+    controller_pin_warnings: HashMap<AgentId, Option<PathBuf>>,
     /// Questions whose synchronous `ask` is waiting on its connection now.
     /// An answer to one of these is held for that ask rather than shown to
     /// the asker's queue; the ask hands it over or, ending without it,
@@ -2324,6 +2327,7 @@ impl Daemon {
                     cleaning_repos: HashSet::new(),
                     creating_worktrees: HashMap::new(),
                     controller_pins: HashMap::new(),
+                    controller_pin_warnings: HashMap::new(),
                     question_waiters: HashSet::new(),
                     held_answers: HashMap::new(),
                     pending_stale: HashMap::new(),
@@ -4818,6 +4822,9 @@ impl Daemon {
         };
         let state = lock(&self.state);
         let mut agents = state.registry.matching(all, project.as_ref(), &labels);
+        for agent in &mut agents {
+            state.show_controller_warning(agent);
+        }
         let ids: HashSet<_> = agents.iter().map(|agent| &agent.id).collect();
         let aliases = state
             .registry
@@ -5992,9 +5999,11 @@ impl State {
     fn inspect(&mut self, reference: &str) -> Response {
         match self.resolve(reference) {
             Ok(id) => match self.registry.get(&id) {
-                Some(agent) => Response::Agent {
-                    agent: agent.clone(),
-                },
+                Some(agent) => {
+                    let mut agent = agent.clone();
+                    self.show_controller_warning(&mut agent);
+                    Response::Agent { agent }
+                }
                 None => Response::error(ErrorCode::NotFound, "agent vanished"),
             },
             Err(response) => *response,

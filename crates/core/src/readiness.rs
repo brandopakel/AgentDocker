@@ -97,6 +97,12 @@ impl State {
     /// it has one: how long it still listens, or how long ago it stopped.
     /// The clock is read at `now`, so a surface that redraws shows it move.
     pub fn words(self, agent: &AgentRecord, now: DateTime<Utc>) -> String {
+        if agent.controller_release_missing && agent.status.is_live() {
+            return format!(
+                "{} · Receiver version removed. Reopen this session with the current installation.",
+                self.label()
+            );
+        }
         use crate::agent::{StandbyClock, standby_clock};
         if self == Self::Paused
             && let Some(pause) = agent

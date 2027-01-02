@@ -7744,6 +7744,7 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                     "App inbox".into()
                 } else {
                     match &decision.fix {
+                        _ if a.controller_release_missing => decision.state.words(a, now),
                         readiness::Fix::Attach { .. } if !human => {
                             format!(
                                 "{} · {}",

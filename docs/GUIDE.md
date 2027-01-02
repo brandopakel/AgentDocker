@@ -494,6 +494,8 @@ to return. Wide windows show actions beside the list. The human `user` identity
 remains available for coordination and inbox delivery but is omitted from the
 session list.
 
+If a live session says **Receiver version removed**, reopen the session with the current installation. Its receiver can keep working while it runs, but AgentDocker can no longer restart it from the removed version.
+
 ### Why an agent reads "idle"
 
 Without fresh provider observations or recent coordination, activity is unknown.
