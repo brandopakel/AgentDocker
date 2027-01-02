@@ -20,6 +20,23 @@ pub use codex_resume::{
 pub const CLAUDE_CHANNEL_ENV: &str = agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV;
 pub const CODEX_INPUT_ENV: &str = agentdocker_core::readiness::CODEX_INPUT_ENV;
 
+/// Log once per `(runtime, model)` in this process when a recorded model id
+/// does not map to a safe CLI reconnect option, keeping today's launch options
+/// rather than passing a string the tool might reject.
+pub(crate) fn log_unmapped_reconnect_model_once(runtime: &str, model: &str) {
+    static LOGGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    > = std::sync::OnceLock::new();
+    let seen = LOGGED.get_or_init(Default::default);
+    let safe_model: String = model.chars().filter(|c| !c.is_control()).take(80).collect();
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert((runtime.to_owned(), safe_model.clone())) {
+        eprintln!(
+            "Note: recorded {runtime} model `{safe_model}` does not map to a CLI flag; reconnecting without a model override."
+        );
+    }
+}
+
 pub fn is_codex_input(agent: &agentdocker_core::AgentRecord) -> bool {
     agent.managed
         && agent.container.is_none()

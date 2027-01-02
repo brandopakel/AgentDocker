@@ -584,3 +584,239 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     );
     assert_eq!(requests.len(), 1);
 }
+
+#[test]
+fn reconnect_cli_restores_each_sessions_reported_model_in_either_order_across_runtimes() {
+    use agentdocker_core::evidence::{ReportSource, ReportedModel};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::Builder::new()
+        .prefix("ad-reconnect-models-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let now = chrono::Utc::now();
+    let project = agentdocker_core::ProjectRef::directory(root.path());
+
+    let fake_agy = root.path().join("fake-agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_agy_str = fake_agy.to_string_lossy().into_owned();
+
+    let make = |name: &str,
+                runtime: &str,
+                command: Vec<String>,
+                launch_model: Option<&str>,
+                session: &str,
+                reported: &str,
+                source: ReportSource| {
+        let mut spec = AgentSpec {
+            name: name.into(),
+            runtime: runtime.into(),
+            model: launch_model.map(str::to_owned),
+            command,
+            workdir: Some(root.path().to_path_buf()),
+            tty: runtime == "claude-code",
+            ..Default::default()
+        };
+        spec.labels.insert("session_id".into(), session.into());
+        let mut rec = AgentRecord::new(spec, false, now - chrono::Duration::minutes(10));
+        rec.project = Some(project.clone());
+        rec.status = AgentStatus::Exited { code: Some(0) };
+        rec.finished_at = Some(now - chrono::Duration::minutes(1));
+        rec.reported_model = Some(ReportedModel {
+            model: reported.into(),
+            session: session.into(),
+            turn: "t-1".into(),
+            observed_at: now - chrono::Duration::minutes(2),
+            source,
+        });
+        rec
+    };
+
+    // 1. Two Antigravity sessions with no launch `--model` flag and different
+    //    reported models (`carbon` vs `neon`), reconnected in both orders.
+    let agy_carbon = make(
+        "carbon",
+        "antigravity",
+        vec![
+            fake_agy_str.clone(),
+            "--conversation".into(),
+            "conv-carbon".into(),
+        ],
+        None,
+        "conv-carbon",
+        "gemini-4-carbon-high",
+        ReportSource::AntigravityHook,
+    );
+    let agy_neon = make(
+        "neon",
+        "antigravity",
+        vec![
+            fake_agy_str.clone(),
+            "--conversation".into(),
+            "conv-neon".into(),
+        ],
+        None,
+        "conv-neon",
+        "gemini-4-neon-xhigh",
+        ReportSource::AntigravityHook,
+    );
+    for (idx, order) in [
+        [
+            ("carbon", "gemini-4-carbon-high"),
+            ("neon", "gemini-4-neon-xhigh"),
+        ],
+        [
+            ("neon", "gemini-4-neon-xhigh"),
+            ("carbon", "gemini-4-carbon-high"),
+        ],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sock = root.path().join(format!("agy-order-{idx}.sock"));
+        let worker = serve_many(&sock, vec![agy_carbon.clone(), agy_neon.clone()], 4);
+        for &(name, _) in order {
+            let out = cli(root.path(), &sock, &["reconnect", name, "--detach"]);
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let reqs = worker.join().unwrap();
+        for (pair_idx, &(_, expected_model)) in order.iter().enumerate() {
+            let resume = &reqs[pair_idx * 2 + 1];
+            assert_eq!(resume["op"], "resume_session");
+            assert_eq!(resume["spec"]["model"], expected_model);
+            let cmd: Vec<&str> = resume["spec"]["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(cmd.iter().filter(|&&w| w == "--model").count(), 1);
+            assert!(cmd.windows(2).any(|w| w == ["--model", expected_model]));
+        }
+    }
+
+    // 2. Two Claude Code sessions with no launch `--model` flag and different
+    //    reported models (`product` vs `reviewer`), reconnected in both orders.
+    let claude_product = make(
+        "product",
+        "claude-code",
+        vec!["recorded-claude".into()],
+        None,
+        "sess-product",
+        "claude-sonnet-4-6",
+        ReportSource::ClaudeHook,
+    );
+    let claude_reviewer = make(
+        "reviewer",
+        "claude-code",
+        vec!["recorded-claude".into()],
+        None,
+        "sess-reviewer",
+        "claude-opus-4-6",
+        ReportSource::ClaudeHook,
+    );
+    for (idx, order) in [
+        [
+            ("product", "claude-sonnet-4-6"),
+            ("reviewer", "claude-opus-4-6"),
+        ],
+        [
+            ("reviewer", "claude-opus-4-6"),
+            ("product", "claude-sonnet-4-6"),
+        ],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sock = root.path().join(format!("claude-order-{idx}.sock"));
+        let worker = serve_many(
+            &sock,
+            vec![claude_product.clone(), claude_reviewer.clone()],
+            4,
+        );
+        for &(name, _) in order {
+            let out = cli(root.path(), &sock, &["reconnect", name, "--detach"]);
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let reqs = worker.join().unwrap();
+        for (pair_idx, &(_, expected_model)) in order.iter().enumerate() {
+            let resume = &reqs[pair_idx * 2 + 1];
+            assert_eq!(resume["op"], "resume_session");
+            assert_eq!(resume["spec"]["model"], expected_model);
+            let cmd: Vec<&str> = resume["spec"]["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(cmd.iter().filter(|&&w| w == "--model").count(), 1);
+            assert!(cmd.windows(2).any(|w| w == ["--model", expected_model]));
+        }
+    }
+
+    // 3. Two Codex sessions with no launch `--model` flag and different
+    //    reported models, reconnected in both orders, plus stale `--model A`
+    //    replaced by reported `B` without duplicating model config.
+    let codex_uuid_a = "11111111-1111-4111-8111-111111111111";
+    let codex_uuid_b = "22222222-2222-4222-8222-222222222222";
+    let codex_a = make(
+        "codex-a",
+        "codex",
+        vec!["/opt/codex".into()],
+        None,
+        codex_uuid_a,
+        "gpt-5.4",
+        ReportSource::CodexHook,
+    );
+    let codex_b = make(
+        "codex-b",
+        "codex",
+        vec!["/opt/codex".into(), "--model".into(), "gpt-5.2".into()],
+        Some("gpt-5.2"),
+        codex_uuid_b,
+        "gpt-5.3-codex",
+        ReportSource::CodexHook,
+    );
+    for (idx, order) in [
+        [("codex-a", "gpt-5.4"), ("codex-b", "gpt-5.3-codex")],
+        [("codex-b", "gpt-5.3-codex"), ("codex-a", "gpt-5.4")],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sock = root.path().join(format!("codex-order-{idx}.sock"));
+        let worker = serve_many(&sock, vec![codex_a.clone(), codex_b.clone()], 4);
+        for &(name, _) in order {
+            let out = cli(root.path(), &sock, &["reconnect", name, "--detach"]);
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let reqs = worker.join().unwrap();
+        for (pair_idx, &(_, expected_model)) in order.iter().enumerate() {
+            let resume = &reqs[pair_idx * 2 + 1];
+            assert_eq!(resume["op"], "resume_session");
+            assert_eq!(resume["spec"]["model"], expected_model);
+            let expected_kv = format!("model=\"{expected_model}\"");
+            let cmd: Vec<&str> = resume["spec"]["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(cmd.iter().filter(|w| w.starts_with("model=")).count(), 1);
+            assert!(cmd.windows(2).any(|w| w == ["-c", expected_kv.as_str()]));
+        }
+    }
+}

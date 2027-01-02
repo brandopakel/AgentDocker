@@ -15,6 +15,158 @@ pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// takes; which of them one model takes is read from the machine.
 pub const CODEX_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
 
+/// Antigravity CLI's `--effort` levels (`agy --help`).
+pub const ANTIGRAVITY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// If an Antigravity model ID carries a trailing thinking-level suffix
+/// (such as `gemini-4-neon-xhigh` or `gemini-4-carbon-high`), return that
+/// effort level. Models without a tier suffix (such as
+/// `gemini-pro-orchestrator-neon`) return `None`.
+pub fn antigravity_model_effort(model: &str) -> Option<&'static str> {
+    let normalized = model.trim().to_ascii_lowercase();
+    ANTIGRAVITY_EFFORTS.iter().copied().find(|&tier| {
+        normalized
+            .strip_suffix(tier)
+            .is_some_and(|prefix| prefix.ends_with('-') && prefix.len() > 1)
+    })
+}
+
+fn balanced_brackets(value: &str) -> bool {
+    let mut open_at: Option<usize> = None;
+    for (idx, ch) in value.char_indices() {
+        match ch {
+            '[' => {
+                if open_at.is_some() {
+                    return false;
+                }
+                open_at = Some(idx);
+            }
+            ']' => {
+                let Some(start) = open_at.take() else {
+                    return false;
+                };
+                if idx == start + 1 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    open_at.is_none()
+}
+
+/// Map a single active model id to the CLI reconnect arguments for `runtime`
+/// from one central table. Returns `None` when `runtime` has no reconnect
+/// model option or when `model` does not map to a safe CLI value that the
+/// tool accepts (preventing reconnect from passing a string the tool rejects).
+pub fn reconnect_model_args(runtime: &str, model: &str) -> Option<Vec<String>> {
+    let model = model.trim();
+    if !plain_choice(model) {
+        return None;
+    }
+    let lower = model.to_ascii_lowercase();
+    if matches!(lower.as_str(), "unknown" | "none" | "null" | "default") {
+        return None;
+    }
+    if !model.as_bytes()[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    match runtime {
+        "antigravity" => {
+            // Antigravity CLI (`agy --model <id>`) takes exact model slugs from
+            // `agy models` (e.g. `gemini-4-neon-xhigh`, `gemini-4-carbon-high`,
+            // `gemini-pro-orchestrator-neon`, `claude-opus-5-5-high`).
+            if !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return None;
+            }
+            Some(vec!["--model".to_owned(), model.to_owned()])
+        }
+        "claude-code" => {
+            // Claude Code (`claude --model <model>`) takes aliases (`opus`,
+            // `sonnet`), full model IDs (`claude-opus-4-6`), context-window
+            // suffixes (`claude-opus-4-6[1m]`), and provider-scoped IDs.
+            if !balanced_brackets(model) {
+                return None;
+            }
+            Some(vec!["--model".to_owned(), model.to_owned()])
+        }
+        "codex" => {
+            // Codex (`codex -c model="<id>"`) takes model slugs (`gpt-5.4`,
+            // `gpt-5.3-codex`, `o3`) and provider-qualified names
+            // (`org/model:tag`); reject bracket syntax from other tools.
+            if model.contains('[') || model.contains(']') {
+                return None;
+            }
+            Some(vec!["-c".to_owned(), format!("model=\"{model}\"")])
+        }
+        _ => None,
+    }
+}
+
+/// Outcome of mapping a session's active model (`reported_model` for its
+/// resumed conversation, else launch `spec.model`) to reconnect CLI flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconnectModel {
+    /// Apply these exact CLI arguments (replacing any stale launch model
+    /// option) and record `model` on the relaunched `AgentSpec`.
+    Apply { model: String, args: Vec<String> },
+    /// A model id was recorded for this session, but it does not map to a
+    /// safe CLI flag for this runtime: keep the existing launch command
+    /// unchanged and log once rather than failing reconnect.
+    Unmapped { model: String },
+    /// No active model was recorded for this conversation.
+    None,
+}
+
+/// Resolve the reconnect model choice for `record` when resuming `session` on
+/// `runtime`. Only a `reported_model` recorded for `session` itself wins over
+/// `spec.model`; a stale report from another conversation falls back to
+/// `spec.model`.
+pub fn reconnect_model(
+    runtime: &str,
+    record: &crate::AgentRecord,
+    session: &str,
+) -> ReconnectModel {
+    if !session.is_empty()
+        && let Some(reported) = record.reported_model.as_ref()
+        && reported.session == session
+    {
+        let raw = reported.model.trim();
+        if !raw.is_empty() {
+            return match reconnect_model_args(runtime, raw) {
+                Some(args) => ReconnectModel::Apply {
+                    model: raw.to_owned(),
+                    args,
+                },
+                None => ReconnectModel::Unmapped {
+                    model: raw.to_owned(),
+                },
+            };
+        }
+    }
+    let Some(launch) = record
+        .spec
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    else {
+        return ReconnectModel::None;
+    };
+    match reconnect_model_args(runtime, launch) {
+        Some(args) => ReconnectModel::Apply {
+            model: launch.to_owned(),
+            args,
+        },
+        None => ReconnectModel::Unmapped {
+            model: launch.to_owned(),
+        },
+    }
+}
+
 /// Claude Code's `--model` aliases, each the latest of its kind.
 pub const CLAUDE_MODELS: &[(&str, &str)] = &[
     ("opus", "Opus"),
@@ -132,7 +284,7 @@ fn settings(runtime: &str, given: &[String]) -> Vec<(Setting, String)> {
                     found.push((Setting::ProviderChosen, "--profile".to_owned()));
                 }
             }
-            "claude-code" => {
+            "claude-code" | "antigravity" => {
                 if let Some(model) = value(arg, "--model", None, &mut args) {
                     found.push((Setting::Model, model));
                 } else if let Some(effort) = value(arg, "--effort", None, &mut args) {
@@ -177,7 +329,7 @@ pub fn choice_args(
                 ]);
             }
         }
-        "claude-code" => {
+        "claude-code" | "antigravity" => {
             if let Some(model) = model {
                 args.extend(["--model".to_owned(), model.to_owned()]);
             }
@@ -663,5 +815,133 @@ mod tests {
         assert_eq!(choices.efforts_for(Some("a")), ["low", "ultra"]);
         assert_eq!(choices.efforts_for(Some("b")), ["medium"]);
         assert_eq!(choices.efforts_for(None), ["medium"]);
+    }
+
+    #[test]
+    fn antigravity_model_and_effort_options_follow_agy_cli_contract() {
+        assert_eq!(
+            choice_args(
+                "antigravity",
+                Some("gemini-4-neon-xhigh"),
+                Some("xhigh"),
+                &[]
+            )
+            .unwrap(),
+            words(&["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"])
+        );
+        let given = words(&["--model=gemini-4-carbon-high", "--effort", "high"]);
+        assert_eq!(
+            given_choices("antigravity", &given),
+            (Some("gemini-4-carbon-high".into()), Some("high".into()))
+        );
+        assert!(
+            choice_args(
+                "antigravity",
+                Some("gemini-4-neon-xhigh"),
+                Some("xhigh"),
+                &given
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            antigravity_model_effort("gemini-4-neon-xhigh"),
+            Some("xhigh")
+        );
+        assert_eq!(
+            antigravity_model_effort("gemini-4-carbon-high"),
+            Some("high")
+        );
+        assert_eq!(antigravity_model_effort("claude-opus-5-5-low"), Some("low"));
+        assert_eq!(
+            antigravity_model_effort("gemini-pro-orchestrator-neon"),
+            None
+        );
+        assert_eq!(antigravity_model_effort("-high"), None);
+    }
+
+    #[test]
+    fn reconnect_model_table_maps_each_runtime_and_rejects_unmappable_ids() {
+        use crate::evidence::{ReportSource, ReportedModel};
+
+        assert_eq!(
+            reconnect_model_args("antigravity", "gemini-4-neon-xhigh"),
+            Some(words(&["--model", "gemini-4-neon-xhigh"]))
+        );
+        assert_eq!(
+            reconnect_model_args("antigravity", "gemini-pro-orchestrator-neon"),
+            Some(words(&["--model", "gemini-pro-orchestrator-neon"]))
+        );
+        assert_eq!(
+            reconnect_model_args("claude-code", "claude-opus-4-6[1m]"),
+            Some(words(&["--model", "claude-opus-4-6[1m]"]))
+        );
+        assert_eq!(
+            reconnect_model_args("claude-code", "us.anthropic.claude-sonnet-4-6-v1:0"),
+            Some(words(&["--model", "us.anthropic.claude-sonnet-4-6-v1:0"]))
+        );
+        assert_eq!(
+            reconnect_model_args("codex", "gpt-5.4"),
+            Some(words(&["-c", "model=\"gpt-5.4\""]))
+        );
+        assert_eq!(
+            reconnect_model_args("codex", "openai/gpt-5.4:latest"),
+            Some(words(&["-c", "model=\"openai/gpt-5.4:latest\""]))
+        );
+
+        // Unmappable IDs return None instead of passing strings a tool may reject.
+        for (runtime, bad) in [
+            ("antigravity", "Gemini Neon (XHigh)"),
+            ("antigravity", "claude-opus-4-6[1m]"),
+            ("antigravity", "provider/model"),
+            ("antigravity", "unknown"),
+            ("antigravity", "default"),
+            ("claude-code", "<synthetic>"),
+            ("claude-code", "claude-opus-4-6["),
+            ("claude-code", "claude-opus-4-6[]"),
+            ("claude-code", "-flag"),
+            ("codex", "claude-opus-4-6[1m]"),
+            ("codex", "none"),
+            ("opencode", "claude-opus-4-6"),
+        ] {
+            assert_eq!(
+                reconnect_model_args(runtime, bad),
+                None,
+                "{runtime}: {bad:?} must not map"
+            );
+        }
+
+        // Stale report from another conversation falls back to launch spec.model;
+        // unmapped report for the current conversation yields Unmapped.
+        let now = chrono::Utc::now();
+        let mut spec = crate::AgentSpec {
+            runtime: "antigravity".into(),
+            model: Some("gemini-4-carbon-high".into()),
+            ..Default::default()
+        };
+        spec.labels.insert("session_id".into(), "conv-2".into());
+        let mut rec = crate::AgentRecord::new(spec, false, now);
+        rec.reported_model = Some(ReportedModel {
+            model: "gemini-4-neon-xhigh".into(),
+            session: "conv-1".into(),
+            turn: "step-1".into(),
+            observed_at: now,
+            source: ReportSource::AntigravityHook,
+        });
+        assert_eq!(
+            reconnect_model("antigravity", &rec, "conv-2"),
+            ReconnectModel::Apply {
+                model: "gemini-4-carbon-high".into(),
+                args: words(&["--model", "gemini-4-carbon-high"]),
+            }
+        );
+        rec.reported_model.as_mut().unwrap().session = "conv-2".into();
+        rec.reported_model.as_mut().unwrap().model = "Gemini Neon (XHigh)".into();
+        assert_eq!(
+            reconnect_model("antigravity", &rec, "conv-2"),
+            ReconnectModel::Unmapped {
+                model: "Gemini Neon (XHigh)".into(),
+            }
+        );
     }
 }

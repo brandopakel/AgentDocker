@@ -5750,26 +5750,20 @@ impl App {
                     .map(PathBuf::from)
                     .or_else(|| installed("claude-code"))
                     .ok_or("Claude Code is not installed here")?;
-                agentdocker_host::provider_input::reconnect_claude(
-                    &agent.spec,
-                    session,
-                    &program,
-                    &cli,
-                )
-                .map_err(|error| format!("Cannot reconstruct the Claude session launch: {error}"))
+                agentdocker_host::provider_input::reconnect_claude(agent, session, &program, &cli)
+                    .map_err(|error| {
+                        format!("Cannot reconstruct the Claude session launch: {error}")
+                    })
             }
             "codex" => {
                 let program = agentdocker_host::provider_input::codex_recorded_program(&agent.spec)
                     .map(PathBuf::from)
                     .or_else(|| installed("codex"))
                     .ok_or("Codex is not installed here")?;
-                agentdocker_host::provider_input::reconnect_codex(
-                    &agent.spec,
-                    session,
-                    &program,
-                    &cli,
-                )
-                .map_err(|error| format!("Cannot reconstruct the Codex session launch: {error}"))
+                agentdocker_host::provider_input::reconnect_codex(agent, session, &program, &cli)
+                    .map_err(|error| {
+                        format!("Cannot reconstruct the Codex session launch: {error}")
+                    })
             }
             "antigravity" => {
                 let program =
@@ -5778,10 +5772,7 @@ impl App {
                         .or_else(|| installed("antigravity"))
                         .ok_or("Antigravity CLI is not installed here")?;
                 agentdocker_host::provider_input::reconnect_antigravity(
-                    &agent.spec,
-                    session,
-                    &program,
-                    &cli,
+                    agent, session, &program, &cli,
                 )
                 .map_err(|error| {
                     format!("Cannot reconstruct the Antigravity CLI session launch: {error}")
@@ -12820,6 +12811,110 @@ mod tests {
             app.agents[0].status,
             agentdocker_core::AgentStatus::Exited { code: Some(0) }
         );
+    }
+
+    #[test]
+    fn desktop_reconnect_restores_each_sessions_reported_model_across_runtimes() {
+        use agentdocker_core::evidence::{ReportSource, ReportedModel};
+        let (mut app, _, _) = app();
+        let cli = tempfile::NamedTempFile::new().unwrap();
+        let now = Utc::now();
+        let codex_uuid = "11111111-1111-4111-8111-111111111111";
+
+        let make = |id: &str,
+                    runtime: &str,
+                    command: Vec<String>,
+                    session: &str,
+                    model: &str,
+                    source: ReportSource| {
+            let mut spec = agentdocker_core::AgentSpec {
+                name: id.into(),
+                runtime: runtime.into(),
+                command,
+                workdir: Some("/fixture/project".into()),
+                labels: BTreeMap::from([("session_id".into(), session.into())]),
+                ..Default::default()
+            };
+            if runtime == "claude-code" {
+                spec.tty = true;
+            }
+            let mut rec = AgentRecord::new(spec, false, now);
+            rec.id = id.into();
+            rec.status = agentdocker_core::AgentStatus::Exited { code: Some(0) };
+            rec.reported_model = Some(ReportedModel {
+                model: model.into(),
+                session: session.into(),
+                turn: "t-1".into(),
+                observed_at: now,
+                source,
+            });
+            rec
+        };
+
+        app.agents = vec![
+            make(
+                "ended-claude",
+                "claude-code",
+                vec!["/fixture/claude".into()],
+                "claude-sess",
+                "claude-opus-4-6",
+                ReportSource::ClaudeHook,
+            ),
+            make(
+                "ended-codex",
+                "codex",
+                vec!["/fixture/codex".into()],
+                codex_uuid,
+                "gpt-5.4",
+                ReportSource::CodexHook,
+            ),
+            make(
+                "ended-agy",
+                "antigravity",
+                vec![
+                    "/fixture/agy".into(),
+                    "--conversation".into(),
+                    "agy-conv".into(),
+                ],
+                "agy-conv",
+                "gemini-4-neon-xhigh",
+                ReportSource::AntigravityHook,
+            ),
+        ];
+
+        let claude = app
+            .reconnect_spec("ended-claude", Ok(cli.path().into()))
+            .unwrap();
+        assert_eq!(claude.model.as_deref(), Some("claude-opus-4-6"));
+        assert!(
+            claude
+                .command
+                .windows(2)
+                .any(|w| w == ["--model", "claude-opus-4-6"])
+        );
+
+        let codex = app
+            .reconnect_spec("ended-codex", Ok(cli.path().into()))
+            .unwrap();
+        assert_eq!(codex.model.as_deref(), Some("gpt-5.4"));
+        assert!(
+            codex
+                .command
+                .windows(2)
+                .any(|w| w == ["-c", "model=\"gpt-5.4\""])
+        );
+
+        if !cfg!(windows) {
+            let agy = app
+                .reconnect_spec("ended-agy", Ok(cli.path().into()))
+                .unwrap();
+            assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-xhigh"));
+            assert!(
+                agy.command
+                    .windows(2)
+                    .any(|w| w == ["--model", "gemini-4-neon-xhigh"])
+            );
+        }
     }
 
     #[test]

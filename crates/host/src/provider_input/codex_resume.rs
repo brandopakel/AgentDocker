@@ -2,8 +2,9 @@
 //! **Reconnect here**, keeping saved options (including `--yolo` as
 //! `-c approval_policy="never" -c sandbox_mode="danger-full-access"`) without
 //! replaying prompts or secrets.
-use super::{CODEX_INPUT_ENV, codex_arguments};
-use agentdocker_core::AgentSpec;
+use super::{CODEX_INPUT_ENV, codex_arguments, log_unmapped_reconnect_model_once};
+use agentdocker_core::model_choice::{ReconnectModel, reconnect_model};
+use agentdocker_core::{AgentRecord, AgentSpec};
 use std::{io, path::Path};
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -124,16 +125,97 @@ pub struct CodexReconnectPlan {
     pub used_defaults: bool,
 }
 
+fn codex_config_key_value(key_value: &str) -> Option<(&str, &str)> {
+    let (key, value) = key_value.split_once('=')?;
+    let key = key.trim().trim_matches(['"', '\'']);
+    let value = value.trim().trim_matches(['"', '\'']);
+    Some((key, value))
+}
+
+fn apply_codex_model_and_effort(
+    normalized: Vec<String>,
+    active_model: Option<(&str, &[String])>,
+    recorded_effort: Option<&str>,
+) -> io::Result<Vec<String>> {
+    // Parse normalized `codex_arguments` pairs (`--strict-config` is a lone
+    // flag; every other entry is `(flag, value)`).
+    let mut entries: Vec<(String, Option<String>)> = Vec::new();
+    let mut iter = normalized.into_iter();
+    while let Some(flag) = iter.next() {
+        if flag == "--strict-config" {
+            entries.push((flag, None));
+            continue;
+        }
+        let Some(value) = iter.next() else {
+            return Err(invalid("a recorded Codex option is missing its value"));
+        };
+        entries.push((flag, Some(value)));
+    }
+
+    let is_config_key = |flag: &str, value: Option<&str>, target: &str| {
+        matches!(flag, "-c" | "--config")
+            && value
+                .and_then(codex_config_key_value)
+                .is_some_and(|(key, _)| key == target)
+    };
+
+    let keep_existing_model = active_model.is_some_and(|(model, _)| {
+        let mut models = entries
+            .iter()
+            .filter(|(flag, value)| is_config_key(flag, value.as_deref(), "model"));
+        matches!(
+            models.next(),
+            Some((_, Some(kv)))
+                if codex_config_key_value(kv).is_some_and(|(_, val)| val == model)
+        ) && models.next().is_none()
+    });
+
+    let mut result = Vec::new();
+    let mut has_effort = false;
+    for (flag, value) in entries {
+        if is_config_key(&flag, value.as_deref(), "model")
+            && active_model.is_some()
+            && !keep_existing_model
+        {
+            continue;
+        }
+        if is_config_key(&flag, value.as_deref(), "model_reasoning_effort") {
+            has_effort = true;
+        }
+        result.push(flag);
+        if let Some(value) = value {
+            result.push(value);
+        }
+    }
+    if let Some((_, model_args)) = active_model
+        && !keep_existing_model
+    {
+        result.extend(model_args.iter().cloned());
+    }
+    if !has_effort
+        && let Some(effort) =
+            recorded_effort.filter(|e| agentdocker_core::model_choice::plain_choice(e))
+    {
+        result.extend([
+            "-c".to_owned(),
+            format!("model_reasoning_effort={}", serde_json::json!(effort)),
+        ]);
+    }
+    Ok(result)
+}
+
 /// Build a Codex reconnect plan from `previous`, validating the conversation
-/// UUID, executable, CLI path, and recorded options. Fails closed on unknown
-/// or malformed recorded options.
+/// UUID, executable, CLI path, and recorded options, and restoring the
+/// session's active model (`reported_model` for `session`, else its launch
+/// model). Fails closed on unknown or malformed recorded options.
 pub fn plan_codex_reconnect(
-    previous: &AgentSpec,
+    previous: &AgentRecord,
     session: &str,
     program: &Path,
     cli: &Path,
 ) -> io::Result<CodexReconnectPlan> {
-    if previous.runtime != "codex"
+    let prev_spec = &previous.spec;
+    if prev_spec.runtime != "codex"
         || !agentdocker_core::identity::plain_session_id(session)
         || uuid::Uuid::parse_str(session).is_err()
         || program.as_os_str().is_empty()
@@ -147,7 +229,7 @@ pub fn plan_codex_reconnect(
             "Codex reconnect requires the matching absolute AgentDocker CLI",
         ));
     }
-    if previous
+    if prev_spec
         .env
         .get(CODEX_INPUT_ENV)
         .is_some_and(|value| value != "1")
@@ -156,9 +238,26 @@ pub fn plan_codex_reconnect(
             "Codex reconnect conflicts with the supplied input-mode environment",
         ));
     }
-    let used_defaults = previous.command.is_empty();
-    let raw = recorded_raw_arguments(previous);
-    let normalized = codex_arguments(raw)?;
+    let used_defaults = prev_spec.command.is_empty();
+    let raw = recorded_raw_arguments(prev_spec);
+    let mapped = reconnect_model("codex", previous, session);
+    let active_model = match &mapped {
+        ReconnectModel::Apply { model, args } => Some((model.as_str(), args.as_slice())),
+        ReconnectModel::Unmapped { model } => {
+            log_unmapped_reconnect_model_once("codex", model);
+            None
+        }
+        ReconnectModel::None => None,
+    };
+    let recorded_effort = prev_spec
+        .labels
+        .get(agentdocker_core::model_choice::EFFORT_LABEL)
+        .map(String::as_str);
+    let normalized =
+        apply_codex_model_and_effort(codex_arguments(raw)?, active_model, recorded_effort)?;
+    let resolved_model = active_model
+        .map(|(model, _)| model.to_owned())
+        .or_else(|| agentdocker_core::model_choice::given_choices("codex", &normalized).0);
     let (native_options, rollout_permission_roots) =
         split_codex_remote_resume_options(&normalized)?;
 
@@ -175,16 +274,16 @@ pub fn plan_codex_reconnect(
     ];
     command.extend(normalized);
 
-    let mut env = previous.env.clone();
+    let mut env = prev_spec.env.clone();
     env.insert(CODEX_INPUT_ENV.to_owned(), "1".to_owned());
 
     let spec = AgentSpec {
-        name: previous.name.clone(),
-        runtime: previous.runtime.clone(),
-        provider: previous.provider.clone(),
-        model: previous.model.clone(),
+        name: prev_spec.name.clone(),
+        runtime: prev_spec.runtime.clone(),
+        provider: prev_spec.provider.clone(),
+        model: resolved_model,
         command,
-        workdir: previous.workdir.clone(),
+        workdir: prev_spec.workdir.clone(),
         env,
         tty: true,
         ..Default::default()
@@ -202,7 +301,7 @@ pub fn plan_codex_reconnect(
 /// `Request::ResumeSession` (desktop app **Reconnect here** and CLI
 /// `--detach` / non-TTY).
 pub fn reconnect_codex(
-    previous: &AgentSpec,
+    previous: &AgentRecord,
     session: &str,
     program: &Path,
     cli: &Path,
@@ -213,14 +312,20 @@ pub fn reconnect_codex(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentdocker_core::evidence::{ReportSource, ReportedModel};
     use std::collections::BTreeMap;
 
     const THREAD: &str = "12345678-1234-4123-8123-123456789abc";
+    const THREAD_B: &str = "87654321-4321-4321-8321-cba987654321";
+
+    fn record(spec: AgentSpec) -> AgentRecord {
+        AgentRecord::new(spec, false, chrono::Utc::now())
+    }
 
     #[test]
     fn codex_reconnect_preserves_yolo_model_and_profile_env_on_managed_and_splits_for_native() {
         let cli = tempfile::NamedTempFile::new().unwrap();
-        let previous = AgentSpec {
+        let previous = record(AgentSpec {
             name: "reviewer".into(),
             runtime: "codex".into(),
             command: vec![
@@ -235,10 +340,11 @@ mod tests {
             env: BTreeMap::from([("CODEX_HOME".into(), "/private/codex-profile".into())]),
             workdir: Some("/work/app".into()),
             ..Default::default()
-        };
+        });
         let plan =
             plan_codex_reconnect(&previous, THREAD, Path::new("/opt/codex"), cli.path()).unwrap();
         assert!(!plan.used_defaults);
+        assert_eq!(plan.spec.model.as_deref(), Some("gpt-6-astra"));
         assert_eq!(plan.spec.env["CODEX_HOME"], "/private/codex-profile");
         assert_eq!(plan.spec.env[CODEX_INPUT_ENV], "1");
         assert!(plan.spec.tty);
@@ -275,22 +381,148 @@ mod tests {
             plan.rollout_permission_roots,
             ["approval_policy", "sandbox_mode"]
         );
-        // Re-reconnecting an already-wrapped codex-input spec does not double-wrap.
-        let second =
-            plan_codex_reconnect(&plan.spec, THREAD, Path::new("/opt/codex"), cli.path()).unwrap();
+        // Re-reconnecting an already-wrapped codex-input spec does not double-wrap
+        // or duplicate `-c model=`.
+        let second = plan_codex_reconnect(
+            &record(plan.spec.clone()),
+            THREAD,
+            Path::new("/opt/codex"),
+            cli.path(),
+        )
+        .unwrap();
         assert_eq!(second.spec.command, plan.spec.command);
         assert_eq!(codex_recorded_program(&plan.spec), Some("/opt/codex"));
     }
 
     #[test]
+    fn codex_reconnect_restores_each_sessions_reported_model_and_replaces_stale_launch_model() {
+        let cli = tempfile::NamedTempFile::new().unwrap();
+        let now = chrono::Utc::now();
+        let make = |name: &str, thread: &str, model: &str| {
+            let mut spec = AgentSpec {
+                name: name.into(),
+                runtime: "codex".into(),
+                command: vec!["/opt/codex".into()],
+                workdir: Some("/work/app".into()),
+                ..Default::default()
+            };
+            spec.labels.insert("session_id".into(), thread.into());
+            let mut rec = AgentRecord::new(spec, false, now);
+            rec.reported_model = Some(ReportedModel {
+                model: model.into(),
+                session: thread.into(),
+                turn: "turn-1".into(),
+                observed_at: now,
+                source: ReportSource::CodexHook,
+            });
+            rec
+        };
+        let a = make("codex-a", THREAD, "gpt-5.4");
+        let b = make("codex-b", THREAD_B, "gpt-5.3-codex");
+
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let t1 = first.spec.labels["session_id"].as_str();
+            let t2 = second.spec.labels["session_id"].as_str();
+            let m1 = first.reported_model.as_ref().unwrap().model.as_str();
+            let m2 = second.reported_model.as_ref().unwrap().model.as_str();
+            let mut p1 =
+                plan_codex_reconnect(first, t1, Path::new("/opt/codex"), cli.path()).unwrap();
+            let mut p2 =
+                plan_codex_reconnect(second, t2, Path::new("/opt/codex"), cli.path()).unwrap();
+            assert_eq!(p1.spec.model.as_deref(), Some(m1));
+            assert_eq!(p1.native_options, ["-c", &format!("model=\"{m1}\"")]);
+            assert_eq!(p2.spec.model.as_deref(), Some(m2));
+            assert_eq!(p2.native_options, ["-c", &format!("model=\"{m2}\"")]);
+            agentdocker_core::model_choice::hold_to_command(&mut p1.spec).unwrap();
+            agentdocker_core::model_choice::hold_to_command(&mut p2.spec).unwrap();
+        }
+
+        // Launched with `--model A` and `-c model=old`, later reported `B`:
+        // replaces all stale model overrides with a single `-c model="B"` while
+        // keeping other flags (`--yolo`, `--enable`) intact.
+        let mut switched_spec = AgentSpec {
+            name: "codex-switched".into(),
+            runtime: "codex".into(),
+            model: Some("gpt-5.2".into()),
+            command: vec![
+                "/opt/codex".into(),
+                "--yolo".into(),
+                "--model".into(),
+                "gpt-5.2".into(),
+                "-c".into(),
+                "model=\"gpt-5.1\"".into(),
+                "--enable".into(),
+                "some_feature".into(),
+            ],
+            workdir: Some("/work/app".into()),
+            ..Default::default()
+        };
+        switched_spec
+            .labels
+            .insert("session_id".into(), THREAD.into());
+        let mut switched = AgentRecord::new(switched_spec, false, now);
+        switched.reported_model = Some(ReportedModel {
+            model: "gpt-5.4".into(),
+            session: THREAD.into(),
+            turn: "turn-8".into(),
+            observed_at: now,
+            source: ReportSource::CodexHook,
+        });
+        let mut plan =
+            plan_codex_reconnect(&switched, THREAD, Path::new("/opt/codex"), cli.path()).unwrap();
+        assert_eq!(plan.spec.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(
+            plan.native_options,
+            ["--enable", "some_feature", "-c", "model=\"gpt-5.4\""]
+        );
+        assert_eq!(
+            plan.spec
+                .command
+                .iter()
+                .filter(|w| w.starts_with("model="))
+                .count(),
+            1
+        );
+        agentdocker_core::model_choice::hold_to_command(&mut plan.spec).unwrap();
+
+        // An unmapped reported model keeps today's launch options intact.
+        let mut unmapped_spec = AgentSpec {
+            name: "codex-unmapped".into(),
+            runtime: "codex".into(),
+            command: vec![
+                "/opt/codex".into(),
+                "--enable".into(),
+                "some_feature".into(),
+            ],
+            workdir: Some("/work/app".into()),
+            ..Default::default()
+        };
+        unmapped_spec
+            .labels
+            .insert("session_id".into(), THREAD.into());
+        let mut unmapped = AgentRecord::new(unmapped_spec, false, now);
+        unmapped.reported_model = Some(ReportedModel {
+            model: "claude-opus-4-6[1m]".into(),
+            session: THREAD.into(),
+            turn: "turn-2".into(),
+            observed_at: now,
+            source: ReportSource::CodexHook,
+        });
+        let kept =
+            plan_codex_reconnect(&unmapped, THREAD, Path::new("/opt/codex"), cli.path()).unwrap();
+        assert_eq!(kept.spec.model, None);
+        assert_eq!(kept.native_options, ["--enable", "some_feature"]);
+    }
+
+    #[test]
     fn codex_reconnect_marks_unrecorded_external_launches_as_defaults_and_rejects_bad_uuids() {
         let cli = tempfile::NamedTempFile::new().unwrap();
-        let previous = AgentSpec {
+        let previous = record(AgentSpec {
             name: "codex-1".into(),
             runtime: "codex".into(),
             workdir: Some("/work/app".into()),
             ..Default::default()
-        };
+        });
         let plan = plan_codex_reconnect(&previous, THREAD, Path::new("codex"), cli.path()).unwrap();
         assert!(plan.used_defaults);
         assert!(plan.native_options.is_empty());
@@ -316,13 +548,13 @@ mod tests {
     #[test]
     fn codex_reconnect_fails_closed_on_unknown_recorded_options() {
         let cli = tempfile::NamedTempFile::new().unwrap();
-        let previous = AgentSpec {
+        let previous = record(AgentSpec {
             name: "codex-1".into(),
             runtime: "codex".into(),
             command: vec!["codex".into(), "--unknown-flag".into(), "secret".into()],
             workdir: Some("/work/app".into()),
             ..Default::default()
-        };
+        });
         assert!(plan_codex_reconnect(&previous, THREAD, Path::new("codex"), cli.path()).is_err());
     }
 }

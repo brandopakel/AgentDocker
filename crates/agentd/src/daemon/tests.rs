@@ -77,7 +77,7 @@ mod terminal_reconnect {
 
     fn reserve(old: &AgentRecord, pid: u32, session: &str) -> Request {
         let mut launch = agentdocker_host::provider_input::reconnect_claude(
-            &old.spec,
+            old,
             session,
             std::path::Path::new("/bin/echo"),
             std::path::Path::new("/bin/echo"),
@@ -19703,7 +19703,7 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
 
     let codex_relaunch_spec = || {
         agentdocker_host::provider_input::reconnect_codex(
-            &lock(&daemon.state).registry.get(&codex.id).unwrap().spec,
+            lock(&daemon.state).registry.get(&codex.id).unwrap(),
             codex_uuid,
             std::path::Path::new("/opt/codex"),
             &stub,
@@ -19839,7 +19839,7 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
         let _ = state.registry.insert(dup_record.clone());
     }
     let dup_relaunch = agentdocker_host::provider_input::reconnect_codex(
-        &dup_record.spec,
+        &dup_record,
         codex_uuid,
         std::path::Path::new("/opt/codex"),
         &stub,
@@ -19971,7 +19971,7 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
     }
     let agy_relaunch_base = || {
         agentdocker_host::provider_input::reconnect_antigravity(
-            &lock(&daemon.state).registry.get(&agy.id).unwrap().spec,
+            lock(&daemon.state).registry.get(&agy.id).unwrap(),
             "conv-after-clear",
             std::path::Path::new("/opt/agy"),
             &stub,
