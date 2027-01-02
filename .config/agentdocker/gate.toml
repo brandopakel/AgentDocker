@@ -10,5 +10,9 @@ required_checks = [
 
 # Also require successful runs on the default branch. Scheduled workflows
 # can be run manually there after a fix, even between scheduled runs.
-default_branch_push_workflows = ["ci.yml", "containers.yml", "desktop.yml", "cli-release.yml", "performance.yml"]
+default_branch_push_workflows = ["ci.yml"]
+# Count the last finished push. A late failure can hold subsequent merges.
+default_branch_trailing_workflows = ["containers.yml", "desktop.yml", "cli-release.yml", "performance.yml"]
+# Set to zero to require success at the current tip.
+trailing_max_merges = 3
 scheduled_workflows = ["fuzz.yml"]

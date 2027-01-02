@@ -1920,20 +1920,37 @@ Current behaviour that the sections above do not already state, by area.
   push runs at the tip. Each workflow in `default_branch_push_workflows`
   must also succeed as a whole there. For each file in `scheduled_workflows`
   the newest scheduled or manually dispatched run on that branch counts,
-  even on an earlier commit. Both optional lists take literal workflow
-  filenames such as `ci.yml`, up to 16 distinct files each. A different
+  even on an earlier commit. This rule for fuzz is unchanged. A different
   base gets `target=unconfigured` and still supplies the head policy.
+
+  Each workflow listed in `default_branch_trailing_workflows` is read at
+  its latest finished push run on the default branch, even while a newer
+  run is still going. A failed or cancelled run holds every merge until a
+  later run succeeds or the run is named in a repair. When no finished run
+  can be read, the merge waits. A successful run may be at most
+  `trailing_max_merges` merges behind the tip. The default is three merges,
+  and zero means the run must be at the tip. A failure in one of these
+  workflows can therefore surface after later changes have merged. From
+  then every merge is held until it is fixed.
+
+  [This repository's gate.toml](../.config/agentdocker/gate.toml) lists
+  Container protocol, Performance, CLI release archives and Native desktop
+  as trailing workflows. The three optional lists take literal workflow
+  filenames such as `ci.yml`, up to 16 distinct files each. A workflow
+  cannot be both a tip requirement and a trailing workflow.
 
   The first applicable word wins in this order — `failed`, `cancelled`,
   `unknown`, `missing`, `pending`, `green`. Read every item below the
   second line or in `--json` under `target.items`. Each gives its reason
-  and, when available, the workflow, run ID, attempt and commit. A rerun
-  in progress holds the merge. If the branch moves, ask again.
+  and, when available, the workflow, run ID, attempt and commit. During
+  a retry of a trailing workflow the previous finished attempt counts.
+  Other required reruns in progress hold the merge. If the branch moves,
+  ask again.
 
   For a pull request that fixes the failure, use
   `agentdocker gate <PR> --repair <run-id>[,<run-id>…]`. Name exactly the
   finished failed or cancelled **workflow runs**, using their run IDs.
-  An unfinished, missing or unreadable item always holds. The head must be
+  A pending, missing or unreadable target item always holds. The head must be
   approved with green CI and zero open threads. Repairs use the current PR
   head and cannot take `--head`. The line keeps the target result and adds
   `repair=…`. After fixing a scheduled workflow, run it on the default

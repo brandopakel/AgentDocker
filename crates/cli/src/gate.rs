@@ -3209,6 +3209,7 @@ extra = true"#,
         // A repair changes only the decision about target health.
         let broken = agentdocker_core::target::WorkflowRun {
             id: 41,
+            run_number: 11,
             run_attempt: 1,
             path: ".github/workflows/build.yml".into(),
             event: "push".into(),
