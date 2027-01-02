@@ -1350,6 +1350,26 @@ installs such an app only with `--local-preview`.
 
 ## Keyboard and terminal
 
+- Every interactive control in the window (buttons, icon buttons, clickable
+  rows, clickable chips, links, switches, menu items and text fields) shows
+  what it will do before you click and while you press:
+  - **Hover**: pointing at any control that acts changes its surface within
+    one frame and turns the pointer into a pointing hand (or text cursor over
+    an editable field); non-interactive labels and disabled controls do
+    neither.
+  - **Pressed and in-control feedback**: pressing a control holds a deeper
+    pressed look while the mouse button stays down. Actions that take time
+    confirm themselves in the control itself, not only in the footer toast:
+    copying changes the control's label or icon to **Copied** briefly before
+    resetting, sending shows **Sending…** (and swaps the composer send arrow
+    to a busy mark), and pausing shows **Pausing…** (and a busy mark on the
+    header pause control) until the daemon answers. Accessible names update
+    with those words.
+  - **Keyboard focus and disabled**: Tab and Shift-Tab move a 2-point inset
+    focus edge that is distinct from hover; disabled controls read dimmed,
+    keep the default pointer and never react under the mouse. Reduced motion
+    changes how transitions arrive, never whether hover, press, focus or
+    in-control confirmation shows.
 - Tab and Shift-Tab move between controls; Enter/Space activate a focused
   button, once, and not when a field before it already took the key. One
   control has the focus at a time.

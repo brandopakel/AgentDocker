@@ -9,7 +9,7 @@
 //! pull to Done, the median time in Review, and each holder's own.
 use super::chip::{Chip, Tone};
 use super::icons::{Icon, icon};
-use super::style::{Colors, alpha, identity, mix};
+use super::style::{Colors, identity, mix};
 use super::view::{count_chip, dot, first_line, said, tip};
 use super::*;
 use crate::controls::{
@@ -1280,33 +1280,22 @@ impl App {
             .drag_target
             .as_ref()
             .is_some_and(|(l, before)| *l == lane.slug && before.as_ref() == Some(&id));
-        let face = container(head).style(move |_| {
-            let fill = if open {
-                c.accent_soft
-            } else if dragged {
-                alpha(c.raised, 0.5)
-            } else {
-                c.ground
-            };
-            container::Style::default().background(fill)
-        });
         // Pressed, the card is picked up; let go where it was, it opens.
         let message = Message::TaskOpen(id.clone());
-        let pointer = mouse_area(tip(face, hover, c))
+        let pointer = mouse_area(tip(head, hover, c))
             .on_press(Message::DragStart(id.clone()))
             .on_enter(Message::DragOver(lane.slug.clone(), Some(id.clone())))
             .on_exit(Message::DragLeave(lane.slug.clone(), Some(id.clone())))
             .interaction(iced::mouse::Interaction::Pointer);
-        let control: Element<'_, Message> = crate::controls::Control {
-            content: pointer.into(),
-            semantic: crate::accessibility::Semantic::button(
-                format!("task-{id}"),
-                label,
-                Some(message),
-            ),
-            button: true,
-        }
-        .into();
+        let control = crate::controls::pressable_row(
+            format!("task-{id}"),
+            label,
+            pointer,
+            Some(message),
+            open,
+            dragged,
+            crate::control_state::ControlKind::Row(crate::control_state::RowSurface::BoardCard),
+        );
         // Keep the insertion mark out of layout. Moving a row under
         // the pointer can otherwise make the target oscillate.
         let control: Element<'_, Message> = iced::widget::stack![
@@ -2187,13 +2176,17 @@ impl App {
                         Some(Message::LinkOpen(index)),
                     ),
                     Space::new().width(Fill),
-                    icon_button(
-                        format!("card-link-copy-{index}"),
-                        "Copy".into(),
-                        Icon::Copy,
-                        c.faint,
-                        Some(Message::LinkCopy(index)),
-                    ),
+                    {
+                        let copy_id = format!("card-link-copy-{index}");
+                        let copied = self.is_copied(&copy_id);
+                        icon_button(
+                            copy_id,
+                            if copied { "Copied" } else { "Copy" }.into(),
+                            if copied { Icon::Check } else { Icon::Copy },
+                            if copied { c.green } else { c.faint },
+                            Some(Message::LinkCopy(index)),
+                        )
+                    },
                     icon_button(
                         format!("card-link-remove-{index}"),
                         "Remove".into(),

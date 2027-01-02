@@ -12,6 +12,7 @@ mod catalog;
 mod client;
 mod clock;
 mod color;
+mod control_state;
 mod controls;
 mod desktop;
 mod dock;

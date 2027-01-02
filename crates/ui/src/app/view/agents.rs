@@ -206,15 +206,14 @@ impl App {
         );
         let hover = chip.detail.clone().unwrap_or_else(|| chip.words.clone());
         let flap = tip(
-            crate::controls::Control {
-                content: Element::new(board::Flap { player, colors: c }),
-                semantic: crate::accessibility::Semantic {
+            crate::controls::passive(
+                Element::new(board::Flap { player, colors: c }),
+                crate::accessibility::Semantic {
                     role: accesskit::Role::Label,
                     value: chip.detail,
                     ..crate::accessibility::Semantic::button(chip.id, chip.words, None)
                 },
-                button: false,
-            },
+            ),
             hover,
             c,
         );
@@ -332,10 +331,15 @@ impl App {
             ));
         }
         if let Some(command) = decision.command(&agent.spec.runtime) {
+            let copy_id = format!("reconnect-copy-row-{id}");
+            let copied = self.is_copied(&copy_id);
             return Some(action(
-                format!("reconnect-copy-row-{id}"),
-                "Copy command",
-                Some(Message::CopyGuidance(command)),
+                copy_id.clone(),
+                if copied { "Copied" } else { "Copy command" },
+                Some(Message::CopyFrom {
+                    control_id: copy_id,
+                    text: command,
+                }),
                 false,
             ));
         }

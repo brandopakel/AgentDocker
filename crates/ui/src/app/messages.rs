@@ -1136,15 +1136,21 @@ impl App {
         // The footer is the one send action. Enter sends, as it does
         // everywhere people type to each other; the arrow is the same
         // action for the pointer.
-        let send = custom_sized(
+        let send = crate::controls::primary_icon(
             format!("send-{key}"),
             if sending { "Sending…" } else { "Send" },
-            container(icon(Icon::ArrowUp, c.on_primary, 14.0)).center(16),
+            container(icon(
+                if sending {
+                    Icon::Hourglass
+                } else {
+                    Icon::ArrowUp
+                },
+                c.on_primary,
+                14.0,
+            ))
+            .center(16),
             submit.clone(),
-            false,
-            Kind::Primary,
             [6, 6],
-            iced::Length::Shrink,
         );
         let footer = container(
             row![Space::new().width(Fill), send]

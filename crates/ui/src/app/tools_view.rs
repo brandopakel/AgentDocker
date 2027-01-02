@@ -23,9 +23,6 @@ use iced::{
     widget::{Space, column, container, row, scrollable, text},
 };
 
-type ButtonStyle = iced::widget::button::Style;
-type ButtonStatus = iced::widget::button::Status;
-
 /// A string field of a CLI report, or "unknown".
 fn field(json: &serde_json::Value, key: &str) -> String {
     json[key].as_str().unwrap_or("unknown").to_owned()
@@ -162,36 +159,7 @@ fn field_row<'a>(
         .into()
 }
 
-/// A focusable, labelled control with a style of its own, for the few
-/// controls the shared ladder does not draw: a switch, a stepper's halves,
-/// a palette swatch. Same keyboard and accessibility behaviour as every
-/// other button.
-fn bare<'a>(
-    id: impl Into<String>,
-    label: impl Into<String>,
-    content: impl Into<Element<'a, Message>>,
-    message: Option<Message>,
-    pad: impl Into<Padding>,
-    size: iced::Size<Length>,
-    style: impl Fn(&iced::Theme, ButtonStatus) -> ButtonStyle + 'a,
-) -> Element<'a, Message> {
-    let (id, label) = (id.into(), label.into());
-    let button = iced::widget::button(content)
-        .padding(pad)
-        .width(size.width)
-        .height(size.height)
-        .on_press_maybe(message.clone())
-        .style(style);
-    crate::controls::Control {
-        content: button.into(),
-        semantic: crate::accessibility::Semantic::button(id, label, message),
-        button: true,
-    }
-    .into()
-}
-
-/// An on/off switch: a 36 × 20 track, accent when on, with a white thumb
-/// at the end that is on. The spoken label says the state in words.
+/// An on/off switch routed through the shared five-state control table.
 fn switch<'a>(
     id: impl Into<String>,
     label: impl Into<String>,
@@ -199,56 +167,7 @@ fn switch<'a>(
     message: Option<Message>,
     c: Colors,
 ) -> Element<'a, Message> {
-    let off_track = if c.dark {
-        c.line_strong
-    } else {
-        mix(c.line_strong, c.muted, 0.25)
-    };
-    let thumb_fill = if on || !c.dark {
-        iced::Color::WHITE
-    } else {
-        mix(c.muted, c.text, 0.25)
-    };
-    let enabled = message.is_some();
-    let thumb = container(Space::new().width(16).height(16)).style(move |_| {
-        c.dot(if enabled {
-            thumb_fill
-        } else {
-            alpha(thumb_fill, 0.7)
-        })
-    });
-    let lane: Element<'a, Message> = if on {
-        row![Space::new().width(Fill), thumb].into()
-    } else {
-        row![thumb, Space::new().width(Fill)].into()
-    };
-    bare(
-        id,
-        label,
-        lane,
-        message,
-        2,
-        iced::Size::new(Length::Fixed(36.0), Length::Fixed(20.0)),
-        move |_, status| {
-            let base = if on { c.accent } else { off_track };
-            let track = match status {
-                ButtonStatus::Hovered | ButtonStatus::Pressed if on => c.accent_hover,
-                ButtonStatus::Hovered | ButtonStatus::Pressed => mix(off_track, c.text, 0.10),
-                ButtonStatus::Disabled => alpha(base, 0.45),
-                ButtonStatus::Active => base,
-            };
-            ButtonStyle {
-                background: Some(track.into()),
-                text_color: c.text,
-                border: Border {
-                    radius: 10.0.into(),
-                    ..Default::default()
-                },
-                shadow: Default::default(),
-                snap: true,
-            }
-        },
-    )
+    crate::controls::switch(id, label, on, message, c)
 }
 
 /// A number with a step down and a step up in one bordered control:
@@ -260,43 +179,10 @@ fn stepper<'a>(
     up: (&'static str, &'static str, Option<Message>),
     c: Colors,
 ) -> Element<'a, Message> {
-    let half = |(id, label, message): (&'static str, &'static str, Option<Message>),
-                glyph: &'static str,
-                left: bool| {
-        bare(
-            id,
-            label,
-            text(glyph).size(16).font(UI).center().width(Fill),
-            message,
-            [5, 0],
-            iced::Size::new(Length::Fixed(32.0), Length::Fixed(30.0)),
-            move |_, status| {
-                let radius = RADIUS_SM - 1.0;
-                ButtonStyle {
-                    background: match status {
-                        ButtonStatus::Hovered => Some(alpha(c.text, 0.06).into()),
-                        ButtonStatus::Pressed => Some(alpha(c.text, 0.10).into()),
-                        _ => None,
-                    },
-                    text_color: if status == ButtonStatus::Disabled {
-                        alpha(c.muted, 0.4)
-                    } else {
-                        c.text
-                    },
-                    border: Border {
-                        radius: if left {
-                            iced::border::left(radius)
-                        } else {
-                            iced::border::right(radius)
-                        },
-                        ..Default::default()
-                    },
-                    shadow: Default::default(),
-                    snap: true,
-                }
-            },
-        )
-    };
+    let half =
+        |(id, label, message): (&'static str, &'static str, Option<Message>),
+         glyph: &'static str,
+         left: bool| { crate::controls::stepper_button(id, label, glyph, message, left) };
     container(
         row![
             half(down, "−", true),
@@ -1871,30 +1757,12 @@ impl App {
             },
             ..Default::default()
         });
-        let ring = bare(
+        let ring = crate::controls::palette_swatch(
             format!("palette-{}", palette.name),
             palette.name,
             preview,
             Some(Message::Palette(palette.name.into())),
-            2,
-            iced::Size::new(Length::Shrink, Length::Shrink),
-            move |_, status| ButtonStyle {
-                background: None,
-                text_color: c.text,
-                border: Border {
-                    color: if selected {
-                        c.accent
-                    } else if matches!(status, ButtonStatus::Hovered | ButtonStatus::Pressed) {
-                        c.line_strong
-                    } else {
-                        iced::Color::TRANSPARENT
-                    },
-                    width: 2.0,
-                    radius: (RADIUS_SM + 4.0).into(),
-                },
-                shadow: Default::default(),
-                snap: true,
-            },
+            selected,
         );
         column![
             ring,

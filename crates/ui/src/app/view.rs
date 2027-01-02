@@ -241,15 +241,13 @@ pub(super) fn said<'a>(
     words: impl Into<String>,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    crate::controls::Control {
-        content: content.into(),
-        semantic: crate::accessibility::Semantic {
+    crate::controls::passive(
+        content,
+        crate::accessibility::Semantic {
             role: accesskit::Role::Label,
             ..crate::accessibility::Semantic::button(id.into(), words.into(), None)
         },
-        button: false,
-    }
-    .into()
+    )
 }
 
 /// A failure in one line: the amber mark and the first line of the
@@ -546,14 +544,27 @@ pub(super) fn pull_request_button<'a>(
     pull: &crate::pull_request::PullRequest,
     c: Colors,
 ) -> Element<'a, Message> {
-    let control = custom(
+    let chip = pull_request_look(pull);
+    let (_, ink) = c.chip(chip.tone);
+    let mut content = row![].spacing(4).align_y(Center);
+    if let Some(glyph) = chip.icon {
+        content = content.push(icon(glyph, ink, 10.0));
+    }
+    content = content.push(
+        text(chip.words)
+            .size(11)
+            .line_height(iced::Pixels(14.0))
+            .font(style::UI)
+            .wrapping(iced::widget::text::Wrapping::None),
+    );
+    let control = crate::controls::action_chip(
         id,
         pull.spoken(),
-        pull_request_look(pull).look(c),
+        container(content)
+            .height(super::chip::HEIGHT)
+            .align_y(iced::alignment::Vertical::Center),
         Some(Message::OpenPullRequest(pull.url.clone())),
-        false,
-        Kind::Inline,
-        [0, 0],
+        chip.tone,
     );
     match &pull.target_hold {
         Some(reason) => tip(control, reason.clone(), c),
@@ -847,9 +858,9 @@ pub(super) fn team_chip<'a>(agent: &AgentRecord, c: Colors) -> Option<Element<'a
     .height(super::chip::HEIGHT)
     .align_y(iced::alignment::Vertical::Center)
     .style(move |_| c.pill(wash, ink));
-    let control: Element<'a, Message> = crate::controls::Control {
-        content: look.into(),
-        semantic: crate::accessibility::Semantic {
+    let control = crate::controls::passive(
+        look,
+        crate::accessibility::Semantic {
             role: accesskit::Role::Label,
             value: Some(detail.clone()),
             ..crate::accessibility::Semantic::button(
@@ -858,9 +869,7 @@ pub(super) fn team_chip<'a>(agent: &AgentRecord, c: Colors) -> Option<Element<'a
                 None,
             )
         },
-        button: false,
-    }
-    .into();
+    );
     Some(tip(control, detail, c))
 }
 
@@ -2582,14 +2591,27 @@ impl App {
         Some(tip(
             custom(
                 "pause-project",
-                "Pause…",
-                container(icon(Icon::Pause, c.muted, 14.0)).center(18),
+                if sending { "Pausing…" } else { "Pause…" },
+                container(icon(
+                    if sending {
+                        Icon::Hourglass
+                    } else {
+                        Icon::Pause
+                    },
+                    c.muted,
+                    14.0,
+                ))
+                .center(18),
                 (connected && !sending).then_some(Message::PauseStart(root)),
                 false,
                 Kind::Ghost,
                 [7, 8],
             ),
-            "Pause agents",
+            if sending {
+                "Pausing…"
+            } else {
+                "Pause agents"
+            },
             c,
         ))
     }
@@ -3560,6 +3582,12 @@ impl App {
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .into()
             };
+            let session_copied = self.is_copied("copy-session-id");
+            let session_copy_label = if session_copied {
+                "Copied"
+            } else {
+                "Copy session ID"
+            };
             let mut facts: Vec<(String, Element<'_, Message>)> = vec![(
                 "Session".to_owned(),
                 row![
@@ -3567,15 +3595,30 @@ impl App {
                         .size(12)
                         .font(style::MONO)
                         .width(Fill),
-                    crate::controls::custom_sized(
-                        "copy-session-id",
-                        "Copy session ID",
-                        icon(Icon::Copy, c.muted, 12.0),
-                        Some(Message::CopyGuidance(agent.id.to_string())),
-                        false,
-                        Kind::Ghost,
-                        [3, 6],
-                        iced::Length::Shrink,
+                    tip(
+                        crate::controls::custom_sized(
+                            "copy-session-id",
+                            session_copy_label,
+                            icon(
+                                if session_copied {
+                                    Icon::Check
+                                } else {
+                                    Icon::Copy
+                                },
+                                if session_copied { c.green } else { c.muted },
+                                12.0,
+                            ),
+                            Some(Message::CopyFrom {
+                                control_id: "copy-session-id".into(),
+                                text: agent.id.to_string(),
+                            }),
+                            false,
+                            Kind::Ghost,
+                            [3, 6],
+                            iced::Length::Shrink,
+                        ),
+                        session_copy_label,
+                        c,
                     ),
                 ]
                 .align_y(Center)
@@ -3687,7 +3730,7 @@ impl App {
     /// The launch dialog: which tool, a name and its arguments, then
     /// Cancel and Launch at the foot. Each tool is a row with its binary,
     /// the chosen one marked like a selected radio.
-    fn launch_view(&self, c: Colors) -> Element<'_, Message> {
+    pub(super) fn launch_view(&self, c: Colors) -> Element<'_, Message> {
         // Start from what the agent should do: the prompt first, the tool
         // as a chip under it, the switches as one row of their own labels,
         // everything else behind More options. No title: the button names

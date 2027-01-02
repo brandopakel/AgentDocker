@@ -1539,6 +1539,35 @@ impl App {
         self.status_at = Instant::now();
     }
 
+    /// How long a copy button keeps its in-control `"Copied"` confirmation
+    /// before its one-shot timer resets it.
+    pub(super) const COPIED_FEEDBACK_MS: u64 = 1800;
+
+    /// Whether the control with `control_id` is currently showing its
+    /// in-control `"Copied"` confirmation.
+    pub(super) fn is_copied(&self, control_id: &str) -> bool {
+        self.shell
+            .copied
+            .as_ref()
+            .is_some_and(|(id, _)| id == control_id)
+    }
+
+    /// Record that `control_id` just copied to the clipboard and arm a single
+    /// generation-numbered one-shot timer to clear it (zero polling; a newer
+    /// copy supersedes any earlier timer).
+    pub(super) fn mark_copied(&mut self, control_id: impl Into<String>) -> iced::Task<Message> {
+        self.shell.copied_seq = self.shell.copied_seq.wrapping_add(1);
+        let seq = self.shell.copied_seq;
+        self.shell.copied = Some((control_id.into(), seq));
+        iced::Task::perform(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(Self::COPIED_FEEDBACK_MS))
+                    .await;
+            },
+            move |()| Message::ClearCopied(seq),
+        )
+    }
+
     /// Take everything the threads sent since the last frame.
     fn drain(&mut self) {
         self.secrets.expire(Utc::now());

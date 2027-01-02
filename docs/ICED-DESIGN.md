@@ -264,6 +264,41 @@ names a state, and motion shows a change or continuing work.
   The keyboard focus ring is a 2-point accent edge drawn inside the control.
   Every kind is the same keyboard-focusable, AccessKit-labelled control; a
   custom-content button still carries a spoken label.
+- **One five-state interaction table** (`control_state::look`, used by the
+  Iced window through `controls.rs` / `controls/composer.rs` and by
+  AgentDocker's dock alike) defines the five looks (`Rest`, `Hover`,
+  `Pressed`, `Focused`, `Disabled`) and platform-neutral cursor (`Default`,
+  `Pointer`, `Text`) for all nine control families. No screen or dock
+  renderer invents its own look outside this table; exact mix ratios live in
+  `control_state::look`.
+
+  | Control family | Rest | Hover | Pressed | Keyboard focus | Disabled |
+  | --- | --- | --- | --- | --- | --- |
+  | Button (`Primary`, `Secondary`, `Ghost`, `Danger`, `Segment`, `Tab`) | Primary filled ink (`primary` / `on_primary`), Secondary hairline, Ghost muted, Danger red, Segment card thumb when selected, Tab header pair | Ink wash over surface (`primary_hover`, deepened Danger, or shifted Tab fill); pointing-hand cursor | Deeper ink wash or primary/danger step while mouse button is down | 2-point inset contrasting accent edge (never hover's wash) | Lowered ink and dropped wash, default cursor, no hover change |
+  | Icon button (`Standard`, `Header`, `Rail`, `Primary`, `Stepper`) | Transparent (or `primary` for composer Send) with surface-matched ink | Surface ink wash and full ink; pointing-hand cursor | Deeper wash while held | 2-point inset accent edge (contrast-adjusted on the black header) | Lowered ink, no wash, default cursor |
+  | Row (`Quiet`, `Nav`, `BoardCard`, `Choice`, `SearchTrigger`) | Ground or transparent (neutral `raised` wash when selected, never accent; `Choice` bordered) | Ink wash over surface; pointing-hand cursor | Deeper wash while held | 2-point inset accent edge | Lowered ink, default cursor, inert under pointer |
+  | Avatar (clickable) | Card disc with neutral, role or amber ring | Ink-tinted disc fill and highlighted ring; pointing-hand cursor | Deeper fill and stronger ring while held | 2-point inset accent edge | Lowered ink and border, default cursor |
+  | Action chip (`Toned`, `Swatch`) | Toned state wash with hairline (or swatch preview ringed in accent when selected) | Deepened wash and stronger hairline; pointing-hand cursor | Deepest wash and edge while held | 2-point inset accent edge | Lowered ink and wash, default cursor |
+  | Link | Transparent with text ink | Ink wash and full ink; pointing-hand cursor | Deeper wash while held | 2-point inset accent edge | Lowered ink, default cursor |
+  | Switch (`on` / `off`) | Accent track (`on`) or muted track (`off`) with contrasting thumb | `accent_hover` (`on`) or ink-shifted track (`off`); pointing-hand cursor | Deeper track press distinct from hover | 2-point inset contrasting edge | Lowered track and thumb opacity, default cursor |
+  | Menu item (ordinary, selected, `Destructive`) | Transparent, reversed ink when selected, red when destructive | Ink wash, red wash, or shifted selected fill; pointing-hand cursor | Deeper wash or selected press | 2-point inset accent edge | Lowered ink, default cursor |
+  | Text field (`input`, `secret_input`, `composer`, `markdown_editor`, `bare_input`) | Card fill, `line_strong` 1-point hairline (or transparent when bare) | Stronger border or subtle bare wash; text cursor | Pressed fill and edge until focused | 2-point inset accent edge | Raised fill, quiet `line` border, muted value, default cursor |
+
+  Controls never shift size by a pixel between states, introduce no new
+  colours or large shadows, and hold WCAG contrast across light, dark and
+  every accent exposed by `Colors::accents` (≥4.5:1 ink on active states
+  `Rest`, `Hover`, `Pressed` and `Focused`, and ≥3:1 for the focus ring;
+  `Disabled` controls use dimmed ink and are exempt from the 4.5:1 text
+  requirement per WCAG). Reduced motion changes how a transition arrives,
+  never whether a state shows. Actions that take time confirm themselves in
+  the control itself (**Copied** with a generation-numbered 1.8 s one-shot
+  timer and check mark, **Sending…** with a busy mark on composer Send,
+  **Pausing…** while pausing). An automated gate walker discovers every
+  control from `accessibility::Collect` across the window's screens and fails
+  if any acting control lacks distinct Hover, Pressed or Focused visuals or
+  the right cursor, or if any disabled control or standalone label reacts to
+  the pointer; a source backstop prevents raw Iced buttons, inputs or editors
+  outside `crates/ui/src/controls*`.
 - **Menus float.** `controls::popover` lays out its anchor where it stands
   and, while the application says it is open, places its popup as an
   overlay under the anchor (above it when there is no room), aligned to the
