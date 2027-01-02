@@ -1501,6 +1501,27 @@ impl AgentRecord {
             .filter(|model| !model.is_empty() && crate::model_choice::plain_choice(model))
     }
 
+    /// Any raw non-empty model string recorded for `session` (its report for
+    /// `session` or its launch `spec.model`) that failed `plain_choice`, used
+    /// only so reconnect can surface a one-time notice instead of silently
+    /// ignoring an unmappable value when `effective_model_for(session)` is `None`.
+    pub fn unvalidated_model_for(&self, session: &str) -> Option<&str> {
+        if !session.is_empty()
+            && let Some(reported) = self.reported_model.as_ref()
+            && reported.session == session
+        {
+            let trimmed = reported.model.trim();
+            if !trimmed.is_empty() && !crate::model_choice::plain_choice(trimmed) {
+                return Some(trimmed);
+            }
+        }
+        self.spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && !crate::model_choice::plain_choice(model))
+    }
+
     /// The model this session is running, shared by `ps`, the app's Agents
     /// view, and reconnect: the current conversation's reported model when one
     /// is known, the model named at launch when none has been reported, and

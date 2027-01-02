@@ -602,6 +602,8 @@ fn reconnect_cli_restores_each_sessions_reported_model_in_either_order_across_ru
     std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
     let fake_agy_str = fake_agy.to_string_lossy().into_owned();
 
+    let empty_claude_cfg = root.path().join("empty-claude-cfg");
+    let empty_claude_cfg_str = empty_claude_cfg.to_string_lossy().into_owned();
     let make = |name: &str,
                 runtime: &str,
                 command: Vec<String>,
@@ -618,6 +620,10 @@ fn reconnect_cli_restores_each_sessions_reported_model_in_either_order_across_ru
             tty: runtime == "claude-code",
             ..Default::default()
         };
+        if runtime == "claude-code" {
+            spec.env
+                .insert("CLAUDE_CONFIG_DIR".into(), empty_claude_cfg_str.clone());
+        }
         spec.labels.insert("session_id".into(), session.into());
         let mut rec = AgentRecord::new(spec, false, now - chrono::Duration::minutes(10));
         rec.project = Some(project.clone());
@@ -819,4 +825,78 @@ fn reconnect_cli_restores_each_sessions_reported_model_in_either_order_across_ru
             assert!(cmd.windows(2).any(|w| w == ["-c", expected_kv.as_str()]));
         }
     }
+
+    // 4. Claude `[1m]` context window from `settings.json` is preserved when
+    //    the transcript hook reports the bare id, and an unmapped reported
+    //    model prints the actionable default-fallback notice on stderr.
+    let claude_cfg = root.path().join("claude-1m-cfg");
+    std::fs::create_dir_all(&claude_cfg).unwrap();
+    std::fs::write(
+        claude_cfg.join("settings.json"),
+        r#"{"model":"claude-opus-4-6[1m]"}"#,
+    )
+    .unwrap();
+    let mut claude_1m = make(
+        "claude-1m",
+        "claude-code",
+        vec!["recorded-claude".into()],
+        None,
+        "sess-1m",
+        "claude-opus-4-6",
+        ReportSource::ClaudeHook,
+    );
+    claude_1m.spec.env.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        claude_cfg.to_string_lossy().into_owned(),
+    );
+    let claude_unmapped = make(
+        "claude-unmapped",
+        "claude-code",
+        vec!["recorded-claude".into()],
+        None,
+        "sess-unmapped",
+        "<synthetic>",
+        ReportSource::ClaudeHook,
+    );
+    let sock_extra = root.path().join("claude-extra.sock");
+    let worker = serve_many(&sock_extra, vec![claude_1m, claude_unmapped], 4);
+    let out_1m = cli(
+        root.path(),
+        &sock_extra,
+        &["reconnect", "claude-1m", "--detach"],
+    );
+    assert!(
+        out_1m.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_1m.stderr)
+    );
+    let out_unmapped = cli(
+        root.path(),
+        &sock_extra,
+        &["reconnect", "claude-unmapped", "--detach"],
+    );
+    assert!(
+        out_unmapped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_unmapped.stderr)
+    );
+    let unmapped_stderr = String::from_utf8_lossy(&out_unmapped.stderr);
+    assert!(
+        unmapped_stderr.contains("<synthetic>") && unmapped_stderr.contains("current default"),
+        "expected actionable unmapped notice on stderr: {unmapped_stderr}"
+    );
+    let extra_reqs = worker.join().unwrap();
+    assert_eq!(extra_reqs[1]["spec"]["model"], "claude-opus-4-6[1m]");
+    let cmd_1m: Vec<&str> = extra_reqs[1]["spec"]["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        cmd_1m
+            .windows(2)
+            .any(|w| w == ["--model", "claude-opus-4-6[1m]"])
+    );
+    assert_eq!(extra_reqs[3]["spec"]["model"], Value::Null);
 }

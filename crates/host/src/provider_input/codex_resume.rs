@@ -2,8 +2,10 @@
 //! **Reconnect here**, keeping saved options (including `--yolo` as
 //! `-c approval_policy="never" -c sandbox_mode="danger-full-access"`) without
 //! replaying prompts or secrets.
-use super::{CODEX_INPUT_ENV, codex_arguments, log_unmapped_reconnect_model_once};
-use agentdocker_core::model_choice::{ReconnectModel, reconnect_model};
+use super::{CODEX_INPUT_ENV, codex_arguments};
+use agentdocker_core::model_choice::{
+    ReconnectModel, reconnect_model, unmapped_reconnect_model_notice,
+};
 use agentdocker_core::{AgentRecord, AgentSpec};
 use std::{io, path::Path};
 
@@ -123,6 +125,9 @@ pub struct CodexReconnectPlan {
     /// True when the ended record carried no recorded launch command (external
     /// launch), so provider defaults are used.
     pub used_defaults: bool,
+    /// User-facing notice when a recorded model id could not be mapped to a
+    /// safe CLI flag, so reconnect fell back to existing launch options.
+    pub unmapped_model_notice: Option<String>,
 }
 
 fn codex_config_key_value(key_value: &str) -> Option<(&str, &str)> {
@@ -241,10 +246,11 @@ pub fn plan_codex_reconnect(
     let used_defaults = prev_spec.command.is_empty();
     let raw = recorded_raw_arguments(prev_spec);
     let mapped = reconnect_model("codex", previous, session);
+    let mut unmapped_model_notice = None;
     let active_model = match &mapped {
         ReconnectModel::Apply { model, args } => Some((model.as_str(), args.as_slice())),
         ReconnectModel::Unmapped { model } => {
-            log_unmapped_reconnect_model_once("codex", model);
+            unmapped_model_notice = Some(unmapped_reconnect_model_notice("codex", model));
             None
         }
         ReconnectModel::None => None,
@@ -294,6 +300,7 @@ pub fn plan_codex_reconnect(
         native_options,
         rollout_permission_roots,
         used_defaults,
+        unmapped_model_notice,
     })
 }
 
@@ -511,6 +518,11 @@ mod tests {
         let kept =
             plan_codex_reconnect(&unmapped, THREAD, Path::new("/opt/codex"), cli.path()).unwrap();
         assert_eq!(kept.spec.model, None);
+        assert!(
+            kept.unmapped_model_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("claude-opus-4-6[1m]") && n.contains("current default"))
+        );
         assert_eq!(kept.native_options, ["--enable", "some_feature"]);
     }
 

@@ -5702,12 +5702,15 @@ impl App {
     /// attached) comes back as the error under the button.
     pub(super) fn reconnect(&mut self, id: &str, cli: Result<PathBuf, String>) {
         if self.link.is_up() && !self.shell.starting() {
-            match self.reconnect_spec(id, cli) {
-                Ok(spec) => {
+            match self.reconnect_plan(id, cli) {
+                Ok((spec, notice)) => {
                     self.shell.start = Some(Starting::Reconnect(id.to_owned()));
                     // A reconnect beginning again clears the reconnect's
                     // alert and no other's.
                     self.shell.alerts.clear(Source::Reconnect);
+                    if let Some(notice) = notice {
+                        self.say(notice);
+                    }
                     self.send(Cmd::Resume(id.to_owned(), Box::new(spec)));
                 }
                 Err(error) => self.shell.alerts.raise(Source::Reconnect, error),
@@ -5717,11 +5720,20 @@ impl App {
 
     /// The launch that reconnects an ended Claude Code, Codex, or Antigravity
     /// CLI session under its own record, id, roles, cards, and queue.
+    #[cfg(test)]
     pub(super) fn reconnect_spec(
         &self,
         id: &str,
         cli: Result<PathBuf, String>,
     ) -> Result<agentdocker_core::AgentSpec, String> {
+        self.reconnect_plan(id, cli).map(|(spec, _)| spec)
+    }
+
+    fn reconnect_plan(
+        &self,
+        id: &str,
+        cli: Result<PathBuf, String>,
+    ) -> Result<(agentdocker_core::AgentSpec, Option<String>), String> {
         let agent = self
             .agents
             .iter()
@@ -5750,20 +5762,24 @@ impl App {
                     .map(PathBuf::from)
                     .or_else(|| installed("claude-code"))
                     .ok_or("Claude Code is not installed here")?;
-                agentdocker_host::provider_input::reconnect_claude(agent, session, &program, &cli)
-                    .map_err(|error| {
-                        format!("Cannot reconstruct the Claude session launch: {error}")
-                    })
+                let plan = agentdocker_host::provider_input::plan_claude_reconnect(
+                    agent, session, &program, &cli,
+                )
+                .map_err(|error| {
+                    format!("Cannot reconstruct the Claude session launch: {error}")
+                })?;
+                Ok((plan.spec, plan.unmapped_model_notice))
             }
             "codex" => {
                 let program = agentdocker_host::provider_input::codex_recorded_program(&agent.spec)
                     .map(PathBuf::from)
                     .or_else(|| installed("codex"))
                     .ok_or("Codex is not installed here")?;
-                agentdocker_host::provider_input::reconnect_codex(agent, session, &program, &cli)
-                    .map_err(|error| {
-                        format!("Cannot reconstruct the Codex session launch: {error}")
-                    })
+                let plan = agentdocker_host::provider_input::plan_codex_reconnect(
+                    agent, session, &program, &cli,
+                )
+                .map_err(|error| format!("Cannot reconstruct the Codex session launch: {error}"))?;
+                Ok((plan.spec, plan.unmapped_model_notice))
             }
             "antigravity" => {
                 let program =
@@ -5771,12 +5787,13 @@ impl App {
                         .map(PathBuf::from)
                         .or_else(|| installed("antigravity"))
                         .ok_or("Antigravity CLI is not installed here")?;
-                agentdocker_host::provider_input::reconnect_antigravity(
+                let plan = agentdocker_host::provider_input::plan_antigravity_reconnect(
                     agent, session, &program, &cli,
                 )
                 .map_err(|error| {
                     format!("Cannot reconstruct the Antigravity CLI session launch: {error}")
-                })
+                })?;
+                Ok((plan.spec, plan.unmapped_model_notice))
             }
             other => match agentdocker_core::identity::reconnect_support(other) {
                 agentdocker_core::identity::ReconnectSupport::Unsupported(reason) => Err(reason),
@@ -12816,8 +12833,10 @@ mod tests {
     #[test]
     fn desktop_reconnect_restores_each_sessions_reported_model_across_runtimes() {
         use agentdocker_core::evidence::{ReportSource, ReportedModel};
-        let (mut app, _, _) = app();
+        let (mut app, commands, _) = app();
         let cli = tempfile::NamedTempFile::new().unwrap();
+        let empty_claude_cfg = tempfile::tempdir().unwrap();
+        let empty_claude_cfg_str = empty_claude_cfg.path().to_string_lossy().into_owned();
         let now = Utc::now();
         let codex_uuid = "11111111-1111-4111-8111-111111111111";
 
@@ -12837,6 +12856,8 @@ mod tests {
             };
             if runtime == "claude-code" {
                 spec.tty = true;
+                spec.env
+                    .insert("CLAUDE_CONFIG_DIR".into(), empty_claude_cfg_str.clone());
             }
             let mut rec = AgentRecord::new(spec, false, now);
             rec.id = id.into();
@@ -12915,6 +12936,23 @@ mod tests {
                     .any(|w| w == ["--model", "gemini-4-neon-xhigh"])
             );
         }
+
+        // An unmappable recorded model still reconnects on the tool's default
+        // and surfaces the actionable notice in the desktop status toast.
+        app.link.connected(super::link::Report::Stream);
+        app.agents[0].reported_model.as_mut().unwrap().model = "<synthetic>".into();
+        app.reconnect("ended-claude", Ok(cli.path().into()));
+        assert!(
+            matches!(commands.try_iter().next(), Some(Cmd::Resume(id, _)) if id == "ended-claude"),
+            "unmappable model must still launch reconnect on the tool's default"
+        );
+        assert!(
+            app.status.contains("<synthetic>")
+                && app.status.contains("current default")
+                && app.status.contains("inside the session"),
+            "desktop Reconnect here must surface unmapped-model notice: {}",
+            app.status
+        );
     }
 
     #[test]

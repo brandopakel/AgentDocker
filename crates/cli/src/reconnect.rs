@@ -15,7 +15,7 @@ use agentdocker_core::identity::{
 use agentdocker_core::{AgentRecord, ProjectId, ProjectRef, ProjectSource, Request, Response};
 use agentdocker_host::provider_input::{
     antigravity_recorded_program, codex_recorded_program, plan_antigravity_reconnect,
-    plan_codex_reconnect, reconnect_claude,
+    plan_claude_reconnect, plan_codex_reconnect,
 };
 use agentdocker_host::runtimes::{self, Roots};
 use anyhow::{Context, Result, anyhow, bail};
@@ -302,16 +302,19 @@ async fn reconnect_on(
     let me = std::env::current_exe().context("cannot find this executable")?;
     match record.spec.runtime.as_str() {
         "claude-code" => {
-            let used_defaults = record.spec.command.is_empty();
             let program = resolve_claude_program(&record.spec, options.claude);
-            let spec = reconnect_claude(&record, &session, &program, &me)
+            let plan = plan_claude_reconnect(&record, &session, &program, &me)
                 .context("cannot reconstruct the Claude session launch")?;
             announce();
-            if used_defaults {
+            if plan.used_defaults {
                 eprintln!(
                     "Note: no launch options were recorded for this session; bringing it back with Claude Code's defaults."
                 );
             }
+            if let Some(notice) = &plan.unmapped_model_notice {
+                eprintln!("Note: {notice}");
+            }
+            let spec = plan.spec;
             match mode {
                 ReconnectMode::ForegroundNative => {
                     let mut command = claude_terminal_command(client, &spec);
@@ -337,6 +340,9 @@ async fn reconnect_on(
                 eprintln!(
                     "Note: no launch options were recorded for this session; bringing it back with Codex's defaults."
                 );
+            }
+            if let Some(notice) = &plan.unmapped_model_notice {
+                eprintln!("Note: {notice}");
             }
             match mode {
                 ReconnectMode::ForegroundNative => {
@@ -385,6 +391,9 @@ async fn reconnect_on(
                 eprintln!(
                     "Note: no launch options were recorded for this session; bringing it back with the Antigravity CLI's defaults."
                 );
+            }
+            if let Some(notice) = &plan.unmapped_model_notice {
+                eprintln!("Note: {notice}");
             }
             match mode {
                 ReconnectMode::ForegroundNative => {
@@ -648,7 +657,13 @@ mod tests {
         };
         let previous = AgentRecord::new(previous, false, chrono::Utc::now());
         let me = std::env::current_exe().unwrap();
-        let spec = reconnect_claude(&previous, "selected", Path::new("claude"), &me).unwrap();
+        let spec = agentdocker_host::provider_input::reconnect_claude(
+            &previous,
+            "selected",
+            Path::new("claude"),
+            &me,
+        )
+        .unwrap();
         let cmd = claude_terminal_command(&client, &spec);
         assert_eq!(cmd.get_current_dir(), Some(dir.path()));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
@@ -788,6 +803,8 @@ mod tests {
             .prefix("ad-recon-model-")
             .tempdir_in("/tmp")
             .unwrap();
+        let empty_claude_cfg = root.path().join("empty-claude-cfg");
+        let empty_claude_cfg_str = empty_claude_cfg.to_string_lossy().into_owned();
         let now = chrono::Utc::now();
         let make = |name: &str, sid: &str, model: &str| {
             let mut spec = AgentSpec {
@@ -798,6 +815,8 @@ mod tests {
                 tty: true,
                 ..Default::default()
             };
+            spec.env
+                .insert("CLAUDE_CONFIG_DIR".into(), empty_claude_cfg_str.clone());
             spec.labels.insert("session_id".into(), sid.into());
             let mut rec = AgentRecord::new(spec, false, now);
             rec.status = AgentStatus::Exited { code: Some(0) };

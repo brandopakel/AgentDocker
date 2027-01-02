@@ -121,48 +121,97 @@ pub enum ReconnectModel {
     None,
 }
 
+/// Split a Claude model identifier into `(base, suffix)` when it ends with a
+/// balanced context-window modifier such as `[1m]` (e.g.
+/// `claude-opus-4-6[1m]` -> `("claude-opus-4-6", Some("[1m]"))`).
+pub fn claude_split_context_window(model: &str) -> (&str, Option<&str>) {
+    let trimmed = model.trim();
+    if trimmed.ends_with(']')
+        && balanced_brackets(trimmed)
+        && let Some(open) = trimmed.rfind('[')
+        && open > 0
+    {
+        return (&trimmed[..open], Some(&trimmed[open..]));
+    }
+    (trimmed, None)
+}
+
+/// Whether a Claude launch/settings model base (`candidate_base`, e.g.
+/// `claude-opus-4-6` or alias `opus`) refers to the same base model as a
+/// reported bare model id (`reported_base`, e.g. `claude-opus-4-6`).
+pub fn claude_same_model_base(candidate_base: &str, reported_base: &str) -> bool {
+    let cand = candidate_base.trim().to_ascii_lowercase();
+    let rep = reported_base.trim().to_ascii_lowercase();
+    if cand.is_empty() || rep.is_empty() {
+        return false;
+    }
+    if cand == rep {
+        return true;
+    }
+    if CLAUDE_MODELS.iter().any(|(alias, _)| *alias == cand) {
+        let family_prefix = format!("claude-{cand}-");
+        let family_exact = format!("claude-{cand}");
+        return rep.starts_with(&family_prefix) || rep == family_exact;
+    }
+    false
+}
+
+/// Preserve a Claude `[…]` context-window suffix (such as `[1m]`) on a bare
+/// reported model id when a launch flag, `spec.model`, or Claude settings
+/// candidate carries that suffix for the same base model. If `model` already
+/// carries a `[…]` suffix, or no candidate matches the same base model with a
+/// suffix, returns `model` unchanged.
+pub fn preserve_claude_context_window(model: &str, candidates: &[&str]) -> String {
+    let (base, existing_suffix) = claude_split_context_window(model);
+    if existing_suffix.is_some() {
+        return model.trim().to_owned();
+    }
+    for &candidate in candidates {
+        let (cand_base, Some(suffix)) = claude_split_context_window(candidate) else {
+            continue;
+        };
+        if claude_same_model_base(cand_base, base) {
+            let combined = format!("{base}{suffix}");
+            if reconnect_model_args("claude-code", &combined).is_some() {
+                return combined;
+            }
+        }
+    }
+    base.to_owned()
+}
+
+/// User-facing notice shown once (CLI stderr and desktop status toast) when a
+/// recorded model id does not map to a safe CLI reconnect flag.
+pub fn unmapped_reconnect_model_notice(runtime: &str, model: &str) -> String {
+    let safe_model: String = model.chars().filter(|c| !c.is_control()).take(80).collect();
+    format!(
+        "Recorded {runtime} model `{safe_model}` does not map to a CLI flag; bringing the session back on the tool's current default instead — choose its model inside the session."
+    )
+}
+
 /// Resolve the reconnect model choice for `record` when resuming `session` on
-/// `runtime`. Only a `reported_model` recorded for `session` itself wins over
-/// `spec.model`; a stale report from another conversation falls back to
-/// `spec.model`.
+/// `runtime`, delegating directly to [`crate::AgentRecord::effective_model_for`]
+/// so `ps`, the app, and reconnect never drift on model selection.
 pub fn reconnect_model(
     runtime: &str,
     record: &crate::AgentRecord,
     session: &str,
 ) -> ReconnectModel {
-    if !session.is_empty()
-        && let Some(reported) = record.reported_model.as_ref()
-        && reported.session == session
-    {
-        let raw = reported.model.trim();
-        if !raw.is_empty() {
-            return match reconnect_model_args(runtime, raw) {
-                Some(args) => ReconnectModel::Apply {
-                    model: raw.to_owned(),
-                    args,
-                },
-                None => ReconnectModel::Unmapped {
-                    model: raw.to_owned(),
-                },
+    let Some(chosen) = record.effective_model_for(session) else {
+        if let Some(raw) = record.unvalidated_model_for(session) {
+            return ReconnectModel::Unmapped {
+                model: raw.to_owned(),
             };
         }
-    }
-    let Some(launch) = record
-        .spec
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    else {
         return ReconnectModel::None;
     };
-    match reconnect_model_args(runtime, launch) {
+    match reconnect_model_args(runtime, chosen) {
         Some(args) => ReconnectModel::Apply {
-            model: launch.to_owned(),
+            model: chosen.to_owned(),
             args,
         },
         None => ReconnectModel::Unmapped {
-            model: launch.to_owned(),
+            model: chosen.to_owned(),
         },
     }
 }
@@ -935,13 +984,52 @@ mod tests {
                 args: words(&["--model", "gemini-4-carbon-high"]),
             }
         );
+        // An invalid report beside a valid spec.model matches effective_model_for
+        // (falls back to spec.model rather than drifting).
         rec.reported_model.as_mut().unwrap().session = "conv-2".into();
         rec.reported_model.as_mut().unwrap().model = "Gemini Neon (XHigh)".into();
+        assert_eq!(
+            rec.effective_model_for("conv-2"),
+            Some("gemini-4-carbon-high")
+        );
+        assert_eq!(
+            reconnect_model("antigravity", &rec, "conv-2"),
+            ReconnectModel::Apply {
+                model: "gemini-4-carbon-high".into(),
+                args: words(&["--model", "gemini-4-carbon-high"]),
+            }
+        );
+        // With no valid spec.model, the invalid report yields Unmapped so
+        // reconnect logs once and keeps existing launch options.
+        rec.spec.model = None;
+        assert_eq!(rec.effective_model_for("conv-2"), None);
         assert_eq!(
             reconnect_model("antigravity", &rec, "conv-2"),
             ReconnectModel::Unmapped {
                 model: "Gemini Neon (XHigh)".into(),
             }
         );
+
+        // Claude context-window suffix preservation ([1m]).
+        assert_eq!(
+            preserve_claude_context_window("claude-opus-4-6", &["claude-opus-4-6[1m]"]),
+            "claude-opus-4-6[1m]"
+        );
+        assert_eq!(
+            preserve_claude_context_window("claude-opus-4-6", &["opus[1m]"]),
+            "claude-opus-4-6[1m]"
+        );
+        assert_eq!(
+            preserve_claude_context_window("claude-opus-4-6", &["claude-sonnet-4-6[1m]"]),
+            "claude-opus-4-6"
+        );
+        assert_eq!(
+            preserve_claude_context_window("claude-opus-4-6[1m]", &["claude-opus-4-6"]),
+            "claude-opus-4-6[1m]"
+        );
+        let notice = unmapped_reconnect_model_notice("claude-code", "bad\u{001b}model");
+        assert!(notice.contains("badmodel"));
+        assert!(notice.contains("tool's current default"));
+        assert!(notice.contains("inside the session"));
     }
 }

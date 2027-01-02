@@ -1,8 +1,9 @@
 //! Reconstruct a recorded Antigravity CLI launch for `agentdocker reconnect`
 //! and desktop **Reconnect here** without replaying initial prompts, old
 //! conversation selectors, or session-only `--settings` snapshots.
-use super::log_unmapped_reconnect_model_once;
-use agentdocker_core::model_choice::{ReconnectModel, reconnect_model};
+use agentdocker_core::model_choice::{
+    ReconnectModel, reconnect_model, unmapped_reconnect_model_notice,
+};
 use agentdocker_core::{AgentRecord, AgentSpec};
 use std::{io, path::Path};
 
@@ -229,6 +230,9 @@ pub struct AntigravityReconnectPlan {
     pub allow_agentdocker_tools: bool,
     /// True when the ended record carried no recorded launch command.
     pub used_defaults: bool,
+    /// User-facing notice when a recorded model id could not be mapped to a
+    /// safe CLI flag, so reconnect fell back to existing launch options.
+    pub unmapped_model_notice: Option<String>,
 }
 
 /// Build an Antigravity CLI reconnect plan from `previous`, validating the
@@ -262,10 +266,11 @@ pub fn plan_antigravity_reconnect(
     }
     let used_defaults = prev_spec.command.is_empty();
     let mapped = reconnect_model("antigravity", previous, conversation);
+    let mut unmapped_model_notice = None;
     let active_model = match &mapped {
         ReconnectModel::Apply { model, args } => Some((model.as_str(), args.as_slice())),
         ReconnectModel::Unmapped { model } => {
-            log_unmapped_reconnect_model_once("antigravity", model);
+            unmapped_model_notice = Some(unmapped_reconnect_model_notice("antigravity", model));
             None
         }
         ReconnectModel::None => None,
@@ -319,6 +324,7 @@ pub fn plan_antigravity_reconnect(
         agy_arguments,
         allow_agentdocker_tools: prev_spec.allow_agentdocker_tools,
         used_defaults,
+        unmapped_model_notice,
     })
 }
 
@@ -596,6 +602,11 @@ mod tests {
             plan_antigravity_reconnect(&rec, "conv-unmapped", Path::new("/opt/agy"), cli.path())
                 .unwrap();
         assert_eq!(plan.spec.model, None);
+        assert!(
+            plan.unmapped_model_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Gemini Neon (XHigh)") && n.contains("current default"))
+        );
         assert_eq!(
             plan.agy_arguments,
             ["--mode", "auto", "--conversation", "conv-unmapped"]
