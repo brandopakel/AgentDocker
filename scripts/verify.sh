@@ -532,8 +532,7 @@ case "${1:-check}" in
     step cargo test --locked --workspace --doc
     ;;
   quick)
-    # The short gate for a change on a branch that has already passed
-    # `check` once: documentation checks, formatting, fuzz lockfile,
+    # The short gate for every push: documentation, formatting, fuzz lockfile,
     # selection and the Python suite before any Cargo compile, then strict
     # Clippy, nextest and doctests on the packages the change touches and
     # every package that depends on them (the whole workspace when a file
@@ -552,9 +551,20 @@ case "${1:-check}" in
     fi
     step cargo fmt --all --check
     fuzz_lock_current
-    # What this quick run measures against, as a full commit.
+    # Only package selection can use an earlier green run. Documentation
+    # still covers the whole branch, and the recorded scope names the base used.
     if [ -n "$record_eligible" ]; then
+      args=(quick-base --dir "$campaign_dir" --base "$base")
+      [ -z "$record_by" ] || args+=(--by "$record_by")
+      [ -z "$campaign_socket" ] || args+=(--socket "$campaign_socket")
+      if selected="$(python3 scripts/gate_record.py "${args[@]}")"; then
+        base="$selected"
+      else
+        echo "verify.sh quick: package base $base (gate history unavailable)" >&2
+      fi
       git rev-parse --verify --quiet "$base^{commit}" > "$campaign_dir/base" 2>/dev/null || true
+    else
+      echo "verify.sh quick: package base $base (no local gate record)" >&2
     fi
     # The selection is a checked step of its own: a Git or Cargo failure
     # stops the run, and only a successful empty answer means nothing to test.
