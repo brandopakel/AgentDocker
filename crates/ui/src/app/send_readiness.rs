@@ -324,13 +324,12 @@ impl App {
             c,
         );
         if let Some(command) = decision.command(&agent.spec.runtime) {
+            let copy_id = format!("reconnect-copy-{key}-{}", agent.id);
+            let copied = self.is_copied(&copy_id);
             return Some(
-                column![
-                    command_well(format!("reconnect-copy-{key}-{}", agent.id), command, c),
-                    hint
-                ]
-                .spacing(6)
-                .into(),
+                column![command_well(copy_id, command, copied, c), hint]
+                    .spacing(6)
+                    .into(),
             );
         }
         if decision.fix == Fix::LaunchLive
@@ -358,7 +357,8 @@ impl App {
 /// A command to paste, the way an approval shows one: a prompt mark, the
 /// command whole in the code face on a step of tone, and a copy button
 /// that copies exactly it.
-fn command_well(id: String, command: String, c: Colors) -> Element<'static, Message> {
+fn command_well(id: String, command: String, copied: bool, c: Colors) -> Element<'static, Message> {
+    let tip_words = if copied { "Copied" } else { "Copy command" };
     container(
         row![
             text("$")
@@ -375,16 +375,24 @@ fn command_well(id: String, command: String, c: Colors) -> Element<'static, Mess
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
             tip(
                 custom_sized(
-                    id,
-                    "Copy command",
-                    container(icon(Icon::Copy, c.muted, 14.0)).center(20),
-                    Some(Message::CopyGuidance(command)),
+                    id.clone(),
+                    tip_words,
+                    container(icon(
+                        if copied { Icon::Check } else { Icon::Copy },
+                        if copied { c.green } else { c.muted },
+                        14.0,
+                    ))
+                    .center(20),
+                    Some(Message::CopyFrom {
+                        control_id: id,
+                        text: command,
+                    }),
                     false,
                     Kind::Ghost,
                     [0, 0],
                     iced::Length::Shrink,
                 ),
-                "Copy command",
+                tip_words,
                 c,
             ),
         ]

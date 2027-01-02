@@ -337,16 +337,46 @@ pub struct Control<'a> {
     pub content: Element<'a, Message>,
     pub semantic: Semantic,
     pub button: bool,
+    /// Shared five-state table entry for this interactive control (`None` for
+    /// passive labels and terminals that do not act on click).
+    pub kind: Option<crate::control_state::ControlKind>,
+    /// Whether this control is currently selected among peers.
+    pub selected: bool,
 }
 impl<'a> From<Control<'a>> for Element<'a, Message> {
     fn from(control: Control<'a>) -> Self {
         Self::new(control)
     }
 }
+/// Wrap a non-interactive element (a state chip, count or spoken line) with
+/// native accessibility metadata and no hover, press or focus state.
+pub fn passive<'a>(
+    content: impl Into<Element<'a, Message>>,
+    semantic: Semantic,
+) -> Element<'a, Message> {
+    Control {
+        content: content.into(),
+        semantic,
+        button: false,
+        kind: None,
+        selected: false,
+    }
+    .into()
+}
 impl Control<'_> {
     /// Whether the keyboard can reach it: an enabled button.
     fn focusable(&self) -> bool {
         self.button && self.semantic.action.is_some()
+    }
+    /// Whether this interactive control is currently enabled.
+    fn enabled(&self) -> bool {
+        use accesskit::Role;
+        match self.semantic.role {
+            Role::TextInput | Role::MultilineTextInput | Role::PasswordInput => {
+                self.semantic.change.is_some()
+            }
+            _ => self.button && self.semantic.action.is_some(),
+        }
     }
     /// Whether a press on it moves the focus to it: an enabled button, or
     /// a field that takes typing. A label — a chip, a status, words read
@@ -537,18 +567,46 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Control<'_> {
             viewport,
         );
         if self.focusable() && tree.state.downcast_ref::<Focus>().ringed() {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    border: Border {
-                        color: crate::app::style::alpha(theme.palette().primary, 0.75),
-                        width: 2.0,
-                        radius: crate::app::style::RADIUS_SM.into(),
-                    },
-                    ..Default::default()
-                },
-                iced::Color::TRANSPARENT,
+            let kind = self
+                .kind
+                .unwrap_or(crate::control_state::ControlKind::Button(
+                    crate::control_state::ButtonVariant::Secondary,
+                ));
+            let resolved = crate::control_state::look(
+                crate::app::style::Colors::of(theme),
+                kind,
+                self.selected,
+                crate::control_state::InteractionState::Focused,
             );
+            if let Some(ring) = resolved.focus_ring {
+                let b = layout.bounds();
+                let (bounds, radius) = if ring.inset {
+                    (b, resolved.radius)
+                } else {
+                    let expand = ring.outset_gap + ring.width;
+                    (
+                        Rectangle {
+                            x: b.x - expand,
+                            y: b.y - expand,
+                            width: b.width + expand * 2.0,
+                            height: b.height + expand * 2.0,
+                        },
+                        resolved.radius + expand,
+                    )
+                };
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: Border {
+                            color: ring.color,
+                            width: ring.width,
+                            radius: radius.into(),
+                        },
+                        ..Default::default()
+                    },
+                    iced::Color::TRANSPARENT,
+                );
+            }
         }
     }
     fn mouse_interaction(
@@ -559,6 +617,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Control<'_> {
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
+        if self.kind.is_some() && !self.enabled() {
+            return mouse::Interaction::None;
+        }
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
@@ -618,6 +679,26 @@ pub enum Kind {
     Nav,
 }
 
+impl Kind {
+    /// Map the window's button ladder onto the shared five-state control table.
+    pub const fn control_kind(self) -> crate::control_state::ControlKind {
+        use crate::control_state::{ButtonVariant, ControlKind, RowSurface};
+        match self {
+            Self::Primary => ControlKind::Button(ButtonVariant::Primary),
+            Self::Secondary => ControlKind::Button(ButtonVariant::Secondary),
+            Self::Ghost => ControlKind::Button(ButtonVariant::Ghost),
+            Self::Quiet => ControlKind::Row(RowSurface::Quiet),
+            Self::Inline => ControlKind::Link,
+            Self::More => ControlKind::MenuItem { destructive: false },
+            Self::Tab => ControlKind::Button(ButtonVariant::Tab),
+            Self::Danger => ControlKind::Button(ButtonVariant::Danger),
+            Self::Destructive => ControlKind::MenuItem { destructive: true },
+            Self::Segment => ControlKind::Button(ButtonVariant::Segment),
+            Self::Nav => ControlKind::Row(RowSurface::Nav),
+        }
+    }
+}
+
 /// The height every labelled control shares: a 13-point label on an
 /// 18-point line inside 7 points of padding top and bottom is 32.
 pub const LABEL_LINE: f32 = 18.0;
@@ -635,96 +716,7 @@ fn button_style(
     kind: Kind,
     selected: bool,
 ) -> iced::widget::button::Style {
-    use crate::app::style::{Colors, RADIUS_MD, RADIUS_SM, alpha, mix};
-    use iced::widget::button::Status;
-    let page = Colors::of(theme);
-    let c = if kind == Kind::Nav { page.rail() } else { page };
-    let clear = iced::Color::TRANSPARENT;
-    // Hover and press are washes of the ink over whatever the control
-    // sits on, so one rule reads on the ground, a card and the rail.
-    let wash = |amount: f32| alpha(c.text, amount);
-    let (mut background, mut text, mut border) = match (kind, selected) {
-        (Kind::Primary, _) => (c.primary, c.on_primary, clear),
-        (Kind::Danger, _) => (c.danger, iced::Color::WHITE, clear),
-        (Kind::Destructive, _) => (clear, c.red, clear),
-        (Kind::More, true) => (c.text, c.overlay, clear),
-        (Kind::More, false) => (clear, c.text, clear),
-        (Kind::Tab, _) => {
-            let (fill, ink) = c.tab(selected);
-            (fill, ink, clear)
-        }
-        (Kind::Segment, true) => (
-            if c.dark { c.raised } else { c.card },
-            c.text,
-            if c.dark { c.line_strong } else { c.line },
-        ),
-        (Kind::Segment, false) => (clear, c.muted, clear),
-        (Kind::Nav, true) => (c.raised, c.text, clear),
-        (Kind::Nav, false) => (clear, mix(c.text, c.ground, 0.18), clear),
-        (Kind::Secondary, true) => (c.raised, c.text, c.line_strong),
-        (_, true) => (c.raised, c.text, clear),
-        (Kind::Secondary, false) => (clear, c.text, c.line_strong),
-        (Kind::Ghost, false) => (clear, c.muted, clear),
-        (Kind::Quiet | Kind::Inline, false) => (clear, c.text, clear),
-    };
-    let lift = |pressed: bool| {
-        let amount = if pressed { 0.08 } else { 0.05 };
-        match (kind, selected) {
-            (Kind::Primary, _) if pressed => mix(c.primary_hover, c.ground, 0.12),
-            (Kind::Primary, _) => c.primary_hover,
-            (Kind::Danger, _) => mix(c.danger, iced::Color::BLACK, amount * 1.6),
-            (Kind::Destructive, _) => alpha(c.red, amount * 2.0),
-            (Kind::Tab, _) => mix(background, text, amount * 2.0),
-            (Kind::More | Kind::Segment, true) => background,
-            (Kind::Nav, true) => mix(c.raised, c.text, amount * 0.5),
-            (Kind::Secondary | Kind::Quiet | Kind::Inline | Kind::Ghost, true) => {
-                mix(c.raised, c.text, amount)
-            }
-            _ => wash(amount),
-        }
-    };
-    match status {
-        Status::Active => {}
-        Status::Hovered | Status::Pressed => {
-            background = lift(status == Status::Pressed);
-            if matches!(kind, Kind::Ghost | Kind::Segment | Kind::Nav) && !selected {
-                text = c.text;
-            }
-        }
-        Status::Disabled => {
-            text = alpha(text, 0.45);
-            background = alpha(background, background.a * 0.5);
-            border = alpha(border, border.a * 0.5);
-        }
-    }
-    iced::widget::button::Style {
-        background: (background.a > 0.0).then(|| background.into()),
-        text_color: text,
-        border: Border {
-            color: border,
-            width: if border.a > 0.0 { 1.0 } else { 0.0 },
-            radius: if matches!(kind, Kind::Tab | Kind::More) {
-                0.0
-            } else if kind == Kind::Nav {
-                RADIUS_MD
-            } else {
-                RADIUS_SM
-            }
-            .into(),
-        },
-        // The selected segment's lift: a few hundred pixels, light only;
-        // in dark the hairline does it.
-        shadow: if kind == Kind::Segment && selected && !c.dark && status != Status::Disabled {
-            iced::Shadow {
-                color: iced::Color::from_rgba8(16, 24, 40, 0.10),
-                offset: iced::Vector::new(0.0, 1.0),
-                blur_radius: 2.0,
-            }
-        } else {
-            Default::default()
-        },
-        snap: true,
-    }
+    crate::control_state::iced_button_style(theme, status, kind.control_kind(), selected)
 }
 
 /// A labelled action; `selected` marks the current choice among peers.
@@ -1004,6 +996,578 @@ fn build<'a>(spec: Spec<'a>) -> Element<'a, Message> {
             ..Semantic::button(id, label, message)
         },
         button: true,
+        kind: Some(kind.control_kind()),
+        selected,
+    }
+    .into()
+}
+
+/// Build an accessible button directly from any [`crate::control_state::ControlKind`]
+/// in the shared five-state table.
+#[allow(clippy::too_many_arguments)]
+fn build_table_button<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    value: Option<String>,
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+    selected: bool,
+    kind: crate::control_state::ControlKind,
+    padding: impl Into<iced::Padding>,
+    size: Size<Length>,
+    radius_override: Option<iced::border::Radius>,
+) -> Element<'a, Message> {
+    let content = iced::widget::button(content)
+        .padding(padding)
+        .width(size.width)
+        .height(size.height)
+        .on_press_maybe(message.clone())
+        .style(move |theme, status| {
+            let mut style = crate::control_state::iced_button_style(theme, status, kind, selected);
+            if let Some(radius) = radius_override {
+                style.border.radius = radius;
+            }
+            style
+        });
+    let mut semantic = Semantic::button(id.into(), label.into(), message);
+    semantic.value = value;
+    Control {
+        content: content.into(),
+        semantic,
+        button: true,
+        kind: Some(kind),
+        selected,
+    }
+    .into()
+}
+
+/// An on/off switch driven by the shared five-state table (`ControlKind::Switch`).
+pub fn switch<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    on: bool,
+    message: Option<Message>,
+    c: crate::app::style::Colors,
+) -> Element<'a, Message> {
+    use crate::control_state::{ControlKind, InteractionState, look};
+    use iced::widget::{Space, container, row};
+    let kind = ControlKind::Switch { on };
+    let enabled = message.is_some();
+    let rest_look = look(
+        c,
+        kind,
+        false,
+        if enabled {
+            InteractionState::Rest
+        } else {
+            InteractionState::Disabled
+        },
+    );
+    let thumb_fill = rest_look.ink;
+    let thumb = container(Space::new().width(16).height(16)).style(move |_| c.dot(thumb_fill));
+    let lane: Element<'a, Message> = if on {
+        row![Space::new().width(Length::Fill), thumb].into()
+    } else {
+        row![thumb, Space::new().width(Length::Fill)].into()
+    };
+    build_table_button(
+        id,
+        label,
+        None,
+        lane,
+        message,
+        false,
+        kind,
+        2,
+        Size::new(Length::Fixed(36.0), Length::Fixed(20.0)),
+        None,
+    )
+}
+
+/// One half (`−` or `+`) of a bordered numeric stepper, driven by
+/// `ControlKind::IconButton(IconSurface::Stepper)`.
+pub fn stepper_button<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static str,
+    message: Option<Message>,
+    left: bool,
+) -> Element<'a, Message> {
+    use crate::control_state::{ControlKind, IconSurface};
+    let r = crate::app::style::RADIUS_SM - 1.0;
+    let radius = if left {
+        iced::border::left(r)
+    } else {
+        iced::border::right(r)
+    };
+    build_table_button(
+        id,
+        label,
+        None,
+        iced::widget::text(glyph)
+            .size(16)
+            .font(crate::app::style::UI)
+            .center()
+            .width(Length::Fill),
+        message,
+        false,
+        ControlKind::IconButton(IconSurface::Stepper),
+        [5, 0],
+        Size::new(Length::Fixed(32.0), Length::Fixed(30.0)),
+        Some(radius),
+    )
+}
+
+/// A terminal palette swatch button driven by `ControlKind::ActionChip(ActionChipKind::Swatch)`.
+pub fn palette_swatch<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    preview: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+    selected: bool,
+) -> Element<'a, Message> {
+    use crate::control_state::{ActionChipKind, ControlKind};
+    build_table_button(
+        id,
+        label,
+        None,
+        preview,
+        message,
+        selected,
+        ControlKind::ActionChip(ActionChipKind::Swatch),
+        2,
+        Size::new(Length::Shrink, Length::Shrink),
+        None,
+    )
+}
+
+/// A clickable chip that acts (for example a pull request chip), styled by
+/// `ControlKind::ActionChip(ActionChipKind::Toned(tone))`.
+pub fn action_chip<'a>(
+    id: impl Into<String>,
+    spoken: impl Into<String>,
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+    tone: crate::app::style::Tone,
+) -> Element<'a, Message> {
+    use crate::control_state::{ActionChipKind, ControlKind};
+    build_table_button(
+        id,
+        spoken,
+        None,
+        content,
+        message,
+        false,
+        ControlKind::ActionChip(ActionChipKind::Toned(tone)),
+        [0, 7],
+        Size::new(Length::Shrink, Length::Shrink),
+        None,
+    )
+}
+
+/// A structured question/approval choice row driven by
+/// `ControlKind::Row(RowSurface::Choice { danger })`.
+#[allow(clippy::too_many_arguments)]
+pub fn choice<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    value: Option<String>,
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+    selected: bool,
+    danger: bool,
+) -> Element<'a, Message> {
+    use crate::control_state::{ControlKind, RowSurface};
+    build_table_button(
+        id,
+        label,
+        value,
+        content,
+        message,
+        selected,
+        ControlKind::Row(RowSurface::Choice { danger }),
+        [8, 12],
+        Size::new(Length::Fill, Length::Shrink),
+        None,
+    )
+}
+
+/// A search-trigger row (`Jump to…`) driven by `ControlKind::Row(RowSurface::SearchTrigger)`.
+pub fn search_trigger<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    use crate::control_state::{ControlKind, RowSurface};
+    build_table_button(
+        id,
+        label,
+        None,
+        content,
+        message,
+        false,
+        ControlKind::Row(RowSurface::SearchTrigger),
+        [7, 10],
+        Size::new(Length::Fill, Length::Shrink),
+        None,
+    )
+}
+
+/// An icon button on the black window header (Back / Forward) driven by
+/// `ControlKind::IconButton(IconSurface::Header)`.
+pub fn header_icon<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    use crate::control_state::{ControlKind, IconSurface};
+    build_table_button(
+        id,
+        label,
+        None,
+        content,
+        message,
+        false,
+        ControlKind::IconButton(IconSurface::Header),
+        [4, 4],
+        Size::new(Length::Shrink, Length::Shrink),
+        None,
+    )
+}
+
+/// A filled primary icon button (composer Send arrow) driven by
+/// `ControlKind::IconButton(IconSurface::Primary)`.
+pub fn primary_icon<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+    padding: [u16; 2],
+) -> Element<'a, Message> {
+    use crate::control_state::{ControlKind, IconSurface};
+    build_table_button(
+        id,
+        label,
+        None,
+        content,
+        message,
+        false,
+        ControlKind::IconButton(IconSurface::Primary),
+        padding,
+        Size::new(Length::Shrink, Length::Shrink),
+        None,
+    )
+}
+
+/// A clickable row whose inner widget manages its own pointer gestures (such as
+/// drag-and-drop on board cards) while still painting Rest/Hover/Pressed/Disabled
+/// backgrounds and keyboard focus directly from the shared table, with zero
+/// application messages on hover.
+pub fn pressable_row<'a>(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    content: impl Into<Element<'a, Message>>,
+    message: Option<Message>,
+    selected: bool,
+    dragged: bool,
+    kind: crate::control_state::ControlKind,
+) -> Element<'a, Message> {
+    let enabled = message.is_some();
+    let surface = Element::new(InteractiveRow {
+        content: content.into(),
+        kind,
+        selected,
+        enabled,
+        dragged,
+    });
+    Control {
+        content: surface,
+        semantic: Semantic::button(id.into(), label.into(), message),
+        button: true,
+        kind: Some(kind),
+        selected,
+    }
+    .into()
+}
+
+#[derive(Default)]
+struct InteractiveRowState {
+    hovered: bool,
+    pressed: bool,
+}
+
+struct InteractiveRow<'a> {
+    content: Element<'a, Message>,
+    kind: crate::control_state::ControlKind,
+    selected: bool,
+    enabled: bool,
+    dragged: bool,
+}
+
+impl Widget<Message, iced::Theme, iced::Renderer> for InteractiveRow<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<InteractiveRowState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(InteractiveRowState::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        if !self.enabled {
+            let state = tree.state.downcast_mut::<InteractiveRowState>();
+            state.hovered = false;
+            state.pressed = false;
+        }
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<InteractiveRowState>();
+        let prev = (state.hovered, state.pressed);
+        let over = cursor.is_over(layout.bounds());
+        if self.enabled {
+            state.hovered = over;
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
+                    state.pressed = true;
+                }
+                Event::Mouse(
+                    mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft,
+                )
+                | Event::Window(iced::window::Event::Unfocused) => {
+                    state.pressed = false;
+                }
+                _ => {}
+            }
+        } else {
+            state.hovered = false;
+            state.pressed = false;
+        }
+        if (state.hovered, state.pressed) != prev {
+            shell.request_redraw();
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use crate::control_state::{InteractionState, look};
+        let state = tree.state.downcast_ref::<InteractiveRowState>();
+        let interaction = if !self.enabled {
+            InteractionState::Disabled
+        } else if state.pressed || self.dragged {
+            InteractionState::Pressed
+        } else if state.hovered {
+            InteractionState::Hover
+        } else {
+            InteractionState::Rest
+        };
+        let resolved = look(
+            crate::app::style::Colors::of(theme),
+            self.kind,
+            self.selected,
+            interaction,
+        );
+        if resolved.fill.a > 0.0 || resolved.border.a > 0.0 {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: Border {
+                        color: resolved.border,
+                        width: if resolved.border.a > 0.0 {
+                            resolved.border_width
+                        } else {
+                            0.0
+                        },
+                        radius: resolved.radius.into(),
+                    },
+                    ..Default::default()
+                },
+                resolved.fill,
+            );
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if !cursor.is_over(layout.bounds()) || !self.enabled {
+            return mouse::Interaction::None;
+        }
+        let child = self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        );
+        if child != mouse::Interaction::None {
+            child
+        } else {
+            crate::control_state::ControlCursor::Pointer.to_iced()
+        }
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+/// A borderless text input (such as the command palette's search bar) backed
+/// by `ControlKind::TextField { bare: true }`.
+pub fn bare_input<'a>(
+    id: impl Into<String>,
+    placeholder: &str,
+    value: &str,
+    change: impl Fn(String) -> Message + Send + Sync + 'static,
+    submit: Option<Message>,
+) -> Element<'a, Message> {
+    let id = id.into();
+    let change = std::sync::Arc::new(change);
+    let on_input = change.clone();
+    let field = iced::widget::text_input(placeholder, value)
+        .id(widget::Id::from(id.clone()))
+        .size(14)
+        .line_height(iced::Pixels(20.0))
+        .padding([6, 8])
+        .on_input(move |v| on_input(v))
+        .style(|theme, status| crate::control_state::iced_text_input_style(theme, status, true));
+    let mut semantic = Semantic::input(id, placeholder.into(), value.into(), change);
+    semantic.action = submit;
+    Control {
+        content: field.into(),
+        semantic,
+        button: false,
+        kind: Some(crate::control_state::ControlKind::TextField { bare: true }),
+        selected: false,
+    }
+    .into()
+}
+
+/// A multiline Markdown editor backed by `ControlKind::TextField { bare: false }`
+/// with full keyboard focus styling and accessibility semantics.
+#[allow(clippy::too_many_arguments)]
+pub fn markdown_editor<'a>(
+    id: impl Into<String>,
+    label: &'a str,
+    content: &'a iced::widget::text_editor::Content,
+    on_action: impl Fn(iced::widget::text_editor::Action) -> Message + 'a,
+    on_replace: impl Fn(String) -> Message + Send + Sync + 'static,
+    enabled: bool,
+    height: f32,
+    size: u32,
+) -> Element<'a, Message> {
+    let id = id.into();
+    let mut editor = iced::widget::text_editor(content)
+        .id(widget::Id::from(id.clone()))
+        .placeholder(label)
+        .height(height)
+        .size(size)
+        .style(|theme, status| {
+            crate::control_state::iced_text_editor_style(
+                theme,
+                status,
+                false,
+                crate::app::style::RADIUS_SM,
+            )
+        });
+    if enabled {
+        editor = editor.on_action(on_action);
+    }
+    let mut semantic = Semantic::input(
+        id,
+        label.into(),
+        content.text(),
+        std::sync::Arc::new(on_replace),
+    );
+    semantic.role = accesskit::Role::MultilineTextInput;
+    if !enabled {
+        semantic.change = None;
+    }
+    Control {
+        content: editor.into(),
+        semantic,
+        button: false,
+        kind: Some(crate::control_state::ControlKind::TextField { bare: false }),
+        selected: false,
     }
     .into()
 }
@@ -1025,6 +1589,7 @@ pub fn secret_input<'a>(
         .secure(true)
         .padding([7, 10])
         .size(14)
+        .style(|theme, status| crate::control_state::iced_text_input_style(theme, status, false))
         .on_input_maybe(enabled.then_some(move |value| on_input(value)));
     let mut semantic = Semantic::password(id, label.into(), change);
     if !enabled {
@@ -1034,6 +1599,8 @@ pub fn secret_input<'a>(
         content: content.into(),
         semantic,
         button: false,
+        kind: Some(crate::control_state::ControlKind::TextField { bare: false }),
+        selected: false,
     }
     .into()
 }
@@ -1078,35 +1645,7 @@ pub fn input_submitting<'a>(
         .padding([7, 10])
         .size(14)
         .line_height(iced::Pixels(LABEL_LINE))
-        .style(|theme, status| {
-            use crate::app::style::{Colors, RADIUS_SM, alpha, mix};
-            use iced::widget::text_input::Status;
-            let c = Colors::of(theme);
-            // Focus is a wider accent edge, drawn inside the field so
-            // nothing moves: colour alone would not be enough of a cue.
-            let (border, width, background) = match status {
-                Status::Focused { .. } => (alpha(c.accent, 0.8), 2.0, c.card),
-                Status::Hovered => (mix(c.line_strong, c.muted, 0.45), 1.0, c.card),
-                Status::Active => (c.line_strong, 1.0, c.card),
-                Status::Disabled => (c.line, 1.0, c.raised),
-            };
-            iced::widget::text_input::Style {
-                background: background.into(),
-                border: Border {
-                    color: border,
-                    width,
-                    radius: RADIUS_SM.into(),
-                },
-                icon: c.muted,
-                placeholder: c.faint,
-                value: if matches!(status, Status::Disabled) {
-                    c.muted
-                } else {
-                    c.text
-                },
-                selection: alpha(c.accent, 0.35),
-            }
-        })
+        .style(|theme, status| crate::control_state::iced_text_input_style(theme, status, false))
         .on_input_maybe(enabled.then_some(move |v| on_input(v)))
         .on_submit_maybe(submit.clone());
     let mut semantic = Semantic::input(id, label.into(), value.into(), change);
@@ -1118,6 +1657,8 @@ pub fn input_submitting<'a>(
         content: content.into(),
         semantic,
         button: false,
+        kind: Some(crate::control_state::ControlKind::TextField { bare: false }),
+        selected: false,
     }
     .into()
 }
@@ -1657,15 +2198,13 @@ mod tests {
     #[test]
     fn a_press_on_a_label_in_a_row_is_the_rows() {
         let renderer = iced::Renderer::new(iced::Font::DEFAULT, 14.0.into());
-        let chip: Element<'_, Message> = Control {
-            content: iced::widget::Space::new().width(60).height(16).into(),
-            semantic: Semantic {
+        let chip: Element<'_, Message> = passive(
+            iced::widget::Space::new().width(60).height(16),
+            Semantic {
                 role: accesskit::Role::Label,
                 ..Semantic::button("chip".into(), "Running".into(), None)
             },
-            button: false,
-        }
-        .into();
+        );
         let mut element = custom(
             "row",
             "A session",

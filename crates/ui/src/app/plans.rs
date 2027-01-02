@@ -13,7 +13,7 @@ use crate::controls::{Kind, custom_sized, ghost, input_enabled, primary};
 use agentdocker_core::PlanStatus;
 use iced::{
     Center, Element, Fill, Top,
-    widget::{Space, column, container, row, text, text_editor},
+    widget::{Space, column, container, row, text},
 };
 
 /// A plan's status as a chip: its label, quiet while drafted or put
@@ -266,13 +266,16 @@ impl App {
                     .spacing(8)
                     .align_y(Center),
                 )
-                .push(
-                    text_editor(&draft.body)
-                        .placeholder("Markdown")
-                        .on_action(Message::PlanBody)
-                        .height(360)
-                        .size(13),
-                )
+                .push(crate::controls::markdown_editor(
+                    "plan-body",
+                    "Markdown",
+                    &draft.body,
+                    Message::PlanBody,
+                    Message::PlanBodyReplace,
+                    connected,
+                    360.0,
+                    13,
+                ))
                 .push(
                     row![
                         Space::new().width(Fill),

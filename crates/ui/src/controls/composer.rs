@@ -95,31 +95,12 @@ impl Composer {
             .key_binding(move |key| binding(key, suppress_enter))
             .style(move |theme, status| {
                 let status = drawn_status.unwrap_or(status);
-                use crate::app::style::{Colors, RADIUS_MD, alpha, mix};
-                let c = Colors::of(theme);
-                let clear = iced::Color::TRANSPARENT;
-                let (border, width, background) = match status {
-                    _ if bare => (clear, 0.0, clear),
-                    Status::Focused { .. } => (alpha(c.accent, 0.8), 2.0, c.card),
-                    Status::Hovered => (mix(c.line_strong, c.muted, 0.45), 1.0, c.card),
-                    Status::Active => (c.line_strong, 1.0, c.card),
-                    Status::Disabled => (c.line, 1.0, c.raised),
-                };
-                text_editor::Style {
-                    background: background.into(),
-                    border: Border {
-                        color: border,
-                        width,
-                        radius: RADIUS_MD.into(),
-                    },
-                    placeholder: c.faint,
-                    value: if matches!(status, Status::Disabled) {
-                        c.muted
-                    } else {
-                        c.text
-                    },
-                    selection: alpha(c.accent, 0.35),
-                }
+                crate::control_state::iced_text_editor_style(
+                    theme,
+                    status,
+                    bare,
+                    crate::app::style::RADIUS_MD,
+                )
             });
         if self.enabled {
             editor = editor.on_action(Edit::Action);
@@ -345,6 +326,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Composer {
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
+        if !self.enabled {
+            return mouse::Interaction::None;
+        }
         let state = tree.state.downcast_ref::<State>();
         self.editor(&state.content, false, None)
             .as_widget()
@@ -461,13 +445,14 @@ fn build<'a>(field: ComposerSpec<'_>, bare: bool) -> Element<'a, Message> {
         }),
         semantic,
         button: false,
+        kind: Some(crate::control_state::ControlKind::TextField { bare }),
+        selected: false,
     }
     .into()
 }
 
 /// The surface and edge around a framed composer. The edge follows the
-/// editor inside it: focused, a wider accent edge; under the pointer, a
-/// stronger hairline; unavailable, the quiet line on a raised fill.
+/// editor inside it via the shared five-state control table.
 struct Frame<'a> {
     content: Element<'a, Message>,
     enabled: bool,
@@ -476,6 +461,7 @@ struct Frame<'a> {
 #[derive(Default)]
 struct FrameState {
     hovered: bool,
+    pressed: bool,
 }
 
 /// Whether the editor somewhere under `tree` has the keyboard.
@@ -535,12 +521,29 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Frame<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // One redraw when the pointer crosses the edge, none while it
-        // moves inside: the window is repainted in software.
-        let hovered = cursor.is_over(layout.bounds());
+        // One redraw when the pointer crosses the edge or presses/releases,
+        // none while it moves inside: the window is repainted in software.
+        let hovered = self.enabled && cursor.is_over(layout.bounds());
         let state = tree.state.downcast_mut::<FrameState>();
-        if state.hovered != hovered {
-            state.hovered = hovered;
+        let prev = (state.hovered, state.pressed);
+        state.hovered = hovered;
+        if self.enabled {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if hovered => {
+                    state.pressed = true;
+                }
+                Event::Mouse(
+                    mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft,
+                )
+                | Event::Window(iced::window::Event::Unfocused) => {
+                    state.pressed = false;
+                }
+                _ => {}
+            }
+        } else {
+            state.pressed = false;
+        }
+        if (state.hovered, state.pressed) != prev {
             shell.request_redraw();
         }
         self.content.as_widget_mut().update(
@@ -564,20 +567,29 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Frame<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        use crate::app::style::{Colors, RADIUS_LG, alpha, mix};
+        use crate::app::style::{Colors, RADIUS_LG};
+        use crate::control_state::{ControlKind, InteractionState, look};
         let c = Colors::of(theme);
         let bounds = layout.bounds();
         let focused = editor_focused(&tree.children[0]);
-        let hovered = tree.state.downcast_ref::<FrameState>().hovered;
-        let (edge, width) = if !self.enabled {
-            (c.line, 1.0)
+        let frame_state = tree.state.downcast_ref::<FrameState>();
+        let interaction = if !self.enabled {
+            InteractionState::Disabled
         } else if focused {
-            (alpha(c.accent, 0.8), 2.0)
-        } else if hovered {
-            (mix(c.line_strong, c.muted, 0.45), 1.0)
+            InteractionState::Focused
+        } else if frame_state.pressed {
+            InteractionState::Pressed
+        } else if frame_state.hovered {
+            InteractionState::Hover
         } else {
-            (c.line_strong, 1.0)
+            InteractionState::Rest
         };
+        let resolved = look(
+            c,
+            ControlKind::TextField { bare: false },
+            false,
+            interaction,
+        );
         renderer.fill_quad(
             renderer::Quad {
                 bounds,
@@ -587,7 +599,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Frame<'_> {
                 },
                 ..Default::default()
             },
-            if self.enabled { c.card } else { c.raised },
+            resolved.fill,
         );
         self.content.as_widget().draw(
             &tree.children[0],
@@ -604,8 +616,8 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Frame<'_> {
             renderer::Quad {
                 bounds,
                 border: Border {
-                    color: edge,
-                    width,
+                    color: resolved.border,
+                    width: resolved.border_width,
                     radius: RADIUS_LG.into(),
                 },
                 ..Default::default()

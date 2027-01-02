@@ -115,6 +115,12 @@ pub struct Colors {
 
 impl Colors {
     pub fn new(dark: bool) -> Self {
+        Self::with_accent(dark, Self::route(dark, 0).0)
+    }
+
+    /// Derive the full colour table for `dark` with a chosen `accent`, ensuring
+    /// `accent_ink` holds at least 4.5:1 contrast on both `card` and `accent_soft`.
+    pub fn with_accent(dark: bool, accent: Color) -> Self {
         let ground = if dark {
             color!(0x16171a)
         } else {
@@ -136,9 +142,19 @@ impl Colors {
         } else {
             color!(0xeaeae5)
         };
-        let blue = Self::route(dark, 0).0;
         let green = Self::route(dark, 1).0;
         let teal = Self::route(dark, 3).0;
+        let card = if dark { ground } else { Color::WHITE };
+        let accent_soft = mix(ground, accent, 0.08);
+        let mut accent_ink = mix(accent, text, 0.25);
+        for step in [0.35, 0.50, 0.65, 0.80, 1.0] {
+            if crate::control_state::contrast_ratio(accent_ink, card) >= 4.5
+                && crate::control_state::contrast_ratio(accent_ink, accent_soft) >= 4.5
+            {
+                break;
+            }
+            accent_ink = mix(accent, text, step);
+        }
         Self {
             dark,
             ground,
@@ -148,13 +164,13 @@ impl Colors {
             line,
             raised,
             sidebar: ground,
-            card: if dark { ground } else { Color::WHITE },
+            card,
             overlay: if dark { raised } else { Color::WHITE },
             line_strong: mix(line, text, 0.25),
-            accent: blue,
-            accent_hover: mix(blue, text, 0.15),
-            accent_soft: mix(ground, blue, 0.08),
-            accent_ink: mix(blue, text, 0.25),
+            accent,
+            accent_hover: mix(accent, text, 0.15),
+            accent_soft,
+            accent_ink,
             primary: text,
             primary_hover: mix(text, ground, 0.15),
             on_primary: ground,
@@ -182,6 +198,14 @@ impl Colors {
         } else {
             (black, white)
         }
+    }
+
+    /// Every accent colour defined by the theme for `dark`, iterated directly by
+    /// the control-state contrast gate so any new accent added here is tested
+    /// automatically.
+    #[cfg(test)]
+    pub const fn accents(dark: bool) -> &'static [Color] {
+        if dark { &DARK_LINES } else { &LIGHT_LINES }
     }
 
     /// The pigments used together in the map and its renderer sample.

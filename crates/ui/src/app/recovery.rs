@@ -228,7 +228,10 @@ impl App {
     pub(super) fn recover(&mut self, update: Update) -> Task<Message> {
         self.check_recovery();
         match self.shell.recovery.apply(update, self.smoke.is_some()) {
-            Some(Action::Copy(envelope)) => iced::clipboard::write(envelope),
+            Some(Action::Copy(envelope)) => {
+                let clear = self.mark_copied("copy-retained");
+                Task::batch([iced::clipboard::write(envelope), clear])
+            }
             Some(Action::Confirm(target, digest)) => {
                 let serial = self.shell.recovery.serial;
                 let Some(client) = &self.client else {
@@ -258,11 +261,12 @@ impl App {
                         .size(14)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 );
+                let copied = self.is_copied("copy-retained");
                 let mut panel = column![
                     container(scrollable(body).width(Fill)).max_height(260),
                     button(
                         "copy-retained",
-                        "Copy message",
+                        if copied { "Copied" } else { "Copy message" },
                         Some(Message::Recovery(Update::Copy(version))),
                         false
                     ),

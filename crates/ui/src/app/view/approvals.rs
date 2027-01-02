@@ -19,7 +19,6 @@
 use super::super::chip::{Chip, Tone};
 use super::*;
 use crate::accessibility::Semantic;
-use crate::controls::Control;
 use agentdocker_core::{QuestionKind, QuestionOption, QuestionPresentation};
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill};
@@ -76,15 +75,13 @@ fn spoken<'a>(
     sentence: String,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    Control {
-        content: content.into(),
-        semantic: Semantic {
+    crate::controls::passive(
+        content,
+        Semantic {
             role: accesskit::Role::Label,
             ..Semantic::button(id, sentence, None)
         },
-        button: false,
-    }
-    .into()
+    )
 }
 
 /// A labelled action at row height (28 points): rows and card footers,
@@ -180,58 +177,18 @@ fn choice<'a>(
             .width(Fill)
             .into()
     };
-    let button = iced::widget::button(content)
-        .padding([8, 12])
-        .width(Fill)
-        .on_press_maybe(message.clone())
-        .style(move |_theme, status| {
-            use iced::widget::button::Status;
-            let (ink, edge) = if danger {
-                (c.red, alpha(c.red, if c.dark { 0.45 } else { 0.35 }))
-            } else {
-                (c.text, c.line_strong)
-            };
-            let background = match status {
-                Status::Hovered => Some(alpha(ink, if danger { 0.10 } else { 0.05 })),
-                Status::Pressed => Some(alpha(ink, if danger { 0.15 } else { 0.08 })),
-                // A picked option of a multi-select stays washed until it
-                // is sent or unpicked.
-                Status::Active | Status::Disabled if selected => Some(alpha(ink, 0.08)),
-                Status::Active | Status::Disabled => None,
-            };
-            let disabled = status == Status::Disabled;
-            iced::widget::button::Style {
-                background: background.map(Into::into),
-                text_color: if disabled { alpha(ink, 0.45) } else { ink },
-                border: iced::Border {
-                    color: if disabled {
-                        alpha(edge, edge.a * 0.5)
-                    } else {
-                        edge
-                    },
-                    width: 1.0,
-                    radius: super::super::style::RADIUS_SM.into(),
-                },
-                shadow: Default::default(),
-                snap: true,
-            }
-        });
-    let mut semantic = Semantic::button(id, label, message);
-    if selected {
-        semantic.value = Some(if detail.is_empty() {
+    let value = if selected {
+        Some(if detail.is_empty() {
             "selected".to_owned()
         } else {
             format!("selected; {detail}")
-        });
+        })
     } else if !detail.is_empty() {
-        semantic.value = Some(detail);
-    }
-    Control {
-        content: button.into(),
-        semantic,
-        button: true,
-    }
-    .into()
+        Some(detail)
+    } else {
+        None
+    };
+    crate::controls::choice(id, label, value, content, message, selected, danger)
 }
 
 /// The glyph a question's kind is drawn with.
@@ -971,9 +928,11 @@ impl App {
                 if let Some(chosen) = chosen {
                     body = body.push(receipt(chosen, None, c));
                 } else {
+                    let copy_id = format!("copy-question-url-{id}");
+                    let copied = self.is_copied(&copy_id);
                     body = body.push(action(
-                        format!("copy-question-url-{id}"),
-                        "Copy link",
+                        copy_id,
+                        if copied { "Copied" } else { "Copy link" },
                         enabled.then(|| Message::CopyQuestionUrl(id.clone())),
                         false,
                     ));
@@ -1477,37 +1436,50 @@ impl App {
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         };
         let well: Element<'_, Message> = match request {
-            Request::Command(command) => row![
-                text("$")
-                    .size(13)
-                    .line_height(iced::Pixels(20.0))
-                    .font(style::MONO)
-                    .color(c.amber),
-                text(command.to_owned())
-                    .size(13)
-                    .line_height(iced::Pixels(20.0))
-                    .font(style::MONO)
-                    .color(c.text)
-                    .width(Fill)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                super::tip(
-                    custom_sized(
-                        format!("copy-command-{id}"),
-                        "Copy command",
-                        container(icon(Icon::Copy, c.muted, 14.0)).center(20),
-                        Some(Message::CopyGuidance(command.to_owned())),
-                        false,
-                        Kind::Ghost,
-                        [0, 0],
-                        iced::Length::Shrink,
-                    ),
-                    "Copy command",
-                    c
-                )
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Start)
-            .into(),
+            Request::Command(command) => {
+                let copy_id = format!("copy-command-{id}");
+                let copied = self.is_copied(&copy_id);
+                let tip_words = if copied { "Copied" } else { "Copy command" };
+                row![
+                    text("$")
+                        .size(13)
+                        .line_height(iced::Pixels(20.0))
+                        .font(style::MONO)
+                        .color(c.amber),
+                    text(command.to_owned())
+                        .size(13)
+                        .line_height(iced::Pixels(20.0))
+                        .font(style::MONO)
+                        .color(c.text)
+                        .width(Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    super::tip(
+                        custom_sized(
+                            copy_id.clone(),
+                            tip_words,
+                            container(icon(
+                                if copied { Icon::Check } else { Icon::Copy },
+                                if copied { c.green } else { c.muted },
+                                14.0
+                            ))
+                            .center(20),
+                            Some(Message::CopyFrom {
+                                control_id: copy_id,
+                                text: command.to_owned(),
+                            }),
+                            false,
+                            Kind::Ghost,
+                            [0, 0],
+                            iced::Length::Shrink,
+                        ),
+                        tip_words,
+                        c
+                    )
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Start)
+                .into()
+            }
             Request::Files(changes) if review => {
                 let mut diffs = column![].spacing(12).width(Fill);
                 for change in changes {

@@ -20,10 +20,9 @@
 use super::icons::{Icon, icon};
 use super::style::{Colors, alpha};
 use super::*;
-use crate::controls::{Kind, custom_sized};
 use agentdocker_core::TaskId;
 use iced::widget::{container, row};
-use iced::{Center, Element, Length, Task};
+use iced::{Center, Element, Task};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -693,15 +692,11 @@ impl App {
             let ink = c.header().1;
             let ink = if open { ink } else { alpha(ink, 0.45) };
             super::view::tip(
-                custom_sized(
+                crate::controls::header_icon(
                     id,
                     word,
                     container(icon(glyph, ink, 14.0)).center(16),
                     open.then_some(message),
-                    false,
-                    Kind::Tab,
-                    [4, 4],
-                    Length::Shrink,
                 ),
                 self.arrow_words(ahead, destination),
                 c,

@@ -273,6 +273,74 @@ pub(crate) fn test_node(
     node
 }
 
+/// Collect every `Control` (`Semantic` + laid-out logical `Rectangle`, clipped
+/// to any enclosing `scrollable` viewport) emitted into the live accessibility
+/// tree for the current view, in tree order.
+#[cfg(test)]
+pub(crate) fn test_controls(
+    ui: &mut iced_runtime::UserInterface<'_, Message, iced::Theme, iced::Renderer>,
+    renderer: &iced::Renderer,
+) -> Vec<(Semantic, Rectangle)> {
+    #[derive(Default)]
+    struct CollectVisible {
+        controls: Vec<(Semantic, Rectangle)>,
+        offset: iced::Vector,
+        pending_offset: Option<(iced::Vector, Rectangle)>,
+        clips: Vec<Rectangle>,
+    }
+    impl Operation for CollectVisible {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            let prev_offset = self.offset;
+            let pushed = self.pending_offset.take();
+            if let Some((offset, viewport)) = pushed {
+                self.offset += offset;
+                self.clips.push(viewport);
+            }
+            operate(self);
+            self.offset = prev_offset;
+            if pushed.is_some() {
+                self.clips.pop();
+            }
+        }
+        fn scrollable(
+            &mut self,
+            _: Option<&Id>,
+            bounds: Rectangle,
+            _: Rectangle,
+            translation: iced::Vector,
+            _: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            let shifted = Rectangle {
+                x: bounds.x - self.offset.x,
+                y: bounds.y - self.offset.y,
+                ..bounds
+            };
+            self.pending_offset = Some((translation, shifted));
+        }
+        fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+            let Some(semantic) = state.downcast_ref::<Semantic>() else {
+                return;
+            };
+            let mut rect = Rectangle {
+                x: bounds.x - self.offset.x,
+                y: bounds.y - self.offset.y,
+                ..bounds
+            };
+            for clip in &self.clips {
+                let Some(clipped) = rect.intersection(clip) else {
+                    return;
+                };
+                rect = clipped;
+            }
+            self.controls.push((semantic.clone(), rect));
+        }
+    }
+
+    let mut collect = CollectVisible::default();
+    ui.operate(renderer, &mut collect);
+    collect.controls
+}
+
 pub fn collect() -> Task<Message> {
     iced::advanced::widget::operate(Collect::default()).map(Message::Accessibility)
 }

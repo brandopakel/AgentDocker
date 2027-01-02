@@ -14,7 +14,7 @@
 //! Nothing animates: the palette is a layer over a flat scrim, placed high
 //! in the window so the field stays put while the list changes length.
 use super::icons::{Icon, icon};
-use super::style::{Colors, RADIUS_MD, alpha};
+use super::style::{Colors, alpha};
 use super::view::monogram;
 use super::*;
 use crate::controls::{Kind, custom, custom_sized};
@@ -573,37 +573,16 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Shortcuts<'_> {
     }
 }
 
-/// The search field: no frame of its own, the panel's top band is its
-/// field. Enter is the palette's (it runs the highlighted row), so the
-/// accessibility node carries that as the field's action.
-fn search_field<'a>(placeholder: &str, value: &str, c: Colors) -> Element<'a, Message> {
-    let field = iced::widget::text_input(placeholder, value)
-        .id(SEARCH)
-        .size(14)
-        .line_height(iced::Pixels(20.0))
-        .padding([6, 0])
-        .on_input(Message::CommandQuery)
-        .style(move |_, _| iced::widget::text_input::Style {
-            background: iced::Color::TRANSPARENT.into(),
-            border: iced::Border::default(),
-            icon: c.muted,
-            placeholder: c.faint,
-            value: c.text,
-            selection: alpha(c.accent, 0.35),
-        });
-    let mut semantic = crate::accessibility::Semantic::input(
-        SEARCH.to_owned(),
-        placeholder.to_owned(),
-        value.to_owned(),
-        std::sync::Arc::new(Message::CommandQuery),
-    );
-    semantic.action = Some(Message::CommandSubmit);
-    crate::controls::Control {
-        content: field.into(),
-        semantic,
-        button: false,
-    }
-    .into()
+/// The search field: routed through `controls::bare_input` backed by the
+/// shared five-state control table. Enter runs the highlighted row.
+fn search_field<'a>(placeholder: &str, value: &str, _c: Colors) -> Element<'a, Message> {
+    crate::controls::bare_input(
+        SEARCH,
+        placeholder,
+        value,
+        Message::CommandQuery,
+        Some(Message::CommandSubmit),
+    )
 }
 
 /// A tool's logo, or the terminal glyph for one without.
@@ -682,37 +661,20 @@ impl App {
     /// The rail's way in, under the brand: a search-looking field with
     /// the shortcut on its right, in the rail's own ink.
     pub(super) fn palette_trigger(&self, r: Colors) -> Element<'_, Message> {
-        let field = container(
-            row![
-                icon(Icon::Search, r.muted, 14.0),
-                text("Jump to…")
-                    .size(13)
-                    .color(r.muted)
-                    .width(Fill)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Center),
-        )
-        .padding([7, 10])
-        .width(Fill)
-        .style(move |_| container::Style {
-            background: Some(alpha(r.text, 0.04).into()),
-            border: iced::Border {
-                color: r.line,
-                width: 1.0,
-                radius: RADIUS_MD.into(),
-            },
-            ..Default::default()
-        });
-        custom(
+        let content = row![
+            icon(Icon::Search, r.muted, 14.0),
+            text("Jump to…")
+                .size(13)
+                .width(Fill)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Center);
+        crate::controls::search_trigger(
             "command-palette",
             TRIGGER_LABEL,
-            field,
+            content,
             Some(Message::CommandPalette),
-            false,
-            Kind::Nav,
-            [0, 0],
         )
     }
 

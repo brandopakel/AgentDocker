@@ -11,7 +11,7 @@ use super::style::Colors;
 use super::view::{empty, eyebrow, icon_tile, logo_tile, rule, segmented, small, tip};
 use super::*;
 use crate::accessibility::Semantic;
-use crate::controls::{Control, Kind, custom};
+use crate::controls::{Kind, custom};
 use agentdocker_core::usage::report::{CollectionPhase, CounterReports, Group, Report, Row};
 use agentdocker_core::usage::{CounterReport, Coverage};
 use iced::{
@@ -217,16 +217,14 @@ fn counted<'a>(
     let Some(detail) = detail else {
         return content.into();
     };
-    let node: Element<'a, Message> = Control {
-        content: content.into(),
-        semantic: Semantic {
+    let node = crate::controls::passive(
+        content,
+        Semantic {
             role: accesskit::Role::Label,
             value: Some(detail.clone()),
             ..Semantic::button(id, shown, None)
         },
-        button: false,
-    }
-    .into();
+    );
     tip(node, detail, c)
 }
 

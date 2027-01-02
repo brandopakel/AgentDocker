@@ -7,6 +7,7 @@ use super::*;
 use agentdocker_core::{AgentSpec, AgentStatus, ProjectRef};
 
 mod chat;
+mod controls_audit;
 mod history;
 
 fn app() -> App {

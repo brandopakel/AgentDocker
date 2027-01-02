@@ -99,7 +99,7 @@ impl PlanDraft {
     }
 
     /// A plan as the daemon gave it.
-    fn of(plan: &agentdocker_core::Plan) -> Self {
+    pub(super) fn of(plan: &agentdocker_core::Plan) -> Self {
         Self {
             title: plan.title.clone(),
             body: iced::widget::text_editor::Content::with_text(&plan.body),
@@ -515,6 +515,10 @@ pub(super) struct State {
     /// Soonest expiry timestamp armed for an ended session aging out of the
     /// 24-hour dock window (one-shot timer, zero polling).
     pub dock_expiry_armed: Option<chrono::DateTime<chrono::Utc>>,
+    /// The window control id that just copied to the clipboard, paired with a
+    /// monotonic generation so an older one-shot clear timer never wipes a newer copy.
+    pub copied: Option<(String, u64)>,
+    pub copied_seq: u64,
     /// Whether `Window → Focus dock` was added to macOS's menu bar.
     pub dock_menu_installed: bool,
     /// The window was closed to the menu bar: it exists, hidden, until
@@ -1203,6 +1207,11 @@ pub enum Message {
     WordsSettled,
     DeliveryDetails(DeliveryTarget),
     CopyGuidance(String),
+    CopyFrom {
+        control_id: String,
+        text: String,
+    },
+    ClearCopied(u64),
     DraftsSaved(u64, Result<(), String>),
     RetryDraftSave,
     CloseWithoutDraftSave,
@@ -1370,6 +1379,7 @@ pub enum Message {
     PlanOpen(String),
     PlanTitle(String),
     PlanBody(iced::widget::text_editor::Action),
+    PlanBodyReplace(String),
     PlanStatus(agentdocker_core::PlanStatus),
     PlanSave,
     /// A project file deleted, from Plans.
@@ -2634,7 +2644,10 @@ impl App {
             }
             Message::LinkCopy(index) => {
                 if let Some(link) = self.card.value().and_then(|d| d.task.links.get(index)) {
-                    return iced::clipboard::write(link.target.clone());
+                    let target = link.target.clone();
+                    self.say("Copied to the clipboard");
+                    let clear = self.mark_copied(format!("card-link-copy-{index}"));
+                    return Task::batch([iced::clipboard::write(target), clear]);
                 }
             }
             Message::CardPlan(plan) => {
@@ -3001,6 +3014,12 @@ impl App {
                     if edit {
                         draft.edited();
                     }
+                }
+            }
+            Message::PlanBodyReplace(text) => {
+                if let Some(draft) = self.shell.plan.draft_mut() {
+                    draft.body = iced::widget::text_editor::Content::with_text(&text);
+                    draft.edited();
                 }
             }
             Message::PlanStatus(status) => {
@@ -3651,6 +3670,21 @@ impl App {
                 self.say("Copied to the clipboard");
                 return iced::clipboard::write(text);
             }
+            Message::CopyFrom { control_id, text } => {
+                self.say("Copied to the clipboard");
+                let clear = self.mark_copied(control_id);
+                return Task::batch([iced::clipboard::write(text), clear]);
+            }
+            Message::ClearCopied(seq) => {
+                if self
+                    .shell
+                    .copied
+                    .as_ref()
+                    .is_some_and(|(_, active)| *active == seq)
+                {
+                    self.shell.copied = None;
+                }
+            }
             Message::DeliveryDetails(target) => {
                 let draft = match target {
                     DeliveryTarget::Conversation(key) => {
@@ -3754,7 +3788,8 @@ impl App {
                 {
                     let url = url.clone();
                     self.say("Link copied. Open it in your browser if you consent.");
-                    return iced::clipboard::write(url);
+                    let clear = self.mark_copied(format!("copy-question-url-{id}"));
+                    return Task::batch([iced::clipboard::write(url), clear]);
                 }
             }
             Message::AnswerChoice(id, value) => {

@@ -16,7 +16,7 @@ use super::icons::{Icon, icon};
 pub(super) use super::style::Tone;
 use super::style::{self, Colors};
 use crate::accessibility::Semantic;
-use crate::controls::Control;
+use crate::controls::passive;
 use agentdocker_core::standing::Standing;
 use iced::{
     Center, Element,
@@ -94,16 +94,14 @@ impl Chip {
     /// The chip: its look, named by its words, its detail on the pointer.
     pub fn view<'a>(self, c: Colors) -> Element<'a, Message> {
         let look = self.look(c);
-        let control: Element<'a, Message> = Control {
-            content: look,
-            semantic: Semantic {
+        let control = passive(
+            look,
+            Semantic {
                 role: accesskit::Role::Label,
                 value: self.detail.clone(),
                 ..Semantic::button(self.id, self.words, None)
             },
-            button: false,
-        }
-        .into();
+        );
         match self.detail {
             Some(detail) => super::view::tip(control, detail, c),
             None => control,
