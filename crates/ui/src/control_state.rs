@@ -120,6 +120,9 @@ pub struct FocusRing {
     pub color: Color,
     pub width: f32,
     pub inset: bool,
+    /// When `!inset`, extra gap in logical pixels between the control's outer
+    /// edge and the inner edge of the focus ring.
+    pub outset_gap: f32,
 }
 
 /// The resolved visual look and cursor for one `(ControlKind, selected, InteractionState)`.
@@ -512,7 +515,7 @@ pub fn look(
                         };
                     } else {
                         fill = alpha(c.text, if pressed { 0.12 } else { 0.06 });
-                        border = if pressed { c.text } else { c.line_strong };
+                        border = if pressed { c.muted } else { c.line_strong };
                     }
                 }
                 ControlKind::Link => {
@@ -582,7 +585,6 @@ pub fn look(
         InteractionState::Focused => {
             let ring_surface = match kind {
                 ControlKind::Button(ButtonVariant::Tab) if selected => fill,
-                ControlKind::Switch { on: true } => fill,
                 _ => backing,
             };
             let ring_color = ring_color_for(c, ring_surface);
@@ -594,6 +596,15 @@ pub fn look(
                         color: ring_color,
                         width: 2.0,
                         inset: true,
+                        outset_gap: 0.0,
+                    });
+                }
+                ControlKind::ActionChip(ActionChipKind::Swatch) | ControlKind::Switch { .. } => {
+                    focus_ring = Some(FocusRing {
+                        color: ring_color,
+                        width: 2.0,
+                        inset: false,
+                        outset_gap: 2.0,
                     });
                 }
                 _ => {
@@ -601,6 +612,7 @@ pub fn look(
                         color: ring_color,
                         width: 2.0,
                         inset: true,
+                        outset_gap: 0.0,
                     });
                 }
             }
@@ -996,7 +1008,6 @@ mod tests {
                 let ring = focused.focus_ring.unwrap();
                 let ring_bg = match kind {
                     ControlKind::Button(ButtonVariant::Tab) if selected => rest.fill,
-                    ControlKind::Switch { on: true } => rest.fill,
                     _ => backing,
                 };
                 let ring_contrast = contrast_ratio(ring.color, ring_bg);
@@ -1004,6 +1015,15 @@ mod tests {
                     ring_contrast >= 3.0,
                     "{label} {kind:?} selected={selected}: focus ring contrast {ring_contrast:.2} < 3.0"
                 );
+                if matches!(
+                    kind,
+                    ControlKind::ActionChip(ActionChipKind::Swatch) | ControlKind::Switch { .. }
+                ) {
+                    assert!(
+                        !ring.inset && (ring.outset_gap - 2.0).abs() < 0.01,
+                        "{label} {kind:?}: focus ring must stand outside with a 2pt gap"
+                    );
+                }
 
                 // Text / thumb ink contrast >= 4.5:1 across Rest, Hover, Pressed, Focused
                 // (excluding Avatar / Swatch which render artwork/preview inside the frame,

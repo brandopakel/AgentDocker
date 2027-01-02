@@ -579,13 +579,28 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Control<'_> {
                 crate::control_state::InteractionState::Focused,
             );
             if let Some(ring) = resolved.focus_ring {
+                let b = layout.bounds();
+                let (bounds, radius) = if ring.inset {
+                    (b, resolved.radius)
+                } else {
+                    let expand = ring.outset_gap + ring.width;
+                    (
+                        Rectangle {
+                            x: b.x - expand,
+                            y: b.y - expand,
+                            width: b.width + expand * 2.0,
+                            height: b.height + expand * 2.0,
+                        },
+                        resolved.radius + expand,
+                    )
+                };
                 renderer.fill_quad(
                     renderer::Quad {
-                        bounds: layout.bounds(),
+                        bounds,
                         border: Border {
                             color: ring.color,
                             width: ring.width,
-                            radius: resolved.radius.into(),
+                            radius: radius.into(),
                         },
                         ..Default::default()
                     },
