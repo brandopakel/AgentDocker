@@ -176,6 +176,12 @@ pub(super) fn moved(message: &Message) -> Moved {
         | Message::NoticeDone
         | Message::WaitGrace
         | Message::StatusItemClicked
+        | Message::DockExpiry(_)
+        | Message::DockAction(
+            crate::agent_dock::model::DockAction::HoverChanged(_)
+            | crate::agent_dock::model::DockAction::KeyboardFocusChanged(_)
+            | crate::agent_dock::model::DockAction::MainWindowFrontmostChanged(_),
+        )
         | Message::Window(_)
         | Message::WindowScale(_)
         | Message::NativeAccessibility(_)

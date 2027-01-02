@@ -512,6 +512,9 @@ pub(super) struct State {
     /// What AgentDocker's dock last drew (`Some(None)` is taken down), so
     /// platform updates happen only when the derived view model changes.
     pub dock_shown: Option<Option<crate::agent_dock::model::DockViewModel>>,
+    /// Soonest expiry timestamp armed for an ended session aging out of the
+    /// 24-hour dock window (one-shot timer, zero polling).
+    pub dock_expiry_armed: Option<chrono::DateTime<chrono::Utc>>,
     /// Whether `Window → Focus dock` was added to macOS's menu bar.
     pub dock_menu_installed: bool,
     /// The window was closed to the menu bar: it exists, hidden, until
@@ -1556,6 +1559,7 @@ pub enum Message {
     DockAutoOpenPrompts(bool),
     DockAutoOpenHeldMessages(bool),
     DockAction(crate::agent_dock::model::DockAction),
+    DockExpiry(chrono::DateTime<chrono::Utc>),
     FocusDock,
     /// The menu-bar item was clicked: the window comes back, or comes to
     /// the front. A panel on the item would hang off this message.
@@ -2098,6 +2102,11 @@ impl App {
             }
             Message::Window(id) => {
                 self.shell.window = Some(id);
+                // Install macOS reopen Apple Event handler and app lifecycle
+                // observers after `finishLaunching` has completed so AppKit
+                // never overwrites our `'aevt'/'rapp'` handler.
+                crate::notification_route::install_reopen_handler();
+                crate::agent_dock::install_app_observers();
                 if self.smoke.is_none() && !self.shell.hidden {
                     self.shell.unfocused = !crate::agent_dock::app_is_active();
                 }
@@ -4589,6 +4598,11 @@ impl App {
             Message::DockAction(action) => {
                 tasks.push(self.handle_dock_action(action));
             }
+            Message::DockExpiry(exp) => {
+                if self.shell.dock_expiry_armed == Some(exp) {
+                    self.shell.dock_expiry_armed = None;
+                }
+            }
             Message::FocusDock => {
                 if self.dock_wanted() {
                     crate::agent_dock::focus();
@@ -5103,11 +5117,11 @@ impl App {
             self.shell.status_item = Some(shown);
             crate::status_item::sync(shown);
         }
-        if !self.shell.dock_menu_installed && self.dock_wanted() {
+        if !self.shell.dock_menu_installed && self.dock_enabled() {
             crate::agent_dock::install_menu_item();
             self.shell.dock_menu_installed = true;
         }
-        self.sync_agent_dock();
+        tasks.push(self.sync_agent_dock());
         if !self.shell.hidden {
             tasks.push(match self.shell.window {
                 Some(id) if self.smoke.is_none() => crate::accessibility::collect_and_update(
@@ -5127,7 +5141,7 @@ impl App {
     pub(super) fn menu_bar_item_wanted(&self) -> bool {
         crate::status_item::offered()
             && self.settings.menu_bar_item
-            && !self.dock_wanted()
+            && !self.dock_enabled()
             && self.smoke.is_none()
     }
 
@@ -5144,6 +5158,7 @@ impl App {
             self.shell.hidden = false;
             task = window::set_mode(id, window::Mode::Windowed);
         }
+        self.shell.unfocused = false;
         task.chain(window::minimize(id, false))
             .chain(window::gain_focus(id))
     }
@@ -9858,22 +9873,34 @@ mod tests {
         app.link.connected(super::link::Report::Stream);
         let _ = app.update(Message::Tick);
         let dock_offered = crate::agent_dock::offered();
-        assert_eq!(app.dock_wanted(), dock_offered);
+        assert_eq!(app.dock_enabled(), dock_offered);
+        assert!(
+            !app.dock_wanted(),
+            "dock hides while AgentDocker's own window is frontmost"
+        );
         assert!(
             !app.menu_bar_item_wanted(),
             "dock replaces menu-bar item while on"
         );
         assert_eq!(app.shell.status_item, Some(None));
 
-        // Closing the window hides it while the dock stays.
+        // Closing the window hides it while the dock comes back.
         let _ = app.update(Message::Event(iced::Event::Window(
             window::Event::CloseRequested,
         )));
         if dock_offered {
             assert!(app.shell.hidden);
             assert!(!app.shell.closing);
+            assert!(
+                app.dock_wanted(),
+                "dock is shown when main window is closed"
+            );
             let _ = app.update(Message::DockAction(DockAction::FocusMainWindow));
             assert!(!app.shell.hidden, "dock action brings the window back");
+            assert!(
+                !app.dock_wanted(),
+                "dock hides again once main window returns to front"
+            );
         } else {
             assert!(app.shell.closing);
             app.shell.closing = false;
@@ -9978,6 +10005,7 @@ mod tests {
         codex_a.id = "c-held".into();
         codex_a.status = agentdocker_core::AgentStatus::Exited { code: Some(0) };
         codex_a.started_at = Some(now);
+        codex_a.finished_at = Some(now);
         codex_a.process_started_at = Some(now);
         codex_a.input_delivery = Some(agentdocker_core::InputDelivery {
             retained: None,
@@ -10001,9 +10029,408 @@ mod tests {
         match &delivery_model.agents[0].wait {
             Some(crate::agent_dock::model::WaitCard::Delivery(card)) => {
                 assert_eq!(card.copy_command, expected_cmd);
+                assert!(card.can_dismiss, "ended delivery card offers dismiss");
             }
             other => panic!("expected Delivery wait card, got {other:?}"),
         }
+    }
+
+    /// App's `Needs you` count (`project_standing`) and AgentDocker's dock count
+    /// agree across all four record states: live and held, ended today (< 24h)
+    /// and held, ended long ago (> 24h) and held, and ended and dismissed.
+    /// Closing an ended notice via `DockAction::DismissDelivery` persists the
+    /// exact same dismissal as the app's row, and ended records within 24h arm
+    /// a single non-polling expiry timer.
+    #[test]
+    fn app_needs_you_count_and_dock_count_agree_across_24h_window_and_dismissal() {
+        use crate::agent_dock::model::DockAction;
+        let (mut app, _, _) = app();
+        app.shell.window = Some(window::Id::unique());
+        app.shell.unfocused = true;
+        let project = agentdocker_core::ProjectRef::directory("/work/alpha");
+        let now = Utc::now();
+
+        let mk_held =
+            |id: &str, name: &str, live: bool, finished_at: Option<chrono::DateTime<Utc>>| {
+                let mut rec = AgentRecord::new(
+                    agentdocker_core::AgentSpec {
+                        name: name.into(),
+                        runtime: "codex".into(),
+                        workdir: Some(project.root.clone()),
+                        ..Default::default()
+                    },
+                    false,
+                    now,
+                );
+                rec.id = id.into();
+                rec.status = if live {
+                    agentdocker_core::AgentStatus::Running
+                } else {
+                    agentdocker_core::AgentStatus::Exited { code: Some(0) }
+                };
+                rec.started_at = Some(now);
+                rec.process_started_at = Some(now);
+                rec.finished_at = finished_at;
+                rec.input_delivery = Some(agentdocker_core::InputDelivery {
+                    retained: None,
+                    process_started_at: now,
+                    paused: true,
+                    pause_reason: Some("delivery paused".into()),
+                    reported_at: now,
+                    received: None,
+                    received_at: None,
+                    typing_until: None,
+                });
+                rec.project = Some(project.clone());
+                rec
+            };
+
+        // 1. Live and held: app and dock both count 1.
+        app.agents = vec![mk_held("live-1", "worker", true, None)];
+        app.queued_inputs.insert("live-1".into(), 1);
+        let (model, expiry) = app.build_dock_model_at(now);
+        assert_eq!(app.project_standing(&project.root).1, 1);
+        assert_eq!(model.needs_you_count, 1);
+        assert!(expiry.is_none(), "live records arm no expiry timer");
+
+        // 2. Ended today (2h ago) and held: app and dock both count 1, never auto-opens,
+        //    and arms one expiry timer at finished_at + 24h.
+        let recent_end = now - chrono::Duration::hours(2);
+        app.agents = vec![mk_held("ended-recent", "worker", false, Some(recent_end))];
+        app.queued_inputs.insert("ended-recent".into(), 1);
+        let (model, expiry) = app.build_dock_model_at(now);
+        assert_eq!(app.project_standing(&project.root).1, 1);
+        assert_eq!(model.needs_you_count, 1);
+        assert_eq!(
+            model.surface,
+            crate::agent_dock::model::DockSurface::Resting,
+            "ended held session never opens a card by itself"
+        );
+        assert_eq!(
+            expiry,
+            Some(recent_end + crate::agent_dock::model::ENDED_DOCK_WINDOW)
+        );
+
+        // 3. Dismissed for good via the dock: both counts drop to 0 and stay persisted.
+        let _ = app.update(Message::DockAction(DockAction::DismissDelivery(
+            "ended-recent".into(),
+        )));
+        let (model, expiry) = app.build_dock_model_at(now);
+        assert!(app.notice_dismissed(&app.agents[0]));
+        assert_eq!(app.project_standing(&project.root).1, 0);
+        assert_eq!(model.needs_you_count, 0);
+        assert!(model.agents.is_empty());
+        assert!(expiry.is_none());
+
+        // 4. Ended long ago (48h ago) and held: excluded from both app Needs you and dock.
+        app.agents = vec![mk_held(
+            "ended-old",
+            "old-worker",
+            false,
+            Some(now - chrono::Duration::hours(48)),
+        )];
+        app.queued_inputs.insert("ended-old".into(), 3);
+        let (model, expiry) = app.build_dock_model_at(now);
+        assert_eq!(app.project_standing(&project.root).1, 0);
+        assert_eq!(model.needs_you_count, 0);
+        assert!(model.agents.is_empty());
+        assert!(expiry.is_none());
+    }
+
+    /// Closing the main window with AgentDocker's dock on (and menu-bar item
+    /// off) always leaves a visible control that brings the window back: both
+    /// the dock's AgentDocker mark (`dock-open-app`) and the macOS Dock icon
+    /// reopen activation raise the window reliably.
+    #[test]
+    fn closed_window_always_has_a_visible_control_to_bring_it_back() {
+        use crate::agent_dock::model::DockAction;
+        let (mut app, _, _) = app();
+        app.shell.window = Some(window::Id::unique());
+        app.settings.dock.enabled = true;
+        app.settings.menu_bar_item = false;
+        let dock_offered = crate::agent_dock::offered();
+        let _ = app.update(Message::Event(iced::Event::Window(
+            window::Event::CloseRequested,
+        )));
+        if !dock_offered {
+            assert!(app.shell.closing);
+            return;
+        }
+        assert!(app.shell.hidden);
+        assert!(!app.shell.closing);
+        assert!(app.dock_wanted());
+
+        let model = app.build_dock_model();
+        assert!(
+            model
+                .accessible_tree()
+                .iter()
+                .any(|n| n.id == "dock-open-app" && n.label == "Open AgentDocker window"),
+            "dock exposes the visible mark control to bring the window back"
+        );
+
+        // Clicking the AgentDocker mark brings the window back and focuses it.
+        let _ = app.update(Message::DockAction(DockAction::FocusMainWindow));
+        assert!(!app.shell.hidden);
+        assert!(!app.shell.unfocused);
+
+        // Closing again and clicking the macOS Dock icon (reopen Apple Event -> Activation::Focus).
+        let _ = app.update(Message::Event(iced::Event::Window(
+            window::Event::CloseRequested,
+        )));
+        assert!(app.shell.hidden);
+        let _ = app.update(Message::Notification(
+            crate::notification_route::Activation::Focus,
+        ));
+        assert!(!app.shell.hidden);
+        assert!(!app.shell.unfocused);
+    }
+
+    /// Dock visibility follows the active window: hidden while AgentDocker's
+    /// own window is in front (and needs arriving then do not auto-open a dock
+    /// card later), shown when another app is in front or the window is closed,
+    /// and never shown when the Settings switch is off.
+    #[test]
+    fn dock_hides_while_main_window_is_in_front_and_suppresses_seen_auto_opens() {
+        use crate::agent_dock::model::{CardTarget, DockSurface};
+        let (mut app, _, _) = app();
+        app.shell.window = Some(window::Id::unique());
+        let project = agentdocker_core::ProjectRef::directory("/work/alpha");
+        let now = Utc::now();
+        let mut live = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "worker".into(),
+                runtime: "codex".into(),
+                workdir: Some(project.root.clone()),
+                ..Default::default()
+            },
+            false,
+            now,
+        );
+        live.id = "w1".into();
+        live.status = agentdocker_core::AgentStatus::Running;
+        live.started_at = Some(now);
+        live.process_started_at = Some(now);
+        live.project = Some(project.clone());
+        app.agents = vec![live];
+
+        let dock_offered = crate::agent_dock::offered();
+
+        // 1. Main window in front: dock is hidden.
+        app.shell.hidden = false;
+        app.shell.unfocused = false;
+        let _ = app.update(Message::Tick);
+        assert!(!app.dock_wanted());
+        assert_eq!(app.shell.dock_shown, Some(None));
+
+        // A question arrives while the person is looking at the main window.
+        let q1 = agentdocker_core::Question {
+            id: MessageId::from("q-front".to_owned()),
+            from: "w1".into(),
+            to: agentdocker_core::Destination::Agent("user".into()),
+            text: "Seen in main window?".into(),
+            presentation: None,
+            asked_at: now,
+            expires_at: now + chrono::Duration::minutes(10),
+            form: Default::default(),
+            stale_since: None,
+        };
+        app.questions = vec![q1];
+        let _ = app.update(Message::Tick);
+        assert!(!app.dock_wanted());
+
+        // 2. Another app comes to front while the window stays open behind: dock appears,
+        //    and does NOT auto-open a card for the question already seen in the main window.
+        let _ = app.update(Message::Event(iced::Event::Window(
+            window::Event::Unfocused,
+        )));
+        assert_eq!(app.dock_wanted(), dock_offered);
+        if dock_offered {
+            let shown = app.shell.dock_shown.as_ref().unwrap().as_ref().unwrap();
+            assert!(
+                !matches!(shown.surface, DockSurface::Card(_)),
+                "need that arrived while window was frontmost does not auto-open a dock card"
+            );
+
+            // A brand-new question arriving while another app is in front DOES auto-open.
+            let q2 = agentdocker_core::Question {
+                id: MessageId::from("q-away".to_owned()),
+                from: "w1".into(),
+                to: agentdocker_core::Destination::Agent("user".into()),
+                text: "New while away?".into(),
+                presentation: None,
+                asked_at: now + chrono::Duration::seconds(5),
+                expires_at: now + chrono::Duration::minutes(10),
+                form: Default::default(),
+                stale_since: None,
+            };
+            app.questions = vec![q2];
+            let _ = app.update(Message::Tick);
+            let shown = app.shell.dock_shown.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(
+                shown.surface,
+                DockSurface::Card(CardTarget::Agent("w1".into()))
+            );
+        }
+
+        // 3. Main window closed: dock stays visible.
+        let _ = app.update(Message::Event(iced::Event::Window(
+            window::Event::CloseRequested,
+        )));
+        assert_eq!(app.dock_wanted(), dock_offered);
+
+        // 4. Switch 'Show AgentDocker's dock' off: never shown.
+        let _ = app.update(Message::DockEnabled(false));
+        assert!(!app.dock_wanted());
+        assert_eq!(app.shell.dock_shown, Some(None));
+    }
+
+    /// Every control of the dock acts on the first click while a card opened by
+    /// the auto-open path is showing: close, Copy, Open session, avatars, list
+    /// toggle, pause, and AgentDocker mark.
+    #[test]
+    fn every_dock_control_acts_on_first_click_over_an_auto_opened_card() {
+        use crate::agent_dock::model::{CardTarget, DockAction, DockSurface};
+        let project = agentdocker_core::ProjectRef::directory("/work/alpha");
+        let now = Utc::now();
+        let make_app = || {
+            let (mut app, _, _) = tests::app();
+            app.shell.window = Some(window::Id::unique());
+            app.shell.hidden = true;
+            app.shell.unfocused = true;
+            app.link.connected(super::link::Report::Stream);
+            let mut a1 = AgentRecord::new(
+                agentdocker_core::AgentSpec {
+                    name: "held-live".into(),
+                    runtime: "codex".into(),
+                    workdir: Some(project.root.clone()),
+                    ..Default::default()
+                },
+                false,
+                now,
+            );
+            a1.id = "a1".into();
+            a1.status = agentdocker_core::AgentStatus::Running;
+            a1.started_at = Some(now);
+            a1.process_started_at = Some(now);
+            a1.input_delivery = Some(agentdocker_core::InputDelivery {
+                retained: None,
+                process_started_at: now,
+                paused: true,
+                pause_reason: Some("delivery paused".into()),
+                reported_at: now,
+                received: None,
+                received_at: None,
+                typing_until: None,
+            });
+            a1.project = Some(project.clone());
+            let mut a2 = AgentRecord::new(
+                agentdocker_core::AgentSpec {
+                    name: "peer".into(),
+                    runtime: "claude-code".into(),
+                    workdir: Some(project.root.clone()),
+                    ..Default::default()
+                },
+                false,
+                now,
+            );
+            a2.id = "a2".into();
+            a2.status = agentdocker_core::AgentStatus::Running;
+            a2.project = Some(project.clone());
+            app.agents = vec![a1, a2];
+            let _ = app.update(Message::Tick);
+            if crate::agent_dock::offered() {
+                let shown = app.shell.dock_shown.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(
+                    shown.surface,
+                    DockSurface::Card(CardTarget::Agent("a1".into()))
+                );
+                assert!(app.shell.dock_ui.open_card.is_none());
+            }
+            app
+        };
+
+        if !crate::agent_dock::offered() {
+            return;
+        }
+
+        // 1. Close button (×) closes immediately and stays closed.
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::CloseOverlay));
+        let shown = a.shell.dock_shown.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(shown.surface, DockSurface::Resting);
+
+        // 2. Copy command updates status cleanly.
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::CopyCommand(
+            "agentdocker reconnect held-live".into(),
+        )));
+        assert_eq!(a.status, "Copied command.");
+
+        // 3. Open session selects session, closes card, and raises main window.
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::OpenSession("a1".into())));
+        assert_eq!(a.shell.selected.as_deref(), Some("a1"));
+        assert!(!a.shell.hidden);
+
+        // 4. Clicking same avatar toggles auto-opened card closed; sibling switches to sibling.
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::OpenAgentCard("a1".into())));
+        assert_eq!(
+            a.shell
+                .dock_shown
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .surface,
+            DockSurface::Resting
+        );
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::OpenAgentCard("a2".into())));
+        assert_eq!(
+            a.shell
+                .dock_shown
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .surface,
+            DockSurface::Card(CardTarget::Agent("a2".into()))
+        );
+
+        // 5. List toggle opens list on first click.
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::ToggleList));
+        assert_eq!(
+            a.shell
+                .dock_shown
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .surface,
+            DockSurface::List
+        );
+
+        // 6. Pause button opens pause confirmation on first click.
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::OpenPauseAll));
+        assert_eq!(
+            a.shell
+                .dock_shown
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .surface,
+            DockSurface::Card(CardTarget::PauseAll)
+        );
+
+        // 7. Mark button brings the main window back on first click.
+        let mut a = make_app();
+        let _ = a.update(Message::DockAction(DockAction::FocusMainWindow));
+        assert!(!a.shell.hidden);
     }
 
     /// Close without saving is a choice for one close. Closed to the menu

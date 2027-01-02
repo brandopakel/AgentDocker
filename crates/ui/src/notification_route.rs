@@ -368,26 +368,128 @@ pub fn take() -> Vec<Activation> {
         .collect()
 }
 
-/// macOS Hide affects the application, independently of window minimization.
-/// Call from explicit activation handling before asking Iced to focus a window.
-pub fn unhide_application() {
+/// Unhide and activate the macOS application so bringing the window back from
+/// a non-activating dock panel, the macOS Dock icon, a menu-bar click, or a
+/// notification reliably moves it in front of whichever app is currently active.
+///
+/// Calls `NSApplication::activate` on macOS 14+ and falls back to
+/// `activateIgnoringOtherApps(true)` on earlier macOS releases.
+pub fn activate_application() {
     #[cfg(target_os = "macos")]
     {
         let _ = objc2_app_kit::NSRunningApplication::currentApplication().unhide();
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            // SAFETY: Checking `respondsToSelector:` for macOS 14+'s `activate`
+            // on the main thread selects the non-deprecated API when available
+            // and falls back to `activateIgnoringOtherApps:` on older macOS.
+            let has_activate: bool =
+                unsafe { objc2::msg_send![&app, respondsToSelector: objc2::sel!(activate)] };
+            if has_activate {
+                app.activate();
+            } else {
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+            }
+        }
     }
+}
+
+/// macOS Hide affects the application, independently of window minimization.
+/// Call from explicit activation handling before asking Iced to focus a window.
+pub fn unhide_application() {
+    activate_application();
+}
+
+/// Register the macOS reopen Apple Event (`kCoreEventClass`/`kAEReopenApplication`)
+/// handler on `NSAppleEventManager` so clicking the app's icon in the macOS Dock
+/// brings a closed, hidden, or minimised window back to the front without
+/// touching winit's `NSApplicationDelegate`.
+///
+/// Must be called after `-[NSApplication finishLaunching]` completes (for
+/// example on `Message::Window(_)`), because AppKit installs its default
+/// `'aevt'/'rapp'` handler during `finishLaunching`.
+pub fn install_reopen_handler() {
+    #[cfg(target_os = "macos")]
+    native::install_reopen_handler();
 }
 
 #[cfg(target_os = "macos")]
 mod native {
+    use std::cell::RefCell;
+
     use objc2::rc::Retained;
-    use objc2::runtime::ProtocolObject;
-    use objc2::{ClassType, define_class, msg_send};
-    use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::{ClassType, MainThreadMarker, define_class, msg_send, sel};
+    use objc2_foundation::{NSAppleEventManager, NSObject, NSObjectProtocol, NSString, ns_string};
     use objc2_user_notifications::{
         UNNotification, UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
         UNNotificationResponse, UNTextInputNotificationResponse, UNUserNotificationCenter,
         UNUserNotificationCenterDelegate,
     };
+
+    const K_CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+    const K_AE_REOPEN_APPLICATION: u32 = u32::from_be_bytes(*b"rapp");
+
+    define_class!(
+        // SAFETY: Stateless `NSObject` subclass registered with
+        // `NSAppleEventManager` on the main thread; touches only synchronized
+        // activation queue + AppKit activation.
+        #[unsafe(super = NSObject)]
+        struct ReopenHandler;
+
+        unsafe impl NSObjectProtocol for ReopenHandler {}
+
+        impl ReopenHandler {
+            #[unsafe(method(handleReopenEvent:withReplyEvent:))]
+            fn handle_reopen(
+                &self,
+                _event: Option<&AnyObject>,
+                _reply: Option<&AnyObject>,
+            ) {
+                super::activate_application();
+                let _ = super::enqueue(super::Activation::Focus);
+                crate::wake::Wake::default().request_repaint();
+            }
+        }
+    );
+
+    thread_local! {
+        static REOPEN_HANDLER: RefCell<Option<Retained<ReopenHandler>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn install_reopen_handler() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        REOPEN_HANDLER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_some() {
+                return;
+            }
+            // SAFETY: `ReopenHandler` is a stateless `NSObject` subclass
+            // retained in `REOPEN_HANDLER` for the process lifetime; the
+            // selector `handleReopenEvent:withReplyEvent:` matches Apple Event
+            // manager's handler signature.
+            let handler: Retained<ReopenHandler> =
+                unsafe { msg_send![ReopenHandler::class(), new] };
+            let manager = NSAppleEventManager::sharedAppleEventManager();
+            // SAFETY: `handler` is retained in `REOPEN_HANDLER` for the
+            // application's lifetime and implements the named selector for
+            // `kCoreEventClass`/`kAEReopenApplication`.
+            unsafe {
+                let target: &AnyObject = &handler;
+                let _: () = msg_send![
+                    &*manager,
+                    setEventHandler: target,
+                    andSelector: sel!(handleReopenEvent:withReplyEvent:),
+                    forEventClass: K_CORE_EVENT_CLASS,
+                    andEventID: K_AE_REOPEN_APPLICATION
+                ];
+            }
+            *slot = Some(handler);
+        });
+    }
 
     define_class!(
         // SAFETY: NSObject has no additional subclass requirements. Methods

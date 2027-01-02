@@ -61,6 +61,17 @@ fn enqueue_action(queue: &mut VecDeque<DockAction>, action: DockAction) {
             }
             queue.push_back(DockAction::KeyboardFocusChanged(focused));
         }
+        DockAction::MainWindowFrontmostChanged(frontmost) => {
+            if let Some(slot) = queue
+                .iter_mut()
+                .rev()
+                .find(|existing| matches!(existing, DockAction::MainWindowFrontmostChanged(_)))
+            {
+                *slot = DockAction::MainWindowFrontmostChanged(frontmost);
+                return;
+            }
+            queue.push_back(DockAction::MainWindowFrontmostChanged(frontmost));
+        }
         explicit => {
             queue.push_back(explicit);
         }
@@ -115,6 +126,18 @@ pub(crate) fn install_menu_item() {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn install_menu_item() {}
+
+/// Install lightweight AppKit app/window lifecycle observers on macOS (after
+/// launch finishes) so AgentDocker's dock hides immediately when AgentDocker's
+/// own window becomes key of the frontmost app and returns on close, hide,
+/// minimise, or deactivation with zero polling.
+#[cfg(target_os = "macos")]
+pub(crate) fn install_app_observers() {
+    macos::install_app_observers();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn install_app_observers() {}
 
 /// Whether the desktop application is currently active (frontmost) on macOS.
 /// Returns `true` off the main thread or on other platforms so unit tests and

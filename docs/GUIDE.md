@@ -2666,16 +2666,25 @@ Current behaviour that the sections above do not already state, by area.
   Command/Ctrl+N opens Launch agent.
 
 - On macOS, **AgentDocker's dock** sits at the top centre of the chosen screen
-  (under the notch where present) while the app runs and replaces the menu-bar
-  item. At rest it shows a quiet pill of active session avatars; hovering or
-  opening a waiting request reveals each session's standing badge, a session
-  list, and anchored cards where you can answer questions in place, copy a held
-  message's fix command, open the session, or pause every project with live
-  agents (sending the reason *Paused by the person, from the dock*). Focus it
-  from the keyboard with **Window → Focus dock** or **Jump to… → Focus dock**.
-  Switching it off in Settings → **AgentDocker's dock** restores the menu-bar
-  item unchanged. Screen sharing and recording show the dock and its cards;
-  switch it off before sharing your screen if you want it out of view.
+  (under the notch where present) whenever the app runs and AgentDocker's own
+  window is not in front (it hides while AgentDocker's window is the key window
+  of the frontmost app and returns when that window is closed, hidden, or
+  minimised, or when another app comes forward), replacing the menu-bar item.
+  It shows live sessions plus ended sessions with an undelivered-message,
+  failure, or unseen-finish notice for at most 24 hours after they ended
+  (older ended sessions stay in the app's **Earlier** list only). **Messages
+  held** auto-opens a card only for live sessions; an ended session within 24
+  hours shows its badge and list row with when it ended, its fix command to
+  **Copy**, and **Dismiss** to put the notice away for good. Closing any card
+  or list—including clicking anywhere outside it—keeps the dock quiet until a
+  new need arrives and passes the click straight through to the window
+  underneath. Click the **AgentDocker mark** in the dock or the app's icon in
+  the macOS Dock to bring the main window back and to the front at any time.
+  Focus the dock from the keyboard with **Window → Focus dock** or **Jump
+  to… → Focus dock**. Switching it off in Settings → **AgentDocker's dock**
+  restores the menu-bar item unchanged. Screen sharing and recording show the
+  dock and its cards; switch it off before sharing your screen if you want it
+  out of view.
 
 - **Back and Forward** are the two arrows beside the mark at the top of the
   sidebar, and Command/Ctrl+[ and Command/Ctrl+] (or the mouse's side

@@ -9,41 +9,71 @@ use std::collections::BTreeMap;
 
 use agentdocker_core::standing::{Need, Standing};
 use agentdocker_core::{Activity, AgentRecord, HUMAN_RUNTIME, MessageId, QuestionPresentation};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use iced::Task;
 
 use crate::agent_dock::model::{
-    AgentInput, DeliveryCard, DockAction, DockViewModel, PAUSE_REASON, PauseProjectItem,
-    PromptCard, QuestionCard, WaitCard,
+    AgentInput, DeliveryCard, DockAction, DockPresence, DockTestMode, DockViewModel, PAUSE_REASON,
+    PauseProjectItem, PromptCard, QuestionCard, WaitCard, dock_presence, format_ended_at,
 };
 use crate::theme::DockScreen;
 
 use super::{App, Cmd, Message, PauseAction, PauseRequest, agent_tool_label, view::waiting_errand};
 
 impl App {
-    /// Whether AgentDocker's dock is wanted on this platform right now.
-    pub(super) fn dock_wanted(&self) -> bool {
+    /// Whether AgentDocker's dock feature is enabled on this platform for this
+    /// run (independent of whether the main window is currently in front).
+    /// Controls menu-bar handover and keeping the app alive when the main window
+    /// closes.
+    pub(super) fn dock_enabled(&self) -> bool {
         crate::agent_dock::offered() && self.settings.dock.enabled && self.smoke.is_none()
+    }
+
+    /// Whether AgentDocker's own main window is currently the key window of the
+    /// frontmost app (not closed/hidden and not unfocused/minimised).
+    pub(super) fn main_window_frontmost(&self) -> bool {
+        !self.shell.hidden && !self.shell.unfocused
+    }
+
+    /// Whether AgentDocker's dock surface should be visible on screen right now:
+    /// hidden while the app's own main window is the key window of the frontmost
+    /// app, shown when that window is closed, hidden, minimised, or behind
+    /// another app (and always shown during explicit fixture `--test-dock*` runs).
+    pub(super) fn dock_wanted(&self) -> bool {
+        self.dock_enabled()
+            && (!self.main_window_frontmost() || self.shell.dock_ui.test_mode != DockTestMode::Off)
     }
 
     /// Whether closing the main window keeps the app running instead of
     /// quitting: either AgentDocker's dock or the macOS menu-bar item stays.
     pub(super) fn keeps_running_when_closed(&self) -> bool {
-        self.dock_wanted() || self.menu_bar_item_wanted()
+        self.dock_enabled() || self.menu_bar_item_wanted()
     }
 
-    /// Derive the pure, diffable [`DockViewModel`] from current app state.
+    /// Derive the pure, diffable [`DockViewModel`] at `Utc::now()`.
+    #[cfg(test)]
     pub(super) fn build_dock_model(&mut self) -> DockViewModel {
-        let now = Utc::now();
+        self.build_dock_model_at(Utc::now()).0
+    }
+
+    /// Derive the pure, diffable [`DockViewModel`] at `now`, returning both the
+    /// model and the soonest expiry timestamp among any ended records currently
+    /// shown within the 24-hour dock window (for a single non-polling timer).
+    pub(super) fn build_dock_model_at(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> (DockViewModel, Option<DateTime<Utc>>) {
         let naming = self.naming();
         let mut inputs = Vec::new();
         let mut live_projects: BTreeMap<String, (String, agentdocker_core::ProjectId)> =
             BTreeMap::new();
+        let mut soonest_expiry: Option<DateTime<Utc>> = None;
 
         for agent in &self.agents {
             if agent.spec.runtime == HUMAN_RUNTIME || naming.folded(agent) {
                 continue;
             }
+            let live = agent.is_present(now);
             if agent.status.is_live()
                 && let Some(project) = agent.project.as_ref()
             {
@@ -61,10 +91,18 @@ impl App {
                     .or_insert_with(|| (name, project.id()));
             }
 
-            let standing = self.standing(agent);
-            if standing == Standing::Ended {
+            let raw_standing = self.standing(agent);
+            let DockPresence::Shown {
+                standing,
+                expires_at,
+            } = dock_presence(raw_standing, live, agent.finished_at, now)
+            else {
                 continue;
+            };
+            if let Some(exp) = expires_at {
+                soonest_expiry = Some(soonest_expiry.map_or(exp, |cur| cur.min(exp)));
             }
+
             let id = agent.id.to_string();
             let decision = self.readiness_decision(agent);
             let project_root = agent.project.as_ref().map(|p| p.root.display().to_string());
@@ -98,6 +136,9 @@ impl App {
 
             let (wait, wait_key, wait_since_order) =
                 self.dock_wait_for(agent, standing, &decision, now);
+            let ended_at_label = (!live)
+                .then(|| agent.finished_at.map(format_ended_at))
+                .flatten();
 
             inputs.push(AgentInput {
                 id,
@@ -117,7 +158,8 @@ impl App {
                 wait_key,
                 wait_since_order,
                 created_order: agent.created_at.timestamp_millis(),
-                is_live: agent.status.is_live(),
+                is_live: live,
+                ended_at_label,
             });
         }
 
@@ -137,12 +179,39 @@ impl App {
             .collect();
         pause_projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.root.cmp(&b.root)));
 
-        self.shell.dock_ui.build(
+        let model = self.shell.dock_ui.build(
             inputs,
             pause_projects,
             &self.settings.dock,
             self.shell.catalog.dark,
-        )
+        );
+        (model, soonest_expiry)
+    }
+
+    /// Active `(agent_id, wait_key)` pairs for records currently eligible in
+    /// the dock at `now`, used to quiet auto-open for needs that arrive while
+    /// AgentDocker's own main window is already in front.
+    fn active_dock_waits(&self, now: DateTime<Utc>) -> Vec<(String, String)> {
+        let naming = self.naming();
+        let mut waits = Vec::new();
+        for agent in &self.agents {
+            if agent.spec.runtime == HUMAN_RUNTIME || naming.folded(agent) {
+                continue;
+            }
+            let live = agent.is_present(now);
+            let raw_standing = self.standing(agent);
+            let DockPresence::Shown { standing, .. } =
+                dock_presence(raw_standing, live, agent.finished_at, now)
+            else {
+                continue;
+            };
+            let decision = self.readiness_decision(agent);
+            let (_, wait_key, _) = self.dock_wait_for(agent, standing, &decision, now);
+            if let Some(key) = wait_key {
+                waits.push((agent.id.to_string(), key));
+            }
+        }
+        waits
     }
 
     fn dock_wait_for(
@@ -230,11 +299,13 @@ impl App {
                     .unwrap_or_else(|| decision.hint().to_owned());
                 let copy_command = decision.command(&agent.spec.runtime);
                 let key = format!("d:{reason}:{}", copy_command.as_deref().unwrap_or(""));
+                let can_dismiss = !agent.status.is_live();
                 (
                     Some(WaitCard::Delivery(DeliveryCard {
                         reason,
                         hint,
                         copy_command,
+                        can_dismiss,
                     })),
                     Some(key),
                     agent.created_at.timestamp_millis(),
@@ -283,6 +354,14 @@ impl App {
 
     /// Handle one interaction emitted by AgentDocker's dock.
     pub(super) fn handle_dock_action(&mut self, action: DockAction) -> Task<Message> {
+        let current_agents = || {
+            self.shell
+                .dock_shown
+                .as_ref()
+                .and_then(|o| o.as_ref())
+                .map(|m| m.agents.clone())
+                .unwrap_or_default()
+        };
         match action {
             DockAction::HoverChanged(hovered) => {
                 self.shell.dock_ui.hovered = hovered;
@@ -292,23 +371,25 @@ impl App {
                 self.shell.dock_ui.keyboard_focused = focused;
                 Task::none()
             }
+            DockAction::MainWindowFrontmostChanged(frontmost) => {
+                if !self.shell.hidden {
+                    self.shell.unfocused = !frontmost;
+                }
+                Task::none()
+            }
             DockAction::ToggleList => {
-                self.shell.dock_ui.toggle_list();
+                let agents = current_agents();
+                self.shell.dock_ui.toggle_list(&agents);
                 Task::none()
             }
             DockAction::OpenAgentCard(id) => {
-                self.shell.dock_ui.open_agent_card(id);
+                let agents = current_agents();
+                self.shell.dock_ui.open_agent_card(id, &agents);
                 Task::none()
             }
             DockAction::CloseOverlay => {
-                let current_agents = self
-                    .shell
-                    .dock_shown
-                    .as_ref()
-                    .and_then(|o| o.as_ref())
-                    .map(|m| m.agents.clone())
-                    .unwrap_or_default();
-                self.shell.dock_ui.close_overlay(&current_agents);
+                let agents = current_agents();
+                self.shell.dock_ui.close_overlay(&agents);
                 Task::none()
             }
             DockAction::AnswerChoice { question_id, value } => {
@@ -322,22 +403,32 @@ impl App {
                 self.say("Copied command.");
                 iced::clipboard::write(command)
             }
+            DockAction::DismissDelivery(id) => {
+                let agents = current_agents();
+                self.shell.dock_ui.close_overlay(&agents);
+                self.update(Message::DismissDelivery(id))
+            }
             DockAction::OpenSession(id) => {
-                self.shell.dock_ui.list_open = false;
-                self.shell.dock_ui.open_card = None;
+                let agents = current_agents();
+                self.shell.dock_ui.close_overlay(&agents);
                 let open = self.update(Message::OpenSession(id));
                 let raise = self.raise_window();
                 Task::batch([open, raise])
             }
             DockAction::OpenPauseAll => {
-                self.shell.dock_ui.open_pause_all();
+                let agents = current_agents();
+                self.shell.dock_ui.open_pause_all(&agents);
                 Task::none()
             }
             DockAction::ConfirmPauseAll => {
                 self.pause_all_from_dock();
                 Task::none()
             }
-            DockAction::FocusMainWindow => self.raise_window(),
+            DockAction::FocusMainWindow => {
+                let agents = current_agents();
+                self.shell.dock_ui.close_overlay(&agents);
+                self.raise_window()
+            }
         }
     }
 
@@ -382,12 +473,47 @@ impl App {
         }
     }
 
-    /// Synchronise AgentDocker's native dock when its derived model changes.
-    pub(super) fn sync_agent_dock(&mut self) {
-        let wanted = self.dock_wanted().then(|| self.build_dock_model());
+    /// Synchronise AgentDocker's native dock when its derived model changes,
+    /// and arm a single non-polling expiry timer when an ended session within
+    /// the 24-hour dock window will age out.
+    pub(super) fn sync_agent_dock(&mut self) -> Task<Message> {
+        let now = Utc::now();
+        let (wanted, soonest_expiry) = if self.dock_wanted() {
+            let (model, expiry) = self.build_dock_model_at(now);
+            (Some(model), expiry)
+        } else {
+            if self.dock_enabled() && self.main_window_frontmost() {
+                // Any need arriving while AgentDocker's own window is in front
+                // shows in the window as today and must not auto-open a dock
+                // card when the person later switches away.
+                let waits = self.active_dock_waits(now);
+                self.shell.dock_ui.suppress_waits(&waits);
+            }
+            (None, None)
+        };
+
         if self.shell.dock_shown.as_ref() != Some(&wanted) {
             crate::agent_dock::sync(wanted.as_ref());
             self.shell.dock_shown = Some(wanted);
+        }
+
+        match soonest_expiry {
+            None => {
+                self.shell.dock_expiry_armed = None;
+                Task::none()
+            }
+            Some(exp) if self.shell.dock_expiry_armed == Some(exp) => Task::none(),
+            Some(exp) => {
+                self.shell.dock_expiry_armed = Some(exp);
+                let wait = (exp - now).to_std().unwrap_or(std::time::Duration::ZERO)
+                    + std::time::Duration::from_secs(1);
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(wait).await;
+                    },
+                    move |()| Message::DockExpiry(exp),
+                )
+            }
         }
     }
 }

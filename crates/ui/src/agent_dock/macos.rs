@@ -9,8 +9,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ptr::NonNull;
 
 use agentdocker_core::MessageId;
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{
@@ -22,11 +24,16 @@ use objc2_app_kit::{
     NSAccessibilityElement, NSAccessibilityGroupRole, NSAccessibilityListRole,
     NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
     NSAccessibilityPriorityLevel, NSAccessibilityRole, NSAccessibilityTextFieldRole,
-    NSAccessibilityToolbarRole, NSApplication, NSApplicationDidChangeScreenParametersNotification,
-    NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSFont,
+    NSAccessibilityToolbarRole, NSApplication, NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidChangeScreenParametersNotification, NSApplicationDidHideNotification,
+    NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification,
+    NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
     NSFontAttributeName, NSFontWeightMedium, NSForegroundColorAttributeName, NSImage, NSMenuItem,
-    NSNormalWindowLevel, NSPanel, NSScreen, NSStatusWindowLevel, NSStringDrawing, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSNormalWindowLevel, NSPanel, NSPasteboard, NSPasteboardTypeString, NSScreen,
+    NSStatusWindowLevel, NSStringDrawing, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindowCollectionBehavior, NSWindowDidBecomeKeyNotification,
+    NSWindowDidDeminiaturizeNotification, NSWindowDidMiniaturizeNotification,
+    NSWindowDidResignKeyNotification, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol,
@@ -79,6 +86,7 @@ enum HitAction {
 struct DockLayout {
     panel_size: NSSize,
     pill_rect: NSRect,
+    mark_rect: Option<NSRect>,
     avatar_rects: Vec<(String, NSRect)>,
     overflow_rect: Option<NSRect>,
     test_badge_rect: Option<NSRect>,
@@ -373,6 +381,31 @@ impl Target {
 }
 
 define_class!(
+    // SAFETY: Stateless `NSObject` observer registered on `NSNotificationCenter`
+    // on the main thread; reads AppKit active/key window state and enqueues
+    // frontmost-window edge transitions into the synchronized dock action queue.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    struct AppLifecycleObserver;
+
+    unsafe impl NSObjectProtocol for AppLifecycleObserver {}
+
+    impl AppLifecycleObserver {
+        #[unsafe(method(appOrWindowChanged:))]
+        fn app_or_window_changed(&self, _note: Option<&AnyObject>) {
+            publish_frontmost_if_changed();
+        }
+    }
+);
+
+impl AppLifecycleObserver {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        // SAFETY: `init` is `NSObject`'s designated initializer on the main thread.
+        unsafe { msg_send![mtm.alloc::<Self>(), init] }
+    }
+}
+
+define_class!(
     // SAFETY: Subclassing `NSAccessibilityElement` on the main thread to wire
     // VoiceOver's `accessibilityPerformPress` to the dock's `HitAction`.
     #[unsafe(super = NSAccessibilityElement)]
@@ -406,9 +439,32 @@ impl DockAccessibleElement {
     }
 }
 
+fn write_pasteboard(text: &str) {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns_text = NSString::from_str(text);
+    // SAFETY: `NSPasteboardTypeString` is a static AppKit pasteboard type constant.
+    let _ = pb.setString_forType(&ns_text, unsafe { NSPasteboardTypeString });
+}
+
 fn dispatch_hit_action(action: HitAction) {
     match action {
-        HitAction::Dock(dock_action) => push_action(dock_action),
+        HitAction::Dock(dock_action) => {
+            // Activate `NSApp` directly inside the click event's handling so
+            // macOS treats bringing the window forward as a user action.
+            if matches!(
+                dock_action,
+                DockAction::FocusMainWindow | DockAction::OpenSession(_)
+            ) {
+                crate::notification_route::activate_application();
+            }
+            // Write straight to macOS's pasteboard so Copy succeeds even while
+            // the main window is hidden.
+            if let DockAction::CopyCommand(ref cmd) = dock_action {
+                write_pasteboard(cmd);
+            }
+            push_action(dock_action);
+        }
         HitAction::FocusTextField => {
             let target = STATE.with(|slot| {
                 let slot = slot.borrow();
@@ -469,12 +525,232 @@ struct Host {
     max_overlay_h: f64,
     focused_hit: Option<usize>,
     a11y_children: Vec<Retained<DockAccessibleElement>>,
+    tooltip_owners: Vec<Retained<NSString>>,
+    outside_global_monitor: Option<Retained<AnyObject>>,
+    outside_local_monitor: Option<Retained<AnyObject>>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<Host>> = const { RefCell::new(None) };
     static MENU_TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
+    static LIFECYCLE_OBSERVER: RefCell<Option<Retained<AppLifecycleObserver>>> = const { RefCell::new(None) };
+    static LAST_FRONTMOST: Cell<Option<bool>> = const { Cell::new(None) };
     static AUDIT_ANNOUNCEMENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+fn outside_click_mask() -> NSEventMask {
+    // Monitor mouse-down events only (left, right, other) — never key events.
+    NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown
+}
+
+fn point_inside_visible_dock(screen_pt: NSPoint) -> bool {
+    STATE.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else {
+            return true;
+        };
+        let Some(host) = slot.as_ref() else {
+            return false;
+        };
+        let Some(layout) = host.layout.as_ref() else {
+            return false;
+        };
+        let frame = host.panel.frame();
+        let local = NSPoint::new(
+            screen_pt.x - frame.origin.x,
+            frame.origin.y + frame.size.height - screen_pt.y,
+        );
+        point_in_rect(local, layout.pill_rect)
+            || layout.overlay_rect.is_some_and(|r| point_in_rect(local, r))
+    })
+}
+
+fn dismiss_from_outside_click() {
+    let resign = STATE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return None;
+        };
+        let host = slot.as_mut()?;
+        host.focused_hit = None;
+        host.panel.set_accepts_key(false);
+        host.panel.isKeyWindow().then(|| host.panel.clone())
+    });
+    if let Some(panel) = resign {
+        panel.resignKeyWindow();
+    }
+    push_action(DockAction::CloseOverlay);
+}
+
+fn sync_outside_click_monitors(host: &mut Host, surface: &DockSurface) {
+    let want = matches!(surface, DockSurface::List | DockSurface::Card(_));
+    if !want {
+        remove_outside_click_monitors(host);
+        return;
+    }
+    let mask = outside_click_mask();
+    if host.outside_global_monitor.is_none() {
+        // AppKit global monitors are observational and never consume the event,
+        // which is what we want: clicking outside in another app (for example
+        // a terminal) closes the open card or list and goes straight through
+        // to the window underneath without stealing focus or requiring a second click.
+        let global_block = RcBlock::new(|_event: NonNull<NSEvent>| {
+            if !point_inside_visible_dock(NSEvent::mouseLocation()) {
+                dismiss_from_outside_click();
+            }
+        });
+        host.outside_global_monitor =
+            NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_block);
+    }
+    if host.outside_local_monitor.is_none() {
+        // Local monitor handles clicks inside our own process (for example on
+        // the transparent gutter around the pill/card or on our own window)
+        // and returns `event.as_ptr()` unchanged so the click is never consumed.
+        let local_block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+            if !point_inside_visible_dock(NSEvent::mouseLocation()) {
+                dismiss_from_outside_click();
+            }
+            event.as_ptr()
+        });
+        // SAFETY: The block returns `event.as_ptr()` (a valid non-null `NSEvent`
+        // pointer supplied by AppKit), and the returned monitor handle is
+        // removed via `NSEvent::removeMonitor:` on every close/teardown path.
+        host.outside_local_monitor =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_block) };
+    }
+}
+
+fn remove_outside_click_monitors(host: &mut Host) {
+    if let Some(monitor) = host.outside_global_monitor.take() {
+        // SAFETY: `monitor` was returned by `addGlobalMonitorForEventsMatchingMask:handler:`.
+        unsafe { NSEvent::removeMonitor(&monitor) };
+    }
+    if let Some(monitor) = host.outside_local_monitor.take() {
+        // SAFETY: `monitor` was returned by `addLocalMonitorForEventsMatchingMask:handler:`.
+        unsafe { NSEvent::removeMonitor(&monitor) };
+    }
+}
+
+fn outside_monitors_installed() -> bool {
+    STATE.with(|slot| {
+        slot.try_borrow().ok().is_some_and(|s| {
+            s.as_ref().is_some_and(|host| {
+                host.outside_global_monitor.is_some() || host.outside_local_monitor.is_some()
+            })
+        })
+    })
+}
+
+fn sync_tooltips(host: &mut Host, model: &DockViewModel, layout: &DockLayout) {
+    host.canvas.removeAllToolTips();
+    host.tooltip_owners.clear();
+
+    let mut add_tip = |rect: NSRect, label: &str| {
+        let owner = NSString::from_str(label);
+        let owner_obj: &AnyObject = &owner;
+        // SAFETY: AppKit documents `NSString` as a valid tooltip owner for
+        // `addToolTipRect:owner:userData:`; `owner` is retained in
+        // `host.tooltip_owners` until the next `removeAllToolTips()` or teardown.
+        unsafe {
+            host.canvas
+                .addToolTipRect_owner_userData(rect, owner_obj, std::ptr::null_mut());
+        }
+        host.tooltip_owners.push(owner);
+    };
+
+    if let Some(mark_rect) = layout.mark_rect {
+        add_tip(mark_rect, "Open AgentDocker window");
+    }
+    for (agent, (_, rect)) in model.pill_avatars().iter().zip(layout.avatar_rects.iter()) {
+        add_tip(*rect, &agent.tooltip);
+    }
+    if let Some(pause_rect) = layout.pause_rect {
+        add_tip(
+            pause_rect,
+            if model.all_paused {
+                "Paused"
+            } else {
+                "Pause everything"
+            },
+        );
+    }
+}
+
+fn publish_frontmost_if_changed() {
+    let now = main_window_is_frontmost();
+    let changed = LAST_FRONTMOST.with(|cell| {
+        if cell.get() == Some(now) {
+            false
+        } else {
+            cell.set(Some(now));
+            true
+        }
+    });
+    if changed {
+        push_action(DockAction::MainWindowFrontmostChanged(now));
+    }
+}
+
+pub(super) fn install_app_observers() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    LIFECYCLE_OBSERVER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            return;
+        }
+        let observer = AppLifecycleObserver::new(mtm);
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: `observer` is retained in `LIFECYCLE_OBSERVER` for the
+        // process lifetime and implements `appOrWindowChanged:`; each
+        // notification name is a valid static AppKit constant.
+        unsafe {
+            for name in [
+                NSApplicationDidBecomeActiveNotification,
+                NSApplicationDidResignActiveNotification,
+                NSApplicationDidHideNotification,
+                NSApplicationDidUnhideNotification,
+                NSWindowDidBecomeKeyNotification,
+                NSWindowDidResignKeyNotification,
+                NSWindowDidMiniaturizeNotification,
+                NSWindowDidDeminiaturizeNotification,
+            ] {
+                center.addObserver_selector_name_object(
+                    &observer,
+                    sel!(appOrWindowChanged:),
+                    Some(name),
+                    None,
+                );
+            }
+        }
+        *slot = Some(observer);
+    });
+    LAST_FRONTMOST.with(|cell| cell.set(Some(main_window_is_frontmost())));
+}
+
+pub(super) fn main_window_is_frontmost() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() || app.isHidden() {
+        return false;
+    }
+    let Some(key_window) = app.keyWindow() else {
+        return false;
+    };
+    if key_window.isMiniaturized() || !key_window.isVisible() {
+        return false;
+    }
+    let is_dock_panel = STATE.with(|slot| {
+        slot.try_borrow().ok().and_then(|s| {
+            s.as_ref().map(|host| {
+                let panel_ptr: *const AnyObject = (&*host.panel as &AnyObject) as *const AnyObject;
+                let key_ptr: *const AnyObject = (&*key_window as &AnyObject) as *const AnyObject;
+                panel_ptr == key_ptr
+            })
+        })
+    });
+    !is_dock_panel.unwrap_or(false)
 }
 
 fn handle_escape_key() {
@@ -634,13 +910,19 @@ fn ensure_host(mtm: MainThreadMarker) {
             max_overlay_h: 420.0,
             focused_hit: None,
             a11y_children: Vec::new(),
+            tooltip_owners: Vec::new(),
+            outside_global_monitor: None,
+            outside_local_monitor: None,
         });
     });
 }
 
 fn teardown_host() {
     STATE.with(|slot| {
-        if let Some(host) = slot.borrow_mut().take() {
+        if let Some(mut host) = slot.borrow_mut().take() {
+            remove_outside_click_monitors(&mut host);
+            host.canvas.removeAllToolTips();
+            host.tooltip_owners.clear();
             let center = NSNotificationCenter::defaultCenter();
             // SAFETY: Removing our own observer registered in `ensure_host`.
             unsafe {
@@ -744,6 +1026,13 @@ pub(super) fn sync(shown: Option<&DockViewModel>) {
 
         // Sync native NSTextField for free-text question answers.
         let should_resign = sync_text_field(mtm, host, &layout, model.theme);
+
+        // Sync outside-click monitors strictly while a card or list is open;
+        // torn down immediately at rest or on any model-driven close.
+        sync_outside_click_monitors(host, &model.surface);
+
+        // Sync native hover tooltips for the AgentDocker mark, avatars, and pause.
+        sync_tooltips(host, model, &layout);
 
         // Sync macOS accessibility tree directly from model.accessible_tree().
         sync_accessibility(host, model, &layout, panel_frame);
@@ -1038,20 +1327,21 @@ fn post_announcement(mtm: MainThreadMarker, message: &str) {
 
 fn compute_layout(model: &DockViewModel, max_overlay_h: f64, scroll_y: f64) -> DockLayout {
     let resting = matches!(model.surface, DockSurface::Resting);
+    let show_mark = !resting || model.agents.is_empty();
     let pill_h = if resting { PILL_RESTING_H } else { PILL_OPEN_H };
     let avatar_d = if resting { 28.0 } else { 30.0 };
     let avatar_gap = if resting { 6.0 } else { 8.0 };
     let visible = model.pill_avatars();
 
     let mut pill_w = 12.0;
-    if !resting {
-        pill_w += 22.0 + 8.0; // AgentDocker mark
+    if show_mark {
+        pill_w += if visible.is_empty() && resting {
+            24.0
+        } else {
+            22.0 + 8.0
+        };
     }
-    if visible.is_empty() {
-        if resting {
-            pill_w += 24.0;
-        }
-    } else {
+    if !visible.is_empty() {
         pill_w +=
             visible.len() as f64 * avatar_d + (visible.len().saturating_sub(1) as f64) * avatar_gap;
     }
@@ -1085,9 +1375,25 @@ fn compute_layout(model: &DockViewModel, max_overlay_h: f64, scroll_y: f64) -> D
     let mut hits = Vec::new();
     let mut avatar_rects = Vec::new();
     let mut cursor_x = pill_x + 12.0;
-    if !resting {
-        cursor_x += 30.0; // mark
-    }
+    let mark_rect = if show_mark {
+        let hit_rect = NSRect::new(
+            NSPoint::new(pill_x + 8.0, pill_y + (pill_h - 28.0) * 0.5),
+            NSSize::new(28.0, 28.0),
+        );
+        hits.push(HitRegion {
+            id: "dock-open-app".into(),
+            rect: hit_rect,
+            action: HitAction::Dock(DockAction::FocusMainWindow),
+        });
+        cursor_x += if visible.is_empty() && resting {
+            24.0
+        } else {
+            30.0
+        };
+        Some(hit_rect)
+    } else {
+        None
+    };
     let avatar_y = pill_y + (pill_h - avatar_d) * 0.5;
     for agent in visible {
         let rect = NSRect::new(
@@ -1206,19 +1512,34 @@ fn compute_layout(model: &DockViewModel, max_overlay_h: f64, scroll_y: f64) -> D
                     action: HitAction::Dock(DockAction::OpenAgentCard(agent.id.clone())),
                 });
 
-                // Inline Copy button for held deliveries in the list.
-                if let Some(WaitCard::Delivery(d)) = &agent.wait
-                    && let Some(cmd) = &d.copy_command
-                {
-                    let copy_rect = NSRect::new(
-                        NSPoint::new(ov_x + LIST_WIDTH - 70.0, row_y + 16.0),
-                        NSSize::new(54.0, 24.0),
-                    );
-                    hits.push(HitRegion {
-                        id: format!("dock-row-copy-{}", agent.id),
-                        rect: copy_rect,
-                        action: HitAction::Dock(DockAction::CopyCommand(cmd.clone())),
-                    });
+                // Inline Copy and Dismiss buttons for held deliveries in the list.
+                if let Some(WaitCard::Delivery(d)) = &agent.wait {
+                    let mut right_edge = ov_x + LIST_WIDTH - 16.0;
+                    if d.can_dismiss {
+                        let dismiss_w = 64.0;
+                        right_edge -= dismiss_w;
+                        hits.push(HitRegion {
+                            id: format!("dock-row-dismiss-{}", agent.id),
+                            rect: NSRect::new(
+                                NSPoint::new(right_edge, row_y + 16.0),
+                                NSSize::new(dismiss_w, 24.0),
+                            ),
+                            action: HitAction::Dock(DockAction::DismissDelivery(agent.id.clone())),
+                        });
+                        right_edge -= 6.0;
+                    }
+                    if let Some(cmd) = &d.copy_command {
+                        let copy_w = 54.0;
+                        right_edge -= copy_w;
+                        hits.push(HitRegion {
+                            id: format!("dock-row-copy-{}", agent.id),
+                            rect: NSRect::new(
+                                NSPoint::new(right_edge, row_y + 16.0),
+                                NSSize::new(copy_w, 24.0),
+                            ),
+                            action: HitAction::Dock(DockAction::CopyCommand(cmd.clone())),
+                        });
+                    }
                 }
             }
             total_h = ov_y + ov_h + SHADOW_PAD;
@@ -1280,6 +1601,7 @@ fn compute_layout(model: &DockViewModel, max_overlay_h: f64, scroll_y: f64) -> D
     DockLayout {
         panel_size: NSSize::new(content_w + SHADOW_PAD * 2.0, total_h),
         pill_rect,
+        mark_rect,
         avatar_rects,
         overflow_rect,
         test_badge_rect,
@@ -1355,13 +1677,36 @@ fn layout_agent_card(
         Some(WaitCard::Delivery(d)) => {
             y += 42.0; // reason + hint
             if let Some(cmd) = &d.copy_command {
+                let mut right_edge = ov_x + CARD_WIDTH - 14.0;
+                if d.can_dismiss {
+                    let dismiss_w = 66.0;
+                    right_edge -= dismiss_w;
+                    hits.push(HitRegion {
+                        id: "dock-dismiss-delivery".into(),
+                        rect: NSRect::new(
+                            NSPoint::new(right_edge, y),
+                            NSSize::new(dismiss_w, 26.0),
+                        ),
+                        action: HitAction::Dock(DockAction::DismissDelivery(agent.id.clone())),
+                    });
+                    right_edge -= 6.0;
+                }
+                let copy_w = 54.0;
+                right_edge -= copy_w;
                 hits.push(HitRegion {
                     id: "dock-copy-fix".into(),
-                    rect: NSRect::new(
-                        NSPoint::new(ov_x + CARD_WIDTH - 14.0 - 58.0, y),
-                        NSSize::new(58.0, 26.0),
-                    ),
+                    rect: NSRect::new(NSPoint::new(right_edge, y), NSSize::new(copy_w, 26.0)),
                     action: HitAction::Dock(DockAction::CopyCommand(cmd.clone())),
+                });
+                y += 34.0;
+            } else if d.can_dismiss {
+                hits.push(HitRegion {
+                    id: "dock-dismiss-delivery".into(),
+                    rect: NSRect::new(
+                        NSPoint::new(ov_x + CARD_WIDTH - 14.0 - 66.0, y),
+                        NSSize::new(66.0, 26.0),
+                    ),
+                    action: HitAction::Dock(DockAction::DismissDelivery(agent.id.clone())),
                 });
                 y += 34.0;
             }
@@ -1429,8 +1774,10 @@ fn draw_dock(
     pill_path.setLineWidth(1.0);
     pill_path.stroke();
 
-    // AgentDocker mark in expanded pill.
-    if !resting && let Some(mark) = images.mark.as_ref() {
+    // AgentDocker mark in expanded pill (and empty resting pill) brings the window back.
+    if layout.mark_rect.is_some()
+        && let Some(mark) = images.mark.as_ref()
+    {
         let mark_rect = NSRect::new(
             NSPoint::new(
                 layout.pill_rect.origin.x + 12.0,
@@ -1571,7 +1918,7 @@ fn draw_dock(
                 ns_color(theme.border).setStroke();
                 path.setLineWidth(1.0);
                 path.stroke();
-                draw_list(model, ov, layout.list_viewport, scroll_y, images);
+                draw_list(model, ov, layout, scroll_y, images);
             }
         }
         DockSurface::Card(target) => {
@@ -1834,7 +2181,7 @@ fn draw_badge(shape: BadgeShape, rect: NSRect, theme: DockTheme) {
 fn draw_list(
     model: &DockViewModel,
     ov: NSRect,
-    viewport: Option<NSRect>,
+    layout: &DockLayout,
     scroll_y: f64,
     images: &ImageCache,
 ) {
@@ -1851,7 +2198,9 @@ fn draw_list(
     );
     draw_close_x(ov, theme);
 
-    let Some(vp) = viewport else { return };
+    let Some(vp) = layout.list_viewport else {
+        return;
+    };
     ns_color(theme.border).setFill();
     NSBezierPath::fillRect(NSRect::new(
         NSPoint::new(ov.origin.x, vp.origin.y),
@@ -1884,11 +2233,19 @@ fn draw_list(
         draw_avatar(agent, avatar_rect, true, theme, images);
 
         let text_x = ov.origin.x + 54.0;
-        let has_copy = matches!(
-            &agent.wait,
-            Some(WaitCard::Delivery(d)) if d.copy_command.is_some()
-        );
-        let max_w = ov.size.width - 68.0 - if has_copy { 66.0 } else { 0.0 };
+        let copy_hit = layout
+            .hits
+            .iter()
+            .find(|h| h.id == format!("dock-row-copy-{}", agent.id));
+        let dismiss_hit = layout
+            .hits
+            .iter()
+            .find(|h| h.id == format!("dock-row-dismiss-{}", agent.id));
+        let buttons_left = copy_hit
+            .map(|h| h.rect.origin.x)
+            .or_else(|| dismiss_hit.map(|h| h.rect.origin.x))
+            .unwrap_or(ov.origin.x + ov.size.width - 14.0);
+        let max_w = (buttons_left - text_x - 8.0).max(80.0);
 
         let role_suffix = if agent.role_names.is_empty() {
             String::new()
@@ -1904,6 +2261,9 @@ fn draw_list(
         );
 
         let mut detail = format!("{} · {}", agent.tool_label, agent.reading);
+        if let Some(ended) = &agent.ended_at_label {
+            detail = format!("{} · {ended} · {}", agent.tool_label, agent.reading);
+        }
         if let Some(limit) = &agent.limit_reading {
             detail.push_str(&format!(" · {limit}"));
         }
@@ -1919,12 +2279,11 @@ fn draw_list(
             },
         );
 
-        if has_copy {
-            let copy_rect = NSRect::new(
-                NSPoint::new(ov.origin.x + ov.size.width - 70.0, row_y + 16.0),
-                NSSize::new(54.0, 24.0),
-            );
-            draw_button("Copy", copy_rect, false, theme);
+        if let Some(hit) = copy_hit {
+            draw_button("Copy", hit.rect, false, theme);
+        }
+        if let Some(hit) = dismiss_hit {
+            draw_button("Dismiss", hit.rect, false, theme);
         }
 
         if idx + 1 < model.agents.len() {
@@ -1972,7 +2331,10 @@ fn draw_agent_card(
         true,
         theme.text,
     );
-    let mut sub = format!("{} · {}", agent.tool_label, agent.reading);
+    let mut sub = match &agent.ended_at_label {
+        Some(ended) => format!("{} · {ended} · {}", agent.tool_label, agent.reading),
+        None => format!("{} · {}", agent.tool_label, agent.reading),
+    };
     if let Some(limit) = &agent.limit_reading {
         sub.push_str(&format!(" · {limit}"));
     }
@@ -2057,9 +2419,14 @@ fn draw_agent_card(
                 theme.text,
             );
             if let Some(cmd) = &d.copy_command {
+                let copy_left = layout
+                    .hits
+                    .iter()
+                    .find(|h| h.id == "dock-copy-fix")
+                    .map_or(ov.origin.x + ov.size.width - 72.0, |h| h.rect.origin.x);
                 let cmd_rect = NSRect::new(
                     NSPoint::new(ov.origin.x + 14.0, body_y + 42.0),
-                    NSSize::new(ov.size.width - 96.0, 26.0),
+                    NSSize::new((copy_left - (ov.origin.x + 14.0) - 8.0).max(80.0), 26.0),
                 );
                 let well =
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cmd_rect, 6.0, 6.0);
@@ -2077,6 +2444,9 @@ fn draw_agent_card(
                 if let Some(hit) = layout.hits.iter().find(|h| h.id == "dock-copy-fix") {
                     draw_button("Copy", hit.rect, true, theme);
                 }
+            }
+            if let Some(hit) = layout.hits.iter().find(|h| h.id == "dock-dismiss-delivery") {
+                draw_button("Dismiss", hit.rect, false, theme);
             }
         }
         None => {
@@ -2312,6 +2682,8 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
                 .accessibilityLabel()
                 .map(|s| s.to_string())
                 .unwrap_or_default();
+            // SAFETY: `host.canvas` is a live `DockCanvasView` on the main
+            // thread and `accessibilityValue` returns an optional `id`.
             let toolbar_value: Option<String> = unsafe {
                 let raw: Option<Retained<AnyObject>> =
                     msg_send![&host.canvas, accessibilityValue];
@@ -2322,20 +2694,28 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
             if let Some(children) = host.canvas.accessibilityChildren() {
                 for i in 0..children.count() {
                     let obj = children.objectAtIndex(i);
+                    // SAFETY: Every child in `accessibilityChildren` is a live
+                    // `DockAccessibleElement` or `NSTextField` on the main thread
+                    // implementing `NSAccessibility` getters.
                     let role: Option<String> = unsafe {
                         let r: Option<Retained<NSString>> = msg_send![&*obj, accessibilityRole];
                         r.map(|s| s.to_string())
                     };
+                    // SAFETY: Same live `NSAccessibility` element on main thread.
                     let label: Option<String> = unsafe {
                         let l: Option<Retained<NSString>> = msg_send![&*obj, accessibilityLabel];
                         l.map(|s| s.to_string())
                     };
+                    // SAFETY: Same live `NSAccessibility` element on main thread.
                     let value: Option<String> = unsafe {
                         let v: Option<Retained<AnyObject>> = msg_send![&*obj, accessibilityValue];
                         v.and_then(|o| o.downcast::<NSString>().ok())
                             .map(|s| s.to_string())
                     };
+                    // SAFETY: Same live `NSAccessibility` element on main thread.
                     let enabled: bool = unsafe { msg_send![&*obj, isAccessibilityEnabled] };
+                    // SAFETY: `NSObject` exposes `class` and `description` on every
+                    // Objective-C object on the main thread.
                     let class_name: String = unsafe {
                         let cls: &AnyObject = msg_send![&*obj, class];
                         let name: Retained<NSString> = msg_send![cls, description];
@@ -2394,6 +2774,8 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
             let children = host.canvas.accessibilityChildren()?;
             for i in 0..children.count() {
                 let obj = children.objectAtIndex(i);
+                // SAFETY: `obj` is a live child in `accessibilityChildren` on
+                // the main thread implementing `accessibilityLabel`.
                 let label: Option<String> = unsafe {
                     let l: Option<Retained<NSString>> = msg_send![&*obj, accessibilityLabel];
                     l.map(|s| s.to_string())
@@ -2405,6 +2787,8 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
             None
         });
         match child {
+            // SAFETY: `obj` is retained for the duration of this call on the
+            // main thread and implements `accessibilityPerformPress`.
             Some(obj) => unsafe { msg_send![&*obj, accessibilityPerformPress] },
             None => false,
         }
@@ -2440,6 +2824,7 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
                 wait_since_order: 1,
                 created_order: 1,
                 is_live: true,
+                ended_at_label: None,
             },
             AgentInput {
                 id: "a2".into(),
@@ -2460,6 +2845,7 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
                 wait_since_order: 2,
                 created_order: 2,
                 is_live: true,
+                ended_at_label: None,
             },
             AgentInput {
                 id: "a3".into(),
@@ -2480,6 +2866,7 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
                 wait_since_order: 3,
                 created_order: 3,
                 is_live: true,
+                ended_at_label: None,
             },
         ]
     };
@@ -2501,17 +2888,19 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
         ..DockSettings::default()
     };
 
-    // 1. Open pill (toolbar + 3 avatar spoken names + pause button).
+    // 1. Open pill (toolbar + mark + 3 avatar spoken names + pause button).
     let open_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
     sync(Some(&open_model));
     let _ = super::take_actions();
+    let monitors_at_open = outside_monitors_installed();
     let open_announcements = drain_announcements();
     let open_snapshot = inspect_live(&open_model);
 
-    // 2. List surface + one-shot list announcement.
+    // 2. List surface + one-shot list announcement + outside-click monitors active.
     ui.open_list();
     let list_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
     sync(Some(&list_model));
+    let monitors_at_list = outside_monitors_installed();
     let list_announcements = drain_announcements();
     let list_snapshot = inspect_live(&list_model);
 
@@ -2519,16 +2908,18 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
     ui.close_overlay(&list_model.agents);
     let back_open = ui.build(sample_inputs(), pause_projects(), &settings, true);
     sync(Some(&back_open));
+    let monitors_after_close = outside_monitors_installed();
     let _ = drain_announcements();
     let _ = super::take_actions();
     let avatar_label = "helper, needs input, Anthropic in OpenCode, Implementer";
     let avatar_pressed = press_child_by_label(avatar_label);
     let avatar_actions = super::take_actions();
     if let Some(DockAction::OpenAgentCard(id)) = avatar_actions.first() {
-        ui.open_agent_card(id.clone());
+        ui.open_agent_card(id.clone(), &back_open.agents);
     }
     let card_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
     sync(Some(&card_model));
+    let monitors_at_card = outside_monitors_installed();
     let card_announcements = drain_announcements();
     let card_snapshot = inspect_live(&card_model);
 
@@ -2567,13 +2958,54 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
     let text_actions = super::take_actions();
 
     // 6. Pause everything card ("Pause everything" button + announcement).
-    ui.open_pause_all();
+    ui.open_pause_all(&card_model.agents);
     let pause_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
     sync(Some(&pause_model));
     let pause_announcements = drain_announcements();
     let pause_snapshot = inspect_live(&pause_model);
 
-    // 7. Keyboard focus + Escape closes overlay and resigns key window.
+    // 7. Outside-click hit geometry & non-focus-stealing dismissal check, then
+    //    model-driven close verifying outside-click monitors tear down on every path.
+    let outside_hit_check = STATE.with(|slot| {
+        let slot = slot.borrow();
+        let host = slot.as_ref().expect("host");
+        let frame = host.panel.frame();
+        let layout = host.layout.as_ref().expect("layout");
+        let to_screen = |r: NSRect| {
+            NSPoint::new(
+                frame.origin.x + r.origin.x + r.size.width * 0.5,
+                frame.origin.y + frame.size.height - (r.origin.y + r.size.height * 0.5),
+            )
+        };
+        let inside_pill = to_screen(layout.pill_rect);
+        let inside_card = to_screen(layout.overlay_rect.expect("card overlay rect"));
+        let outside_pt = NSPoint::new(frame.origin.x - 40.0, frame.origin.y - 40.0);
+        (inside_pill, inside_card, outside_pt)
+    });
+    let inside_pill_hit = point_inside_visible_dock(outside_hit_check.0);
+    let inside_card_hit = point_inside_visible_dock(outside_hit_check.1);
+    let outside_pt_hit = point_inside_visible_dock(outside_hit_check.2);
+    let _ = super::take_actions();
+    dismiss_from_outside_click();
+    let outside_dismiss_actions = super::take_actions();
+
+    let mut cleared_inputs = sample_inputs();
+    cleared_inputs[0].standing = Standing::Working;
+    cleared_inputs[0].reading = "working".into();
+    cleared_inputs[0].wait = None;
+    cleared_inputs[0].wait_key = None;
+    ui.hovered = false;
+    ui.open_card = None;
+    ui.list_open = false;
+    let resting_model = ui.build(cleared_inputs, pause_projects(), &settings, true);
+    sync(Some(&resting_model));
+    let monitors_after_model_close = outside_monitors_installed();
+
+    // 8. Keyboard focus + Escape closes overlay and resigns key window.
+    ui.hovered = true;
+    ui.open_pause_all(&resting_model.agents);
+    let pause_again = ui.build(sample_inputs(), pause_projects(), &settings, true);
+    sync(Some(&pause_again));
     focus();
     let _ = super::take_actions();
     handle_escape_key();
@@ -2590,9 +3022,25 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
     });
 
     teardown_host();
+    let monitors_after_teardown = outside_monitors_installed();
     AUDIT_ANNOUNCEMENTS.with(|slot| *slot.borrow_mut() = None);
 
     let report = serde_json::json!({
+        "monitors": {
+            "at_open": monitors_at_open,
+            "at_list": monitors_at_list,
+            "after_close": monitors_after_close,
+            "at_card": monitors_at_card,
+            "after_model_close": monitors_after_model_close,
+            "after_teardown": monitors_after_teardown,
+            "inside_pill_hit": inside_pill_hit,
+            "inside_card_hit": inside_card_hit,
+            "outside_pt_hit": outside_pt_hit,
+            "outside_dismiss_actions": outside_dismiss_actions
+                .iter()
+                .map(|a| format!("{a:?}"))
+                .collect::<Vec<_>>(),
+        },
         "open": {
             "snapshot": open_snapshot,
             "announcements": open_announcements,
@@ -2627,4 +3075,121 @@ pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Resul
     });
     std::fs::write(output, serde_json::to_string_pretty(&report)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentdocker_core::standing::{Need, Standing};
+
+    use super::super::model::{AgentInput, DeliveryCard, DockUiState, WaitCard};
+    use crate::theme::DockSettings;
+
+    fn hit_at(layout: &DockLayout, rect: NSRect) -> Option<&HitRegion> {
+        let center = NSPoint::new(
+            rect.origin.x + rect.size.width * 0.5,
+            rect.origin.y + rect.size.height * 0.5,
+        );
+        layout
+            .hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(center, hit.rect))
+    }
+
+    #[test]
+    fn outside_click_mask_monitors_mouse_down_only_never_key_events() {
+        let mask = outside_click_mask();
+        assert!(mask.contains(NSEventMask::LeftMouseDown));
+        assert!(mask.contains(NSEventMask::RightMouseDown));
+        assert!(mask.contains(NSEventMask::OtherMouseDown));
+        assert!(!mask.contains(NSEventMask::KeyDown));
+        assert!(!mask.contains(NSEventMask::KeyUp));
+        assert!(!mask.contains(NSEventMask::FlagsChanged));
+    }
+
+    #[test]
+    fn every_control_hit_region_resolves_cleanly_on_auto_opened_card() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        let inputs = vec![
+            AgentInput {
+                id: "a1".into(),
+                name: "held".into(),
+                project_root: Some("/work/app".into()),
+                project_name: Some("app".into()),
+                project_paused: false,
+                runtime: "codex".into(),
+                tool_label: "Codex".into(),
+                effective_model: None,
+                role_names: vec![],
+                role_color: None,
+                standing: Standing::NeedsYou(Need::Delivery),
+                reading: "not receiving messages".into(),
+                limit_reading: None,
+                wait: Some(WaitCard::Delivery(DeliveryCard {
+                    reason: "not receiving messages".into(),
+                    hint: "Run this in a terminal.".into(),
+                    copy_command: Some("agentdocker reconnect held".into()),
+                    can_dismiss: true,
+                })),
+                wait_key: Some("d:held".into()),
+                wait_since_order: 1,
+                created_order: 1,
+                is_live: true,
+                ended_at_label: None,
+            },
+            AgentInput {
+                id: "a2".into(),
+                name: "peer".into(),
+                project_root: Some("/work/app".into()),
+                project_name: Some("app".into()),
+                project_paused: false,
+                runtime: "claude-code".into(),
+                tool_label: "Claude Code".into(),
+                effective_model: None,
+                role_names: vec![],
+                role_color: None,
+                standing: Standing::Working,
+                reading: "working".into(),
+                limit_reading: None,
+                wait: None,
+                wait_key: None,
+                wait_since_order: 2,
+                created_order: 2,
+                is_live: true,
+                ended_at_label: None,
+            },
+        ];
+
+        let model = ui.build(inputs, Vec::new(), &settings, true);
+        assert_eq!(
+            model.surface,
+            DockSurface::Card(CardTarget::Agent("a1".into()))
+        );
+        let layout = compute_layout(&model, 420.0, 0.0);
+
+        for expected_id in [
+            "dock-open-app",
+            "dock-avatar-a1",
+            "dock-avatar-a2",
+            "dock-pause-all",
+            "dock-copy-fix",
+            "dock-dismiss-delivery",
+            "dock-open-session",
+            "dock-close",
+        ] {
+            let region = layout
+                .hits
+                .iter()
+                .find(|h| h.id == expected_id)
+                .unwrap_or_else(|| panic!("missing hit region {expected_id}"));
+            let resolved = hit_at(&layout, region.rect).expect("resolved hit");
+            assert_eq!(
+                resolved.id, expected_id,
+                "clicking center of {expected_id} must resolve to {expected_id}, not {}",
+                resolved.id
+            );
+        }
+    }
 }
