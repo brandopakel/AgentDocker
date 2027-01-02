@@ -568,11 +568,19 @@ impl DockUiState {
     /// quieting auto-open for every active `(agent_id, wait_key)` present at
     /// this moment so nothing pops back open until a new need arrives.
     pub fn close_overlay(&mut self, agents: &[DockAgent]) {
-        for agent in agents {
-            if let Some(wait_key) = &agent.wait_key {
-                self.dismissed_waits
-                    .insert((agent.id.clone(), wait_key.clone()));
-            }
+        let active_waits: HashSet<(String, String)> = agents
+            .iter()
+            .filter_map(|agent| {
+                agent
+                    .wait_key
+                    .as_ref()
+                    .map(|wait_key| (agent.id.clone(), wait_key.clone()))
+            })
+            .collect();
+        self.dismissed_waits
+            .retain(|pair| active_waits.contains(pair));
+        for pair in active_waits {
+            self.dismissed_waits.insert(pair);
         }
         self.list_open = false;
         self.open_card = None;
@@ -778,7 +786,8 @@ impl DockUiState {
             }
         }
 
-        // Auto-open check: oldest non-dismissed agent with an enabled Need switch.
+        // Auto-open check: oldest non-dismissed agent with an enabled Need switch
+        // and a concrete wait_key (so closing can always quiet that exact wait).
         // Held-delivery cards auto-open only for live sessions (ended sessions
         // within 24h show their badge and list row, never opening a card by themselves).
         let auto_open_agent: Option<String> = built
@@ -791,10 +800,10 @@ impl DockUiState {
                 if !need_auto_opens(need, agent.is_live, settings) {
                     return None;
                 }
-                if let Some(key) = &agent.wait_key
-                    && self
-                        .dismissed_waits
-                        .contains(&(agent.id.clone(), key.clone()))
+                let key = agent.wait_key.as_ref()?;
+                if self
+                    .dismissed_waits
+                    .contains(&(agent.id.clone(), key.clone()))
                 {
                     return None;
                 }
@@ -1812,5 +1821,43 @@ mod tests {
         ui.open_pause_all(&opened.agents);
         let after_pause = ui.build(mk_inputs(), Vec::new(), &settings, true);
         assert_eq!(after_pause.surface, DockSurface::Card(CardTarget::PauseAll));
+    }
+
+    #[test]
+    fn needs_you_without_wait_key_never_auto_opens_or_gets_stuck_after_close() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        // Mirrors dock_wait_for returning `(None, None, ...)` when standing is
+        // NeedsYou(Question) but no unexpired question record is loaded.
+        let mut missing = sample_agent(
+            "q-missing",
+            "asker",
+            "claude-code",
+            Standing::NeedsYou(Need::Question),
+        );
+        missing.wait = None;
+        missing.wait_key = None;
+
+        let initial = ui.build(vec![missing.clone()], Vec::new(), &settings, true);
+        assert_eq!(
+            initial.surface,
+            DockSurface::Resting,
+            "an agent without a wait_key must never auto-open"
+        );
+
+        // Manually opening it and closing it leaves nothing open on the next build.
+        ui.open_agent_card("q-missing".into(), &initial.agents);
+        let opened = ui.build(vec![missing.clone()], Vec::new(), &settings, true);
+        assert_eq!(
+            opened.surface,
+            DockSurface::Card(CardTarget::Agent("q-missing".into()))
+        );
+        ui.close_overlay(&opened.agents);
+        let after_close = ui.build(vec![missing], Vec::new(), &settings, true);
+        assert_eq!(
+            after_close.surface,
+            DockSurface::Resting,
+            "closing a card without a wait_key leaves nothing open"
+        );
     }
 }

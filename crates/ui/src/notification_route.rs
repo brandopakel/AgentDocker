@@ -372,25 +372,19 @@ pub fn take() -> Vec<Activation> {
 /// a non-activating dock panel, the macOS Dock icon, a menu-bar click, or a
 /// notification reliably moves it in front of whichever app is currently active.
 ///
-/// Calls `NSApplication::activate` on macOS 14+ and falls back to
-/// `activateIgnoringOtherApps(true)` on earlier macOS releases.
+/// Uses `activateIgnoringOtherApps(true)` rather than macOS 14+'s cooperative
+/// `NSApplication::activate`: when another app (such as a terminal or browser)
+/// is frontmost and does not yield activation, cooperative `activate()` leaves
+/// that other app in front, whereas `activateIgnoringOtherApps(true)` is still
+/// honoured by WindowServer and brings AgentDocker forward on the first click.
 pub fn activate_application() {
     #[cfg(target_os = "macos")]
     {
         let _ = objc2_app_kit::NSRunningApplication::currentApplication().unhide();
         if let Some(mtm) = objc2::MainThreadMarker::new() {
             let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            // SAFETY: Checking `respondsToSelector:` for macOS 14+'s `activate`
-            // on the main thread selects the non-deprecated API when available
-            // and falls back to `activateIgnoringOtherApps:` on older macOS.
-            let has_activate: bool =
-                unsafe { objc2::msg_send![&app, respondsToSelector: objc2::sel!(activate)] };
-            if has_activate {
-                app.activate();
-            } else {
-                #[allow(deprecated)]
-                app.activateIgnoringOtherApps(true);
-            }
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
         }
     }
 }

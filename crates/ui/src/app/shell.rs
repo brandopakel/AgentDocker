@@ -5160,6 +5160,7 @@ impl App {
         }
         self.shell.unfocused = false;
         task.chain(window::minimize(id, false))
+            .chain(window::run(id, |_| crate::notification_route::activate_application()).discard())
             .chain(window::gain_focus(id))
     }
 
