@@ -41,8 +41,9 @@ use objc2_foundation::{
 };
 
 use super::model::{
-    AccessibleRole, BadgeShape, CardTarget, DisplayChoice, DockAction, DockAgent, DockSurface,
-    DockTheme, DockViewModel, FIRST_MENTION, Rgba, WaitCard, clamped_card_x, pointer_offset_x,
+    AccessibleRole, BadgeShape, CardTarget, DisplayChoice, DockAction, DockAgent, DockHoverRegion,
+    DockHoverTracker, DockRect, DockSurface, DockTheme, DockViewModel, FIRST_MENTION, Rgba,
+    WaitCard, clamped_card_x, pointer_offset_x,
 };
 use super::push_action;
 use crate::app::logos::Logo;
@@ -97,6 +98,53 @@ struct DockLayout {
     hits: Vec<HitRegion>,
     list_viewport: Option<NSRect>,
     list_content_h: f64,
+}
+
+impl DockLayout {
+    fn hover_region(&self) -> DockHoverRegion {
+        DockHoverRegion::new(
+            ns_rect_to_dock_rect(self.pill_rect),
+            self.overlay_rect.map(ns_rect_to_dock_rect),
+            CARD_RADIUS,
+        )
+    }
+}
+
+fn ns_rect_to_dock_rect(r: NSRect) -> DockRect {
+    DockRect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
+}
+
+fn screen_to_local(panel_frame: NSRect, screen_pt: NSPoint) -> NSPoint {
+    NSPoint::new(
+        screen_pt.x - panel_frame.origin.x,
+        panel_frame.origin.y + panel_frame.size.height - screen_pt.y,
+    )
+}
+
+fn tracking_area_options() -> NSTrackingAreaOptions {
+    NSTrackingAreaOptions::MouseEnteredAndExited
+        | NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::ActiveAlways
+        | NSTrackingAreaOptions::InVisibleRect
+}
+
+fn reconcile_hover_from_mouse() {
+    let transition = STATE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return None;
+        };
+        let host = slot.as_mut()?;
+        if host.model.as_ref().is_some_and(|m| m.test_beneath) {
+            return None;
+        }
+        let layout = host.layout.as_ref()?;
+        let local = screen_to_local(host.panel.frame(), NSEvent::mouseLocation());
+        let region = layout.hover_region();
+        host.hover.update_pointer(local.x, local.y, &region)
+    });
+    if let Some(hovered) = transition {
+        push_action(DockAction::HoverChanged(hovered));
+    }
 }
 
 define_class!(
@@ -194,37 +242,28 @@ define_class!(
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
-            let ignored = STATE.with(|slot| {
-                if let Ok(mut slot) = slot.try_borrow_mut()
-                    && let Some(host) = slot.as_mut()
-                {
-                    if host.model.as_ref().is_some_and(|m| m.test_beneath) {
-                        return true;
-                    }
-                    host.hovered_reported = true;
-                }
-                false
-            });
-            if !ignored {
-                push_action(DockAction::HoverChanged(true));
-            }
+            reconcile_hover_from_mouse();
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, _event: &NSEvent) {
+            reconcile_hover_from_mouse();
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            let ignored = STATE.with(|slot| {
-                if let Ok(mut slot) = slot.try_borrow_mut()
-                    && let Some(host) = slot.as_mut()
-                {
-                    if host.model.as_ref().is_some_and(|m| m.test_beneath) {
-                        return true;
-                    }
-                    host.hovered_reported = false;
+            let transition = STATE.with(|slot| {
+                let Ok(mut slot) = slot.try_borrow_mut() else {
+                    return None;
+                };
+                let host = slot.as_mut()?;
+                if host.model.as_ref().is_some_and(|m| m.test_beneath) {
+                    return None;
                 }
-                false
+                host.hover.pointer_exited()
             });
-            if !ignored {
-                push_action(DockAction::HoverChanged(false));
+            if let Some(hovered) = transition {
+                push_action(DockAction::HoverChanged(hovered));
             }
         }
 
@@ -515,7 +554,7 @@ struct Host {
     canvas: Retained<DockCanvasView>,
     target: Retained<Target>,
     _tracking: Retained<NSTrackingArea>,
-    hovered_reported: bool,
+    hover: DockHoverTracker,
     text_field: Option<Retained<NSTextField>>,
     active_text_question: Option<MessageId>,
     images: ImageCache,
@@ -554,11 +593,7 @@ fn point_inside_visible_dock(screen_pt: NSPoint) -> bool {
         let Some(layout) = host.layout.as_ref() else {
             return false;
         };
-        let frame = host.panel.frame();
-        let local = NSPoint::new(
-            screen_pt.x - frame.origin.x,
-            frame.origin.y + frame.size.height - screen_pt.y,
-        );
+        let local = screen_to_local(host.panel.frame(), screen_pt);
         point_in_rect(local, layout.pill_rect)
             || layout.overlay_rect.is_some_and(|r| point_in_rect(local, r))
     })
@@ -879,9 +914,7 @@ fn ensure_host(mtm: MainThreadMarker) {
             );
         }
 
-        let options = NSTrackingAreaOptions::MouseEnteredAndExited
-            | NSTrackingAreaOptions::ActiveAlways
-            | NSTrackingAreaOptions::InVisibleRect;
+        let options = tracking_area_options();
         // SAFETY: `canvas` is a valid `NSView` on the main thread and owns the
         // `InVisibleRect` tracking area for the host's lifetime.
         let tracking = unsafe {
@@ -900,7 +933,7 @@ fn ensure_host(mtm: MainThreadMarker) {
             canvas,
             target,
             _tracking: tracking,
-            hovered_reported: false,
+            hover: DockHoverTracker::new(),
             text_field: None,
             active_text_question: None,
             images: ImageCache::new(),
@@ -918,7 +951,7 @@ fn ensure_host(mtm: MainThreadMarker) {
 }
 
 fn teardown_host() {
-    STATE.with(|slot| {
+    let cleared_hover = STATE.with(|slot| {
         if let Some(mut host) = slot.borrow_mut().take() {
             remove_outside_click_monitors(&mut host);
             host.canvas.removeAllToolTips();
@@ -929,8 +962,14 @@ fn teardown_host() {
                 center.removeObserver(&host.target);
             }
             host.panel.orderOut(None);
+            host.hover.pointer_exited()
+        } else {
+            None
         }
     });
+    if let Some(hovered) = cleared_hover {
+        push_action(DockAction::HoverChanged(hovered));
+    }
 }
 
 pub(super) fn sync(shown: Option<&DockViewModel>) {
@@ -1007,20 +1046,14 @@ pub(super) fn sync(shown: Option<&DockViewModel>) {
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), layout.panel_size);
         host.canvas.setFrame(bounds);
 
-        // If the panel shrank away from a stationary pointer (for example when
-        // an auto-opened card closed), AppKit may not emit `mouseExited:`.
-        // Reconcile once here on geometry change; zero polling at rest.
-        if host.hovered_reported {
-            let mouse = NSEvent::mouseLocation();
-            let local = NSPoint::new(
-                mouse.x - panel_frame.origin.x,
-                panel_frame.origin.y + panel_frame.size.height - mouse.y,
-            );
-            let over_visible = point_in_rect(local, layout.pill_rect)
-                || layout.overlay_rect.is_some_and(|r| point_in_rect(local, r));
-            if !over_visible {
-                host.hovered_reported = false;
-                push_action(DockAction::HoverChanged(false));
+        // Reconcile hover once on geometry change using the exact same
+        // visible-region + bridge-gap geometry as `mouseEntered:` /
+        // `mouseMoved:` (zero polling at rest).
+        if !model.test_beneath {
+            let local = screen_to_local(panel_frame, NSEvent::mouseLocation());
+            let region = layout.hover_region();
+            if let Some(hovered) = host.hover.update_pointer(local.x, local.y, &region) {
+                push_action(DockAction::HoverChanged(hovered));
             }
         }
 
@@ -3106,6 +3139,170 @@ mod tests {
         assert!(!mask.contains(NSEventMask::KeyDown));
         assert!(!mask.contains(NSEventMask::KeyUp));
         assert!(!mask.contains(NSEventMask::FlagsChanged));
+    }
+
+    #[test]
+    fn tracking_area_listens_to_mouse_moved_always_inside_visible_rect() {
+        let opts = tracking_area_options();
+        assert!(opts.contains(NSTrackingAreaOptions::MouseEnteredAndExited));
+        assert!(opts.contains(NSTrackingAreaOptions::MouseMoved));
+        assert!(opts.contains(NSTrackingAreaOptions::ActiveAlways));
+        assert!(opts.contains(NSTrackingAreaOptions::InVisibleRect));
+        assert!(!opts.contains(NSTrackingAreaOptions::ActiveInKeyWindow));
+    }
+
+    #[test]
+    fn computed_layout_hover_region_matches_margin_bar_and_gap_rules() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        let working = AgentInput {
+            id: "w1".into(),
+            name: "worker".into(),
+            project_root: Some("/work/app".into()),
+            project_name: Some("app".into()),
+            project_paused: false,
+            runtime: "codex".into(),
+            tool_label: "Codex".into(),
+            effective_model: None,
+            role_names: vec![],
+            role_color: None,
+            standing: Standing::Working,
+            reading: "working".into(),
+            limit_reading: None,
+            wait: None,
+            wait_key: None,
+            wait_since_order: 1,
+            created_order: 1,
+            is_live: true,
+            ended_at_label: None,
+        };
+
+        // 1. Resting bar: shadow margin does not open; layout in margin does
+        //    not block later open when reaching the visible pill edge; leaving
+        //    the pill back into the shadow margin closes hover.
+        let resting_model = ui.build(vec![working.clone()], Vec::new(), &settings, true);
+        let resting_layout = compute_layout(&resting_model, 420.0, 0.0);
+        let resting_region = resting_layout.hover_region();
+        let pill = resting_layout.pill_rect;
+        let cx = pill.origin.x + pill.size.width * 0.5;
+        let mut tracker = DockHoverTracker::new();
+
+        // Enter in bottom shadow margin.
+        let margin_y = pill.origin.y + pill.size.height + SHADOW_PAD * 0.5;
+        assert_eq!(tracker.update_pointer(cx, margin_y, &resting_region), None);
+        // Layout runs while pointer sits in margin.
+        let relayout = compute_layout(&resting_model, 420.0, 0.0).hover_region();
+        assert_eq!(tracker.update_pointer(cx, margin_y, &relayout), None);
+        // Pointer moves slowly onto pill bottom edge -> opens.
+        assert_eq!(
+            tracker.update_pointer(cx, pill.origin.y + pill.size.height, &relayout),
+            Some(true)
+        );
+        // Pointer steps back into the transparent margin -> closes.
+        assert_eq!(
+            tracker.update_pointer(cx, pill.origin.y + pill.size.height + 2.0, &relayout),
+            Some(false)
+        );
+
+        // 2. Open card: pointer resting in the gap between pill and card stays
+        //    hovered across re-layout.
+        ui.hovered = true;
+        ui.open_agent_card("w1".into(), &resting_model.agents);
+        let card_model = ui.build(vec![working], Vec::new(), &settings, true);
+        let card_layout = compute_layout(&card_model, 420.0, 0.0);
+        let card_region = card_layout.hover_region();
+        let ov = card_layout.overlay_rect.expect("card overlay");
+        let gap_y =
+            (card_layout.pill_rect.origin.y + card_layout.pill_rect.size.height + ov.origin.y)
+                * 0.5;
+        let card_cx = card_layout.pill_rect.origin.x + card_layout.pill_rect.size.width * 0.5;
+        assert_eq!(
+            tracker.update_pointer(card_cx, card_layout.pill_rect.origin.y + 16.0, &card_region),
+            Some(true)
+        );
+        assert_eq!(tracker.update_pointer(card_cx, gap_y, &card_region), None);
+        assert!(tracker.is_hovered());
+    }
+
+    #[test]
+    fn resting_pill_edges_stay_hovered_after_expanding_to_open_layout() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        let working = AgentInput {
+            id: "w1".into(),
+            name: "worker".into(),
+            project_root: Some("/work/app".into()),
+            project_name: Some("app".into()),
+            project_paused: false,
+            runtime: "codex".into(),
+            tool_label: "Codex".into(),
+            effective_model: None,
+            role_names: vec![],
+            role_color: None,
+            standing: Standing::Working,
+            reading: "working".into(),
+            limit_reading: None,
+            wait: None,
+            wait_key: None,
+            wait_since_order: 1,
+            created_order: 1,
+            is_live: true,
+            ended_at_label: None,
+        };
+
+        let resting_model = ui.build(vec![working.clone()], Vec::new(), &settings, true);
+        let resting_layout = compute_layout(&resting_model, 420.0, 0.0);
+        ui.hovered = true;
+        let open_model = ui.build(vec![working], Vec::new(), &settings, true);
+        let open_layout = compute_layout(&open_model, 420.0, 0.0);
+
+        // Mirror `sync()`'s screen positioning (top-anchored at `top_y`,
+        // horizontally centred on a 1440x900 screen).
+        let screen_w = 1440.0;
+        let top_y = 860.0;
+        let frame_for = |layout: &DockLayout| {
+            let x = (screen_w - layout.panel_size.width) * 0.5;
+            let y = top_y - layout.panel_size.height + SHADOW_PAD;
+            NSRect::new(NSPoint::new(x, y), layout.panel_size)
+        };
+        let resting_frame = frame_for(&resting_layout);
+        let open_frame = frame_for(&open_layout);
+
+        // Convert a resting-local point to screen coordinates and back to open-local.
+        let resting_to_open = |rx: f64, ry: f64| -> NSPoint {
+            let screen_pt = NSPoint::new(
+                resting_frame.origin.x + rx,
+                resting_frame.origin.y + resting_frame.size.height - ry,
+            );
+            screen_to_local(open_frame, screen_pt)
+        };
+
+        let rp = resting_layout.pill_rect;
+        let rcx = rp.origin.x + rp.size.width * 0.5;
+        let rcy = rp.origin.y + rp.size.height * 0.5;
+        let resting_region = resting_layout.hover_region();
+        let open_region = open_layout.hover_region();
+
+        for (edge, (rx, ry)) in [
+            ("bottom", (rcx, rp.origin.y + rp.size.height)),
+            ("top", (rcx, rp.origin.y)),
+            ("left", (rp.origin.x, rcy)),
+            ("right", (rp.origin.x + rp.size.width, rcy)),
+        ] {
+            let mut tracker = DockHoverTracker::new();
+            assert_eq!(
+                tracker.update_pointer(rx, ry, &resting_region),
+                Some(true),
+                "{edge} edge must open resting pill"
+            );
+            let open_pt = resting_to_open(rx, ry);
+            assert_eq!(
+                tracker.update_pointer(open_pt.x, open_pt.y, &open_region),
+                None,
+                "{edge} edge of resting pill must stay hovered after expanding to Open layout (no boundary flicker)"
+            );
+            assert!(tracker.is_hovered());
+        }
     }
 
     #[test]
