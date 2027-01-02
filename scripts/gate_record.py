@@ -2,9 +2,10 @@
 """Record a local gate run of scripts/verify.sh (check, quick or test) with
 the daemon, as its runner reports it.
 
-verify.sh calls this three times, all within the run's own campaign folder:
+verify.sh uses these commands within the run's own campaign folder:
 
   start           the run's key, its start time, branch and start boundary
+  quick-base      a previous green head for package selection, or the branch base
   nextest-config  a copy of the checked-in nextest config whose store is the
                   campaign folder, so the run's JUnit report is its own
   finish          the end boundary, the steps as logged, the counts the run's
@@ -35,6 +36,7 @@ DEADLINE = 10
 # unavailable store or a transfer latched by another writer after this
 # write committed replaces its answer.
 REFUSED = (2, 3, 4, 5)
+GATE_VERSION = 3
 FULL = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 
 
@@ -75,6 +77,77 @@ def start(folder: Path) -> None:
         "start": boundary(),
     }
     (folder / "run-start.json").write_text(json.dumps(state))
+
+
+def quick_passed(run):
+    """gate-runs --json gives reports, not verdicts. Require the exact quick
+    steps in verification::required for the version this script writes."""
+    scope = run.get("scope")
+    if (run.get("gate_version") != GATE_VERSION or not scope or type(scope.get("fuzz")) is not bool
+            or run.get("completed") is not True or run.get("exit") != 0):
+        return False
+    required = ["docs", "fmt", "fuzz_lock", "selection", "installer"]
+    if scope["fuzz"]:
+        required.append("fuzz_build")
+    if scope["packages"]:
+        required.extend(["clippy", "nextest"])
+        if scope["doc_packages"]:
+            required.append("doctests")
+    steps = run["steps"]
+    return ([s["name"] for s in steps] == required
+            and all(s.get("status") == 0 for s in steps))
+
+
+def last_green(runs, branch):
+    """Only a completed quick run on one clean commit can cover that commit."""
+    for item in runs:  # gate-runs returns newest first
+        run = item["report"]
+        start = run["start"]
+        head = start.get("head", "")
+        if (run.get("branch") == branch and run["mode"] == "quick"
+                and quick_passed(run)
+                and start["status"] == "clean" and run["end"] == start
+                and FULL.fullmatch(head)):
+            return head
+    return None
+
+
+def quick_base(args):
+    """Narrow only a fix round on the same line of history. Never fetch."""
+    state = json.loads((Path(args.dir) / "run-start.json").read_text())
+    branch = state["branch"]
+    base = args.base
+    if not branch or branch == "main" or not FULL.fullmatch(base):
+        return base, "no feature branch or origin/main base"
+    head = state["start"].get("head")
+    if not head or head != git("rev-parse", "HEAD"):
+        return base, "head changed or unavailable"
+    remote = git("rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}")
+    if not remote:
+        return base, "no previous push on this branch"
+    if git("merge-base", remote, head) != remote:
+        return base, "branch history changed"
+    command = ["agentdocker", "gate-runs", "--json"]
+    if args.by:
+        command += ["--as", args.by]
+    if args.socket:
+        command += ["--socket", args.socket]
+    found = subprocess.run(
+        [*command, "--", branch], capture_output=True, timeout=3, check=True,
+        env=dict(os.environ, AGENTDOCKER_NO_AUTOSTART="1"),
+    )
+    previous = last_green(json.loads(found.stdout)["runs"], branch)
+    if not previous:
+        return base, "no clean successful quick run"
+    if previous == head:
+        return base, "rerunning the same head"
+    if git("merge-base", previous, head) != previous:
+        return base, "last green head is not an ancestor"
+    if git("merge-base", base, previous) != base:
+        return base, "main has been merged or the branch base changed"
+    if git("rev-list", "--merges", "--max-count=1", f"{previous}..{head}") != "":
+        return base, "merge since the last green head or incomplete history"
+    return previous, "last green quick run on this branch"
 
 
 def nextest_config(folder: Path, source: Path, name: str = "nextest") -> None:
@@ -262,7 +335,7 @@ def report(folder: Path, mode: str, exit_status: int) -> dict:
     run = {
         # The steps and order this verify.sh's modes require: 3 runs the
         # Python suite before the first Cargo compile step.
-        "gate_version": 3,
+        "gate_version": GATE_VERSION,
         "run_key": state["run_key"],
         "checkout": state["checkout"],
         "mode": mode,
@@ -326,6 +399,11 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     begin = commands.add_parser("start")
     begin.add_argument("--dir", required=True)
+    quick = commands.add_parser("quick-base")
+    quick.add_argument("--dir", required=True)
+    quick.add_argument("--base", required=True)
+    quick.add_argument("--by")
+    quick.add_argument("--socket")
     policy = commands.add_parser("nextest-config")
     policy.add_argument("--dir", required=True)
     policy.add_argument("--source", default=".config/nextest.toml")
@@ -345,6 +423,14 @@ def main() -> int:
     try:
         if args.command == "start":
             start(Path(args.dir))
+            return 0
+        if args.command == "quick-base":
+            try:
+                base, reason = quick_base(args)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+                base, reason = args.base, "gate history unavailable"
+            print(f"verify.sh quick: package base {base} ({reason})", file=sys.stderr)
+            print(base)
             return 0
         if args.command == "nextest-config":
             nextest_config(Path(args.dir), Path(args.source), args.name)

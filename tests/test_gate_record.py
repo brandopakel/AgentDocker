@@ -35,6 +35,9 @@ if cmd == "renew":
         sys.stderr.write("Error: no such lease (not_found)\n"); sys.exit(4)
     sys.exit(0)
 if cmd in ("release", "deregister"): sys.exit(0)
+if cmd == "gate-runs":
+    print(os.environ.get("FAKE_HISTORY", '{"runs": []}'))
+    sys.exit(0)
 if cmd == "gate-run":
     if os.environ.get("FAKE_RECORD") == "hang": time.sleep(30)
     path = args[args.index("--file") + 1]
@@ -105,16 +108,15 @@ class Fixture(unittest.TestCase):
 
 
 def git(root, *args):
-    subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args], cwd=root, check=True, capture_output=True,
+    return subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args], cwd=root, check=True, capture_output=True,
                    stdin=subprocess.DEVNULL,
                    env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                             GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
-                            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid"))
+                            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")).stdout.decode().strip()
 
 
 class GateRecord(unittest.TestCase):
     def run_verify(self, mode="test", environment=None, prepare=None):
-        environment = dict(environment or {})
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             (root / "scripts").mkdir()
@@ -158,7 +160,7 @@ class GateRecord(unittest.TestCase):
             env.update(PATH=str(binary) + os.pathsep + os.environ["PATH"], HOME=str(root),
                        FAKE_LOG=str(logs / "calls"), FAKE_RECORDS=str(logs / "records"),
                        CARGO_LOG=str(logs / "cargo"))
-            env.update(environment)
+            env.update(environment or {})
             started = time.monotonic()
             result = subprocess.run(["bash", "scripts/verify.sh", mode], cwd=root, env=env,
                                     capture_output=True, text=True, timeout=60)
@@ -401,6 +403,64 @@ class GateRecord(unittest.TestCase):
                 self.assertEqual([(s["name"], s["status"]) for s in run["steps"]], expected)
                 compiling = [c for c in self.cargo if c[0] in ("check", "clippy", "nextest", "test")]
                 self.assertEqual(compiling, [], f"{mode}: compiling cargo ran after installer failure")
+
+    def test_quick_uses_only_a_clean_successful_earlier_push_on_this_branch(self):
+        def prepare(root):
+            self.fork = git(root, "rev-parse", "HEAD")
+            git(root, "checkout", "-b", "topic")
+            git(root, "commit", "--allow-empty", "-m", "first")
+            self.green = git(root, "rev-parse", "HEAD")
+            boundary = {"head": self.green, "status": "clean"}
+            steps = [dict(name=name, status=0) for name in
+                     ("docs", "fmt", "fuzz_lock", "selection", "installer", "fuzz_build",
+                      "clippy", "nextest", "doctests")]
+            scope = dict(base=self.fork, packages=["--workspace"], doc_packages=["--workspace"], fuzz=True)
+            run = dict(branch="topic", mode="quick", start=boundary, end=boundary, completed=True,
+                       exit=0, gate_version=3, scope=scope, steps=steps)
+            if case != "first":
+                git(root, "update-ref", "refs/remotes/origin/topic", "HEAD")
+            git(root, "commit", "--allow-empty", "-m", "fix")
+            if case == "same head":
+                boundary["head"] = git(root, "rev-parse", "HEAD")
+            if case in ("merged", "diverged"):
+                git(root, "checkout", "-b", "other", self.fork)
+                git(root, "commit", "--allow-empty", "-m", "other")
+                other = git(root, "rev-parse", "HEAD")
+                git(root, "checkout", "topic")
+                if case == "merged":
+                    git(root, "update-ref", "refs/remotes/origin/main", other)
+                    git(root, "merge", "--no-ff", "other", "-m", "merge main")
+                    self.fork = other
+                else:
+                    boundary["head"] = other
+            if case == "unreadable":
+                environment["FAKE_HISTORY"] = "?"
+                return
+            invalid = [
+                dict(run, branch="elsewhere"), dict(run, mode="check"), dict(run, exit=1),
+                dict(run, completed=False), dict(run, start=dict(boundary, status="dirty")),
+                dict(run, end=dict(boundary, head=self.fork)), dict(run, steps=steps[:-1]),
+                dict(run, steps=[*steps[:-1], dict(steps[-1], status=1)]),
+                dict(run, gate_version=99), dict(run, scope=None),
+            ]
+            runs = invalid if case == "no green" else [*invalid, run]
+            environment["FAKE_HISTORY"] = json.dumps({"runs": [{"report": r} for r in runs]})
+
+        for case in ("first", "fix", "no green", "merged", "diverged", "unreadable", "same head"):
+            with self.subTest(case=case):
+                environment = {"AGENTDOCKER_AGENT_ID": "abc"}
+                result = self.run_verify("quick", environment, prepare)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run = self.only_record()["run"]
+                expected = self.green if case == "fix" else self.fork
+                self.assertEqual(run["scope"]["base"], expected)
+                self.assertIn("package base " + expected, result.stderr)
+                self.assertEqual([s["name"] for s in run["steps"]],
+                                 ["docs", "fmt", "fuzz_lock", "selection", "installer"])
+                if case == "fix":
+                    query = next(c for c in self.calls if c[0] == "gate-runs")
+                    self.assertEqual(query[query.index("--as") + 1], "abc")
+                    self.assertEqual(query[-1], "topic")
 
     def test_a_quick_with_packages_names_them(self):
         result = self.run_verify("quick", {"AGENTDOCKER_AGENT_ID": "abc", "FAKE_PACKAGES": "agentd"})
