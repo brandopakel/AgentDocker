@@ -1410,62 +1410,84 @@ On macOS the Dock icon shows how many questions and prompts are waiting on you,
 in every project: the rows Needs you holds. It shows nothing when none are waiting.
 
 On macOS **AgentDocker's dock** sits at the top centre of the chosen screen
-(directly under the notch on displays that have one) whenever the app runs, and
-replaces the macOS menu-bar item while it is on (Settings → **AgentDocker's
-dock**, on by default). It never steals focus by appearing and is excluded from
+(directly under the notch on displays that have one) whenever the app runs and
+AgentDocker's own window is not the key window of the frontmost app, replacing
+the macOS menu-bar item while enabled (Settings → **AgentDocker's dock**, on by
+default). It goes away while AgentDocker's main window is in front—needs that
+arrive then show in the window as today and do not open a dock card—and returns
+immediately when that window is closed, hidden, or minimised, or when another
+app comes to the front. It never steals focus by appearing and is excluded from
 the window switcher. Its four states draw from the same standing and readiness
 model as `ps` and the main window:
 
-- **At rest**: a quiet pill showing up to eight non-ended sessions' avatars
-  (with a `+N` chip when more exist), no badges, no corner marks and no ticking
-  text.
+- **Which sessions appear**: live present sessions, plus any ended session that
+  failed, finished unseen, or left undelivered messages **within 24 hours of
+  ending** (an ended record with no end time counts as older). Once 24 hours
+  pass—or once the person dismisses its notice—an ended session leaves the dock
+  completely and stays in the app's **Earlier** list. The project rail's *Needs
+  you* count and the dock's count share the same 24-hour rule.
+- **At rest**: a quiet pill showing up to eight eligible sessions' avatars
+  (with a `+N` chip when more exist, or the clickable AgentDocker mark when no
+  sessions are present), no badges, no corner marks and no ticking text.
 - **Open**: on hover or when something waits on you, the pill widens to show
-  the AgentDocker mark, each avatar's geometric standing badge (amber diamond
-  for needs you, cross for failed, triangle for working, square for waiting on
-  a lease, three dots for starting, tick for finished unseen, filled dot for
-  running, ring for idle, and pause bars over working, running or idle when
-  their project is paused), a single status phrase (*Needs you · N*, *Paused*,
-  or *N running*), and a pause-everything button. Each avatar shows the model
-  maker's mark when a known model family is reported, with the tool's mark on
-  the corner when the tool is not that maker's own; when no model is reported
-  or the model is unrecognised, the avatar shows the tool's mark alone.
+  the clickable AgentDocker mark (*Open AgentDocker window*), each avatar's
+  geometric standing badge (amber diamond for needs you, cross for failed,
+  triangle for working, square for waiting on a lease, three dots for starting,
+  tick for finished unseen, filled dot for running, ring for idle, and pause
+  bars over working, running or idle when their project is paused), a single
+  status phrase (*Needs you · N*, *Paused*, or *N running*), and a
+  pause-everything button. Each avatar shows the model maker's mark when a
+  known model family is reported, with the tool's mark on the corner when the
+  tool is not that maker's own; when no model is reported or the model is
+  unrecognised, the avatar shows the tool's mark alone.
 - **List**: clicking the dock or `+N` drops a scrollable list of every
-  non-ended session, loudest first, with disambiguated project names when two
-  projects share an agent name, role labels, `ps` wording, provider limit or
-  context reading where reported, and inline **Copy** for a held delivery's one
-  fix command.
+  eligible session, loudest first, with disambiguated project names when two
+  projects share an agent name, `(ended)` plus the end timestamp when an ended
+  session shares a name with a live one, role labels, `ps` wording, provider
+  limit or context reading where reported, and inline **Copy** (plus **Dismiss**
+  on ended sessions) for a held delivery's one fix command.
 - **Card**: clicking an avatar, a list row, or the pause-everything button
   opens a card with a top-edge pointer aimed at its source (none on the list or
   menus); while a card is open, avatars stay in place so the pointer stays
   aligned. A question card answers in place (options or a typed line) using the
   same daemon request as the window and `agentdocker answer`. A terminal prompt
   card offers **Open session** uniformly across runtimes. A held-message card
-  shows core's reading (*not receiving messages* or the provider limit) and
-  copies its fix command. Pause everything asks once for confirmation, lists
-  the projects with live sessions and the reason agents will read (*Paused by
-  the person, from the dock*), sends one pause per project, and shows any
-  per-project refusal inline.
+  shows core's reading (*not receiving messages* or the provider limit), copies
+  its fix command, and on an ended session shows when it ended alongside a
+  **Dismiss** action that puts the notice away for good (persisted identically
+  to dismissing the session's row in the app). Pause everything asks once for
+  confirmation, lists the projects with live sessions and the reason agents
+  will read (*Paused by the person, from the dock*), sends one pause per
+  project, and shows any per-project refusal inline. Closing an open card or
+  list—by `×`, `Escape`, clicking its avatar again, or clicking anywhere
+  outside the dock—dismisses it without stealing focus from the window
+  underneath (the click passes straight through) and keeps the dock quiet from
+  auto-opening until a genuinely new need arrives.
 
 Settings → **AgentDocker's dock** controls **Show AgentDocker's dock**, **Which
 screen** (falling back to the primary display if the chosen screen disconnects,
 and re-attaching when it returns), **Hide in full screen**, **Step back when
 nothing needs you**, and the three auto-open switches: **Questions**, **Prompts
-in a terminal**, and **Messages held**. A keyboard user can focus the dock from
-**Window → Focus dock** or **Jump to… → Focus dock** (`Command+K`). Screen
-sharing and screen recording capture the dock and its cards along with other
-screen content; turn the dock off in Settings before sharing your screen if you
-do not want it captured.
+in a terminal**, and **Messages held** (on by default; auto-opens a card only
+for a *live* session with held messages—an ended session within 24 hours shows
+its badge and list row without opening a card by itself). A keyboard user can
+focus the dock from **Window → Focus dock** or **Jump to… → Focus dock**
+(`Command+K`). Screen sharing and screen recording capture the dock and its
+cards along with other screen content; turn the dock off in Settings before
+sharing your screen if you do not want it captured.
 
 With AgentDocker's dock switched off, the macOS menu-bar item does its job
 unchanged: it shows the mark and, beside it as text, the waiting count, nothing
 at zero; its tooltip says it in words (*AgentDocker · 3 waiting on you*). With
 either the dock or the menu-bar item (Settings → Appearance → **Menu bar
-item**, on by default) enabled, closing the window keeps the app running and
-clicking the menu-bar item or opening a session from the dock brings the window
-back. Quit is the app menu's or the Dock's **Quit**, which removes both the
-window and AgentDocker's dock while sessions and `agentd` continue. With both
-off, closing the window quits, as it does on Linux and Windows, which do not
-show the dock or a menu-bar item.
+item**, on by default) enabled, closing the window keeps the app running.
+Clicking the **AgentDocker mark** in the dock, clicking the app's icon in the
+macOS Dock, clicking the menu-bar item (when shown), or choosing **Open
+session** from the dock brings the main window back and activates it to the
+front from closed, hidden, or minimised. Quit is the app menu's or the Dock's
+**Quit**, which removes both the window and AgentDocker's dock while sessions
+and `agentd` continue. With both off, closing the window quits, as it does on
+Linux and Windows, which do not show the dock or a menu-bar item.
 
 Text inputs and the terminal support native input methods. Focus indicators,
 and the words every state chip prints and carries as its accessible name,

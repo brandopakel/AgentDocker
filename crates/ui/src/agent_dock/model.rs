@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use agentdocker_core::model_maker::AvatarSpec;
 use agentdocker_core::standing::{Need, Standing};
 use agentdocker_core::{MessageId, RoleColor};
+use chrono::{DateTime, Local, Utc};
 
 use crate::app::logos::Logo;
 use crate::app::style::{Colors, role_tone};
@@ -21,6 +22,71 @@ pub const FIRST_MENTION: &str = "AgentDocker's dock";
 pub const PAUSE_REASON: &str = "Paused by the person, from the dock";
 /// Maximum avatars drawn in the pill before the `+N` overflow chip.
 pub const MAX_PILL_AVATARS: usize = 8;
+/// Maximum age for an ended session with an outstanding notice (held messages,
+/// failure, or unseen finish) to appear in AgentDocker's dock and in the
+/// project rail's `Needs you` count. Older ended sessions stay in Earlier only.
+pub const ENDED_DOCK_WINDOW: chrono::Duration = chrono::Duration::hours(24);
+
+/// What AgentDocker's dock shows for one non-human, non-folded session record
+/// at a given point in time (`now`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockPresence {
+    /// Not shown in the dock at all (no avatar, badge, count, or card).
+    Hidden,
+    /// Shown in the dock with this standing. `expires_at` is
+    /// `Some(finished_at + 24h)` for ended records so the app can arm a single
+    /// expiry timer with zero polling.
+    Shown {
+        standing: Standing,
+        expires_at: Option<DateTime<Utc>>,
+    },
+}
+
+/// Pure rule deciding what the dock (and the project rail's `Needs you` count)
+/// shows for one session record at `now`:
+///
+/// - `Standing::Ended` (including dismissed notices) is always `Hidden`.
+/// - Live present sessions (`is_live == true`) with non-`Ended` standing are
+///   `Shown` with no expiry.
+/// - Ended sessions (`is_live == false`) with non-`Ended` standing are `Shown`
+///   only when `finished_at` is present and at most 24 hours before `now`
+///   (`now - finished_at <= 24h`). Missing `finished_at` counts as old.
+pub fn dock_presence(
+    standing: Standing,
+    is_live: bool,
+    finished_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> DockPresence {
+    if standing == Standing::Ended {
+        return DockPresence::Hidden;
+    }
+    if is_live {
+        return DockPresence::Shown {
+            standing,
+            expires_at: None,
+        };
+    }
+    let Some(ended_at) = finished_at else {
+        return DockPresence::Hidden;
+    };
+    if now.signed_duration_since(ended_at) <= ENDED_DOCK_WINDOW {
+        DockPresence::Shown {
+            standing,
+            expires_at: Some(ended_at + ENDED_DOCK_WINDOW),
+        }
+    } else {
+        DockPresence::Hidden
+    }
+}
+
+/// Non-ticking local timestamp label for an ended session card/row (for example
+/// `"Ended Jan 1, 22:15"`). Stable across minutes so resting redraws stay zero.
+pub fn format_ended_at(finished_at: DateTime<Utc>) -> String {
+    finished_at
+        .with_timezone(&Local)
+        .format("Ended %b %-d, %H:%M")
+        .to_string()
+}
 
 /// Platform-neutral RGBA colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +262,9 @@ pub struct DeliveryCard {
     pub reason: String,
     pub hint: String,
     pub copy_command: Option<String>,
+    /// True for ended sessions whose notice can be dismissed for good
+    /// (persisted via the same dismissal the app's row uses).
+    pub can_dismiss: bool,
 }
 
 /// What waits on the person for a session.
@@ -227,6 +296,9 @@ pub struct AgentInput {
     pub wait_since_order: i64,
     pub created_order: i64,
     pub is_live: bool,
+    /// Non-ticking ended timestamp label (for example `"Ended Jan 1, 22:15"`)
+    /// when `!is_live`, `None` for live sessions.
+    pub ended_at_label: Option<String>,
 }
 
 /// One non-ended agent rendered in the dock pill, list and cards.
@@ -234,8 +306,9 @@ pub struct AgentInput {
 pub struct DockAgent {
     pub id: String,
     pub name: String,
-    /// Includes ` · <project>` only when another shown agent in a different
-    /// project carries the same name.
+    /// Includes ` · <project>` when another shown agent in a different project
+    /// carries the same name, and ` (ended)` when an ended session shares a
+    /// name with a live session so the two cannot be mistaken for each other.
     pub disambiguated_name: String,
     pub project_root: Option<String>,
     pub project_name: Option<String>,
@@ -258,6 +331,7 @@ pub struct DockAgent {
     pub wait: Option<WaitCard>,
     pub wait_key: Option<String>,
     pub is_live: bool,
+    pub ended_at_label: Option<String>,
 }
 
 /// One project listed in the Pause everything confirmation card.
@@ -359,11 +433,13 @@ pub enum DockAction {
         text: String,
     },
     CopyCommand(String),
+    DismissDelivery(String),
     OpenSession(String),
     OpenPauseAll,
     ConfirmPauseAll,
     FocusMainWindow,
     KeyboardFocusChanged(bool),
+    MainWindowFrontmostChanged(bool),
 }
 
 /// Role in the dock's accessibility tree (mirrored directly to macOS `NSAccessibility`
@@ -390,18 +466,23 @@ pub struct AccessibleNode {
 }
 
 /// Transient UI state owned by `App` for AgentDocker's dock.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DockUiState {
     pub hovered: bool,
     pub keyboard_focused: bool,
     pub list_open: bool,
     pub open_card: Option<CardTarget>,
+    /// The single authoritative surface last returned by [`Self::build`],
+    /// covering both manually opened and auto-opened overlays so close,
+    /// avatar toggle, and `Open session` always act on what is actually shown.
+    pub last_surface: DockSurface,
     /// Wait key active when the person manually opened an agent card, so
     /// answering that wait anywhere closes the card cleanly.
     open_card_wait_key: Option<String>,
     open_card_wait_bound: bool,
-    /// `(agent_id, wait_key)` pairs the person explicitly closed so the same
-    /// unchanged wait does not re-auto-open.
+    /// `(agent_id, wait_key)` pairs the person explicitly closed (or already
+    /// saw while the main window was in front) so the same unchanged waits do
+    /// not pop open by themselves; any new wait key still opens normally.
     pub dismissed_waits: HashSet<(String, String)>,
     /// Slot order frozen while the pointer hovers the dock or a card is open,
     /// so avatars never move under the pointer or detach from a card's arrow.
@@ -417,10 +498,33 @@ pub struct DockUiState {
     pub test_mode: DockTestMode,
 }
 
+impl Default for DockUiState {
+    fn default() -> Self {
+        Self {
+            hovered: false,
+            keyboard_focused: false,
+            list_open: false,
+            open_card: None,
+            last_surface: DockSurface::Resting,
+            open_card_wait_key: None,
+            open_card_wait_bound: false,
+            dismissed_waits: HashSet::new(),
+            frozen_order: Vec::new(),
+            last_announced_surface: None,
+            pause_errors: BTreeMap::new(),
+            pause_pending: BTreeSet::new(),
+            test_mode: DockTestMode::Off,
+        }
+    }
+}
+
 impl DockUiState {
     /// Whether avatar positions must stay frozen right now.
     pub fn order_locked(&self) -> bool {
-        self.hovered || self.keyboard_focused || self.open_card.is_some()
+        self.hovered
+            || self.keyboard_focused
+            || self.open_card.is_some()
+            || matches!(self.last_surface, DockSurface::Card(_))
     }
 
     pub fn open_list(&mut self) {
@@ -430,42 +534,81 @@ impl DockUiState {
         self.open_card_wait_bound = false;
     }
 
-    pub fn toggle_list(&mut self) {
-        if self.list_open {
-            self.list_open = false;
+    pub fn toggle_list(&mut self, agents: &[DockAgent]) {
+        if self.list_open || matches!(self.last_surface, DockSurface::List) {
+            self.close_overlay(agents);
         } else {
             self.open_list();
         }
     }
 
-    pub fn open_agent_card(&mut self, agent_id: String) {
+    pub fn open_agent_card(&mut self, agent_id: String, agents: &[DockAgent]) {
+        if self.last_surface == DockSurface::Card(CardTarget::Agent(agent_id.clone())) {
+            self.close_overlay(agents);
+            return;
+        }
         self.list_open = false;
         self.open_card = Some(CardTarget::Agent(agent_id));
         self.open_card_wait_key = None;
         self.open_card_wait_bound = false;
     }
 
-    pub fn open_pause_all(&mut self) {
+    pub fn open_pause_all(&mut self, agents: &[DockAgent]) {
+        if self.last_surface == DockSurface::Card(CardTarget::PauseAll) {
+            self.close_overlay(agents);
+            return;
+        }
         self.list_open = false;
         self.open_card = Some(CardTarget::PauseAll);
         self.open_card_wait_key = None;
         self.open_card_wait_bound = false;
     }
 
-    /// Close the open list or card, recording a wait dismissal when closing an
-    /// open agent card so the same wait does not immediately pop open again.
+    /// Close the open list or card (whether opened manually or by auto-open),
+    /// quieting auto-open for every active `(agent_id, wait_key)` present at
+    /// this moment so nothing pops back open until a new need arrives.
     pub fn close_overlay(&mut self, agents: &[DockAgent]) {
-        if let Some(CardTarget::Agent(agent_id)) = &self.open_card
-            && let Some(agent) = agents.iter().find(|a| &a.id == agent_id)
-            && let Some(wait_key) = &agent.wait_key
-        {
-            self.dismissed_waits
-                .insert((agent_id.clone(), wait_key.clone()));
+        let active_waits: HashSet<(String, String)> = agents
+            .iter()
+            .filter_map(|agent| {
+                agent
+                    .wait_key
+                    .as_ref()
+                    .map(|wait_key| (agent.id.clone(), wait_key.clone()))
+            })
+            .collect();
+        self.dismissed_waits
+            .retain(|pair| active_waits.contains(pair));
+        for pair in active_waits {
+            self.dismissed_waits.insert(pair);
         }
         self.list_open = false;
         self.open_card = None;
         self.open_card_wait_key = None;
         self.open_card_wait_bound = false;
+        self.last_surface = if self.hovered || self.keyboard_focused {
+            DockSurface::Open
+        } else {
+            DockSurface::Resting
+        };
+    }
+
+    /// Suppress waits that arrive while the app's own main window is frontmost
+    /// so switching away later does not auto-open a card for something the
+    /// person already saw in the main window.
+    pub fn suppress_waits(&mut self, active_waits: &[(String, String)]) {
+        let active_set: HashSet<(String, String)> = active_waits.iter().cloned().collect();
+        self.dismissed_waits
+            .retain(|pair| active_set.contains(pair));
+        for pair in active_waits {
+            self.dismissed_waits.insert(pair.clone());
+        }
+        self.list_open = false;
+        self.open_card = None;
+        self.open_card_wait_key = None;
+        self.open_card_wait_bound = false;
+        self.last_surface = DockSurface::Resting;
+        self.last_announced_surface = None;
     }
 
     /// Build the complete [`DockViewModel`] from current daemon/app snapshots.
@@ -476,8 +619,11 @@ impl DockUiState {
         settings: &DockSettings,
         dark: bool,
     ) -> DockViewModel {
-        // Detect duplicate names across distinct projects for disambiguation.
+        // Detect duplicate names across distinct projects, and names held by a
+        // live session so an ended session of the same name cannot be mistaken
+        // for the live one.
         let mut projects_per_name: HashMap<String, HashSet<Option<String>>> = HashMap::new();
+        let mut live_names: HashSet<String> = HashSet::new();
         for input in &inputs {
             if BadgeShape::for_standing(input.standing, input.project_paused).is_none() {
                 continue;
@@ -486,6 +632,9 @@ impl DockUiState {
                 .entry(input.name.clone())
                 .or_default()
                 .insert(input.project_root.clone());
+            if input.is_live {
+                live_names.insert(input.name.clone());
+            }
         }
 
         // Convert to DockAgent, dropping Standing::Ended.
@@ -494,10 +643,10 @@ impl DockUiState {
             let Some(badge) = BadgeShape::for_standing(input.standing, input.project_paused) else {
                 continue;
             };
-            let needs_disambiguation = projects_per_name
+            let needs_project_disambiguation = projects_per_name
                 .get(&input.name)
                 .is_some_and(|projects| projects.len() > 1);
-            let disambiguated_name = if needs_disambiguation {
+            let mut disambiguated_name = if needs_project_disambiguation {
                 match &input.project_name {
                     Some(project) if !project.is_empty() => format!("{} · {project}", input.name),
                     _ => input.name.clone(),
@@ -505,6 +654,9 @@ impl DockUiState {
             } else {
                 input.name.clone()
             };
+            if !input.is_live && live_names.contains(&input.name) {
+                disambiguated_name.push_str(" (ended)");
+            }
 
             let avatar = AvatarSpec::for_agent(&input.runtime, input.effective_model.as_deref());
             let primary_logo = match &avatar.primary {
@@ -531,20 +683,27 @@ impl DockUiState {
                 input.reading
             };
 
-            let spoken_name = avatar.spoken_avatar_name(
+            let mut spoken_name = avatar.spoken_avatar_name(
                 &disambiguated_name,
                 input.standing.word(),
                 &input.runtime,
                 &input.tool_label,
                 &input.role_names,
             );
+            if let Some(ended) = &input.ended_at_label {
+                spoken_name.push_str(&format!(", {ended}"));
+            }
             let role_part = if input.role_names.is_empty() {
                 String::new()
             } else {
                 format!("{} · ", input.role_names.join(", "))
             };
+            let ended_part = match &input.ended_at_label {
+                Some(ended) => format!("{ended} · "),
+                None => String::new(),
+            };
             let tooltip = format!(
-                "{disambiguated_name} · {role_part}{} · {reading}",
+                "{disambiguated_name} · {role_part}{} · {ended_part}{reading}",
                 input.tool_label
             );
 
@@ -574,6 +733,7 @@ impl DockUiState {
                     wait: input.wait,
                     wait_key: input.wait_key,
                     is_live: input.is_live,
+                    ended_at_label: input.ended_at_label,
                 },
                 input.wait_since_order,
                 input.created_order,
@@ -626,7 +786,10 @@ impl DockUiState {
             }
         }
 
-        // Auto-open check: oldest non-dismissed agent with an enabled Need switch.
+        // Auto-open check: oldest non-dismissed agent with an enabled Need switch
+        // and a concrete wait_key (so closing can always quiet that exact wait).
+        // Held-delivery cards auto-open only for live sessions (ended sessions
+        // within 24h show their badge and list row, never opening a card by themselves).
         let auto_open_agent: Option<String> = built
             .iter()
             .filter_map(|(agent, wait_order, _)| {
@@ -634,13 +797,13 @@ impl DockUiState {
                     Standing::NeedsYou(need) => need,
                     _ => return None,
                 };
-                if !need_auto_opens(need, settings) {
+                if !need_auto_opens(need, agent.is_live, settings) {
                     return None;
                 }
-                if let Some(key) = &agent.wait_key
-                    && self
-                        .dismissed_waits
-                        .contains(&(agent.id.clone(), key.clone()))
+                let key = agent.wait_key.as_ref()?;
+                if self
+                    .dismissed_waits
+                    .contains(&(agent.id.clone(), key.clone()))
                 {
                     return None;
                 }
@@ -726,6 +889,7 @@ impl DockUiState {
         } else {
             DockSurface::Resting
         };
+        self.last_surface = surface.clone();
 
         let announcement = if self.last_announced_surface.as_ref() != Some(&surface) {
             self.last_announced_surface = Some(surface.clone());
@@ -763,11 +927,11 @@ impl DockUiState {
     }
 }
 
-fn need_auto_opens(need: Need, settings: &DockSettings) -> bool {
+fn need_auto_opens(need: Need, is_live: bool, settings: &DockSettings) -> bool {
     match need {
         Need::Question => settings.auto_open_questions,
         Need::Prompt => settings.auto_open_prompts,
-        Need::Delivery => settings.auto_open_held_messages,
+        Need::Delivery => is_live && settings.auto_open_held_messages,
     }
 }
 
@@ -833,6 +997,14 @@ impl DockViewModel {
             label: FIRST_MENTION.into(),
             value: Some(self.header_word.clone()),
         });
+        if !matches!(self.surface, DockSurface::Resting) || self.agents.is_empty() {
+            nodes.push(AccessibleNode {
+                id: "dock-open-app".into(),
+                role: AccessibleRole::Button,
+                label: "Open AgentDocker window".into(),
+                value: None,
+            });
+        }
         for agent in self.pill_avatars() {
             nodes.push(AccessibleNode {
                 id: format!("dock-avatar-{}", agent.id),
@@ -930,6 +1102,14 @@ impl DockViewModel {
                                     value: None,
                                 });
                             }
+                            if d.can_dismiss {
+                                nodes.push(AccessibleNode {
+                                    id: "dock-dismiss-delivery".into(),
+                                    role: AccessibleRole::Button,
+                                    label: "Dismiss notice".into(),
+                                    value: None,
+                                });
+                            }
                         }
                         Some(WaitCard::Prompt(_)) | None => {}
                     }
@@ -937,6 +1117,12 @@ impl DockViewModel {
                         id: "dock-open-session".into(),
                         role: AccessibleRole::Button,
                         label: format!("Open session {}", agent.disambiguated_name),
+                        value: None,
+                    });
+                    nodes.push(AccessibleNode {
+                        id: "dock-close".into(),
+                        role: AccessibleRole::Button,
+                        label: "Close".into(),
                         value: None,
                     });
                 }
@@ -952,6 +1138,12 @@ impl DockViewModel {
                     id: "dock-confirm-pause-all".into(),
                     role: AccessibleRole::Button,
                     label: "Pause everything".into(),
+                    value: None,
+                });
+                nodes.push(AccessibleNode {
+                    id: "dock-close".into(),
+                    role: AccessibleRole::Button,
+                    label: "Close".into(),
                     value: None,
                 });
             }
@@ -1017,6 +1209,7 @@ mod tests {
             wait_since_order: 100,
             created_order: 100,
             is_live: !matches!(standing, Standing::Failed | Standing::Ended),
+            ended_at_label: None,
         }
     }
 
@@ -1166,7 +1359,7 @@ mod tests {
         assert_eq!(initial.agents[1].id, "a2");
 
         // Open card on a1: now a2 becomes NeedsYou, yet slot order stays frozen while card is open.
-        ui.open_agent_card("a1".into());
+        ui.open_agent_card("a1".into(), &initial.agents);
         a2.standing = Standing::NeedsYou(Need::Prompt);
         let locked = ui.build(vec![a1.clone(), a2.clone()], Vec::new(), &settings, true);
         assert_eq!(
@@ -1347,7 +1540,7 @@ mod tests {
         assert_eq!(resting.surface, DockSurface::Resting);
 
         // User clicks avatar to open the wait card manually.
-        ui.open_agent_card("q1".into());
+        ui.open_agent_card("q1".into(), &resting.agents);
         let opened = ui.build(vec![q], Vec::new(), &settings, true);
         assert_eq!(
             opened.surface,
@@ -1376,5 +1569,295 @@ mod tests {
         assert_eq!(test.header_word, "1 running · test data");
         assert!(test.test_data);
         assert!(test.test_beneath);
+    }
+
+    #[test]
+    fn dock_presence_enforces_exact_24h_bound_and_missing_ended_time_counts_as_old() {
+        let now = Utc::now();
+        let held = Standing::NeedsYou(Need::Delivery);
+
+        assert_eq!(
+            dock_presence(held, true, None, now),
+            DockPresence::Shown {
+                standing: held,
+                expires_at: None,
+            },
+            "live and held is shown with no expiry"
+        );
+
+        let one_sec_under = now - ENDED_DOCK_WINDOW + chrono::Duration::seconds(1);
+        assert_eq!(
+            dock_presence(held, false, Some(one_sec_under), now),
+            DockPresence::Shown {
+                standing: held,
+                expires_at: Some(one_sec_under + ENDED_DOCK_WINDOW),
+            },
+            "one second under 24h is shown"
+        );
+
+        let exact_24h = now - ENDED_DOCK_WINDOW;
+        assert_eq!(
+            dock_presence(held, false, Some(exact_24h), now),
+            DockPresence::Shown {
+                standing: held,
+                expires_at: Some(exact_24h + ENDED_DOCK_WINDOW),
+            },
+            "exactly 24h is shown"
+        );
+
+        let one_sec_over = now - ENDED_DOCK_WINDOW - chrono::Duration::seconds(1);
+        assert_eq!(
+            dock_presence(held, false, Some(one_sec_over), now),
+            DockPresence::Hidden,
+            "one second over 24h is hidden"
+        );
+
+        assert_eq!(
+            dock_presence(held, false, None, now),
+            DockPresence::Hidden,
+            "ended record with no ended time counts as old"
+        );
+
+        assert_eq!(
+            dock_presence(Standing::Ended, false, Some(now), now),
+            DockPresence::Hidden,
+            "dismissed / ended record is always hidden"
+        );
+    }
+
+    #[test]
+    fn closing_one_of_eighteen_auto_opened_cards_leaves_nothing_open_until_new_need_arrives() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        let mut inputs = Vec::new();
+        for i in 0..18 {
+            let mut a = sample_agent(
+                &format!("held-{i:02}"),
+                &format!("worker-{i:02}"),
+                "codex",
+                Standing::NeedsYou(Need::Delivery),
+            );
+            a.is_live = true;
+            a.wait_since_order = i as i64;
+            a.wait_key = Some(format!("d:held-{i:02}"));
+            a.wait = Some(WaitCard::Delivery(DeliveryCard {
+                reason: "not receiving messages".into(),
+                hint: "Run this in a terminal.".into(),
+                copy_command: Some(format!("agentdocker reconnect worker-{i:02}")),
+                can_dismiss: false,
+            }));
+            inputs.push(a);
+        }
+
+        let first = ui.build(inputs.clone(), Vec::new(), &settings, true);
+        assert_eq!(
+            first.surface,
+            DockSurface::Card(CardTarget::Agent("held-00".into())),
+            "oldest live held session auto-opens"
+        );
+        assert!(ui.open_card.is_none(), "auto-open did not set open_card");
+
+        // Closing the auto-opened card quiets all 18 waits so nothing pops back open.
+        ui.close_overlay(&first.agents);
+        let after_close = ui.build(inputs.clone(), Vec::new(), &settings, true);
+        assert!(
+            !matches!(after_close.surface, DockSurface::Card(_)),
+            "nothing opens by itself after closing the first of 18 held cards, got {:?}",
+            after_close.surface
+        );
+
+        // A genuinely new need arriving later still opens by itself.
+        let mut fresh = sample_agent(
+            "fresh-19",
+            "newcomer",
+            "claude-code",
+            Standing::NeedsYou(Need::Question),
+        );
+        fresh.wait_since_order = 99;
+        fresh.wait_key = Some("q:fresh-19".into());
+        inputs.push(fresh);
+        let after_new = ui.build(inputs, Vec::new(), &settings, true);
+        assert_eq!(
+            after_new.surface,
+            DockSurface::Card(CardTarget::Agent("fresh-19".into())),
+            "a new need arriving after close still auto-opens"
+        );
+    }
+
+    #[test]
+    fn ended_held_session_never_auto_opens_and_disambiguates_against_live_namesake() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        let live = sample_agent("live-rev", "reviewer", "claude-code", Standing::Working);
+        let mut ended = sample_agent(
+            "ended-rev",
+            "reviewer",
+            "codex",
+            Standing::NeedsYou(Need::Delivery),
+        );
+        ended.is_live = false;
+        ended.ended_at_label = Some("Ended Jan 1, 22:15".into());
+        ended.wait_key = Some("d:ended".into());
+        ended.wait = Some(WaitCard::Delivery(DeliveryCard {
+            reason: "not receiving messages".into(),
+            hint: "Run this in a terminal.".into(),
+            copy_command: Some("agentdocker reconnect ended-rev".into()),
+            can_dismiss: true,
+        }));
+
+        let model = ui.build(vec![live, ended], Vec::new(), &settings, true);
+        assert_eq!(
+            model.surface,
+            DockSurface::Resting,
+            "ended session with held messages never opens a card by itself"
+        );
+        assert_eq!(model.needs_you_count, 1);
+        let ended_row = model.agents.iter().find(|a| a.id == "ended-rev").unwrap();
+        let live_row = model.agents.iter().find(|a| a.id == "live-rev").unwrap();
+        assert_eq!(live_row.disambiguated_name, "reviewer");
+        assert_eq!(ended_row.disambiguated_name, "reviewer (ended)");
+        assert_eq!(
+            ended_row.ended_at_label.as_deref(),
+            Some("Ended Jan 1, 22:15")
+        );
+        assert!(ended_row.tooltip.contains("Ended Jan 1, 22:15"));
+        assert!(ended_row.spoken_name.contains("Ended Jan 1, 22:15"));
+
+        // Opening the ended card exposes both Copy and Dismiss notice controls.
+        ui.open_agent_card("ended-rev".into(), &model.agents);
+        let opened = ui.build(
+            vec![
+                sample_agent("live-rev", "reviewer", "claude-code", Standing::Working),
+                {
+                    let mut e = sample_agent(
+                        "ended-rev",
+                        "reviewer",
+                        "codex",
+                        Standing::NeedsYou(Need::Delivery),
+                    );
+                    e.is_live = false;
+                    e.ended_at_label = Some("Ended Jan 1, 22:15".into());
+                    e.wait_key = Some("d:ended".into());
+                    e.wait = Some(WaitCard::Delivery(DeliveryCard {
+                        reason: "not receiving messages".into(),
+                        hint: "Run this in a terminal.".into(),
+                        copy_command: Some("agentdocker reconnect ended-rev".into()),
+                        can_dismiss: true,
+                    }));
+                    e
+                },
+            ],
+            Vec::new(),
+            &settings,
+            true,
+        );
+        let tree = opened.accessible_tree();
+        assert!(
+            tree.iter()
+                .any(|n| n.id == "dock-open-app" && n.label == "Open AgentDocker window")
+        );
+        assert!(
+            tree.iter()
+                .any(|n| n.id == "dock-copy-fix" && n.label == "Copy")
+        );
+        assert!(
+            tree.iter()
+                .any(|n| n.id == "dock-dismiss-delivery" && n.label == "Dismiss notice")
+        );
+        assert!(
+            tree.iter()
+                .any(|n| n.id == "dock-close" && n.label == "Close")
+        );
+    }
+
+    #[test]
+    fn auto_opened_card_controls_all_act_on_first_click() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        let mk_inputs = || {
+            let mut a1 = sample_agent("a1", "first", "codex", Standing::NeedsYou(Need::Delivery));
+            a1.is_live = true;
+            a1.wait_key = Some("d:a1".into());
+            a1.wait = Some(WaitCard::Delivery(DeliveryCard {
+                reason: "not receiving messages".into(),
+                hint: "Run this in a terminal.".into(),
+                copy_command: Some("agentdocker reconnect first".into()),
+                can_dismiss: false,
+            }));
+            let a2 = sample_agent("a2", "second", "claude-code", Standing::Working);
+            vec![a1, a2]
+        };
+
+        // 1. Auto-open -> clicking same avatar toggles card closed.
+        let opened = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        assert_eq!(
+            opened.surface,
+            DockSurface::Card(CardTarget::Agent("a1".into()))
+        );
+        ui.open_agent_card("a1".into(), &opened.agents);
+        let after_same_avatar = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        assert_eq!(after_same_avatar.surface, DockSurface::Resting);
+
+        // 2. Auto-open -> clicking sibling avatar opens sibling on first click.
+        let mut ui = DockUiState::default();
+        let opened = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        ui.open_agent_card("a2".into(), &opened.agents);
+        let after_sibling = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        assert_eq!(
+            after_sibling.surface,
+            DockSurface::Card(CardTarget::Agent("a2".into()))
+        );
+
+        // 3. Auto-open -> list toggle opens list on first click.
+        let mut ui = DockUiState::default();
+        let opened = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        ui.toggle_list(&opened.agents);
+        let after_list = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        assert_eq!(after_list.surface, DockSurface::List);
+
+        // 4. Auto-open -> pause button opens pause confirmation on first click.
+        let mut ui = DockUiState::default();
+        let opened = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        ui.open_pause_all(&opened.agents);
+        let after_pause = ui.build(mk_inputs(), Vec::new(), &settings, true);
+        assert_eq!(after_pause.surface, DockSurface::Card(CardTarget::PauseAll));
+    }
+
+    #[test]
+    fn needs_you_without_wait_key_never_auto_opens_or_gets_stuck_after_close() {
+        let mut ui = DockUiState::default();
+        let settings = DockSettings::default();
+        // Mirrors dock_wait_for returning `(None, None, ...)` when standing is
+        // NeedsYou(Question) but no unexpired question record is loaded.
+        let mut missing = sample_agent(
+            "q-missing",
+            "asker",
+            "claude-code",
+            Standing::NeedsYou(Need::Question),
+        );
+        missing.wait = None;
+        missing.wait_key = None;
+
+        let initial = ui.build(vec![missing.clone()], Vec::new(), &settings, true);
+        assert_eq!(
+            initial.surface,
+            DockSurface::Resting,
+            "an agent without a wait_key must never auto-open"
+        );
+
+        // Manually opening it and closing it leaves nothing open on the next build.
+        ui.open_agent_card("q-missing".into(), &initial.agents);
+        let opened = ui.build(vec![missing.clone()], Vec::new(), &settings, true);
+        assert_eq!(
+            opened.surface,
+            DockSurface::Card(CardTarget::Agent("q-missing".into()))
+        );
+        ui.close_overlay(&opened.agents);
+        let after_close = ui.build(vec![missing], Vec::new(), &settings, true);
+        assert_eq!(
+            after_close.surface,
+            DockSurface::Resting,
+            "closing a card without a wait_key leaves nothing open"
+        );
     }
 }

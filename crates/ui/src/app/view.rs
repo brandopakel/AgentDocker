@@ -1849,23 +1849,34 @@ impl App {
         })
     }
 
-    /// Live, non-human sessions in the project at `root`, each session once.
-    /// A project's agents as the rail shows them: the loudest standing
-    /// among them, and how many need the person. A collapsed project takes
-    /// its loudest agent's chip, so attention shows without opening it.
+    /// Live, non-human sessions (and ended sessions still within the 24-hour
+    /// dock notice window) in the project at `root`, each session once.
+    /// Shares [`crate::agent_dock::model::dock_presence`] with AgentDocker's
+    /// dock so the app's `Needs you` count and the dock's count always agree.
     pub(super) fn project_standing(
         &self,
         root: &std::path::Path,
     ) -> (Option<agentdocker_core::standing::Standing>, usize) {
+        let now = Utc::now();
+        let naming = self.naming();
         let standings: Vec<_> = self
             .agents
             .iter()
             .filter(|a| {
                 a.spec.runtime != agentdocker_core::HUMAN_RUNTIME
+                    && !naming.folded(a)
                     && a.project.as_ref().is_some_and(|p| p.root == root)
-                    && (self.live_session(a) || self.shell.unviewed_done.contains(a.id.as_str()))
             })
-            .map(|a| self.standing(a))
+            .filter_map(|a| {
+                let standing = self.standing(a);
+                let live = a.is_present(now);
+                match crate::agent_dock::model::dock_presence(standing, live, a.finished_at, now) {
+                    crate::agent_dock::model::DockPresence::Shown { standing, .. } => {
+                        Some(standing)
+                    }
+                    crate::agent_dock::model::DockPresence::Hidden => None,
+                }
+            })
             .collect();
         let needs = standings.iter().filter(|s| s.needs_you()).count();
         (standings.into_iter().min(), needs)
