@@ -38,6 +38,10 @@ pub struct StartArgs {
     #[arg(help = "Start the named tool directly", long_help)]
     #[arg(long, value_name = "TOOL", conflicts_with_all = ["from_shell", "unmute"])]
     pub tool: Option<String>,
+    /// Give this new session a name instead of asking on the Name line.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["from_shell", "unmute"],
+        help = "Name the new session", long_help)]
+    pub name: Option<String>,
     /// Invoked from the `setup --shell` wrapper for this tool: fails open to
     /// plain tool execution on non-interactive terminals, non-session arguments,
     /// muted projects, Esc, or daemon errors.
@@ -440,6 +444,13 @@ pub async fn run_start(client: Client, args: StartArgs) -> Result<()> {
         }
         #[cfg(unix)]
         return unix::run_from_shell(client, shell_tool, args).await;
+    }
+    if let Some(name) = &args.name {
+        agentdocker_core::agent::check_name(name).map_err(anyhow::Error::msg)?;
+    }
+    #[cfg(unix)]
+    if args.no_guide && args.name.is_some() && args.tool.is_some() && is_person_interactive(false) {
+        return unix::start_named(client, args).await;
     }
     if !is_person_interactive(args.no_guide) {
         bail!(
@@ -1139,6 +1150,7 @@ mod unix {
         tool: ToolCandidate,
         project_root: String,
         role: Option<LaunchRole>,
+        name: agentdocker_core::agent::LaunchName,
         standby_secs: Option<u64>,
         user_args: Vec<String>,
     }
@@ -1255,6 +1267,147 @@ mod unix {
         }
     }
 
+    // The picker uses j, k, h and l for navigation. On an input line they
+    // and every other printable character must be available literally.
+    fn name_line(term: &mut PickerTerm, prompt: &str, notice: &str) -> Result<Option<String>> {
+        let mut bytes = Vec::new();
+        loop {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                term.draw_lines(&[notice.to_owned(), format!("{prompt} {text}▏")]);
+            }
+            match read_one_byte(term.stdin_fd) {
+                Ok(Some(3)) => {
+                    term.restore();
+                    std::process::exit(130);
+                }
+                Ok(None | Some(4 | 27)) => return Ok(None),
+                Ok(Some(b'\r' | b'\n')) => return Ok(Some(String::from_utf8(bytes)?)),
+                Ok(Some(8 | 127)) => {
+                    bytes.pop();
+                    while std::str::from_utf8(&bytes).is_err() {
+                        bytes.pop();
+                    }
+                }
+                Ok(Some(byte @ 32..)) if bytes.len() < 512 => {
+                    bytes.push(byte);
+                    if let Err(error) = std::str::from_utf8(&bytes)
+                        && error.error_len().is_some()
+                    {
+                        bytes.truncate(error.valid_up_to());
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    // This is a suggestion, never a reservation. Register allocates the
+    // final spelling with all live sessions in the daemon's registry.
+    async fn choose_name(
+        client: &Client,
+        runtime: &str,
+        role: Option<&LaunchRole>,
+        typed: Option<&str>,
+        mut term: Option<&mut PickerTerm>,
+    ) -> Result<Option<agentdocker_core::agent::LaunchName>> {
+        use agentdocker_core::agent::{LaunchName, available_name, check_name};
+        let mut default = LaunchName::for_start(runtime, role.map(|r| r.role.as_str()), None);
+        // A role may itself be an address such as "all".
+        if check_name(&default.base).is_err() {
+            default.base.push_str("-2");
+        }
+        async fn live_names(client: &Client) -> Result<std::collections::BTreeSet<String>> {
+            let Response::Agents { agents, .. } = client
+                .call(&Request::List {
+                    all: false,
+                    project: None,
+                    labels: BTreeMap::new(),
+                })
+                .await?
+            else {
+                bail!("unexpected reply listing live sessions");
+            };
+            Ok(agents
+                .into_iter()
+                .filter(|a| a.status.is_live())
+                .map(|a| a.spec.name)
+                .collect())
+        }
+        let mut notice = String::new();
+        loop {
+            let name = match (typed, term.as_deref_mut()) {
+                (Some(name), _) => name.to_owned(),
+                (None, Some(term)) => {
+                    let live = live_names(client).await?;
+                    let suggested = available_name(&default.base, |s| live.contains(s));
+                    let Some(name) = name_line(term, &format!("Name [{suggested}]"), &notice)?
+                    else {
+                        return Ok(None);
+                    };
+                    if name.is_empty() {
+                        return Ok(Some(default));
+                    }
+                    name
+                }
+                (None, None) => return Ok(Some(default)),
+            };
+            // Another terminal could have taken the typed name while the
+            // line was open. Check again before handing the tool the TTY.
+            let live = live_names(client).await?;
+            notice = if let Err(reason) = check_name(&name) {
+                reason.to_owned()
+            } else if live.contains(&name) {
+                format!(
+                    "{name} is held by a live session; {} is free",
+                    available_name(&name, |s| live.contains(s))
+                )
+            } else {
+                return Ok(Some(LaunchName {
+                    base: name,
+                    generated: false,
+                }));
+            };
+            if typed.is_some() {
+                bail!("{notice}");
+            }
+        }
+    }
+
+    pub(super) async fn start_named(client: Client, args: StartArgs) -> Result<()> {
+        let spec = resolve_tool_spec(args.tool.as_deref().expect("explicit tool"))?;
+        let tool = discover_tools()?
+            .into_iter()
+            .find(|t| t.spec.name == spec.name)
+            .with_context(|| format!("{} is not installed on PATH", spec.label))?;
+        ensure!(
+            tool.wired,
+            "run agentdocker setup before starting {} without the guide",
+            spec.label
+        );
+        let name = choose_name(&client, spec.name, None, args.name.as_deref(), None)
+            .await?
+            .expect("explicit name");
+        let project_root = project::discover(&std::env::current_dir()?)
+            .root
+            .display()
+            .to_string();
+        launch_selected_tool(
+            client,
+            PendingLaunch {
+                tool,
+                project_root,
+                role: None,
+                name,
+                standby_secs: None,
+                user_args: args.arguments,
+            },
+            None,
+        )
+        .await
+    }
+
     pub(super) async fn run_start_interactive(client: Client, args: StartArgs) -> Result<()> {
         match run_start_flow(&client, args, false).await? {
             StartDecision::Launch(pending) => {
@@ -1346,7 +1499,11 @@ mod unix {
             match std::mem::replace(&mut step, Step::Role) {
                 Step::Role => {
                     let bring_back = bring_back_candidates(
-                        &all_project_agents,
+                        if args.name.is_some() {
+                            &[]
+                        } else {
+                            &all_project_agents
+                        },
                         fixed_tool.as_ref().map(|t| t.spec.name),
                         cfg!(windows),
                     );
@@ -1804,9 +1961,21 @@ mod unix {
                     }
                 }
                 Step::Launch(tool, full) => {
+                    let launch_role = chosen_role.flatten();
+                    let Some(name) = choose_name(
+                        client,
+                        tool.spec.name,
+                        launch_role.as_ref(),
+                        args.name.as_deref(),
+                        Some(&mut term),
+                    )
+                    .await?
+                    else {
+                        term.finish();
+                        return Ok(cancel_decision());
+                    };
                     // Always restore cooked mode and clear picker BEFORE exec/spawn.
                     term.finish();
-                    let launch_role = chosen_role.flatten();
                     let mut user_args = args.arguments;
                     if let Some(flag) = permission_args(tool.spec.name, full, &mut user_args) {
                         eprintln!(
@@ -1818,6 +1987,7 @@ mod unix {
                         tool,
                         project_root,
                         role: launch_role,
+                        name,
                         standby_secs: chosen_standby,
                         user_args,
                     })));
@@ -1835,6 +2005,7 @@ mod unix {
             tool,
             project_root,
             role,
+            name,
             standby_secs,
             user_args,
         } = pending;
@@ -1850,6 +2021,7 @@ mod unix {
                     user_args,
                     Some(project_root),
                     role,
+                    name,
                 ) {
                     Ok(prepared) => prepared,
                     Err(err) => {
@@ -1896,7 +2068,7 @@ mod unix {
                     agentdocker_host::provider_input::sanitize_claude_launch_command(
                         &program, &user_args,
                     );
-                if role.is_some() || recorded_command.is_some() {
+                {
                     let prepare_result: Result<()> = async {
                         let pid = std::process::id();
                         let born = agentdocker_host::procinfo::start_time(pid)
@@ -1908,6 +2080,7 @@ mod unix {
                                 pid,
                                 born,
                                 role,
+                                name: Some(name),
                                 standby_secs: None,
                                 command: recorded_command,
                                 allow_agentdocker_tools: false,
@@ -1966,7 +2139,8 @@ mod unix {
                     let codex_args =
                         crate::codex_input::external::launch::Args::new(program, None, arguments)
                             .with_resume(resume)
-                            .with_role(role);
+                            .with_role(role)
+                            .with_start_name(name);
                     crate::codex_input::external::launch::run(client, codex_args).await
                 }
                 CodexLaunchPlan::PlainExec { arguments } => {

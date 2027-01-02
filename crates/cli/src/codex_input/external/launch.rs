@@ -40,8 +40,10 @@ pub struct Args {
     cwd: Option<PathBuf>,
     /// Agent name to register; defaults to codex-<terminal pid>.
     #[arg(help = "Agent name to register", long_help)]
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     name: Option<String>,
+    #[arg(long, hide = true)]
+    guided: bool,
     /// Reopen this exact persisted root conversation UUID without a new prompt.
     #[arg(help = "UUID of the root conversation to reopen", long_help)]
     #[arg(long)]
@@ -73,6 +75,7 @@ impl Args {
             profile: None,
             cwd: None,
             name,
+            guided: false,
             resume: None,
             role: None,
             replace_role: Vec::new(),
@@ -93,6 +96,12 @@ impl Args {
 
     pub fn with_profile(mut self, profile: Option<PathBuf>) -> Self {
         self.profile = profile;
+        self
+    }
+
+    pub fn with_start_name(mut self, name: agentdocker_core::agent::LaunchName) -> Self {
+        self.name = (!name.generated).then_some(name.base);
+        self.guided = true;
         self
     }
 
@@ -117,6 +126,9 @@ impl Args {
         }
         if let Some(cwd) = &self.cwd {
             argv.extend(["--cwd".into(), cwd.clone().into()]);
+        }
+        if self.guided {
+            argv.push("--guided".into());
         }
         if let Some(name) = &self.name {
             argv.extend(["--name".into(), name.into()]);
@@ -367,6 +379,7 @@ struct Startup<'a> {
     port: u16,
     token: &'a str,
     name: Option<String>,
+    guided: bool,
     resume: Option<&'a str>,
     options: &'a [String],
     explicit_profile: bool,
@@ -530,7 +543,7 @@ impl Startup<'_> {
                 self.profile.to_string_lossy().into_owned(),
             );
         }
-        let spec = AgentSpec {
+        let mut spec = AgentSpec {
             name: self
                 .name
                 .clone()
@@ -544,6 +557,10 @@ impl Startup<'_> {
             labels: [("session_id".into(), session)].into(),
             ..Default::default()
         };
+        if self.guided {
+            agentdocker_core::agent::LaunchName::for_start("codex", None, self.name.as_deref())
+                .apply(&mut spec);
+        }
         let Response::Agent { agent } = crate::codex_input::call(
             self.client,
             Request::Register {
@@ -754,6 +771,7 @@ async fn run_owner(
         port,
         token: &token,
         name: args.name,
+        guided: args.guided,
         resume: resume.as_deref(),
         options: &options,
         explicit_profile,
@@ -975,6 +993,7 @@ mod tests {
                         profile: None,
                         cwd: None,
                         name: None,
+                        guided: false,
                         resume: Some(
                             uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap(),
                         ),
@@ -1049,6 +1068,7 @@ mod tests {
                 port: 12345,
                 token: "private-test-capability",
                 name: None,
+                guided: false,
                 resume,
                 options: &options,
                 explicit_profile: false,

@@ -208,6 +208,7 @@ pub(crate) struct PreparedGuidedAgy {
     standby: u64,
     launch_project: Option<String>,
     launch_role: Option<agentdocker_core::LaunchRole>,
+    launch_name: agentdocker_core::agent::LaunchName,
     #[cfg(unix)]
     owned_pty: Option<(std::path::PathBuf, agentdocker_host::pty::Pty)>,
 }
@@ -221,6 +222,7 @@ pub(crate) fn prepare_guided(
     arguments: Vec<String>,
     launch_project: Option<String>,
     launch_role: Option<agentdocker_core::LaunchRole>,
+    launch_name: agentdocker_core::agent::LaunchName,
 ) -> Result<PreparedGuidedAgy> {
     let spec = agentdocker_core::runtime::spec(antigravity::RUNTIME)
         .context("this build knows no Antigravity CLI")?;
@@ -264,6 +266,7 @@ pub(crate) fn prepare_guided(
         standby,
         launch_project,
         launch_role,
+        launch_name,
         #[cfg(unix)]
         owned_pty,
     })
@@ -281,6 +284,7 @@ pub(crate) async fn run_prepared_guided(client: Client, prepared: PreparedGuided
             prepared.standby,
             prepared.launch_project,
             prepared.launch_role,
+            Some(prepared.launch_name),
             prepared.recorded_command,
             false,
             Some(pty),
@@ -288,7 +292,6 @@ pub(crate) async fn run_prepared_guided(client: Client, prepared: PreparedGuided
         .await?;
         std::process::exit(code);
     }
-    if prepared.standby > 0 || prepared.launch_role.is_some() || prepared.recorded_command.is_some()
     {
         let pid = std::process::id();
         let born = agentdocker_host::procinfo::start_time(pid)
@@ -300,6 +303,7 @@ pub(crate) async fn run_prepared_guided(client: Client, prepared: PreparedGuided
                 pid,
                 born,
                 role: prepared.launch_role,
+                name: Some(prepared.launch_name),
                 standby_secs: (prepared.standby > 0).then_some(prepared.standby),
                 command: prepared.recorded_command,
                 allow_agentdocker_tools: false,
@@ -434,6 +438,7 @@ async fn run_with_launch(client: Client, args: Args, reconnect: Option<Reconnect
                 pid,
                 born,
                 role: None,
+                name: None,
                 standby_secs: (args.standby > 0).then_some(args.standby),
                 command: recorded_command,
                 allow_agentdocker_tools: args.allow_agentdocker_tools,

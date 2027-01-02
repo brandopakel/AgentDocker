@@ -788,10 +788,7 @@ impl Daemon {
         if antigravity {
             command.extend(["-i".to_owned(), rule::start_prompt(&task)]);
         }
-        let mut labels = BTreeMap::from([(
-            agentdocker_core::agent::NAME_LABEL.to_owned(),
-            agentdocker_core::agent::GENERATED_NAME.to_owned(),
-        )]);
+        let mut labels = BTreeMap::new();
         if let Some(rule) = &start.rule {
             labels.insert(rule::STARTED_BY_LABEL.to_owned(), rule.id.clone());
         }
@@ -801,9 +798,7 @@ impl Daemon {
                 HUMAN.to_owned(),
             );
         }
-        let handle = task.handle().to_lowercase();
         let mut spec = AgentSpec {
-            name: format!("{}-{}", start.runtime, handle),
             runtime: start.runtime.clone(),
             command,
             workdir: Some(workdir),
@@ -817,6 +812,8 @@ impl Daemon {
                 && start.allow_agentdocker_tools,
             ..AgentSpec::default()
         };
+        // A card start has no role selector. Use the same no-role default as start.
+        agentdocker_core::agent::LaunchName::for_start(&start.runtime, None, None).apply(&mut spec);
         if let Err(response) = prepare_card_input(&mut spec, executable) {
             return *response;
         }

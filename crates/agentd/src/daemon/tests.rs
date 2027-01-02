@@ -108,6 +108,26 @@ mod terminal_reconnect {
     }
 
     #[tokio::test]
+    async fn terminal_reconnect_numbers_a_taken_name_and_preserves_the_owner() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let old = prior(&daemon, &dir).await;
+        let other = register(&daemon, "editor", None).await;
+        let response = daemon
+            .handle(reserve(&old, std::process::id(), "original"))
+            .await;
+        let Response::Agent { agent } = response else {
+            panic!("{response:?}")
+        };
+        assert_eq!(agent.id, old.id);
+        assert_eq!(agent.spec.name, "editor-2");
+        assert!(!agent.name_is_generated());
+        let state = lock(&daemon.state);
+        assert_eq!(state.registry.resolve("editor").unwrap(), other.id);
+        assert_eq!(state.registry.resolve("editor-2").unwrap(), old.id);
+    }
+
+    #[tokio::test]
     async fn terminal_reconnect_plain_registration_does_not_take_the_managed_id() {
         let dir = TempDir::new().unwrap();
         let daemon = open(&dir);
@@ -3479,6 +3499,99 @@ async fn restart(dir: &TempDir, daemon: Arc<Daemon>) -> Arc<Daemon> {
 /// is already back; two presses at once bring back one process; a
 /// launch that fails leaves the record ended with its queue and a
 /// later relaunch still works; a fenced store commits nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_names_survive_registration_folds_collisions_and_restart() {
+    use agentdocker_core::agent::{GENERATED_NAME, LaunchName, NAME_LABEL};
+    for runtime in ["claude-code", "codex", "antigravity"] {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let session = "5e55a0d1-7c3b-4f2e-9a61-0b4d2c8e7f13";
+        let mut spec = AgentSpec {
+            runtime: runtime.into(),
+            workdir: Some(checkout.clone()),
+            labels: [("session_id".to_owned(), session.to_owned())].into(),
+            ..Default::default()
+        };
+        let pid = std::process::id();
+        let born = procinfo::start_time(pid).unwrap();
+        let name = LaunchName::for_start(runtime, Some("reviewer"), None);
+        if runtime == "codex" {
+            name.apply(&mut spec);
+        } else {
+            let response = daemon
+                .handle(Request::PrepareLaunch {
+                    from: agentdocker_core::HUMAN.into(),
+                    project: Some(checkout.display().to_string()),
+                    pid,
+                    born,
+                    role: None,
+                    name: Some(name),
+                    standby_secs: None,
+                    command: None,
+                    allow_agentdocker_tools: false,
+                })
+                .await;
+            assert!(matches!(response, Response::Ok), "{response:?}");
+        }
+        // A different project can take the name even after the launch check.
+        let peer = register(&daemon, "reviewer", None).await;
+        let response = daemon
+            .handle(Request::Register {
+                spec: spec.clone(),
+                pid: Some(pid),
+                session: None,
+            })
+            .await;
+        let Response::Agent { agent } = response else {
+            panic!("{response:?}")
+        };
+        assert_eq!(agent.spec.name, "reviewer-2", "{runtime}");
+        assert!(!agent.name_is_generated());
+        assert_ne!(peer.project, agent.project);
+        // An adapter's second report for the same process carries a generated name.
+        spec.name = format!("{runtime}-{pid}");
+        spec.labels.insert(NAME_LABEL.into(), GENERATED_NAME.into());
+        let hook = || Request::Register {
+            spec: spec.clone(),
+            pid: Some(pid),
+            session: None,
+        };
+        let Response::Agent { agent: same } = daemon.handle(hook()).await else {
+            panic!()
+        };
+        assert_eq!(same.id, agent.id);
+        assert_eq!(same.spec.name, "reviewer-2");
+        daemon.mark_exited(&agent.id, AgentStatus::Exited { code: Some(0) });
+        // The old process is gone. The new hook owns a different generation.
+        {
+            let mut state = lock(&daemon.state);
+            let old = state.registry.get_mut(&agent.id).unwrap();
+            old.pid = None;
+            old.process_started_at = None;
+        }
+        let other = register(&daemon, "reviewer-2", None).await;
+        let response = daemon.handle(hook()).await;
+        let Response::Agent { agent: folded } = response else {
+            panic!("{response:?}")
+        };
+        assert_eq!(folded.id, agent.id, "{runtime}");
+        assert_eq!(folded.spec.name, "reviewer-2-2");
+        assert!(!folded.name_is_generated());
+        assert_eq!(
+            lock(&daemon.state).registry.resolve("reviewer-2").unwrap(),
+            other.id
+        );
+        let daemon = restart(&dir, daemon).await;
+        let state = lock(&daemon.state);
+        let restored = state.registry.get(&agent.id).unwrap();
+        assert_eq!(restored.spec.name, folded.spec.name);
+        assert!(!restored.name_is_generated());
+    }
+}
+
 #[tokio::test]
 async fn an_ended_session_is_relaunched_under_its_own_record_with_its_queue() {
     let dir = TempDir::new().unwrap();
@@ -10967,6 +11080,10 @@ async fn send_readiness_reports_only_queued_recipients_and_never_receipts() {
             panic!("send failed")
         };
         assert_eq!(report.recipients, count);
+        assert_eq!(
+            report.recipient_name.as_deref(),
+            (count == 1).then_some(unbound.spec.name.as_str())
+        );
         assert_eq!(report.needs_attention, 1);
         assert_eq!(report.details[0].agent, unbound.id);
         assert_eq!(
@@ -18572,6 +18689,7 @@ async fn antigravity_resume_clears_dead_pty_binding_preserves_role_path_and_swit
                     role: "implementer".into(),
                     replace: vec![displaced.id.clone()],
                 }),
+                name: None,
                 standby_secs: Some(3600),
                 command: None,
                 allow_agentdocker_tools: false,
@@ -19169,6 +19287,7 @@ async fn antigravity_resume_carries_armed_standby_without_launch_authority() {
                 pid: proc1.id(),
                 born: born1,
                 role: None,
+                name: None,
                 standby_secs: Some(28_800),
                 command: None,
                 allow_agentdocker_tools: false,
@@ -19420,6 +19539,7 @@ async fn antigravity_resume_carries_armed_standby_without_launch_authority() {
                 pid: proc4.id(),
                 born: born4,
                 role: None,
+                name: None,
                 standby_secs: Some(3_600),
                 command: None,
                 allow_agentdocker_tools: false,
@@ -19481,6 +19601,7 @@ async fn prepare_launch_records_sanitized_command_and_rejects_settings_snapshots
                 pid: proc1.id(),
                 born: born1,
                 role: None,
+                name: None,
                 standby_secs: None,
                 command: Some(vec![
                     "/opt/agy".into(),
@@ -19503,6 +19624,7 @@ async fn prepare_launch_records_sanitized_command_and_rejects_settings_snapshots
                 pid: proc1.id(),
                 born: born1,
                 role: None,
+                name: None,
                 standby_secs: None,
                 command: Some(vec!["/opt/agy".into(), "bad\0arg".into()]),
                 allow_agentdocker_tools: false,
@@ -19523,6 +19645,7 @@ async fn prepare_launch_records_sanitized_command_and_rejects_settings_snapshots
                 pid: proc1.id(),
                 born: born1,
                 role: None,
+                name: None,
                 standby_secs: None,
                 command: Some(vec![
                     "/opt/agy".into(),

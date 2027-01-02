@@ -550,6 +550,7 @@ pub(crate) async fn reserve_terminal(
     let pid = std::process::id();
     let started_at = agentdocker_host::procinfo::start_time(pid)
         .context("cannot verify this terminal process's start time")?;
+    let previous_name = spec.name.clone();
     let request = Request::ResumeTerminal {
         agent: id.clone(),
         spec,
@@ -564,12 +565,23 @@ pub(crate) async fn reserve_terminal(
                 && agent.process_started_at == Some(started_at)
                 && agent.status == agentdocker_core::AgentStatus::Created =>
         {
+            note_new_name(&previous_name, &agent.spec.name);
             Ok(())
         }
         Ok(_) => bail!(
             "the daemon did not reserve the requested terminal session. Check agentdocker ps --all"
         ),
         Err(error) => Err(terminal_refusal(error)),
+    }
+}
+
+fn note_new_name(previous: &str, actual: &str) {
+    if previous != actual && !previous.is_empty() {
+        eprintln!(
+            "{} is in use. This session is now {}.",
+            crate::out::text::shown(previous),
+            crate::out::text::shown(actual)
+        );
     }
 }
 
@@ -588,6 +600,7 @@ async fn resume_supervised(
         .await?
     {
         Response::Agent { agent } => {
+            note_new_name(&record.spec.name, &agent.spec.name);
             if record.spec.runtime == "antigravity"
                 && record.spec.allow_agentdocker_tools
                 && !agent.spec.allow_agentdocker_tools

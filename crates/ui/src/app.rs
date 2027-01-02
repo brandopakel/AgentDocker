@@ -9991,6 +9991,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             App::pause_readiness_notice(&SendReadiness {
+                recipient_name: None,
                 recipients: 1,
                 needs_attention: 0,
                 details: Vec::new(),
@@ -10011,6 +10012,7 @@ pub(crate) mod tests {
             ))),
         };
         let single = App::pause_readiness_notice(&SendReadiness {
+            recipient_name: None,
             recipients: 1,
             needs_attention: 1,
             details: vec![one.clone()],
@@ -10028,6 +10030,7 @@ pub(crate) mod tests {
             ..one
         };
         let multi = App::pause_readiness_notice(&SendReadiness {
+            recipient_name: None,
             recipients: 2,
             needs_attention: 2,
             details: vec![
@@ -10047,6 +10050,7 @@ pub(crate) mod tests {
         );
 
         let omitted = App::pause_readiness_notice(&SendReadiness {
+            recipient_name: None,
             recipients: 2,
             needs_attention: 2,
             details: Vec::new(),

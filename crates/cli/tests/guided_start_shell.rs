@@ -156,7 +156,12 @@ if tool == "claude" and os.environ.get("AD168_REGISTER_SELF") == "1":
     )
     # Stay alive briefly so the test observes the live record and its granted role.
     import time
-    time.sleep(1.5)
+    if os.environ.get("AD279_HOLD") == "1":
+        import select
+        print("STUB_HOLD", flush=True)
+        select.select([sys.stdin], [], [], 15)
+    else:
+        time.sleep(1.5)
 print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True)
 '''
         for tool in ("claude", "codex", "agy"):
@@ -332,6 +337,9 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
             assert "Permissions" in screen and "❯ Ask before acting" in screen, screen
             assert "outside" in screen and "--dangerously-skip-permissions" in screen, screen
             os.write(fd, key)
+            if key.endswith(b"\r"):
+                wait_text(fd, "Name [lead]")
+                os.write(fd, b"\r")
             wait_text(fd, "STUB_OK:claude:")
             _, st = os.waitpid(pid, 0)
             os.close(fd)
@@ -405,6 +413,10 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
 
         wait_text(fd, "Step 3: Permissions")
         os.write(fd, b"\r")
+        wait_text(fd, "Name [lead]")
+        os.write(fd, b"role:lead\r")
+        wait_text(fd, "pick another")
+        os.write(fd, b"\r")
         matched = None
         end = time.monotonic() + 8.0
         while time.monotonic() < end:
@@ -425,6 +437,8 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         lbl_role = matched.get("spec", {}).get("labels", {}).get("role")
         if lbl_role and lbl_role not in roles:
             roles.append(lbl_role)
+        assert matched["spec"]["name"] == "lead", matched
+        assert matched["spec"]["labels"]["name"] == "chosen", matched
         assert roles == ["lead"], f"expected roles=['lead'], got {matched}"
         last_call = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
         assert last_call["pid"] == picker_pid
@@ -467,6 +481,8 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         agy_hooks_path.write_text(json.dumps(agy_hooks), encoding="utf-8")
 
         os.write(agy_fd, b"\r")  # Confirm 8h standby -> triggers pre-spawn hooks-room error -> fail-open plain `agy`
+        wait_text(agy_fd, "Name [")
+        os.write(agy_fd, b"my agy\r")
         agy_txt = wait_text(agy_fd, "STUB_OK:agy:")
         _, agy_st = os.waitpid(agy_pid, 0)
         os.close(agy_fd)
@@ -476,6 +492,39 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         agy_call = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
         assert agy_call["tool"] == "agy"
         assert agy_call["args"] == ["investigate the crash"]
+
+        # An explicit name in the person's terminal can skip the guide.
+        # Pin a live name while we try both collision paths.
+        named = [str(bin_dir / "agentdocker"), "start", "--tool", "claude",
+                 "--no-guide", "--name", "test writer"]
+        owner, owner_fd = spawn_pty(named, {**reg_env, "AD279_HOLD": "1"})
+        try:
+            wait_text(owner_fd, "STUB_HOLD")
+            assert any(a.get("pid") == owner and a["spec"]["name"] == "test writer"
+                       for a in list_agents()), list_agents()
+            note = "test writer is held by a live session; test writer-2 is free"
+            refused, fd = spawn_pty(named)
+            wait_text(fd, note)
+            _, status = os.waitpid(refused, 0)
+            os.close(fd)
+            assert os.waitstatus_to_exitcode(status) != 0
+            retry, fd = spawn_pty([str(bin_dir / "agentdocker"), "start", "--tool", "claude"])
+            wait_text(fd, "Step 1:")
+            os.write(fd, b"\r")
+            wait_text(fd, "Step 3: Permissions")
+            os.write(fd, b"\r")
+            wait_text(fd, "Name [")
+            os.write(fd, b"test writer\r")
+            wait_text(fd, note)
+            os.write(fd, "jay kél".encode() + b"\r")
+            wait_text(fd, "STUB_OK:claude:")
+            _, status = os.waitpid(retry, 0)
+            os.close(fd)
+            assert os.waitstatus_to_exitcode(status) == 0
+        finally:
+            os.write(owner_fd, b"\r")
+            os.waitpid(owner, 0)
+            os.close(owner_fd)
 
         subprocess.run(
             [str(bin_dir / "agentdocker"), "daemon", "stop"],

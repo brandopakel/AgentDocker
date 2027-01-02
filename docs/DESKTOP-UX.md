@@ -971,7 +971,10 @@ private information belongs on the website. Expired requests disable the control
 a failed decision send keeps its error visible. The app never opens or fetches
 the website automatically.
 
-Sessions are shown by name. Default app launches and adapter-generated names
+Sessions started with `agentdocker start` appear under the same name in the
+app and in `agentdocker ps`. That can be the role, a name you type or the
+tool name, with a number if the default was taken. A card start also uses
+the tool name. Default app launches and adapter-generated names
 carry the same generated-name marker. A name generated from a runtime and
 an identifier (the record says so, or it is exactly that adapter's form for the
 record's own pid or session) reads as the tool and a word the session's id

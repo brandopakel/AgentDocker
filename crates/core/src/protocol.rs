@@ -568,6 +568,9 @@ pub enum Request {
         born: chrono::DateTime<chrono::Utc>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<LaunchRole>,
+        /// Requested before exec. Register returns the allocated name on the agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<crate::agent::LaunchName>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standby_secs: Option<u64>,
         /// Sanitized launch command (`[program, ...options]`) to preserve on
@@ -3150,6 +3153,7 @@ mod tests {
                     .with_timezone(&chrono::Utc),
             },
             readiness: Some(crate::SendReadiness {
+                recipient_name: None,
                 recipients: 1,
                 needs_attention: 1,
                 details: vec![crate::RecipientReadiness {
