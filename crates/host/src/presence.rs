@@ -23,6 +23,60 @@ use agentdocker_core::protocol::{Request, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// A starter owns only the child it spawned, until the socket answers.
+/// Give the daemon a chance to refuse pending requests before forced exit.
+pub struct StartingChild<'a> {
+    pub child: Option<std::process::Child>,
+    log: &'a Path,
+    pub reason: &'static str,
+}
+
+impl<'a> StartingChild<'a> {
+    pub fn new(log: &'a Path) -> Self {
+        Self {
+            child: None,
+            log,
+            reason: "startup cancelled or interrupted",
+        }
+    }
+
+    pub fn record_exit(&self, pid: u32, status: std::process::ExitStatus) {
+        self.log(pid, &format!("exited during startup ({status})"));
+    }
+
+    fn log(&self, pid: u32, cause: &str) {
+        if let Ok(mut log) = crate::dirs::private_file(self.log, true, true) {
+            let _ = writeln!(log, "{} agentd pid={pid} {cause}", Utc::now().to_rfc3339());
+        }
+    }
+}
+
+impl Drop for StartingChild<'_> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        self.log(child.id(), self.reason);
+        // This is our unreaped child, so its pid cannot have been reused.
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: positive pid returned by spawn, no pointers.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let until = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < until {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// The largest answer to `ping` read before it is called garbled: well
 /// above the largest pong (every feature, the experimental switches, the
 /// judge and the authority), so only a peer that is not a daemon reaches it.
@@ -219,7 +273,7 @@ pub enum Endpoint {
 /// An answer to `ping`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
-    /// The daemon is ready.
+    /// The daemon answers, possibly while recovering sessions.
     Pong(Box<Response>),
     /// The daemon answered but refused: present, not ready. The code is
     /// kept as sent, so a word from a newer daemon survives.
@@ -528,6 +582,8 @@ pub async fn observe(socket: &Path, lock: &Path, deadline: Instant) -> Observati
 /// What an observation suggests, claiming no more than was seen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reading {
+    /// Only probes are going through while supervision returns.
+    Starting,
     /// A pong: ready.
     Ready,
     /// A refusal: a daemon is there, and not ready.
@@ -550,6 +606,7 @@ impl Reading {
     /// Its word, as `daemon status --json` gives it.
     pub fn word(&self) -> &'static str {
         match self {
+            Reading::Starting => "starting",
             Reading::Ready => "ready",
             Reading::Refusing => "refusing",
             Reading::NotAnswering => "not_answering",
@@ -564,6 +621,11 @@ impl Reading {
 impl Observation {
     pub fn reading(&self) -> Reading {
         match &self.endpoint {
+            Endpoint::Answered(Answer::Pong(pong))
+                if matches!(pong.as_ref(), Response::Pong { starting: true, .. }) =>
+            {
+                Reading::Starting
+            }
             Endpoint::Answered(Answer::Pong(_)) => Reading::Ready,
             Endpoint::Answered(Answer::Refused { .. }) => Reading::Refusing,
             Endpoint::Silent | Endpoint::Garbled { .. } => Reading::NotAnswering,
@@ -579,6 +641,7 @@ impl Observation {
     /// The reading in words a person can act on.
     pub fn words(&self) -> String {
         match (&self.endpoint, self.reading()) {
+            (_, Reading::Starting) => "starting, reconnecting sessions".to_owned(),
             (_, Reading::Ready) => "serving".to_owned(),
             (Endpoint::Answered(Answer::Refused { message, .. }), _) => {
                 format!("answering, but not ready: {message}")
@@ -620,7 +683,7 @@ pub enum Next {
 
 pub fn next(observation: &Observation) -> Next {
     match observation.reading() {
-        Reading::Ready | Reading::Refusing => Next::Connect,
+        Reading::Starting | Reading::Ready | Reading::Refusing => Next::Connect,
         Reading::NotAnswering | Reading::Held { .. } => Next::Wait,
         Reading::Vacant | Reading::Unknown => Next::Spawn,
         Reading::Unreachable => Next::Fail,
@@ -1021,6 +1084,7 @@ mod tests {
     #[test]
     fn readings_and_the_next_step() {
         let pong = Endpoint::Answered(Answer::Pong(Box::new(Response::Pong {
+            starting: false,
             version: "1".into(),
             uptime_secs: 0,
             restricted: None,
@@ -1111,6 +1175,7 @@ mod tests {
     #[test]
     fn a_maximal_pong_fits_the_frame_bound() {
         let pong = Response::Pong {
+            starting: false,
             version: "x".repeat(64),
             uptime_secs: u64::MAX,
             restricted: Some(std::path::PathBuf::from("/".to_owned() + &"r".repeat(1024))),

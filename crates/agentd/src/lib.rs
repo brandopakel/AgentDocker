@@ -397,20 +397,37 @@ async fn serve(args: Args) -> anyhow::Result<()> {
         (listener, None, None, false)
     };
     startup_checkpoint("listener_bound");
-    daemon.expect_watcher();
-    watcher::spawn(daemon.clone());
-    daemon::herdr::spawn(daemon.clone());
-    #[cfg(unix)]
-    daemon::codex_threads::spawn(daemon.clone());
-    daemon.notify_desktop();
-    daemon.reload_webhooks().await;
-    daemon.collect_usage();
-    daemon::otlp::spawn(daemon.clone());
-
-    // Restore supervision before a client can mutate the recovered runs.
-    // A successor already took this step before accepting coordination.
-    if !owners_reattached {
-        daemon.reattach_owners().await;
+    let initialize = async {
+        daemon.expect_watcher();
+        watcher::spawn(daemon.clone());
+        daemon::herdr::spawn(daemon.clone());
+        #[cfg(unix)]
+        daemon::codex_threads::spawn(daemon.clone());
+        daemon.notify_desktop();
+        daemon.reload_webhooks().await;
+        daemon.collect_usage();
+        daemon::otlp::spawn(daemon.clone());
+    };
+    // A successor already took supervision before accepting coordination.
+    if owners_reattached {
+        initialize.await;
+    } else {
+        let recover = async {
+            initialize.await;
+            daemon.reattach_at_startup().await;
+        };
+        match server::during_startup(daemon.clone(), &listener, recover, shutdown_signal()).await {
+            Ok(true) => {}
+            result => {
+                warn!(
+                    ?result,
+                    pid = std::process::id(),
+                    "daemon startup interrupted by signal or listener failure"
+                );
+                let _ = std::fs::remove_file(&daemon.socket);
+                return result.map(|_| ());
+            }
+        }
     }
     let maintenance = async {
         // Liveness and lease expiration must not retire restore candidates

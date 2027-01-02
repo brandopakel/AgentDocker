@@ -29,13 +29,13 @@ ureq.workspace = true
 vt100.workspace = true
 uuid.workspace = true
 tokio.workspace = true
+futures-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # A fake Codex shared server for the control-socket watch's tests.
 tokio-tungstenite.workspace = true
-futures-util.workspace = true
 # Sequences of topic sends, acknowledgements, retention and restarts.
 proptest.workspace = true
 # A staged terminal inherits one end of its connection to a stand-in server.

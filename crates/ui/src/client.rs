@@ -160,15 +160,16 @@ impl Client {
         let deadline = Instant::now() + TRANSFER_WINDOW;
         loop {
             let reply = self.call_once(request)?;
-            let transferring = matches!(
+            let retryable = matches!(
                 &reply,
                 Response::Error {
-                    code: agentdocker_core::ErrorCode::Transferring,
+                    code: agentdocker_core::ErrorCode::Transferring
+                        | agentdocker_core::ErrorCode::StartupFailed,
                     ..
                 }
             );
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if !transferring || remaining.is_zero() {
+            if !retryable || remaining.is_zero() {
                 return match reply {
                     Response::Error { code, message, .. } => {
                         Err(RemoteError { code, message }.into())
@@ -299,13 +300,15 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let mut admit = Some(admit);
         let mut spawned_at: Option<Instant> = None;
-        let mut child = StartingChild(None);
+        let log_path = paths::daemon_log(&self.home);
+        let mut child = presence::StartingChild::new(&log_path);
         loop {
             check_socket(&self.socket)?;
-            if let Some(process) = child.0.as_mut()
+            if let Some(process) = child.child.as_mut()
                 && let Some(status) = process.try_wait()?
             {
-                child.0 = None;
+                let pid = child.child.take().expect("observed child").id();
+                child.record_exit(pid, status);
                 if !status.success() {
                     bail!("agentd exited during startup ({status})");
                 }
@@ -323,7 +326,7 @@ impl Client {
                     Ok(stream) => {
                         // The app stays open, so reap our detached daemon if
                         // it later exits.
-                        if let Some(mut process) = child.0.take() {
+                        if let Some(mut process) = child.child.take() {
                             std::thread::spawn(move || {
                                 let _ = process.wait();
                             });
@@ -345,7 +348,7 @@ impl Client {
                 // Nothing is started once the wait has run out.
                 Next::Spawn
                     if time_left.is_some()
-                        && child.0.is_none()
+                        && child.child.is_none()
                         && spawned_at.is_none_or(|at| at.elapsed() >= presence::RESPAWN_AFTER) =>
                 {
                     if let Some(admit) = admit.take() {
@@ -358,7 +361,7 @@ impl Client {
                             std::fs::create_dir_all(parent)?;
                         }
                     }
-                    child.0 = Some(spawn()?);
+                    child.child = Some(spawn()?);
                     spawned_at = Some(Instant::now());
                 }
                 Next::Spawn | Next::Wait => {}
@@ -367,6 +370,7 @@ impl Client {
                 .checked_duration_since(Instant::now())
                 .filter(|rest| !rest.is_zero())
             else {
+                child.reason = "startup timed out waiting for the socket to answer";
                 bail!(
                     "agentd did not come up at {}: {}",
                     self.socket.display(),
@@ -425,8 +429,10 @@ fn check_socket(socket: &Path) -> Result<()> {
         .with_context(|| format!("socket directory for {} is unusable", socket.display()))
 }
 
+#[cfg(not(unix))]
 struct StartingChild(Option<Child>);
 
+#[cfg(not(unix))]
 impl Drop for StartingChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -571,6 +577,7 @@ mod tests {
                     details: None,
                 },
                 Response::Pong {
+                    starting: false,
                     version: "0.0.0-fake".into(),
                     uptime_secs: 1,
                     restricted: None,

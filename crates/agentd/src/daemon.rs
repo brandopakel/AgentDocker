@@ -4693,6 +4693,7 @@ impl Daemon {
             state.authority()
         };
         Response::Pong {
+            starting: false,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             uptime_secs: self.started.elapsed().as_secs(),
             restricted: match self.restricted() {

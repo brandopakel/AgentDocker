@@ -99,6 +99,46 @@ pub async fn bind(daemon: &Daemon) -> anyhow::Result<Listener> {
 }
 
 pub async fn serve(daemon: Arc<Daemon>, listener: Listener) -> anyhow::Result<()> {
+    accept(daemon, &listener, None).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    Waiting,
+    Ready,
+    Failed,
+}
+
+type Gate = tokio::sync::watch::Receiver<Startup>;
+
+/// Service the owner's check of our identity while recovering supervision.
+/// Stop accepting before announcing failure and give waiting replies a bounded
+/// chance to flush. Dropping the sender also fails closed on cancellation.
+pub async fn during_startup(
+    daemon: Arc<Daemon>,
+    listener: &Listener,
+    recover: impl Future<Output = ()>,
+    cancel: impl Future<Output = ()>,
+) -> anyhow::Result<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(Startup::Waiting);
+    let result = tokio::select! {
+        result = accept(daemon, listener, Some(rx)) => result.map(|()| false),
+        () = cancel => Ok(false),
+        () = recover => {
+            tx.send_replace(Startup::Ready);
+            return Ok(true);
+        }
+    };
+    tx.send_replace(Startup::Failed);
+    let _ = tokio::time::timeout(Duration::from_millis(250), tx.closed()).await;
+    result
+}
+
+async fn accept(
+    daemon: Arc<Daemon>,
+    listener: &Listener,
+    gate: Option<Gate>,
+) -> anyhow::Result<()> {
     let mut delay = Duration::from_millis(10);
     loop {
         let (stream, _) = match listener.accept().await {
@@ -119,8 +159,9 @@ pub async fn serve(daemon: Arc<Daemon>, listener: Listener) -> anyhow::Result<()
             Err(error) => return Err(error.into()),
         };
         let daemon = daemon.clone();
+        let gate = gate.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle(daemon, stream).await {
+            if let Err(err) = handle_gated(daemon, stream, gate).await {
                 debug!(%err, "connection closed with error");
             }
         });
@@ -153,7 +194,16 @@ fn without_daemon_labels(request: &mut Request) {
     }
 }
 
+#[cfg(test)]
 async fn handle(daemon: Arc<Daemon>, stream: Stream) -> io::Result<()> {
+    handle_gated(daemon, stream, None).await
+}
+
+async fn handle_gated(
+    daemon: Arc<Daemon>,
+    stream: Stream,
+    mut gate: Option<Gate>,
+) -> io::Result<()> {
     // Which process this is, as the kernel says, and when it was born:
     // what a request claims about who sent it is checked against it, and a
     // later process given the same pid is not taken for it.
@@ -189,6 +239,38 @@ async fn handle(daemon: Arc<Daemon>, stream: Stream) -> io::Result<()> {
             }
         };
         let mut request = frame.request;
+        // A queued request owns the connection, like a waiting claim. Poll
+        // disconnect first even if the wake and EOF are both already pending.
+        let mut starting = false;
+        if let Some(rx) = &mut gate {
+            let probe = matches!(request, Request::Ping | Request::DaemonProcess);
+            let phase = if probe {
+                *rx.borrow_and_update()
+            } else {
+                // An accepted connection might first be polled after recovery.
+                // Even then a client that gave up must win over the open gate.
+                tokio::select! {
+                    biased;
+                    () = claim_eof(&mut reader) => return Ok(()),
+                    phase = rx.wait_for(|phase| *phase != Startup::Waiting) => {
+                        phase.map(|phase| *phase).unwrap_or(Startup::Failed)
+                    }
+                }
+            };
+            match phase {
+                Startup::Ready => gate = None,
+                Startup::Waiting => starting = true,
+                Startup::Failed => {
+                    let code = if frame.startup_retry {
+                        ErrorCode::StartupFailed
+                    } else {
+                        ErrorCode::Unavailable
+                    };
+                    return write(&mut writer, &Response::error(code,
+                        "The daemon stopped during startup. Nothing was applied. Try again when it starts.")).await;
+                }
+            }
+        }
         without_daemon_labels(&mut request);
         if let Request::ResumeTerminal { launcher, .. } = &request
             && peer != Some((launcher.pid, Some(launcher.started_at)))
@@ -295,8 +377,20 @@ async fn handle(daemon: Arc<Daemon>, stream: Stream) -> io::Result<()> {
                 } else {
                     daemon.handle_authorized(unary, authorized).await
                 };
-                let response =
+                let mut response =
                     agentdocker_core::protocol::handover_response(response, frame.handover_retry);
+                if starting
+                    && let Response::Pong {
+                        starting,
+                        authority,
+                        restricted,
+                        ..
+                    } = &mut response
+                {
+                    *starting = true;
+                    *authority = None;
+                    *restricted = None;
+                }
                 write(&mut writer, &response).await?;
             }
         }
@@ -1384,6 +1478,172 @@ mod tests {
         }
         drop(client);
         let _ = task.await;
+    }
+
+    async fn startup_request(daemon: Arc<Daemon>, gate: Gate, line: &str) -> BufReader<Stream> {
+        let (mut client, server) = agentdocker_host::ipc::pair().await.unwrap();
+        client
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::spawn(handle_gated(daemon, server, Some(gate)));
+        BufReader::new(client)
+    }
+
+    async fn startup_reply(client: &mut BufReader<Stream>) -> Response {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_probes_write_nothing_and_only_connected_clients_are_admitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(Daemon::open(tmp.path().into(), tmp.path().join("sock")).unwrap());
+        let db = rusqlite::Connection::open(tmp.path().join(paths::STATE_DB_FILE)).unwrap();
+        let counts = || {
+            ["agents", "journal", "events"].map(|table| {
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            })
+        };
+        let before = counts();
+        let (tx, gate) = tokio::sync::watch::channel(Startup::Waiting);
+        let request = |line: &'static str| startup_request(daemon.clone(), gate.clone(), line);
+        let mut waiting = request(r#"{"op":"register","spec":{"name":"waiting"}}"#).await;
+        let abandoned = request(r#"{"op":"register","spec":{"name":"abandoned"}}"#).await;
+        let mut ping = request(r#"{"op":"ping"}"#).await;
+        let mut owner = request(r#"{"op":"daemon_process"}"#).await;
+        assert!(matches!(
+            startup_reply(&mut ping).await,
+            Response::Pong {
+                starting: true,
+                authority: None,
+                restricted: None,
+                ..
+            }
+        ));
+        assert!(matches!(startup_reply(&mut owner).await,
+            Response::DaemonProcess { pid, .. } if pid == std::process::id()));
+        assert_eq!(before, counts());
+        drop(abandoned);
+        tokio::task::yield_now().await;
+        tx.send_replace(Startup::Ready);
+        assert!(matches!(
+            startup_reply(&mut waiting).await,
+            Response::Agent { .. }
+        ));
+        assert_eq!(counts()[0], before[0] + 1);
+        assert!(matches!(
+            daemon
+                .handle(Request::Inspect {
+                    agent: "abandoned".into()
+                })
+                .await,
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_drops_abandoned_claims_and_waits_to_send() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(Daemon::open(tmp.path().into(), tmp.path().join("sock")).unwrap());
+        let Response::Agent { agent } = daemon
+            .handle(Request::Register {
+                spec: AgentSpec {
+                    name: "worker".into(),
+                    ..Default::default()
+                },
+                pid: None,
+                session: None,
+            })
+            .await
+        else {
+            panic!()
+        };
+        let (tx, gate) = tokio::sync::watch::channel(Startup::Waiting);
+        let (mut client, server) = agentdocker_host::ipc::pair().await.unwrap();
+        let abandoned = tokio::spawn(handle_gated(daemon.clone(), server, Some(gate.clone())));
+        client
+            .write_all(b"{\"op\":\"claim\",\"agent\":\"worker\",\"resource\":\"task:held\"}\n")
+            .await
+            .unwrap();
+        let mut send = startup_request(daemon.clone(),gate,
+            r#"{"op":"send","from":"worker","to":"worker","kind":"chat","payload":{"text":"hello"}}"#).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), send.fill_buf())
+                .await
+                .is_err()
+        );
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), abandoned)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tx.send_replace(Startup::Ready);
+        let reply = startup_reply(&mut send).await;
+        assert!(matches!(reply, Response::Sent { .. }), "{reply:?}");
+        let leases = daemon
+            .handle(Request::Leases {
+                agent: Some(agent.id.to_string()),
+                resource: None,
+            })
+            .await;
+        assert!(
+            matches!(leases, Response::Leases { ref leases, .. } if leases.is_empty()),
+            "{leases:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_cancel_refuses_waiters_even_on_sender_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(Daemon::open(tmp.path().into(), tmp.path().join("sock")).unwrap());
+        for capable in [true, false] {
+            let (tx, gate) = tokio::sync::watch::channel(Startup::Waiting);
+            let line = format!(
+                r#"{{"op":"register","spec":{{"name":"never"}},"startup_retry":{capable}}}"#
+            );
+            let mut client = startup_request(daemon.clone(), gate, &line).await;
+            tokio::task::yield_now().await;
+            if capable {
+                drop(tx);
+            } else {
+                tx.send_replace(Startup::Failed);
+            }
+            let Response::Error { code, message, .. } = startup_reply(&mut client).await else {
+                panic!()
+            };
+            assert!(message.contains("Nothing was applied"));
+            assert_eq!(
+                code,
+                if capable {
+                    ErrorCode::StartupFailed
+                } else {
+                    ErrorCode::Unavailable
+                }
+            );
+        }
+        assert!(matches!(
+            daemon
+                .handle(Request::Inspect {
+                    agent: "never".into()
+                })
+                .await,
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
