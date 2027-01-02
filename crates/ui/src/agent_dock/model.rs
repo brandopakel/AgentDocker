@@ -1183,6 +1183,179 @@ pub fn pointer_offset_x(
     (source_center_x - card_left_x).clamp(inset, max_offset)
 }
 
+/// Platform-neutral rectangle in dock-local flipped coordinates (origin at the
+/// panel's top-left corner).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl DockRect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+
+    pub fn contains(self, x: f64, y: f64) -> bool {
+        x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
+    }
+
+    /// Inclusive containment inside a rounded rectangle with corner radius
+    /// `radius`. Every point on or inside the visible rounded boundary returns
+    /// `true`; transparent corners outside the circular arcs return `false`.
+    pub fn contains_rounded(self, x: f64, y: f64, radius: f64) -> bool {
+        if !self.contains(x, y) {
+            return false;
+        }
+        let r = radius.clamp(0.0, (self.width * 0.5).min(self.height * 0.5));
+        if r <= 0.0 {
+            return true;
+        }
+        let inner_left = self.x + r;
+        let inner_right = self.right() - r;
+        let inner_top = self.y + r;
+        let inner_bottom = self.bottom() - r;
+        let dx = if x < inner_left {
+            inner_left - x
+        } else if x > inner_right {
+            x - inner_right
+        } else {
+            0.0
+        };
+        let dy = if y < inner_top {
+            inner_top - y
+        } else if y > inner_bottom {
+            y - inner_bottom
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy <= r * r + 1e-6
+    }
+}
+
+/// Platform-neutral visible regions of AgentDocker's dock that count as hovered.
+///
+/// The transparent shadow margin around the pill and overlay is excluded so it
+/// neither opens the bar nor holds it open. When a card or list is open below
+/// the pill, the gap bridging the pill and the overlay is included so moving or
+/// resting between them never withdraws hover across a re-layout.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockHoverRegion {
+    pub pill: DockRect,
+    pub overlay: Option<DockRect>,
+    pub overlay_radius: f64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl DockHoverRegion {
+    pub const fn new(pill: DockRect, overlay: Option<DockRect>, overlay_radius: f64) -> Self {
+        Self {
+            pill,
+            overlay,
+            overlay_radius,
+        }
+    }
+
+    /// True when `(x, y)` lies over the visible pill shape, an open card or
+    /// list, or the bridge gap between the pill and an open card or list.
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        if self.pill.contains_rounded(x, y, self.pill.height * 0.5) {
+            return true;
+        }
+        let Some(ov) = self.overlay else {
+            return false;
+        };
+        if ov.contains_rounded(x, y, self.overlay_radius) {
+            return true;
+        }
+        // Bridge directly under the pill's lower rounded shoulders so moving
+        // straight down from either end of the pill toward the overlay never
+        // dips out at the semicircular corner.
+        let pill_mid_y = self.pill.y + self.pill.height * 0.5;
+        if y >= pill_mid_y && y <= self.pill.bottom() && x >= self.pill.x && x <= self.pill.right()
+        {
+            return true;
+        }
+        // Gap between the pill's bottom edge and the overlay's top edge
+        // (covers both the list gap and the card's top-edge pointer).
+        let gap_top = self.pill.bottom();
+        let gap_bottom = ov.y;
+        if gap_bottom > gap_top && y >= gap_top && y <= gap_bottom {
+            let left = self.pill.x.min(ov.x);
+            let right = self.pill.right().max(ov.right());
+            if x >= left && x <= right {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Pure, event-driven hover controller shared across platform dock renderers.
+///
+/// Decides hover strictly from the pointer's real coordinates against
+/// [`DockHoverRegion`] on pointer entry, movement inside the panel, exit, and
+/// post-layout geometry reconciliation — never from timers or polling, and
+/// never from panel-edge enter/exit alone.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockHoverTracker {
+    hovered: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl DockHoverTracker {
+    pub const fn new() -> Self {
+        Self { hovered: false }
+    }
+
+    #[cfg(test)]
+    pub const fn is_hovered(&self) -> bool {
+        self.hovered
+    }
+
+    /// Reconcile hover against the pointer's dock-local coordinates `(x, y)`.
+    /// Returns `Some(next)` only when the hover state actually changes.
+    pub fn update_pointer(&mut self, x: f64, y: f64, region: &DockHoverRegion) -> Option<bool> {
+        let inside = region.contains(x, y);
+        if inside != self.hovered {
+            self.hovered = inside;
+            Some(inside)
+        } else {
+            None
+        }
+    }
+
+    /// Pointer left the dock panel's tracking area altogether.
+    /// Returns `Some(false)` only when hover was currently active.
+    pub fn pointer_exited(&mut self) -> Option<bool> {
+        if self.hovered {
+            self.hovered = false;
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1859,5 +2032,164 @@ mod tests {
             DockSurface::Resting,
             "closing a card without a wait_key leaves nothing open"
         );
+    }
+
+    #[test]
+    fn hover_opens_after_entering_shadow_margin_and_stopping_at_bar_edge_from_every_side() {
+        let pill = DockRect::new(16.0, 16.0, 160.0, 40.0);
+        let region = DockHoverRegion::new(pill, None, 12.0);
+        let cx = pill.x + pill.width * 0.5;
+        let cy = pill.y + pill.height * 0.5;
+
+        // Approach slowly from below, above, left and right through the 16pt
+        // transparent shadow margin and stop right on the visible bar's edge.
+        let approaches = [
+            (
+                "below",
+                [(cx, pill.bottom() + 14.0), (cx, pill.bottom() + 1.0)],
+                (cx, pill.bottom()),
+            ),
+            (
+                "above",
+                [(cx, pill.y - 14.0), (cx, pill.y - 1.0)],
+                (cx, pill.y),
+            ),
+            (
+                "left",
+                [(pill.x - 14.0, cy), (pill.x - 1.0, cy)],
+                (pill.x, cy),
+            ),
+            (
+                "right",
+                [(pill.right() + 14.0, cy), (pill.right() + 1.0, cy)],
+                (pill.right(), cy),
+            ),
+        ];
+
+        for (side, margin_steps, edge_pt) in approaches {
+            let mut tracker = DockHoverTracker::new();
+            for (x, y) in margin_steps {
+                assert_eq!(
+                    tracker.update_pointer(x, y, &region),
+                    None,
+                    "{side}: transparent margin ({x}, {y}) must not open the bar"
+                );
+                assert!(!tracker.is_hovered(), "{side}: still closed in margin");
+            }
+            assert_eq!(
+                tracker.update_pointer(edge_pt.0, edge_pt.1, &region),
+                Some(true),
+                "{side}: stopping at the visible bar edge ({}, {}) must open the bar",
+                edge_pt.0,
+                edge_pt.1
+            );
+            assert!(tracker.is_hovered());
+        }
+    }
+
+    #[test]
+    fn layout_in_shadow_margin_does_not_block_later_open_on_bar() {
+        let resting_pill = DockRect::new(16.0, 16.0, 160.0, 40.0);
+        let resting = DockHoverRegion::new(resting_pill, None, 12.0);
+        let mut tracker = DockHoverTracker::new();
+
+        // 1. Pointer enters in the shadow margin -> stays closed.
+        let margin_pt = (80.0, resting_pill.bottom() + 8.0);
+        assert_eq!(
+            tracker.update_pointer(margin_pt.0, margin_pt.1, &resting),
+            None
+        );
+
+        // 2. A layout runs while the pointer rests in the margin (for example a
+        //    session state changed and widened the pill slightly).
+        let updated_pill = DockRect::new(16.0, 16.0, 194.0, 40.0);
+        let updated = DockHoverRegion::new(updated_pill, None, 12.0);
+        assert_eq!(
+            tracker.update_pointer(margin_pt.0, margin_pt.1, &updated),
+            None
+        );
+        assert!(!tracker.is_hovered());
+
+        // 3. Pointer moves slowly from the margin onto the bar -> opens cleanly.
+        assert_eq!(
+            tracker.update_pointer(80.0, updated_pill.bottom() - 2.0, &updated),
+            Some(true)
+        );
+        assert!(tracker.is_hovered());
+
+        // 4. Even if hover had been active and a layout shrank the bar away
+        //    leaving the pointer in the margin (withdrawing hover), moving onto
+        //    the bar afterward restores hover without needing to exit the panel.
+        let shrunk = DockHoverRegion::new(DockRect::new(16.0, 16.0, 120.0, 40.0), None, 12.0);
+        assert_eq!(
+            tracker.update_pointer(150.0, 36.0, &shrunk),
+            Some(false),
+            "shrinking away from pointer withdraws hover"
+        );
+        assert_eq!(
+            tracker.update_pointer(120.0, 36.0, &shrunk),
+            Some(true),
+            "moving back onto the bar re-opens immediately"
+        );
+    }
+
+    #[test]
+    fn layout_while_pointer_rests_in_bar_to_card_gap_preserves_hover() {
+        let open_pill = DockRect::new(98.0, 16.0, 220.0, 46.0);
+        let card = DockRect::new(16.0, 72.0, 356.0, 180.0);
+        let region = DockHoverRegion::new(open_pill, Some(card), 12.0);
+        let mut tracker = DockHoverTracker::new();
+
+        // Enter over pill.
+        assert_eq!(tracker.update_pointer(200.0, 40.0, &region), Some(true));
+
+        // Move into the gap between pill bottom (62) and card top (72).
+        let gap_pt = (200.0, 67.0);
+        assert_eq!(tracker.update_pointer(gap_pt.0, gap_pt.1, &region), None);
+        assert!(tracker.is_hovered());
+
+        // A layout runs (card grows/shrinks, pill width shifts) while the
+        // pointer rests in the gap: hover is never withdrawn.
+        let updated_pill = DockRect::new(84.0, 16.0, 248.0, 46.0);
+        let updated_card = DockRect::new(16.0, 72.0, 356.0, 210.0);
+        let updated_region = DockHoverRegion::new(updated_pill, Some(updated_card), 12.0);
+        assert_eq!(
+            tracker.update_pointer(gap_pt.0, gap_pt.1, &updated_region),
+            None,
+            "layout while pointer rests in bar-to-card gap must preserve hover"
+        );
+        assert!(tracker.is_hovered());
+
+        // Leaving into the outer shadow margin withdraws hover.
+        assert_eq!(
+            tracker.update_pointer(6.0, 67.0, &updated_region),
+            Some(false)
+        );
+        assert!(!tracker.is_hovered());
+    }
+
+    #[test]
+    fn leaving_bar_into_shadow_margin_closes_hover_immediately() {
+        let pill = DockRect::new(16.0, 16.0, 180.0, 46.0);
+        let region = DockHoverRegion::new(pill, None, 12.0);
+        let mut tracker = DockHoverTracker::new();
+
+        assert_eq!(tracker.update_pointer(100.0, 39.0, &region), Some(true));
+        assert!(tracker.is_hovered());
+
+        // Stepping 1pt off the pill into the transparent shadow margin closes hover.
+        assert_eq!(
+            tracker.update_pointer(100.0, pill.bottom() + 1.0, &region),
+            Some(false)
+        );
+        assert!(!tracker.is_hovered());
+
+        // Subsequent panel exit is a no-op once hover already closed.
+        assert_eq!(tracker.pointer_exited(), None);
+
+        // Jumping directly out of the panel from the bar closes hover via exit.
+        assert_eq!(tracker.update_pointer(100.0, 39.0, &region), Some(true));
+        assert_eq!(tracker.pointer_exited(), Some(false));
+        assert!(!tracker.is_hovered());
     }
 }
