@@ -180,6 +180,20 @@ fn main() -> iced::Result {
                 }
                 dock_test_mode = agent_dock::model::DockTestMode::Floating;
             }
+            Some("--audit-dock-a11y") => {
+                if std::env::var_os("AGENTDOCKER_HOME").is_none() {
+                    usage_error("--audit-dock-a11y requires an explicit AGENTDOCKER_HOME fixture");
+                }
+                let out = args
+                    .next()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| usage_error("--audit-dock-a11y requires an output path"));
+                if let Err(err) = agent_dock::run_accessibility_audit(&out) {
+                    eprintln!("{err:#}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             Some("--help" | "-h") => {
                 println!(
                     "agentdocker-ui [--version] [--background] [--notify TITLE BODY] [--notify-json JSON] [--notification-status] [--open-notification JSON] \

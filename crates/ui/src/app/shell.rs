@@ -9946,6 +9946,56 @@ mod tests {
             !bg_off.shell.hidden,
             "without dock or menu-bar item, --background still reveals the window"
         );
+
+        // Held-delivery fix command in the dock matches core's `Decision::command`
+        // (same command as `ps` and the main window, never diverging).
+        let (mut cmd_app, _, _) = tests::app();
+        let now = Utc::now();
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(
+            "session_id".into(),
+            "1a2b3c4d-5e6f-4a5b-8c9d-0123456789ab".into(),
+        );
+        let mut codex_a = AgentRecord::new(
+            agentdocker_core::AgentSpec {
+                name: "codex-held".into(),
+                runtime: "codex".into(),
+                workdir: Some(p_alpha.root.clone()),
+                labels,
+                ..Default::default()
+            },
+            false,
+            now,
+        );
+        codex_a.id = "c-held".into();
+        codex_a.status = agentdocker_core::AgentStatus::Exited { code: Some(0) };
+        codex_a.started_at = Some(now);
+        codex_a.process_started_at = Some(now);
+        codex_a.input_delivery = Some(agentdocker_core::InputDelivery {
+            retained: None,
+            process_started_at: now,
+            paused: true,
+            pause_reason: Some("delivery paused".into()),
+            reported_at: now,
+            received: None,
+            received_at: None,
+            typing_until: None,
+        });
+        codex_a.project = Some(p_alpha.clone());
+        cmd_app.agents = vec![codex_a.clone()];
+        cmd_app.queued_inputs.insert("c-held".into(), 1);
+        let expected_cmd = cmd_app.readiness_decision(&codex_a).command("codex");
+        assert_eq!(
+            expected_cmd.as_deref(),
+            Some("agentdocker reconnect codex-held")
+        );
+        let delivery_model = cmd_app.build_dock_model();
+        match &delivery_model.agents[0].wait {
+            Some(crate::agent_dock::model::WaitCard::Delivery(card)) => {
+                assert_eq!(card.copy_command, expected_cmd);
+            }
+            other => panic!("expected Delivery wait card, got {other:?}"),
+        }
     }
 
     /// Close without saving is a choice for one close. Closed to the menu

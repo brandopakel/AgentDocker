@@ -14,7 +14,7 @@ use iced::Task;
 
 use crate::agent_dock::model::{
     AgentInput, DeliveryCard, DockAction, DockViewModel, PAUSE_REASON, PauseProjectItem,
-    PromptCard, QuestionCard, WaitCard, fix_command_for,
+    PromptCard, QuestionCard, WaitCard,
 };
 use crate::theme::DockScreen;
 
@@ -228,7 +228,7 @@ impl App {
                 let hint = decision
                     .person_action(&agent.spec.runtime, &agent.spec.name)
                     .unwrap_or_else(|| decision.hint().to_owned());
-                let copy_command = fix_command_for(&decision.fix, &agent.spec.runtime);
+                let copy_command = decision.command(&agent.spec.runtime);
                 let key = format!("d:{reason}:{}", copy_command.as_deref().unwrap_or(""));
                 (
                     Some(WaitCard::Delivery(DeliveryCard {

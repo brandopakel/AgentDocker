@@ -55,17 +55,64 @@ fn namespace_maker(segment: &str) -> Option<ModelMaker> {
     }
 }
 
+/// A known multi-provider gateway or router namespace whose tail model id
+/// names the upstream maker's model directly (unlike local/custom namespaces
+/// such as `ollama/` or `lmstudio/` that may host unrelated distills or
+/// fine-tunes).
+fn is_trusted_aggregator_namespace(segment: &str) -> bool {
+    matches!(
+        segment,
+        "openrouter"
+            | "bedrock"
+            | "aws-bedrock"
+            | "vertex"
+            | "vertex-ai"
+            | "vertex_ai"
+            | "azure"
+            | "azure-openai"
+            | "github"
+            | "copilot"
+            | "antigravity"
+            | "cursor"
+            | "opencode"
+            | "vercel"
+            | "litellm"
+    )
+}
+
 /// Recognise the maker of a reported or launch model from an exact family
-/// table. Returns `None` when the model is blank, unrecognised, or carries a
-/// conflicting provider namespace. Never guesses from partial substrings.
+/// table.
+///
+/// The tail segment is matched only when there is no namespace prefix, or
+/// every namespace prefix is a recognised maker namespace or known
+/// multi-provider gateway (`openrouter/`, `vertex/`, `bedrock/`, …). Local or
+/// custom namespaces (such as `ollama/claude-distill` or
+/// `lmstudio/gemini-nano-ft`) and conflicting maker namespaces return `None`.
+/// Never guesses from partial substrings.
 pub fn model_maker(model: &str) -> Option<ModelMaker> {
     let normalized = model.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return None;
     }
-    let mut segments = normalized.split('/');
-    let tail = segments.next_back()?;
-    let explicit_ns = segments.filter_map(namespace_maker).next_back();
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let (&tail, prefixes) = parts.split_last()?;
+    if tail.is_empty() {
+        return None;
+    }
+
+    let mut explicit_ns: Option<ModelMaker> = None;
+    for &seg in prefixes {
+        if let Some(maker) = namespace_maker(seg) {
+            if let Some(prev) = explicit_ns
+                && prev != maker
+            {
+                return None;
+            }
+            explicit_ns = Some(maker);
+        } else if !is_trusted_aggregator_namespace(seg) {
+            return None;
+        }
+    }
 
     let detected = if has_token_prefix(tail, "claude") {
         Some(ModelMaker::Anthropic)
@@ -264,9 +311,27 @@ mod tests {
             "openai/claude-sonnet-4",
             "anthropic/gpt-5",
             "google/claude-opus-4-5",
+            "ollama/claude-distill",
+            "lmstudio/gemini-nano-ft",
+            "vllm/gpt-4o-mini",
+            "local/claude-3-5-sonnet",
+            "custom/o3-mini",
+            "anthropic/openai/claude-sonnet-4",
         ] {
             assert_eq!(model_maker(unknown), None, "must not guess for {unknown:?}");
         }
+        assert_eq!(
+            model_maker("openrouter/anthropic/claude-sonnet-4-6"),
+            Some(ModelMaker::Anthropic)
+        );
+        assert_eq!(
+            model_maker("vertex/gemini-2.5-pro"),
+            Some(ModelMaker::Google)
+        );
+        assert_eq!(
+            model_maker("bedrock/anthropic/claude-opus-4-6"),
+            Some(ModelMaker::Anthropic)
+        );
     }
 
     #[test]

@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use agentdocker_core::model_maker::AvatarSpec;
-use agentdocker_core::readiness::Fix;
 use agentdocker_core::standing::{Need, Standing};
 use agentdocker_core::{MessageId, RoleColor};
 
@@ -16,6 +15,7 @@ use crate::app::style::{Colors, role_tone};
 use crate::theme::{DockScreen, DockSettings};
 
 /// First mention where macOS's own Dock could be confused with it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const FIRST_MENTION: &str = "AgentDocker's dock";
 /// The pause reason agents read when paused from the dock.
 pub const PAUSE_REASON: &str = "Paused by the person, from the dock";
@@ -90,6 +90,7 @@ impl DockTheme {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn ring_rgba(self, ring: RingColor) -> Rgba {
         match ring {
             RingColor::Amber => self.amber,
@@ -203,23 +204,6 @@ pub enum WaitCard {
     Question(QuestionCard),
     Prompt(PromptCard),
     Delivery(DeliveryCard),
-}
-
-/// Extract the exact single-line CLI command for a [`Fix`] when one exists.
-pub fn fix_command_for(fix: &Fix, runtime: &str) -> Option<String> {
-    match fix {
-        Fix::Reconnect { command, .. }
-        | Fix::Attach { command }
-        | Fix::StartLiveChannel { command, .. }
-        | Fix::ArmStandby { command } => Some(command.clone()),
-        Fix::CodexResume { session } => Some(format!("agentdocker codex --resume {session}")),
-        Fix::SetupThenReconnect => Some(format!("agentdocker setup {runtime}")),
-        Fix::InterruptTurn {
-            attach_command: Some(command),
-            ..
-        } => Some(command.clone()),
-        _ => None,
-    }
 }
 
 /// Raw snapshot of one non-ended agent fed from `App` into the pure dock builder.
@@ -384,6 +368,7 @@ pub enum DockAction {
 
 /// Role in the dock's accessibility tree (mirrored directly to macOS `NSAccessibility`
 /// and Linux AccessKit, and unit-tested directly from [`DockViewModel`]).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessibleRole {
     Toolbar,
@@ -395,6 +380,7 @@ pub enum AccessibleRole {
 
 /// One accessible control derived from [`DockViewModel`].
 /// Decorative geometry (including the card's top-edge pointer) is omitted.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessibleNode {
     pub id: String,
@@ -815,6 +801,7 @@ fn announcement_for(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl DockViewModel {
     /// Visible avatars in the pill (capped at [`MAX_PILL_AVATARS`]).
     pub fn pill_avatars(&self) -> &[DockAgent] {
@@ -964,7 +951,7 @@ impl DockViewModel {
                 nodes.push(AccessibleNode {
                     id: "dock-confirm-pause-all".into(),
                     role: AccessibleRole::Button,
-                    label: "Pause all".into(),
+                    label: "Pause everything".into(),
                     value: None,
                 });
             }
@@ -976,6 +963,7 @@ impl DockViewModel {
 
 /// Horizontal origin for a card of width `card_width` centred under
 /// `source_center_x`, clamped inside `[screen_left + margin, screen_left + screen_width - margin]`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn clamped_card_x(
     source_center_x: f32,
     card_width: f32,
@@ -991,6 +979,7 @@ pub fn clamped_card_x(
 /// X coordinate of the card's top-edge pointer tip relative to the card's own
 /// left edge. Aims directly at `source_center_x` even when the card itself was
 /// shifted away from a screen edge or notch, staying clear of the rounded corners.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn pointer_offset_x(
     source_center_x: f32,
     card_left_x: f32,

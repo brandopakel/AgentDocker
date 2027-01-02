@@ -20,7 +20,8 @@ use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityButtonRole,
     NSAccessibilityElement, NSAccessibilityGroupRole, NSAccessibilityListRole,
-    NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityRole, NSAccessibilityTextFieldRole,
+    NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
+    NSAccessibilityPriorityLevel, NSAccessibilityRole, NSAccessibilityTextFieldRole,
     NSAccessibilityToolbarRole, NSApplication, NSApplicationDidChangeScreenParametersNotification,
     NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSFont,
     NSFontAttributeName, NSFontWeightMedium, NSForegroundColorAttributeName, NSImage, NSMenuItem,
@@ -267,17 +268,7 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             let code = event.keyCode();
             if code == ESCAPE_KEYCODE {
-                let panel = STATE.with(|slot| {
-                    let mut slot = slot.borrow_mut();
-                    let host = slot.as_mut()?;
-                    host.focused_hit = None;
-                    host.panel.set_accepts_key(false);
-                    Some(host.panel.clone())
-                });
-                if let Some(panel) = panel {
-                    panel.resignKeyWindow();
-                }
-                push_action(DockAction::CloseOverlay);
+                handle_escape_key();
                 return;
             }
             let shift = event
@@ -483,6 +474,21 @@ struct Host {
 thread_local! {
     static STATE: RefCell<Option<Host>> = const { RefCell::new(None) };
     static MENU_TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
+    static AUDIT_ANNOUNCEMENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+fn handle_escape_key() {
+    let panel = STATE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let host = slot.as_mut()?;
+        host.focused_hit = None;
+        host.panel.set_accepts_key(false);
+        Some(host.panel.clone())
+    });
+    if let Some(panel) = panel {
+        panel.resignKeyWindow();
+    }
+    push_action(DockAction::CloseOverlay);
 }
 
 fn submit_text_field(question_id: MessageId) {
@@ -570,6 +576,7 @@ fn ensure_host(mtm: MainThreadMarker) {
         panel.setLevel(NSStatusWindowLevel);
         panel.setHidesOnDeactivate(false);
         panel.setExcludedFromWindowsMenu(true);
+        panel.setAccessibilityTitle(Some(&NSString::from_str(FIRST_MENTION)));
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::Stationary
@@ -760,7 +767,7 @@ pub(super) fn sync(shown: Option<&DockViewModel>) {
             panel.resignKeyWindow();
         }
         if let Some(announcement) = &announcement {
-            post_announcement(&canvas, announcement);
+            post_announcement(mtm, announcement);
         }
         if test_beneath {
             panel.orderBack(None);
@@ -911,7 +918,12 @@ fn sync_accessibility(
     panel_frame: NSRect,
 ) {
     let nodes = model.accessible_tree();
-    let mut children: Vec<Retained<DockAccessibleElement>> = Vec::with_capacity(nodes.len());
+    let mut owned_elements: Vec<Retained<DockAccessibleElement>> = Vec::with_capacity(nodes.len());
+    enum ChildSlot {
+        Element(usize),
+        TextField,
+    }
+    let mut slots: Vec<ChildSlot> = Vec::with_capacity(nodes.len());
 
     for node in nodes {
         if node.role == AccessibleRole::Toolbar {
@@ -923,6 +935,18 @@ fn sync_accessibility(
                 // `accessibilityValue`.
                 unsafe { host.canvas.setAccessibilityValue(Some(&value_ns)) };
             }
+            continue;
+        }
+
+        // Expose the actual `NSTextField` subview in `accessibilityChildren` so
+        // VoiceOver focuses and types directly into the live native field.
+        if node.role == AccessibleRole::TextField
+            && let Some(field) = host.text_field.as_ref()
+        {
+            field.setAccessibilityLabel(Some(&NSString::from_str(&node.label)));
+            // SAFETY: `NSAccessibilityTextFieldRole` is a valid AppKit role constant.
+            field.setAccessibilityRole(Some(unsafe { NSAccessibilityTextFieldRole }));
+            slots.push(ChildSlot::TextField);
             continue;
         }
 
@@ -967,29 +991,45 @@ fn sync_accessibility(
             let parent: &AnyObject = &host.canvas;
             let _: () = msg_send![&elem, setAccessibilityParent: parent];
         }
-        children.push(elem);
+        let idx = owned_elements.len();
+        owned_elements.push(elem);
+        slots.push(ChildSlot::Element(idx));
     }
 
-    let array = NSArray::from_retained_slice(&children);
-    // SAFETY: `NSArray<NSAccessibilityElement>` is valid for
-    // `setAccessibilityChildren`, and `host.a11y_children` retains the elements.
+    let child_refs: Vec<&AnyObject> = slots
+        .iter()
+        .filter_map(|slot| match *slot {
+            ChildSlot::Element(idx) => Some(&**owned_elements.get(idx)? as &AnyObject),
+            ChildSlot::TextField => host.text_field.as_deref().map(|f| f as &AnyObject),
+        })
+        .collect();
+    let array = NSArray::from_slice(&child_refs);
+    // SAFETY: Every child in `array` is retained by `host.a11y_children` or
+    // `host.text_field` (subview of `host.canvas`) for the duration of its use.
     unsafe {
-        let untyped: &NSArray = &*(Retained::as_ptr(&array) as *const NSArray);
-        host.canvas.setAccessibilityChildren(Some(untyped));
+        host.canvas.setAccessibilityChildren(Some(&array));
     }
-    host.a11y_children = children;
+    host.a11y_children = owned_elements;
 }
 
-fn post_announcement(view: &NSView, message: &str) {
+fn post_announcement(mtm: MainThreadMarker, message: &str) {
+    AUDIT_ANNOUNCEMENTS.with(|slot| {
+        if let Some(log) = slot.borrow_mut().as_mut() {
+            log.push(message.to_owned());
+        }
+    });
+    let app = NSApplication::sharedApplication(mtm);
     let text = NSString::from_str(message);
-    // SAFETY: AppKit documents `NSAccessibilityAnnouncementRequestedNotification`
-    // with `NSAccessibilityAnnouncementKey -> NSString` on the main thread.
+    let priority = NSNumber::new_isize(NSAccessibilityPriorityLevel::High.0);
+    // SAFETY: AppKit documents posting `NSAccessibilityAnnouncementRequestedNotification`
+    // on `NSApp` with `NSAccessibilityAnnouncementKey` and `NSAccessibilityPriorityKey`
+    // on the main thread so VoiceOver announces notifications for non-activating panels.
     unsafe {
-        let keys = [NSAccessibilityAnnouncementKey];
-        let vals: [&AnyObject; 1] = [&text];
+        let keys = [NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey];
+        let vals: [&AnyObject; 2] = [&text, &priority];
         let dict = NSDictionary::from_slices(&keys, &vals);
         NSAccessibilityPostNotificationWithUserInfo(
-            view,
+            &app,
             NSAccessibilityAnnouncementRequestedNotification,
             Some(&dict),
         );
@@ -1351,14 +1391,17 @@ fn layout_pause_card(
     if model.pause_all.any_unpaused {
         hits.push(HitRegion {
             id: "dock-confirm-pause-all".into(),
-            rect: NSRect::new(NSPoint::new(ov_x + 14.0, footer_y), NSSize::new(96.0, 28.0)),
+            rect: NSRect::new(
+                NSPoint::new(ov_x + 14.0, footer_y),
+                NSSize::new(128.0, 28.0),
+            ),
             action: HitAction::Dock(DockAction::ConfirmPauseAll),
         });
     }
     hits.push(HitRegion {
         id: "dock-cancel-pause-all".into(),
         rect: NSRect::new(
-            NSPoint::new(ov_x + 118.0, footer_y),
+            NSPoint::new(ov_x + 150.0, footer_y),
             NSSize::new(76.0, 28.0),
         ),
         action: HitAction::Dock(DockAction::CloseOverlay),
@@ -2126,7 +2169,7 @@ fn draw_pause_card(model: &DockViewModel, ov: NSRect, layout: &DockLayout, theme
         .iter()
         .find(|h| h.id == "dock-confirm-pause-all")
     {
-        draw_button("Pause all", hit.rect, true, theme);
+        draw_button("Pause everything", hit.rect, true, theme);
     }
     if let Some(hit) = layout.hits.iter().find(|h| h.id == "dock-cancel-pause-all") {
         draw_button("Cancel", hit.rect, false, theme);
@@ -2219,4 +2262,369 @@ fn point_in_rect(p: NSPoint, r: NSRect) -> bool {
         && p.x <= r.origin.x + r.size.width
         && p.y >= r.origin.y
         && p.y <= r.origin.y + r.size.height
+}
+
+/// Fixture-only live macOS `NSAccessibility` verification invoked by
+/// `--audit-dock-a11y <output.json>`. Instantiates the real `DockPanel`,
+/// `DockCanvasView`, `DockAccessibleElement` children, and `NSTextField` on the
+/// main thread (beneath normal windows), exercises press/typing/Escape and
+/// records the live AppKit accessibility tree and announcements vs
+/// `DockViewModel::accessible_tree()`.
+pub(super) fn run_accessibility_audit(output: &std::path::Path) -> anyhow::Result<()> {
+    use agentdocker_core::RoleColor;
+    use agentdocker_core::standing::{Need, Standing};
+
+    use super::model::{
+        AgentInput, DockTestMode, DockUiState, PauseProjectItem, QuestionCard, WaitCard,
+    };
+    use crate::theme::DockSettings;
+
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| anyhow::anyhow!("--audit-dock-a11y must run on the main thread"))?;
+    let _app = NSApplication::sharedApplication(mtm);
+
+    AUDIT_ANNOUNCEMENTS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let drain_announcements = || -> Vec<String> {
+        AUDIT_ANNOUNCEMENTS.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
+    };
+
+    let inspect_live = |model: &DockViewModel| -> serde_json::Value {
+        STATE.with(|slot| {
+            let slot = slot.borrow();
+            let host = slot.as_ref().expect("host initialized");
+            let panel_title = host
+                .panel
+                .accessibilityTitle()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let toolbar_role = host
+                .canvas
+                .accessibilityRole()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let toolbar_label = host
+                .canvas
+                .accessibilityLabel()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let toolbar_value: Option<String> = unsafe {
+                let raw: Option<Retained<AnyObject>> =
+                    msg_send![&host.canvas, accessibilityValue];
+                raw.and_then(|o| o.downcast::<NSString>().ok())
+                    .map(|s| s.to_string())
+            };
+            let mut live_children = Vec::new();
+            if let Some(children) = host.canvas.accessibilityChildren() {
+                for i in 0..children.count() {
+                    let obj = children.objectAtIndex(i);
+                    let role: Option<String> = unsafe {
+                        let r: Option<Retained<NSString>> = msg_send![&*obj, accessibilityRole];
+                        r.map(|s| s.to_string())
+                    };
+                    let label: Option<String> = unsafe {
+                        let l: Option<Retained<NSString>> = msg_send![&*obj, accessibilityLabel];
+                        l.map(|s| s.to_string())
+                    };
+                    let value: Option<String> = unsafe {
+                        let v: Option<Retained<AnyObject>> = msg_send![&*obj, accessibilityValue];
+                        v.and_then(|o| o.downcast::<NSString>().ok())
+                            .map(|s| s.to_string())
+                    };
+                    let enabled: bool = unsafe { msg_send![&*obj, isAccessibilityEnabled] };
+                    let class_name: String = unsafe {
+                        let cls: &AnyObject = msg_send![&*obj, class];
+                        let name: Retained<NSString> = msg_send![cls, description];
+                        name.to_string()
+                    };
+                    live_children.push(serde_json::json!({
+                        "role": role,
+                        "label": label,
+                        "value": value,
+                        "enabled": enabled,
+                        "class": class_name,
+                    }));
+                }
+            }
+            let expected: Vec<serde_json::Value> = model
+                .accessible_tree()
+                .into_iter()
+                .filter(|n| n.role != AccessibleRole::Toolbar)
+                .map(|n| {
+                    serde_json::json!({
+                        "id": n.id,
+                        "role": format!("{:?}", n.role),
+                        "label": n.label,
+                        "value": n.value,
+                    })
+                })
+                .collect();
+            let live_labels: Vec<String> = live_children
+                .iter()
+                .filter_map(|c| c.get("label").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect();
+            let expected_labels: Vec<String> = expected
+                .iter()
+                .filter_map(|c| c.get("label").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect();
+            serde_json::json!({
+                "panel_title": panel_title,
+                "toolbar": {
+                    "role": toolbar_role,
+                    "label": toolbar_label,
+                    "value": toolbar_value,
+                },
+                "children_count": live_children.len(),
+                "expected_count": expected.len(),
+                "labels_match_accessible_tree": live_labels == expected_labels,
+                "pointer_omitted": !live_labels.iter().any(|l| l.to_ascii_lowercase().contains("pointer")),
+                "children": live_children,
+            })
+        })
+    };
+
+    let press_child_by_label = |target_label: &str| -> bool {
+        let child: Option<Retained<AnyObject>> = STATE.with(|slot| {
+            let slot = slot.borrow();
+            let host = slot.as_ref()?;
+            let children = host.canvas.accessibilityChildren()?;
+            for i in 0..children.count() {
+                let obj = children.objectAtIndex(i);
+                let label: Option<String> = unsafe {
+                    let l: Option<Retained<NSString>> = msg_send![&*obj, accessibilityLabel];
+                    l.map(|s| s.to_string())
+                };
+                if label.as_deref() == Some(target_label) {
+                    return Some(obj);
+                }
+            }
+            None
+        });
+        match child {
+            Some(obj) => unsafe { msg_send![&*obj, accessibilityPerformPress] },
+            None => false,
+        }
+    };
+
+    let qid = MessageId::from("q-audit-1".to_owned());
+    let sample_inputs = || {
+        vec![
+            AgentInput {
+                id: "a1".into(),
+                name: "helper".into(),
+                project_root: Some("/fixture/alpha".into()),
+                project_name: Some("alpha".into()),
+                project_paused: false,
+                runtime: "opencode".into(),
+                tool_label: "OpenCode".into(),
+                effective_model: Some("claude-sonnet-4-6".into()),
+                role_names: vec!["Implementer".into()],
+                role_color: Some(RoleColor::Blue),
+                standing: Standing::NeedsYou(Need::Question),
+                reading: "needs input".into(),
+                limit_reading: None,
+                wait: Some(WaitCard::Question(QuestionCard {
+                    question_id: qid.clone(),
+                    prompt: "Run migration?".into(),
+                    options: vec!["Approve".into(), "Decline".into()],
+                    allow_free_text: true,
+                    multi_select: false,
+                    sending: false,
+                    error: None,
+                })),
+                wait_key: Some("q:q-audit-1".into()),
+                wait_since_order: 1,
+                created_order: 1,
+                is_live: true,
+            },
+            AgentInput {
+                id: "a2".into(),
+                name: "builder".into(),
+                project_root: Some("/fixture/alpha".into()),
+                project_name: Some("alpha".into()),
+                project_paused: false,
+                runtime: "codex".into(),
+                tool_label: "Codex".into(),
+                effective_model: Some("gpt-5.4".into()),
+                role_names: vec![],
+                role_color: None,
+                standing: Standing::Working,
+                reading: "working".into(),
+                limit_reading: Some("42%".into()),
+                wait: None,
+                wait_key: None,
+                wait_since_order: 2,
+                created_order: 2,
+                is_live: true,
+            },
+            AgentInput {
+                id: "a3".into(),
+                name: "scout".into(),
+                project_root: Some("/fixture/alpha".into()),
+                project_name: Some("alpha".into()),
+                project_paused: false,
+                runtime: "antigravity".into(),
+                tool_label: "Antigravity CLI".into(),
+                effective_model: Some("gemini-2.5-pro".into()),
+                role_names: vec![],
+                role_color: None,
+                standing: Standing::Idle,
+                reading: "idle".into(),
+                limit_reading: None,
+                wait: None,
+                wait_key: None,
+                wait_since_order: 3,
+                created_order: 3,
+                is_live: true,
+            },
+        ]
+    };
+    let pause_projects = || {
+        vec![PauseProjectItem {
+            root: "/fixture/alpha".into(),
+            name: "alpha".into(),
+            already_paused: false,
+            pending: false,
+            error: None,
+        }]
+    };
+
+    let mut ui = DockUiState::default();
+    ui.hovered = true;
+    ui.test_mode = DockTestMode::Beneath;
+    let settings = DockSettings {
+        auto_open_questions: false,
+        ..DockSettings::default()
+    };
+
+    // 1. Open pill (toolbar + 3 avatar spoken names + pause button).
+    let open_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
+    sync(Some(&open_model));
+    let _ = super::take_actions();
+    let open_announcements = drain_announcements();
+    let open_snapshot = inspect_live(&open_model);
+
+    // 2. List surface + one-shot list announcement.
+    ui.open_list();
+    let list_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
+    sync(Some(&list_model));
+    let list_announcements = drain_announcements();
+    let list_snapshot = inspect_live(&list_model);
+
+    // 3. Press avatar via real Objective-C `accessibilityPerformPress` -> opens question card.
+    ui.close_overlay(&list_model.agents);
+    let back_open = ui.build(sample_inputs(), pause_projects(), &settings, true);
+    sync(Some(&back_open));
+    let _ = drain_announcements();
+    let _ = super::take_actions();
+    let avatar_label = "helper, needs input, Anthropic in OpenCode, Implementer";
+    let avatar_pressed = press_child_by_label(avatar_label);
+    let avatar_actions = super::take_actions();
+    if let Some(DockAction::OpenAgentCard(id)) = avatar_actions.first() {
+        ui.open_agent_card(id.clone());
+    }
+    let card_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
+    sync(Some(&card_model));
+    let card_announcements = drain_announcements();
+    let card_snapshot = inspect_live(&card_model);
+
+    // 4. Press answer option button ("Approve") via real `accessibilityPerformPress`.
+    let _ = super::take_actions();
+    let option_pressed = press_child_by_label("Approve");
+    let option_actions = super::take_actions();
+
+    // 5. Native `NSTextField` presence, typing, and submit.
+    let _ = super::take_actions();
+    let text_field_info = STATE.with(|slot| {
+        let slot = slot.borrow();
+        let host = slot.as_ref().expect("host");
+        let field = host.text_field.as_ref().expect("native NSTextField");
+        let placeholder = field
+            .placeholderString()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let label = field
+            .accessibilityLabel()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let role = field
+            .accessibilityRole()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        field.setStringValue(&NSString::from_str("Run after backup"));
+        serde_json::json!({
+            "role": role,
+            "label": label,
+            "placeholder": placeholder,
+            "typed_value": field.stringValue().to_string(),
+        })
+    });
+    submit_text_field(qid.clone());
+    let text_actions = super::take_actions();
+
+    // 6. Pause everything card ("Pause everything" button + announcement).
+    ui.open_pause_all();
+    let pause_model = ui.build(sample_inputs(), pause_projects(), &settings, true);
+    sync(Some(&pause_model));
+    let pause_announcements = drain_announcements();
+    let pause_snapshot = inspect_live(&pause_model);
+
+    // 7. Keyboard focus + Escape closes overlay and resigns key window.
+    focus();
+    let _ = super::take_actions();
+    handle_escape_key();
+    let escape_actions = super::take_actions();
+    let escape_state = STATE.with(|slot| {
+        let slot = slot.borrow();
+        let host = slot.as_ref().expect("host");
+        serde_json::json!({
+            "can_become_key": host.panel.canBecomeKeyWindow(),
+            "is_key_window": host.panel.isKeyWindow(),
+            "focused_hit": host.focused_hit,
+            "actions": escape_actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>(),
+        })
+    });
+
+    teardown_host();
+    AUDIT_ANNOUNCEMENTS.with(|slot| *slot.borrow_mut() = None);
+
+    let report = serde_json::json!({
+        "open": {
+            "snapshot": open_snapshot,
+            "announcements": open_announcements,
+        },
+        "list": {
+            "snapshot": list_snapshot,
+            "announcements": list_announcements,
+        },
+        "avatar_press": {
+            "target_label": avatar_label,
+            "perform_press_returned": avatar_pressed,
+            "actions": avatar_actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>(),
+        },
+        "question_card": {
+            "snapshot": card_snapshot,
+            "announcements": card_announcements,
+        },
+        "option_press": {
+            "target_label": "Approve",
+            "perform_press_returned": option_pressed,
+            "actions": option_actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>(),
+        },
+        "text_field": {
+            "field": text_field_info,
+            "actions": text_actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>(),
+        },
+        "pause_card": {
+            "snapshot": pause_snapshot,
+            "announcements": pause_announcements,
+        },
+        "escape": escape_state,
+    });
+    std::fs::write(output, serde_json::to_string_pretty(&report)?)?;
+    Ok(())
 }
