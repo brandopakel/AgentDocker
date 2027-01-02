@@ -2529,10 +2529,12 @@ Current behaviour that the sections above do not already state, by area.
   maker's, and a checkout held under an exclusive `path:` lease is its
   holder's, so `git commit` there is journaled as that agent's rather than
   `external`. `claim`, `renew` and `release` act as this session without
-  `--as`. `scripts/verify.sh` takes the machine's `task:local-cargo-campaign`
-  lease for its run as a fresh one (`claim --fresh`), so a second run under
-  the same identity waits behind the first instead of being answered with
-  its lease and building beside it; it works inside a lease the caller
+  `--as`. `scripts/verify.sh` takes a slot on the machine's `task:local-cargo-campaign`
+  lease (one slot by default; `[build] slots = <n>` in `~/.agentdocker/agentd.toml`
+  raises the concurrent count for both `verify.sh` and direct claims) for its run as
+  a fresh lease (`claim --fresh`), so two runs under the same identity never share
+  one lease id (at `slots = 1` the second waits behind the first; at `slots > 1`
+  each holds and releases its own distinct id); it works inside a lease the caller
   holds on purpose when that lease is named
   (`AGENTDOCKER_CAMPAIGN_LEASE=<lease id>`): it checks that the named
   lease is an exclusive one on the build slot and renews it, which only

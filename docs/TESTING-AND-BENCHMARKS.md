@@ -259,7 +259,31 @@ machine's capacity. A preflight is not a filesystem quota or a reservation;
 concurrent tools can still consume space. Nonstandard targets belonging to other
 worktrees are outside this inventory.
 
-Keep only one local build campaign active and at most two debug caches. Retain
+The number of concurrent local build slots (`task:local-cargo-campaign`) is a
+per-machine setting in `~/.agentdocker/agentd.toml`, read by `agentd` for both
+`scripts/verify.sh` and direct `agentdocker claim task:local-cargo-campaign
+--fresh` calls (default `1`, bounds `1..=16`; out-of-range values fall back to
+`1` for `[build]` alone; adding `[build]` makes an older `agentd` with
+`deny_unknown_fields` treat `agentd.toml` as unreadable and fall back to its
+defaults until upgraded):
+
+```toml
+[build]
+slots = 1
+```
+
+Keep `slots = 1` on laptops with limited RAM or disk, or when only one worktree
+is active. Raise `slots` to `2` only on a machine with headroom across all three
+budgets: spare CPU cores (on macOS `nextest` serializes test processes per run,
+so a second gate in its own worktree can use otherwise idle cores), enough RAM
+for two concurrent Rust compiles and test runs without swap pressure, and enough
+disk budget (`AGENTDOCKER_BUILD_MAX_TOTAL_GIB`) for one debug cache per active
+worktree. Always release a direct `--fresh` claim by the lease id `claim`
+printed so two runs of the same agent never release each other's hold. Under
+`slots > 1`, `build_storage.py --prune` still takes one build slot and relies on
+each worktree's live leases, `.cargo-lock`, `lsof`, and folder `flock` to skip
+worktrees building in other slots (`--seed-from` guards both source and target
+checkouts with `.cargo-lock` and folder `flock`). Retain
 JUnit, coverage, benchmark manifests/results and failure logs before clearing
 inactive caches with [Cargo clean](https://doc.rust-lang.org/cargo/commands/cargo-clean.html).
 `cargo clean --profile dev` removes generated development output; inspect

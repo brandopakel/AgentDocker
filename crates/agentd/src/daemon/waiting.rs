@@ -1000,9 +1000,17 @@ impl State {
     }
 
     /// Whether it is this waiter's turn. A claim with no ticket has not
-    /// waited yet and may always try.
-    pub(super) fn may_attempt(&self, ticket: Option<Ticket>) -> bool {
-        ticket.is_none_or(|ticket| self.waiting.is_next(ticket))
+    /// waited yet and may always try. For a resource with `free_slots` open
+    /// slots (`1` for ordinary single-holder resources), the top
+    /// `free_slots` waiters in queue order may attempt.
+    pub(super) fn may_attempt(&self, ticket: Option<Ticket>, free_slots: usize) -> bool {
+        ticket.is_none_or(|ticket| {
+            free_slots > 0
+                && self
+                    .waiting
+                    .position(ticket)
+                    .is_some_and(|position| position < free_slots)
+        })
     }
 
     /// Would waiting for this close a cycle? Built from the two tables
@@ -1012,6 +1020,7 @@ impl State {
         &self,
         requester: &AgentId,
         resource: &ResourceKey,
+        build_slots: usize,
     ) -> Option<Vec<Blocked>> {
         let holders: Vec<(ResourceKey, AgentId)> = self
             .leases
@@ -1025,7 +1034,14 @@ impl State {
             .iter()
             .map(|w| (w.agent.clone(), w.resource.clone()))
             .collect();
-        wait::deadlock(requester, resource, &holders, &waits)
+        let mut capacities = HashMap::new();
+        if build_slots > 1 {
+            capacities.insert(
+                ResourceKey::new(agentdocker_core::config::BUILD_SLOT_RESOURCE),
+                build_slots,
+            );
+        }
+        wait::deadlock_with_capacities(requester, resource, &holders, &waits, &capacities)
     }
 
     /// Before a claim agrees to wait: break every ring its wait would
@@ -1045,8 +1061,9 @@ impl State {
         requester: &AgentId,
         resource: &ResourceKey,
         priority: Priority,
+        build_slots: usize,
     ) -> Option<Vec<Blocked>> {
-        while let Some(cycle) = self.deadlock(requester, resource) {
+        while let Some(cycle) = self.deadlock(requester, resource, build_slots) {
             let victim = wait::victim(&cycle, priority, self.waiting.all());
             let ended = victim
                 .ticket

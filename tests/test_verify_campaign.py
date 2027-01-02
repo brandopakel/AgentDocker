@@ -22,6 +22,12 @@ def held_rows():
         return head + "other001  task:local-cargo-campaign  somebody  exclusive  in 20m\n"
     if mode in ("preheld", "own-held"):
         return head + "lease-known  task:local-cargo-campaign  abc  exclusive  in 20m\n"
+    if mode == "two-slots":
+        return (
+            head
+            + "other001  task:local-cargo-campaign  somebody  exclusive  in 20m\n"
+            + "lease-slot-2  task:local-cargo-campaign  abc  exclusive  in 20m\n"
+        )
     if mode == "own-shared":
         return head + "lease-known  task:local-cargo-campaign  abc  shared  in 20m\n"
     return head
@@ -55,6 +61,7 @@ if cmd == "claim":
             sys.stderr.write("Error: task:local-cargo-campaign is already held by this agent (lease lease-known): a fresh claim waits for it to be released (conflict)\n"); sys.exit(3)
         print("lease-known"); sys.exit(0)
     if mode in ("known", "preheld", "renew-fails"): print("lease-known"); sys.exit(0)
+    if mode == "two-slots": print("lease-slot-2"); sys.exit(0)
     if mode == "register-fails":
         sys.stderr.write("Error: give --as\n"); sys.exit(2)
     if mode == "anonymous":
@@ -360,6 +367,31 @@ class VerifyCampaign(unittest.TestCase):
             result, calls, _ = self.run_verify("known", environment)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(calls, [], f"{environment}: the daemon was asked")
+
+    def test_multi_slot_campaign_takes_and_releases_only_its_own_lease_beside_another_holder(self):
+        # When [build] slots >= 2, another agent holds slot 1 (other001) while
+        # this run takes slot 2 fresh (lease-slot-2) and releases only its own id.
+        result, calls, cargo_env = self.run_verify("two-slots", {
+            "AGENTDOCKER_AGENT_ID": "abc", "FAKE_FRESH": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        joined = "\n".join(calls)
+        self.assertIn("claim task:local-cargo-campaign --as abc --fresh", joined)
+        self.assertIn("release lease-slot-2 --as abc", joined)
+        self.assertNotIn("release other001", joined)
+        self.assertNotEqual(cargo_env, "")
+
+        # Naming our own lease id when two exclusive leases stand on
+        # task:local-cargo-campaign matches only our lease and renews it without releasing.
+        result, calls, cargo_env = self.run_verify("two-slots", {
+            "AGENTDOCKER_AGENT_ID": "abc", "FAKE_FRESH": "1",
+            "AGENTDOCKER_CAMPAIGN_LEASE": "lease-slot-2"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inside the caller's own hold", result.stderr)
+        joined = "\n".join(calls)
+        self.assertIn("renew lease-slot-2 --as abc", joined)
+        self.assertNotIn("claim", joined)
+        self.assertNotIn("release", joined)
+        self.assertNotEqual(cargo_env, "")
 
 
 class VerifyOrder(unittest.TestCase):

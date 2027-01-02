@@ -5,40 +5,41 @@ export GIT_TERMINAL_PROMPT=0
 cd "$(dirname "$0")/.."
 python3 scripts/build_storage.py </dev/null
 
-# One local build campaign at a time. The agents on a shared machine hold
-# the exclusive lease `task:local-cargo-campaign` while their cargo runs;
-# this script takes it for the caller so a run never starts on top of
-# another's. It asks only the machine's own daemon: with AGENTDOCKER_HOME
-# pointing elsewhere (a private or test daemon), on CI, or with no daemon
-# answering at all, it runs without the lease. AGENTDOCKER_CAMPAIGN_LEASE=off
-# skips it too, for a caller that already holds the lease through its own
-# tools, and AGENTDOCKER_CAMPAIGN_LEASE=<lease id> names a lease the caller
-# took on purpose for this run to work inside (see below). Where a daemon
-# answers, the run holds the lease or does not run:
-# a lease somebody else holds past the wait, or a run the daemon will not
-# let hold one, stops before any cargo process exists, and says why.
+# Local build-slot campaigns. Agents on a shared machine hold an exclusive
+# lease on `task:local-cargo-campaign` while their cargo runs (one slot at a
+# time by default; `[build] slots = N` in `~/.agentdocker/agentd.toml` raises
+# the machine's concurrent slot count). This script takes one slot for the
+# caller so runs stay within the machine's budget. It asks only the machine's
+# own daemon: with AGENTDOCKER_HOME pointing elsewhere (a private or test
+# daemon), on CI, or with no daemon answering at all, it runs without the
+# lease. AGENTDOCKER_CAMPAIGN_LEASE=off skips it too, for a caller that
+# already holds a slot through its own tools, and
+# AGENTDOCKER_CAMPAIGN_LEASE=<lease id> names a lease the caller took on
+# purpose for this run to work inside (see below). Where a daemon answers,
+# the run holds a slot or does not run: a full slot past the wait, or a run
+# the daemon will not let hold one, stops before any cargo process exists,
+# and says why.
 #
 # The lease needs an agent to hold it. A session's own identity is used
 # when the daemon knows it (AGENTDOCKER_AGENT_ID, or the process the CLI
 # can tell it is); otherwise this run registers itself as an agent for its
 # duration — `verify-<pid>`, external, ended when the run ends.
 #
-# The lease this run takes is a fresh one (`claim --fresh`): the slot is
-# for one build at a time, whoever the builders claim as, so a lease the
-# same agent already holds is another of its workers building, and this
-# run waits behind it like behind anybody else's. A plain claim would be
-# answered with that worker's lease, both would build at once, and the
-# first to finish would end the other's hold. A caller that holds the slot
-# on purpose and wants this run inside that hold names its lease in
-# AGENTDOCKER_CAMPAIGN_LEASE: the run checks that the lease of that id is
-# an exclusive one on the build slot and renews it, which only its holder
-# can (nothing is claimed, so no other worker's lease can be taken for
-# it), keeps renewing it while it lasts, never releases it, and does not
-# start when either is refused. With a CLI too old
-# to know `--fresh`, or one newer than the running daemon (the CLI asks
-# the daemon and refuses the fresh claim, with nothing claimed), the claim
-# is plain and a lease the agent held before this run is taken for the
-# caller's own, as it always was.
+# The lease this run takes is a fresh one (`claim --fresh`): it never renews
+# an existing hold, so two runs of the same agent never share one lease id
+# (when `[build] slots = 1`, the second run waits behind the first; when
+# `[build] slots > 1`, each run takes and releases its own distinct lease id
+# while slots remain free). A plain claim would be answered with the other
+# worker's lease and the first to finish would end the other's hold. A caller
+# that holds a slot on purpose and wants this run inside that hold names its
+# lease in AGENTDOCKER_CAMPAIGN_LEASE: the run checks that the lease of that
+# id is an exclusive one on `task:local-cargo-campaign` and renews it, which
+# only its holder can (nothing is claimed, so no other worker's lease can be
+# taken for it), keeps renewing it while it lasts, never releases it, and
+# does not start when either is refused. With a CLI too old to know `--fresh`,
+# or one newer than the running daemon (the CLI asks the daemon and refuses
+# the fresh claim, with nothing claimed), the claim is plain and a lease the
+# agent held before this run is taken for the caller's own, as it always was.
 # Whichever it is,
 # the lease is renewed while the run lasts, since a cold gate outlives a
 # TTL; a renewal that fails means the slot is no longer this run's, and

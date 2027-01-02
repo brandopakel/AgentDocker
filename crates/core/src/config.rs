@@ -15,6 +15,15 @@ pub const FILE_NAME: &str = "agentd.toml";
 /// once-a-minute tick stays short however far behind retention has fallen.
 pub const RETENTION_BATCH: usize = 1_000;
 
+/// The machine's local build slot resource.
+pub const BUILD_SLOT_RESOURCE: &str = "task:local-cargo-campaign";
+
+/// Default concurrent local build slots on one machine.
+pub const DEFAULT_BUILD_SLOTS: u32 = 1;
+
+/// Upper bound on concurrent local build slots on one machine.
+pub const MAX_BUILD_SLOTS: u32 = 16;
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
@@ -50,6 +59,45 @@ pub struct DaemonConfig {
     /// project.
     #[serde(default)]
     pub worktrees: WorktreesConfig,
+    /// Per-machine local build-slot budget for `task:local-cargo-campaign`.
+    #[serde(default)]
+    pub build: BuildConfig,
+}
+
+/// How many local build campaigns may hold [`BUILD_SLOT_RESOURCE`] at once
+/// on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildConfig {
+    #[serde(default = "default_build_slots")]
+    pub slots: u32,
+}
+
+fn default_build_slots() -> u32 {
+    DEFAULT_BUILD_SLOTS
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            slots: DEFAULT_BUILD_SLOTS,
+        }
+    }
+}
+
+impl BuildConfig {
+    /// Validated build-slot count (`1..=MAX_BUILD_SLOTS`), or a plain error
+    /// naming the out-of-range value.
+    pub fn checked_slots(self) -> Result<usize, String> {
+        if (1..=MAX_BUILD_SLOTS).contains(&self.slots) {
+            Ok(self.slots as usize)
+        } else {
+            Err(format!(
+                "build.slots must be between 1 and {MAX_BUILD_SLOTS}, not {}",
+                self.slots
+            ))
+        }
+    }
 }
 
 /// Where the checkouts made for agents go (`worktree-create` without a
@@ -1770,5 +1818,27 @@ secret_file = {secret:?}
             assert!(parse(broken).topic_retention().is_err(), "{broken}");
         }
         assert!(toml::from_str::<DaemonConfig>("[messages]\ntopic_keep = 5\n").is_err());
+    }
+
+    #[test]
+    fn build_slots_defaults_to_one_and_validates_bounds() {
+        let parse = |text: &str| toml::from_str::<DaemonConfig>(text).unwrap();
+        assert_eq!(DaemonConfig::default().build.checked_slots(), Ok(1));
+        assert_eq!(parse("[build]\n").build.checked_slots(), Ok(1));
+        assert_eq!(parse("[build]\nslots = 2\n").build.checked_slots(), Ok(2));
+        assert_eq!(
+            parse(&format!("[build]\nslots = {MAX_BUILD_SLOTS}\n"))
+                .build
+                .checked_slots(),
+            Ok(MAX_BUILD_SLOTS as usize)
+        );
+        for bad in [0, MAX_BUILD_SLOTS + 1] {
+            let err = parse(&format!("[build]\nslots = {bad}\n"))
+                .build
+                .checked_slots()
+                .unwrap_err();
+            assert!(err.contains(&bad.to_string()), "{err}");
+        }
+        assert!(toml::from_str::<DaemonConfig>("[build]\nworkers = 2\n").is_err());
     }
 }
