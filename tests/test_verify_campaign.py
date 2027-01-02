@@ -393,6 +393,8 @@ class VerifyOrder(unittest.TestCase):
                 "class Fixture(unittest.TestCase):\n"
                 "    def test_step(self):\n"
                 "        open(os.environ['TIMELINE_LOG'], 'a').write('installer\\n')\n"
+                "        if os.environ.get('LEAK_AT') == 'installer':\n"
+                "            open(os.path.expanduser('~/.agentdocker/state.db'), 'w').close()\n"
                 "        if os.environ.get('INSTALLER_FAIL'):\n"
                 "            self.fail('installer failure fixture')\n"
             )
@@ -492,6 +494,12 @@ class VerifyOrder(unittest.TestCase):
                 "    label = 'doctests'\n"
                 "with open(os.environ['TIMELINE_LOG'], 'a') as f:\n"
                 "    f.write(label + '\\n')\n"
+                "if os.environ.get('LEAK_AT') == sub:\n"
+                "    assert os.environ['HOME'] != os.getcwd()\n"
+                "    assert os.environ['CARGO_HOME'] == os.path.join(os.getcwd(), '.cargo')\n"
+                "    assert os.environ['RUSTUP_HOME'] == os.path.join(os.getcwd(), '.rustup')\n"
+                "    os.mkdir(os.path.expanduser('~/.agentdocker/hooks'))\n"
+                "    open(os.path.expanduser('~/.agentdocker/hooks/.hidden'), 'w').write('private fixture')\n"
                 "fail = os.environ.get('CARGO_FAIL_LABEL', '')\n"
                 "if fail:\n"
                 "    target, code = fail.split(':', 1)\n"
@@ -516,6 +524,9 @@ class VerifyOrder(unittest.TestCase):
             )
             if extra_env:
                 env.update(extra_env)
+            if "LEAK_AT" in env:
+                env.pop("CARGO_HOME", None)
+                env.pop("RUSTUP_HOME", None)
 
             result = subprocess.run(
                 ["bash", "scripts/verify.sh", mode],
@@ -532,6 +543,18 @@ class VerifyOrder(unittest.TestCase):
                 else []
             )
             return result, events, cargo_calls
+
+    def test_gate_rejects_default_daemon_state_in_test_steps(self):
+        for mode, step in [("quick", "installer"), ("check", "nextest"), ("test", "test")]:
+            with self.subTest(mode=mode, step=step):
+                result, _, _ = self.run_order_fixture(
+                    mode, changed=["crates/alpha/src/lib.rs"], extra_env={"LEAK_AT": step}
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("changed the default daemon home", result.stderr)
+                path = "state.db" if step == "installer" else "hooks/.hidden"
+                self.assertIn("unexpected entry .agentdocker/" + path, result.stderr)
+                self.assertNotIn("private fixture", result.stderr)
 
     def test_check_and_quick_run_all_non_compiling_steps_before_first_compile(self):
         result, events, _ = self.run_order_fixture("check", changed=["crates/alpha/src/lib.rs"])

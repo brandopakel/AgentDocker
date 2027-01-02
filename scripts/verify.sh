@@ -306,6 +306,13 @@ step() {
     return 75
   fi
   campaign_ran=1
+  # Keep the real home for the lease and gate record only. A test that
+  # forgets its own AGENTDOCKER_HOME must never fall back to personal state.
+  # Seed the empty directory so even a writer that expects it to exist
+  # (the reconnect log, for example) is caught by rmdir below.
+  local -x CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  local -x HOME="$campaign_dir/home"
+  mkdir -p "$HOME/.agentdocker" || return 1
   record_step_start "$@"
   "$@" </dev/null &
   local child=$! status=0
@@ -328,6 +335,15 @@ step() {
     record_step_end 75
     echo "verify.sh: the build slot was lost during: $*" >&2
     return 75
+  fi
+  if ! rmdir "$HOME/.agentdocker"; then
+    echo "verify.sh: a step changed the default daemon home. Give the test a private AGENTDOCKER_HOME." >&2
+    # Show escaped relative names, never file contents or symlink targets.
+    local entry
+    while IFS= read -r -d '' entry; do
+      printf 'verify.sh: unexpected entry %q\n' "${entry#"$HOME/"}" >&2
+    done < <(find "$HOME/.agentdocker" -mindepth 1 -print0)
+    if [ "$status" -eq 0 ]; then status=1; fi
   fi
   record_step_end "$status"
   return "$status"

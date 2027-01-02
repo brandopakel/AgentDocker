@@ -421,7 +421,8 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         return Ok(());
     }
     // A folder the person took off AgentDocker's list is left alone.
-    if agentdocker_host::coordination::excluded(&agentdocker_host::dirs::home(), &input.cwd) {
+    let home = agentdocker_host::dirs::home();
+    if agentdocker_host::coordination::excluded(&home, &input.cwd) {
         return Ok(());
     }
     if activity(&input.hook_event_name).is_none()
@@ -463,7 +464,15 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                     output,
                     ..Delivery::empty()
                 };
-                return deliver(&client, None, denied, 1, budgets.stdout_deadline(deadline)).await;
+                return deliver(
+                    &client,
+                    &home,
+                    None,
+                    denied,
+                    1,
+                    budgets.stdout_deadline(deadline),
+                )
+                .await;
             }
         };
         crate::input_status::adapter_contact(
@@ -477,7 +486,6 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         // Running legacy stop continuations here would compete with that queue.
         // The project's memory is no input, so its session start (or its first
         // root prompt if SessionStart did not deliver) is told it.
-        let home = agentdocker_host::dirs::home();
         let start = tokio::time::timeout_at(deadline, async {
             if input.hook_event_name == "SessionStart" {
                 session_start_with_channel(&client, &input, &agent, true).await
@@ -494,7 +502,15 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         .unwrap_or_else(|_| Delivery::empty());
         let flush_deadline = budgets.stdout_deadline(deadline);
         if !start.is_empty() {
-            deliver(&client, Some(agent.id.as_str()), start, 1, flush_deadline).await?;
+            deliver(
+                &client,
+                &home,
+                Some(agent.id.as_str()),
+                start,
+                1,
+                flush_deadline,
+            )
+            .await?;
         }
         report_model(&client, &input, &agent, observed_at, flush_deadline).await;
         return Ok(());
@@ -698,7 +714,6 @@ pub(super) async fn run(client: &Client) -> Result<()> {
         let delivery = delivery?;
         let delivery = match &prompting {
             Some(agent) => {
-                let home = agentdocker_host::dirs::home();
                 prompt_delivery_with_channel(
                     &client,
                     &input,
@@ -733,7 +748,15 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                 continuation: None,
                 told: None,
             };
-            return deliver(&client, None, denied, 1, budgets.stdout_deadline(deadline)).await;
+            return deliver(
+                &client,
+                &home,
+                None,
+                denied,
+                1,
+                budgets.stdout_deadline(deadline),
+            )
+            .await;
         }
         Err(_) if !write_paths.is_empty() => {
             eprintln!(
@@ -746,7 +769,15 @@ pub(super) async fn run(client: &Client) -> Result<()> {
                 continuation: None,
                 told: None,
             };
-            return deliver(&client, None, denied, 1, budgets.stdout_deadline(deadline)).await;
+            return deliver(
+                &client,
+                &home,
+                None,
+                denied,
+                1,
+                budgets.stdout_deadline(deadline),
+            )
+            .await;
         }
         Ok(Err(err)) => return Err(err),
         Err(_) => {
@@ -781,6 +812,7 @@ pub(super) async fn run(client: &Client) -> Result<()> {
     let flush_deadline = budgets.stdout_deadline(final_deadline);
     let delivered = deliver(
         &client,
+        &home,
         emission_agent.as_deref(),
         delivery,
         1,
@@ -1390,6 +1422,7 @@ fn context(messages: &[Envelope]) -> (String, Vec<MessageId>) {
 
 async fn deliver<B: Backend>(
     backend: &B,
+    home: &Path,
     emission_agent: Option<&str>,
     delivery: Delivery,
     fd: i32,
@@ -1400,7 +1433,7 @@ async fn deliver<B: Backend>(
         .context("output delivery failed; inbox retained")?;
     // Written, so told: the session has these memories now.
     if let Some(telling) = &delivery.told {
-        telling.delivered(&agentdocker_host::dirs::home());
+        telling.delivered(home);
     }
     let completion = async {
         if let Some(request) = delivery.acknowledgement {
@@ -1732,6 +1765,7 @@ mod tests {
             let mut file = tempfile::tempfile().unwrap();
             deliver(
                 &backend,
+                tempfile::tempdir().unwrap().path(),
                 None,
                 delivery,
                 file.as_raw_fd(),
@@ -1849,6 +1883,7 @@ mod tests {
             };
             let result = deliver(
                 &backend,
+                tempfile::tempdir().unwrap().path(),
                 Some("receiver"),
                 delivery,
                 if mode == "bad-fd" {
@@ -1895,6 +1930,7 @@ mod tests {
         assert!(
             deliver(
                 &backend,
+                tempfile::tempdir().unwrap().path(),
                 None,
                 delivery,
                 -1,
@@ -1914,6 +1950,7 @@ mod tests {
         assert!(
             deliver(
                 &backend,
+                tempfile::tempdir().unwrap().path(),
                 None,
                 delivery,
                 file.as_raw_fd(),
@@ -2115,9 +2152,11 @@ mod tests {
         {
             use std::io::{Read, Seek};
             use std::os::fd::AsRawFd;
+            let home = tempfile::tempdir().unwrap();
             let mut file = tempfile::tempfile().unwrap();
             deliver(
                 &backend,
+                home.path(),
                 Some(record.id.as_str()),
                 delivery,
                 file.as_raw_fd(),
@@ -2125,6 +2164,11 @@ mod tests {
             )
             .await
             .unwrap();
+            let told = super::super::told::Told::at(home.path(), record.id.as_str()).unwrap();
+            assert_eq!(
+                told.read(),
+                [rule.id.to_string(), news.id.to_string()].into()
+            );
             file.rewind().unwrap();
             let mut written = String::new();
             file.read_to_string(&mut written).unwrap();

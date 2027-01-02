@@ -917,6 +917,53 @@ fn native_launch_and_reattachment_use_the_owning_daemon_context() {
 }
 
 #[test]
+fn native_remote_resume_rejects_permissions_before_supervision() {
+    // A socket alone does not isolate the startup diagnostic. Exercise the
+    // real command with both homes private to this child, even outside CI.
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let fallback = tmp.path().join(".agentdocker");
+    let state = tmp.path().join("state");
+    let log = agentdocker_core::paths::CODEX_RECONNECT_LOG_FILE;
+    for dir in [&fallback, &state] {
+        agentdocker_host::dirs::secure_state_dir(dir).unwrap();
+    }
+    std::fs::write(fallback.join(log), "keep").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_agentdocker"))
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("AGENTDOCKER_HOME", &state)
+        .env("AGENTDOCKER_NO_AUTOSTART", "1")
+        .current_dir(tmp.path())
+        .arg("--socket")
+        .arg(tmp.path().join("absent.socket"))
+        .args(["codex-native", "--program"])
+        .arg(tmp.path().join("missing-provider"))
+        .args([
+            "--resume",
+            "12345678-1234-1234-1234-123456789abc",
+            "--",
+            "--strict-config",
+            "-c=network.enabled=false",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let rejection = "--resume restores saved permissions";
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(rejection), "{stderr}");
+    let diagnostic = state.join(log);
+    assert!(
+        std::fs::read_to_string(&diagnostic)
+            .unwrap()
+            .contains(rejection)
+    );
+    assert_eq!(std::fs::metadata(diagnostic).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(fallback.join(log)).unwrap(), "keep");
+    assert_eq!(std::fs::read_dir(fallback).unwrap().count(), 1);
+}
+
+#[test]
 fn native_codex_failed_spawn_revokes_its_capability_before_returning() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let home = tmp.path().join("state");
