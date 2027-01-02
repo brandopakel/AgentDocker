@@ -3092,7 +3092,11 @@ fn main() {
     match worker.join() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            eprintln!("Error: {error:#}");
+            if let Some(refusal) = error.downcast_ref::<reconnect::TerminalRefusal>() {
+                eprintln!("Error: {refusal}");
+            } else if !error.is::<codex_input::external::launch::ReportedToLauncher>() {
+                eprintln!("Error: {error:#}");
+            }
             std::process::exit(client::exit_code_for(&error));
         }
         Err(panic) => std::panic::resume_unwind(panic),

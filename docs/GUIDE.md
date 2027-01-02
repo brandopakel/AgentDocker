@@ -1035,6 +1035,17 @@ notice on stderr.
 
 For Claude Code, Codex and the Antigravity CLI, `agentdocker reconnect` and **Bring back** in `agentdocker start` run the session in your own terminal, even if AgentDocker supervised it last time. AgentDocker supervises a session started with `--detach`, from somewhere that is not an interactive terminal, with **Reconnect here** in the app, with `agentdocker run`, or from an Agentfile.
 
+When you bring Codex back in your terminal, its saved conversation keeps the
+same agent and queue, including earlier delivery receipts. If AgentDocker
+cannot verify the conversation or a message is still unconfirmed, it keeps
+the queue and stops the attempt. In `agentdocker inspect <name>`, check that
+the saved conversation and working directory belong to the session you meant.
+For an unconfirmed message, use **Review delivery** while the session can
+still answer. If it has already ended and cannot confirm delivery, keep its
+files intact. Check the conversation in Codex before deciding whether to
+send the message again in a new session. A session that reopened and then
+ended unexpectedly is reported separately from a failed reconnect.
+
 Until Claude's channel connects, `agentdocker ps` reads **Waiting for you to
 accept Claude's prompt**. If you brought it back in your terminal, the line
 below reads **Its prompt is in the terminal where you brought it back.**

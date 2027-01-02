@@ -32,6 +32,8 @@ pub const DAEMON_LOCK_FILE: &str = "agentd.lock";
 /// Default daemon log and its rotated predecessor.
 pub const DAEMON_LOG_FILE: &str = "agentd.log";
 pub const DAEMON_LOG_ROTATED_FILE: &str = "agentd.log.1";
+/// Private diagnostic from the most recent failed native Codex reconnect.
+pub const CODEX_RECONNECT_LOG_FILE: &str = "codex-reconnect.log";
 /// Global admission/action policy file inside `$AGENTDOCKER_HOME`.
 pub const POLICY_FILE: &str = "policy.toml";
 /// Desktop UI preference, workspace, draft, viewing, and uncoordinated-project files.
@@ -79,6 +81,7 @@ pub const STATE_HOME_FILES: &[&str] = &[
     DAEMON_LOCK_FILE,
     DAEMON_LOG_FILE,
     DAEMON_LOG_ROTATED_FILE,
+    CODEX_RECONNECT_LOG_FILE,
     crate::config::FILE_NAME,
     POLICY_FILE,
     UI_PREFS_FILE,

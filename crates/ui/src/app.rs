@@ -2542,6 +2542,7 @@ impl App {
             | EventKind::AgentPtyChannelUpdated { .. }
             | EventKind::InputHeldForTyping { .. }
             | EventKind::InputBound { .. }
+            | EventKind::CodexQueueRecovered { .. }
             | EventKind::InputUnbound { .. }
             | EventKind::InputControllerEnded { .. }
             | EventKind::InputControllerLaunched { .. }

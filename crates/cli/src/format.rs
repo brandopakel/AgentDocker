@@ -421,6 +421,18 @@ pub fn event_line(event: &Event) -> String {
             controller.pid,
             if *resumed { " (resumed)" } else { "" }
         ),
+        EventKind::CodexQueueRecovered {
+            agent,
+            missing_binding,
+        } => format!(
+            "Codex queue recovered for {}{}",
+            agent.short(),
+            if *missing_binding {
+                " after an earlier reconnect"
+            } else {
+                ""
+            }
+        ),
         EventKind::InputUnbound { agent, reason } => {
             format!("input unbound    {} ({reason})", agent.short())
         }

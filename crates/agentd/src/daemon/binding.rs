@@ -46,6 +46,99 @@ pub(super) fn is_running(process: &ProcessIdentity) -> bool {
         && agentdocker_host::procinfo::start_time(process.pid) == Some(process.started_at)
 }
 
+pub(super) fn prior_running(binding: &InputBinding) -> bool {
+    is_running(&binding.provider.process)
+        || is_running(&binding.controller)
+        || binding.restart.launched.as_ref().is_some_and(is_running)
+}
+
+/// A terminal reservation has no second id to fold. Check the old queue
+/// under the same state lock as the bind. Only the controller holds the
+/// queue lock, so the daemon never waits on it while holding state.
+#[cfg(unix)]
+fn terminal_queue(
+    daemon: &Daemon,
+    record: &AgentRecord,
+    provider: &ProviderGeneration,
+    launch: Option<&ControllerLaunch>,
+    digest: &str,
+) -> anyhow::Result<bool> {
+    use agentdocker_host::{
+        dirs,
+        presence::{Liveness, liveness},
+    };
+    use anyhow::{Context as _, ensure};
+    use std::io::Read as _;
+    let prior = record.retired_codex_input.as_deref();
+    let queues = daemon.home.join(agentdocker_core::paths::CODEX_QUEUE_DIR);
+    let dir = queues.join(record.id.as_str());
+    dirs::check_private_dir(&queues)?;
+    dirs::check_private_dir(&dir)?;
+    let file = dirs::open_private_snapshot(&dir.join("delivery.json"))?;
+    let mut bytes = Vec::new();
+    // Read while holding daemon state so the reservation cannot change
+    // during acceptance. Match the native ledger's 8 MiB MAX_STATE.
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= LIMIT, "oversized Codex queue");
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let old = &value["binding"];
+    let previous: ProviderGeneration = serde_json::from_value(old["provider"].clone())?;
+    let cwd = record
+        .spec
+        .workdir
+        .as_deref()
+        .context("missing checkout")?
+        .canonicalize()?;
+    let launch = launch.context("missing Codex launch")?;
+    ensure!(
+        !record.managed
+            && record.terminal_reconnect
+            && record.spec.runtime == "codex"
+            && record.status == AgentStatus::Running
+            && record.conversation.as_ref() == Some(&provider.session)
+            && old["agent"].as_str() == Some(record.id.as_str())
+            && old["socket"].as_str().map(Path::new) == Some(daemon.socket.as_path())
+            && old["cwd"].as_str().map(Path::new) == Some(cwd.as_path())
+            && launch.cwd == cwd
+            && launch.args.iter().any(|arg| arg == "--app-server-record")
+            && previous.session == provider.session
+            && previous.profile == provider.profile
+            && record
+                .spec
+                .env
+                .get("CODEX_HOME")
+                .is_none_or(|profile| profile == &provider.profile)
+            && token_digest(value["token"].as_str().context("missing queue token")?) == digest
+            && agentdocker_host::lock::try_exclusive_existing(&dir.join("owner.lock"))?.is_none(),
+        "Codex terminal does not own this queue"
+    );
+    // A new queue, already saved under this provider before its first bind.
+    if prior.is_none() && previous == *provider {
+        return Ok(false);
+    }
+    ensure!(
+        previous.valid()
+            && matches!(
+                liveness(previous.process.pid, Some(previous.process.started_at)),
+                Liveness::Gone
+            )
+            && record.legacy_offers.is_empty()
+            && super::launch::pending_input(&value).is_none(),
+        "Codex queue still has a live owner or an unconfirmed delivery"
+    );
+    if let Some(prior) = prior {
+        ensure!(
+            prior.provider == previous
+                && prior.accepts_digest(digest)
+                && !prior_running(prior)
+                && prior.uncertain.is_empty(),
+            "the previous Codex owner does not match the retained queue"
+        );
+    }
+    Ok(true)
+}
+
 fn executable_matches(
     actual: &std::io::Result<PathBuf>,
     expected: &std::io::Result<PathBuf>,
@@ -420,6 +513,12 @@ impl State {
                 since: Some(binding.bound_at),
             });
         }
+        if record.awaiting_codex_input && record.status.is_live() {
+            return Some(Response::error(
+                ErrorCode::Unavailable,
+                "Codex is reconnecting. Messages are waiting for it.",
+            ));
+        }
         if agentdocker_host::provider_input::is_codex_input(record) {
             return Some(Response::InputOwned {
                 agent: id.clone(),
@@ -611,8 +710,9 @@ impl State {
         controller: ProcessIdentity,
         token: &str,
         launch: Option<ControllerLaunch>,
-        now: DateTime<Utc>,
+        daemon: &Daemon,
     ) -> Response {
+        let now = Utc::now();
         let id = match self.resolve(reference) {
             Ok(id) => id,
             Err(response) => return *response,
@@ -685,7 +785,24 @@ impl State {
             };
         }
         let digest = token_digest(token);
-        let mut resumed = false;
+        #[cfg(unix)]
+        let recovered = if record.awaiting_codex_input && record.input_binding.is_none() {
+            match terminal_queue(daemon, record, &provider, launch.as_ref(), &digest) {
+                Ok(recovered) => recovered,
+                Err(error) => {
+                    warn!(agent = %id.short(), %error, "refused to recover Codex input");
+                    return Response::error(
+                        ErrorCode::Conflict,
+                        "Cannot safely reopen this Codex queue. Run agentdocker ps --all to check the session.",
+                    );
+                }
+            }
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let recovered = false;
+        let mut resumed = recovered;
         let mut binding = match &record.input_binding {
             None => InputBinding {
                 provider: provider.clone(),
@@ -772,6 +889,8 @@ impl State {
             .collect();
         binding.uncertain.retain(|m| queued.contains(m));
         record.input_binding = Some(binding.clone());
+        record.awaiting_codex_input = false;
+        let missing_binding = record.retired_codex_input.take().is_none();
         let event = Event::new(
             EventKind::InputBound {
                 agent: id.clone(),
@@ -780,12 +899,46 @@ impl State {
             },
             now,
         );
-        let committed = self.transition(
+        let mut events = vec![event];
+        let mut entry = None;
+        if recovered {
+            events.push(Event::new(
+                EventKind::CodexQueueRecovered {
+                    agent: id.clone(),
+                    missing_binding,
+                },
+                now,
+            ));
+            let summary = if missing_binding {
+                "Recovered the Codex queue after an earlier reconnect cleared its owner"
+            } else {
+                "Reconnected Codex to its retained queue"
+            };
+            if let Some(mut note) = self.plain_entry(
+                &record,
+                JournalKind::Note,
+                summary.into(),
+                SummarySource::Synthesised,
+            ) {
+                note.seq = self.next_journal_seq(&note.project);
+                events.push(Event::new(
+                    EventKind::JournalAppended {
+                        entry: note.clone(),
+                    },
+                    now,
+                ));
+                entry = Some(note);
+            }
+        }
+        let committed = self.commit(
             "input binding",
-            event,
-            |store, event| store.agent_transition(&record, event),
-            |state| {
+            events,
+            |store, events| store.agent_transition_with_journal(&record, events, entry.as_ref()),
+            |state, _, ()| {
                 *state.registry.get_mut(&id).expect("resolved agent") = record.clone();
+                if let Some(note) = &entry {
+                    state.cache_journal(note.clone());
+                }
             },
         );
         if committed != Persisted::Committed {
@@ -1170,10 +1323,7 @@ impl State {
                 details: Some(serde_json::json!({ "agent": other.id })),
             };
         }
-        if is_running(&binding.provider.process)
-            || is_running(&binding.controller)
-            || binding.restart.launched.as_ref().is_some_and(is_running)
-        {
+        if prior_running(&binding) {
             return Response::Error {
                 code: ErrorCode::Conflict,
                 message: "a process of the prior generation is still running".to_owned(),
@@ -1689,6 +1839,46 @@ mod tests {
             .into_iter()
             .collect(),
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_reservation_holds_delivery_without_claiming_live_input() {
+        let dir = TempDir::new().unwrap();
+        let daemon = open(&dir);
+        let session = "12345678-abcd-4123-8123-123456789abc";
+        let record = runtime_provider(&daemon, "editor", session, "codex").await;
+        let reply = daemon.handle(bind(&record, session, me(), TOKEN)).await;
+        assert!(matches!(reply, Response::InputBound { .. }), "{reply:?}");
+        let mut state = lock(&daemon.state);
+        let current = state.registry.get_mut(&record.id).unwrap();
+        current.terminal_reconnect = true;
+        current.awaiting_codex_input = true;
+        current.retired_codex_input = current.input_binding.take().map(Box::new);
+        current.spec.workdir = Some(dir.path().into());
+        current.input_delivery = None;
+        assert!(current.retired_codex_input.is_some());
+        assert!(current.input_binding.is_none());
+        assert_eq!(
+            agentdocker_core::input::InputReadiness::for_agent(current, Utc::now()),
+            agentdocker_core::input::InputReadiness::Unverified
+        );
+        assert_eq!(
+            agentdocker_core::identity::relaunch_record_blocker(current),
+            None
+        );
+        assert!(state.input_consumer(record.id.as_str(), false).is_err());
+        assert!(state.readable_inbox(record.id.as_str()).is_err());
+        assert!(
+            state
+                .legacy_ack_allowed(record.id.as_str(), &["held".to_owned().into()])
+                .is_err()
+        );
+        // The same terminal after a successful bind and explicit unbind.
+        let current = state.registry.get_mut(&record.id).unwrap();
+        current.awaiting_codex_input = false;
+        current.retired_codex_input = None;
+        assert!(current.terminal_reconnect);
+        assert!(state.readable_inbox(record.id.as_str()).is_ok());
     }
 
     fn binding_of(daemon: &Arc<Daemon>, id: &AgentId) -> InputBinding {

@@ -358,6 +358,11 @@ pub(super) fn upgrade_credential(
 
 impl Ledger {
     pub fn open(home: &Path, binding: Binding, accepted: Option<&InputBinding>) -> Result<Self> {
+        let (file, record) = Self::read_locked(home, &binding, accepted.is_some())?;
+        Self::accept(file, record, binding, accepted)
+    }
+
+    fn read_locked(home: &Path, binding: &Binding, required: bool) -> Result<(Durable, Record)> {
         let directory = directory(home, &binding.agent)?;
         let file = Durable::open(
             &directory,
@@ -370,7 +375,7 @@ impl Ledger {
             Some(record) => record,
             None => {
                 ensure!(
-                    accepted.is_none(),
+                    !required,
                     "bound native input ledger is missing; retained input needs reconciliation"
                 );
                 Record {
@@ -386,6 +391,62 @@ impl Ledger {
         };
         record.migrate()?;
         record.validate(&record.binding)?;
+        Ok((file, record))
+    }
+
+    fn returning(old: &Binding, new: &Binding) -> bool {
+        old.agent == new.agent
+            && old.socket == new.socket
+            && old.cwd == new.cwd
+            && old.provider.session == new.provider.session
+            && old.provider.profile == new.provider.profile
+            && old.provider.process != new.provider.process
+            && procinfo::start_time(old.provider.process.pid)
+                != Some(old.provider.process.started_at)
+    }
+
+    /// Read the old credential while holding its lifetime lock. Keep this
+    /// record on the old generation until the daemon accepts the new one.
+    pub(super) fn for_terminal(
+        home: &Path,
+        binding: Binding,
+        prior: Option<&InputBinding>,
+    ) -> Result<Self> {
+        let (file, record) = Self::read_locked(home, &binding, prior.is_some())?;
+        if record.binding == binding {
+            ensure!(
+                prior.is_none(),
+                "retired queue does not match its prior owner"
+            );
+            return Self::accept(file, record, binding, None);
+        }
+        ensure!(
+            binding.remote.is_some()
+                && !binding.control
+                && Self::returning(&record.binding, &binding)
+                && record.attempt.is_none()
+                && record.manual_reads.iter().all(|r| r.acknowledged)
+                && prior.is_none_or(|old| old.provider == record.binding.provider
+                    && old
+                        .accepts_digest(&format!("{:x}", Sha256::digest(record.token.as_bytes())))),
+            "retained queue cannot be reopened by this terminal"
+        );
+        Ok(Self { file, record })
+    }
+
+    pub(super) fn after_bind(self, binding: Binding, accepted: &InputBinding) -> Result<Self> {
+        if self.record.binding == binding {
+            return Ok(self);
+        }
+        Self::accept(self.file, self.record, binding, Some(accepted))
+    }
+
+    fn accept(
+        file: Durable,
+        mut record: Record,
+        binding: Binding,
+        accepted: Option<&InputBinding>,
+    ) -> Result<Self> {
         if let Some(accepted) = accepted {
             ensure!(
                 accepted.provider == binding.provider
@@ -395,17 +456,8 @@ impl Ledger {
             );
         }
         if record.binding != binding {
-            let old = &record.binding;
             ensure!(
-                accepted.is_some()
-                    && old.agent == binding.agent
-                    && old.socket == binding.socket
-                    && old.cwd == binding.cwd
-                    && old.provider.session == binding.provider.session
-                    && old.provider.profile == binding.provider.profile
-                    && old.provider.process != binding.provider.process
-                    && procinfo::start_time(old.provider.process.pid)
-                        != Some(old.provider.process.started_at),
+                accepted.is_some() && Self::returning(&record.binding, &binding),
                 "native queue provider binding changed without an accepted conversation resume"
             );
             // ResumeInput keeps the canonical agent and token after checking
@@ -2007,6 +2059,14 @@ mod tests {
         assert!(Ledger::open(home.path(), new.clone(), Some(&accepted)).is_err());
         drop(ledger);
         let retained = std::fs::read(home.path().join("codex-queue/agent/delivery.json")).unwrap();
+        let mut returning = new.clone();
+        returning.remote = Some(super::super::remote::Descriptor {
+            record: home.path().join("remote"),
+            sha256: "0".repeat(64),
+        });
+        // A terminal return, including an already-cleared reservation,
+        // cannot carry the prepared offer this two-id handoff reconciles.
+        assert!(Ledger::for_terminal(home.path(), returning, None).is_err());
         assert!(Ledger::open(home.path(), new.clone(), None).is_err());
         let mut wrong = accepted.clone();
         wrong.token_sha256 = "0".repeat(64);

@@ -601,8 +601,20 @@ impl Store {
 
     /// An agent and the events that say what changed in it, as one commit.
     pub fn agent_transition_events(&self, record: &AgentRecord, events: &[Event]) -> Result<()> {
+        self.agent_transition_with_journal(record, events, None)
+    }
+
+    pub fn agent_transition_with_journal(
+        &self,
+        record: &AgentRecord,
+        events: &[Event],
+        entry: Option<&JournalEntry>,
+    ) -> Result<()> {
         let tx = write_transaction(&self.conn)?;
         self.upsert_agent(record)?;
+        if let Some(entry) = entry {
+            self.insert_journal(entry)?;
+        }
         for event in events {
             self.append_event(event)?;
         }

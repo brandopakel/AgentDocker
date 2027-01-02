@@ -36,7 +36,7 @@ impl State {
         if self
             .registry
             .get(&id)
-            .is_some_and(|r| r.input_binding.is_some())
+            .is_some_and(|r| r.input_binding.is_some() || r.awaiting_codex_input)
             && let Some(owner) = self.input_owner(&id)
         {
             return Err(Box::new(owner));

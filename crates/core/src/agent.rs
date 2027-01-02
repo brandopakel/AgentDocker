@@ -560,6 +560,14 @@ pub struct AgentRecord {
     /// while one is bound. See [`crate::InputBinding`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_binding: Option<crate::InputBinding>,
+    /// Proof carried across a native terminal reservation until the daemon
+    /// accepts its replacement. Never a queue consumer or restart target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_codex_input: Option<Box<crate::InputBinding>>,
+    /// Only between the terminal reservation and its first successful bind.
+    /// An explicit unbind after that returns control to ordinary readers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_codex_input: bool,
     /// When each queued message was first offered to a legacy reader (a
     /// hook's delivery queue, an inbox read, a subscription backlog), kept
     /// so a controller that binds later knows which messages may already
@@ -1410,6 +1418,7 @@ impl AgentRecord {
     /// ([`AgentRecord::state_model`]).
     pub fn begin_run(&mut self) {
         self.terminal_reconnect = false;
+        self.awaiting_codex_input = false;
         self.stop_requested = Some(false);
         self.stop_intent = None;
         self.ending = None;
@@ -1519,6 +1528,7 @@ impl AgentRecord {
     /// it ended (`finished_at`) is the caller's, as before.
     pub fn end_run(&mut self, status: AgentStatus, ending: Option<RunEnd>) {
         self.status = status;
+        self.awaiting_codex_input = false;
         self.ending = ending;
     }
 
@@ -1589,6 +1599,8 @@ impl AgentRecord {
             queue_read: None,
             session_contact: None,
             input_binding: None,
+            retired_codex_input: None,
+            awaiting_codex_input: false,
             legacy_offers: Default::default(),
             judged: None,
             team: None,

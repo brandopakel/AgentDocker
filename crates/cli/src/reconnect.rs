@@ -220,6 +220,8 @@ async fn reconnect_on(
     options: Options,
     interactive_tty: bool,
 ) -> Result<()> {
+    let target =
+        agentdocker_core::identity::reconnect_reference(&record, all_agents, cfg!(windows));
     let blocker = relaunch_record_blocker(&record);
     match &blocker {
         Some(RelaunchBlocker::UnsupportedRuntime(reason)) => bail!("{reason}"),
@@ -245,7 +247,7 @@ async fn reconnect_on(
             }
             RelaunchBlocker::UncertainDelivery => {
                 bail!(
-                    "this session has unconfirmed messages in its delivery queue; review its delivery before reconnecting it"
+                    "This session has unconfirmed messages. Run agentdocker inspect {target} and check which messages are still awaiting confirmation."
                 );
             }
             RelaunchBlocker::MissingConversation => {
@@ -258,7 +260,9 @@ async fn reconnect_on(
                 bail!("this session's conversation id is not a plain identifier");
             }
             RelaunchBlocker::InvalidCodexConversation => {
-                bail!("this Codex session's conversation id is not a valid UUID");
+                bail!(
+                    "Codex cannot open this saved conversation. Run agentdocker ps --all to choose another session."
+                );
             }
             RelaunchBlocker::MissingWorkdir => {
                 bail!("this session has no checkout to resume in");
@@ -357,6 +361,7 @@ async fn reconnect_on(
                             record
                                 .input_binding
                                 .as_ref()
+                                .or(record.retired_codex_input.as_deref())
                                 .map(|bound| PathBuf::from(&bound.provider.profile))
                                 .filter(|profile| profile.is_absolute())
                         });
@@ -369,7 +374,14 @@ async fn reconnect_on(
                     .with_cwd(Some(workdir))
                     .with_profile(profile);
                     reserve_terminal(client, &record.id, plan.spec).await?;
-                    crate::codex_input::external::launch::run(client.clone(), args).await
+                    use crate::codex_input::external::launch;
+                    launch::run(client.clone(), args).await.map_err(|error| {
+                        if error.is::<launch::SessionEnded>() || error.is::<launch::ReportedToLauncher>() {
+                            error
+                        } else {
+                            anyhow!("Codex could not reopen this conversation and its messages. Run agentdocker inspect {target} and check the saved conversation and checkout.")
+                        }
+                    })
                 }
                 ReconnectMode::SupervisedDetached => {
                     resume_supervised(client, &record, plan.spec).await
@@ -466,6 +478,33 @@ fn claude_terminal_command(
     command
 }
 
+/// Keep the remote cause for exit status and display only its explanation.
+#[derive(Debug)]
+pub(crate) struct TerminalRefusal(String);
+
+impl std::fmt::Display for TerminalRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn terminal_refusal(error: anyhow::Error) -> anyhow::Error {
+    let Some(remote) = error.downcast_ref::<crate::client::RemoteError>() else {
+        return error.context("Cannot reach the daemon. Run agentdocker daemon status");
+    };
+    // Older daemons only signalled an unsupported request by this decode error.
+    let line = if remote.code == agentdocker_core::ErrorCode::Invalid
+        && remote
+            .message
+            .starts_with("malformed request: unknown variant `resume_terminal`")
+    {
+        "This daemon is too old for terminal reconnect. Run agentdocker daemon restart, then try again.".to_owned()
+    } else {
+        remote.message.lines().collect::<Vec<_>>().join(" ")
+    };
+    error.context(TerminalRefusal(line))
+}
+
 /// The old protocol can only create a supervised run. Never retry with it.
 pub(crate) async fn reserve_terminal(
     client: &Client,
@@ -494,12 +533,7 @@ pub(crate) async fn reserve_terminal(
         Ok(_) => bail!(
             "the daemon did not reserve the requested terminal session. Check agentdocker ps --all"
         ),
-        Err(error) if error.to_string().contains("unknown variant") => bail!(
-            "this daemon is too old for terminal reconnect. Run agentdocker daemon restart, then agentdocker reconnect {id}"
-        ),
-        Err(error) => Err(error).context(
-            "terminal reconnect refused. Check agentdocker ps --all for the current session",
-        ),
+        Err(error) => Err(terminal_refusal(error)),
     }
 }
 
@@ -675,6 +709,38 @@ mod tests {
             "CLAUDE_CODE_MESSAGING_TOKEN",
         ] {
             assert_eq!(value(key), None);
+        }
+    }
+
+    #[test]
+    fn terminal_refusal_keeps_the_daemons_reason_and_exit_class() {
+        use agentdocker_core::ErrorCode;
+        for (code, reason) in [
+            (
+                ErrorCode::Conflict,
+                "The session is still running. Exit it first.",
+            ),
+            (
+                ErrorCode::Forbidden,
+                "Only the person can bring this session back.",
+            ),
+            (
+                ErrorCode::Invalid,
+                "The checkout for message delivery is gone.",
+            ),
+        ] {
+            let expected = crate::client::exit_code(&code);
+            let error = terminal_refusal(
+                crate::client::RemoteError {
+                    code,
+                    message: reason.into(),
+                    details: Some(json!({"internal":"not for the terminal"})),
+                }
+                .into(),
+            );
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(crate::client::exit_code_for(&error), expected);
+            assert!(error.downcast_ref::<TerminalRefusal>().is_some());
         }
     }
 
