@@ -167,7 +167,13 @@ struct AuditTotals {
     acting: usize,
     disabled: usize,
     passive: usize,
+    skipped_acting: Vec<(String, String, Rectangle)>,
 }
+
+/// Acting controls intentionally allowed to be skipped during a specific
+/// screen's walk, each with its explicit reason. Anything else that cannot be
+/// hit-tested fails the gate so no new control can silently evade coverage.
+const ALLOWED_SKIPPED_ACTING: &[(&str, &str, &str)] = &[];
 
 fn expected_cursor(s: &Semantic) -> mouse::Interaction {
     if !is_acting(s) {
@@ -219,6 +225,11 @@ fn audit_view<'a>(
 
     for (idx, (semantic, bounds)) in controls.iter().enumerate() {
         let Some(pt) = unobstructed_point(idx, *bounds, &controls, viewport) else {
+            if is_acting(semantic) {
+                totals
+                    .skipped_acting
+                    .push((screen_name.to_owned(), semantic.id.clone(), *bounds));
+            }
             continue;
         };
         let cursor = mouse::Cursor::Available(pt);
@@ -619,6 +630,36 @@ fn every_window_control_across_screens_has_hover_pressed_focus_disabled_and_curs
         app.screen = Screen::Chat;
         audit_screen(&app, "AllProjects", &mut totals);
 
+        let unexpected_skips: Vec<String> = totals
+            .skipped_acting
+            .iter()
+            .filter(|(screen, id, _)| {
+                !ALLOWED_SKIPPED_ACTING
+                    .iter()
+                    .any(|(s, allowed_id, reason)| {
+                        *s == screen.as_str() && *allowed_id == id.as_str() && !reason.is_empty()
+                    })
+            })
+            .map(|(screen, id, bounds)| {
+                format!(
+                    "{screen}:{id} ({:.1},{:.1} {:.1}x{:.1})",
+                    bounds.x, bounds.y, bounds.width, bounds.height
+                )
+            })
+            .collect();
+        eprintln!(
+            "controls_audit (dark={dark}, reduced={reduced_motion}): acting={} disabled={} passive={} skipped_acting={}",
+            totals.acting,
+            totals.disabled,
+            totals.passive,
+            totals.skipped_acting.len()
+        );
+        assert!(
+            unexpected_skips.is_empty(),
+            "dark={dark} reduced={reduced_motion}: acting controls were skipped without an allowlist reason ({}): {}",
+            unexpected_skips.len(),
+            unexpected_skips.join(", ")
+        );
         assert!(
             totals.acting >= 40,
             "dark={dark} reduced={reduced_motion}: expected walker to audit at least 40 acting controls, saw {}",

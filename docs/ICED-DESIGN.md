@@ -264,13 +264,12 @@ names a state, and motion shows a change or continuing work.
   The keyboard focus ring is a 2-point accent edge drawn inside the control.
   Every kind is the same keyboard-focusable, AccessKit-labelled control; a
   custom-content button still carries a spoken label.
-- **One five-state interaction table** (`control_state::look`, used by the
-  Iced window through `controls.rs` / `controls/composer.rs` and by
-  AgentDocker's dock alike) defines the five looks (`Rest`, `Hover`,
-  `Pressed`, `Focused`, `Disabled`) and platform-neutral cursor (`Default`,
-  `Pointer`, `Text`) for all nine control families. No screen or dock
-  renderer invents its own look outside this table; exact mix ratios live in
-  `control_state::look`.
+- **One five-state interaction table** (`control_state::look`, consumed by the
+  Iced window through `controls.rs` and `controls/composer.rs`) defines the
+  five looks (`Rest`, `Hover`, `Pressed`, `Focused`, `Disabled`) and
+  platform-neutral cursor (`Default`, `Pointer`, `Text`) for all nine control
+  families. No window screen invents its own look outside this table; exact
+  mix ratios live in `control_state::look`.
 
   | Control family | Rest | Hover | Pressed | Keyboard focus | Disabled |
   | --- | --- | --- | --- | --- | --- |

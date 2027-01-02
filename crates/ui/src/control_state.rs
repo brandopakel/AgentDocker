@@ -775,78 +775,109 @@ pub fn iced_text_editor_style(
     }
 }
 
+/// Exhaustive step function across every `(ControlKind, ...)` variant.
+/// Having no wildcard guarantees that adding a new `ControlKind`,
+/// `ButtonVariant`, `IconSurface`, `RowSurface`, `ActionChipKind`, or `Tone`
+/// fails to compile until it is chained into the table tests.
+#[cfg(test)]
+fn next_control_kind(kind: ControlKind) -> Option<ControlKind> {
+    match kind {
+        ControlKind::Button(ButtonVariant::Primary) => {
+            Some(ControlKind::Button(ButtonVariant::Secondary))
+        }
+        ControlKind::Button(ButtonVariant::Secondary) => {
+            Some(ControlKind::Button(ButtonVariant::Ghost))
+        }
+        ControlKind::Button(ButtonVariant::Ghost) => {
+            Some(ControlKind::Button(ButtonVariant::Danger))
+        }
+        ControlKind::Button(ButtonVariant::Danger) => {
+            Some(ControlKind::Button(ButtonVariant::Segment))
+        }
+        ControlKind::Button(ButtonVariant::Segment) => {
+            Some(ControlKind::Button(ButtonVariant::Tab))
+        }
+        ControlKind::Button(ButtonVariant::Tab) => {
+            Some(ControlKind::IconButton(IconSurface::Standard))
+        }
+        ControlKind::IconButton(IconSurface::Standard) => {
+            Some(ControlKind::IconButton(IconSurface::Header))
+        }
+        ControlKind::IconButton(IconSurface::Header) => {
+            Some(ControlKind::IconButton(IconSurface::Rail))
+        }
+        ControlKind::IconButton(IconSurface::Rail) => {
+            Some(ControlKind::IconButton(IconSurface::Primary))
+        }
+        ControlKind::IconButton(IconSurface::Primary) => {
+            Some(ControlKind::IconButton(IconSurface::Stepper))
+        }
+        ControlKind::IconButton(IconSurface::Stepper) => Some(ControlKind::Row(RowSurface::Quiet)),
+        ControlKind::Row(RowSurface::Quiet) => Some(ControlKind::Row(RowSurface::Nav)),
+        ControlKind::Row(RowSurface::Nav) => Some(ControlKind::Row(RowSurface::BoardCard)),
+        ControlKind::Row(RowSurface::BoardCard) => {
+            Some(ControlKind::Row(RowSurface::Choice { danger: false }))
+        }
+        ControlKind::Row(RowSurface::Choice { danger: false }) => {
+            Some(ControlKind::Row(RowSurface::Choice { danger: true }))
+        }
+        ControlKind::Row(RowSurface::Choice { danger: true }) => {
+            Some(ControlKind::Row(RowSurface::SearchTrigger))
+        }
+        ControlKind::Row(RowSurface::SearchTrigger) => Some(ControlKind::Avatar),
+        ControlKind::Avatar => Some(ControlKind::ActionChip(ActionChipKind::Toned(
+            Tone::Neutral,
+        ))),
+        ControlKind::ActionChip(ActionChipKind::Toned(Tone::Neutral)) => Some(
+            ControlKind::ActionChip(ActionChipKind::Toned(Tone::Positive)),
+        ),
+        ControlKind::ActionChip(ActionChipKind::Toned(Tone::Positive)) => Some(
+            ControlKind::ActionChip(ActionChipKind::Toned(Tone::Attention)),
+        ),
+        ControlKind::ActionChip(ActionChipKind::Toned(Tone::Attention)) => {
+            Some(ControlKind::ActionChip(ActionChipKind::Toned(Tone::Alert)))
+        }
+        ControlKind::ActionChip(ActionChipKind::Toned(Tone::Alert)) => {
+            Some(ControlKind::ActionChip(ActionChipKind::Toned(Tone::Info)))
+        }
+        ControlKind::ActionChip(ActionChipKind::Toned(Tone::Info)) => {
+            Some(ControlKind::ActionChip(ActionChipKind::Swatch))
+        }
+        ControlKind::ActionChip(ActionChipKind::Swatch) => Some(ControlKind::Link),
+        ControlKind::Link => Some(ControlKind::Switch { on: false }),
+        ControlKind::Switch { on: false } => Some(ControlKind::Switch { on: true }),
+        ControlKind::Switch { on: true } => Some(ControlKind::MenuItem { destructive: false }),
+        ControlKind::MenuItem { destructive: false } => {
+            Some(ControlKind::MenuItem { destructive: true })
+        }
+        ControlKind::MenuItem { destructive: true } => Some(ControlKind::TextField { bare: false }),
+        ControlKind::TextField { bare: false } => Some(ControlKind::TextField { bare: true }),
+        ControlKind::TextField { bare: true } => None,
+    }
+}
+
 /// Every `(ControlKind, selected)` combination exercised by the shared table contract tests.
 #[cfg(test)]
 pub fn all_table_entries() -> Vec<(ControlKind, bool)> {
     let mut entries = Vec::new();
-    for variant in [
-        ButtonVariant::Primary,
-        ButtonVariant::Secondary,
-        ButtonVariant::Ghost,
-        ButtonVariant::Danger,
-        ButtonVariant::Segment,
-        ButtonVariant::Tab,
-    ] {
-        for selected in [false, true] {
-            entries.push((ControlKind::Button(variant), selected));
+    for kind in std::iter::successors(Some(ControlKind::Button(ButtonVariant::Primary)), |&k| {
+        next_control_kind(k)
+    }) {
+        match kind {
+            ControlKind::Switch { .. } | ControlKind::TextField { .. } => {
+                entries.push((kind, false));
+            }
+            ControlKind::Button(_)
+            | ControlKind::IconButton(_)
+            | ControlKind::Row(_)
+            | ControlKind::Avatar
+            | ControlKind::ActionChip(_)
+            | ControlKind::Link
+            | ControlKind::MenuItem { .. } => {
+                entries.push((kind, false));
+                entries.push((kind, true));
+            }
         }
-    }
-    for surface in [
-        IconSurface::Standard,
-        IconSurface::Header,
-        IconSurface::Rail,
-        IconSurface::Primary,
-        IconSurface::Stepper,
-    ] {
-        for selected in [false, true] {
-            entries.push((ControlKind::IconButton(surface), selected));
-        }
-    }
-    for surface in [
-        RowSurface::Quiet,
-        RowSurface::Nav,
-        RowSurface::BoardCard,
-        RowSurface::Choice { danger: false },
-        RowSurface::Choice { danger: true },
-        RowSurface::SearchTrigger,
-    ] {
-        for selected in [false, true] {
-            entries.push((ControlKind::Row(surface), selected));
-        }
-    }
-    for selected in [false, true] {
-        entries.push((ControlKind::Avatar, selected));
-    }
-    for tone in [
-        Tone::Neutral,
-        Tone::Positive,
-        Tone::Attention,
-        Tone::Alert,
-        Tone::Info,
-    ] {
-        for selected in [false, true] {
-            entries.push((
-                ControlKind::ActionChip(ActionChipKind::Toned(tone)),
-                selected,
-            ));
-        }
-    }
-    for selected in [false, true] {
-        entries.push((ControlKind::ActionChip(ActionChipKind::Swatch), selected));
-    }
-    for selected in [false, true] {
-        entries.push((ControlKind::Link, selected));
-    }
-    for on in [false, true] {
-        entries.push((ControlKind::Switch { on }, false));
-    }
-    for destructive in [false, true] {
-        for selected in [false, true] {
-            entries.push((ControlKind::MenuItem { destructive }, selected));
-        }
-    }
-    for bare in [false, true] {
-        entries.push((ControlKind::TextField { bare }, false));
     }
     entries
 }
