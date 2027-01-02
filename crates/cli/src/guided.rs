@@ -619,6 +619,23 @@ pub(crate) fn default_tool_index(
     tools.iter().position(|t| t.wired).unwrap_or(0)
 }
 
+/// Apply only the person's selection for a fresh launch. An explicit
+/// permissions option wins as a whole, with no second, competing flag.
+fn permission_args(runtime: &str, full: bool, args: &mut Vec<String>) -> Option<String> {
+    let flag = agentdocker_core::access::full_access_flag(runtime)?;
+    let options = agentdocker_core::access::options(runtime, args);
+    if options.resume {
+        return None;
+    }
+    if let Some(given) = options.conflict {
+        return (full || options.full).then(|| given.to_owned());
+    }
+    if full {
+        args.insert(0, flag.to_owned());
+    }
+    None
+}
+
 /// Prepare Claude Code launch arguments: ensure the AgentDocker development
 /// channel flag is present unless the caller already passed it.
 pub(crate) fn claude_launch_args(user_args: &[String]) -> Vec<String> {
@@ -813,12 +830,16 @@ mod unix {
             }
         }
 
-        fn draw_lines(&mut self, lines: &[String]) {
-            self.clear_drawn();
-            let width = agentdocker_host::pty::window_size(io::stderr().as_raw_fd())
+        fn width() -> usize {
+            agentdocker_host::pty::window_size(io::stderr().as_raw_fd())
                 .map(|(cols, _)| cols as usize)
                 .unwrap_or(80)
-                .max(20);
+                .max(20)
+        }
+
+        fn draw_lines(&mut self, lines: &[String]) {
+            self.clear_drawn();
+            let width = Self::width();
             let mut err = io::stderr();
             for (idx, line) in lines.iter().enumerate() {
                 let clipped = clip_line(line, width);
@@ -977,8 +998,29 @@ mod unix {
         hotkeys: &[char],
         esc_label: &str,
     ) -> io::Result<MenuOutcome> {
+        menu_with_notes(
+            term,
+            header,
+            (items, &[]),
+            default_idx,
+            allow_back,
+            hotkeys,
+            esc_label,
+        )
+    }
+
+    fn menu_with_notes(
+        term: &mut PickerTerm,
+        header: &[String],
+        (items, notes): (&[String], &[String]),
+        default_idx: usize,
+        allow_back: bool,
+        hotkeys: &[char],
+        esc_label: &str,
+    ) -> io::Result<MenuOutcome> {
         let mut selected = default_idx.min(items.len().saturating_sub(1));
         loop {
+            let width = PickerTerm::width();
             let mut lines = Vec::with_capacity(header.len() + items.len() + 2);
             lines.extend(header.iter().cloned());
             for (idx, item) in items.iter().enumerate() {
@@ -986,6 +1028,23 @@ mod unix {
                     lines.push(format!("\x1b[1;36m❯ {item}\x1b[0m"));
                 } else {
                     lines.push(format!("  {item}"));
+                }
+                if let Some(note) = notes.get(idx) {
+                    // The scope of the choice must survive a narrow terminal.
+                    for paragraph in note.lines() {
+                        let mut part = String::new();
+                        for word in paragraph.split_whitespace() {
+                            if !part.is_empty() && part.len() + word.len() + 5 >= width {
+                                lines.push(format!("    \x1b[2m{part}\x1b[0m"));
+                                part.clear();
+                            }
+                            if !part.is_empty() {
+                                part.push(' ');
+                            }
+                            part.push_str(word);
+                        }
+                        lines.push(format!("    \x1b[2m{part}\x1b[0m"));
+                    }
                 }
             }
             let hint = if allow_back {
@@ -1277,8 +1336,9 @@ mod unix {
             ReplaceOrShare(String, Vec<AgentRecord>),
             Tool,
             Setup(ToolCandidate),
-            Standby(ToolCandidate),
-            Launch(ToolCandidate),
+            Permissions(ToolCandidate),
+            Standby(ToolCandidate, bool),
+            Launch(ToolCandidate, bool),
         }
 
         let mut step = Step::Role;
@@ -1418,7 +1478,7 @@ mod unix {
                                 step = match &fixed_tool {
                                     Some(tool) => {
                                         if tool.wired {
-                                            Step::Standby(tool.clone())
+                                            Step::Permissions(tool.clone())
                                         } else {
                                             Step::Setup(tool.clone())
                                         }
@@ -1440,7 +1500,7 @@ mod unix {
                                     step = match &fixed_tool {
                                         Some(tool) => {
                                             if tool.wired {
-                                                Step::Standby(tool.clone())
+                                                Step::Permissions(tool.clone())
                                             } else {
                                                 Step::Setup(tool.clone())
                                             }
@@ -1494,7 +1554,7 @@ mod unix {
                             step = match &fixed_tool {
                                 Some(tool) => {
                                     if tool.wired {
-                                        Step::Standby(tool.clone())
+                                        Step::Permissions(tool.clone())
                                     } else {
                                         Step::Setup(tool.clone())
                                     }
@@ -1510,7 +1570,7 @@ mod unix {
                             step = match &fixed_tool {
                                 Some(tool) => {
                                     if tool.wired {
-                                        Step::Standby(tool.clone())
+                                        Step::Permissions(tool.clone())
                                     } else {
                                         Step::Setup(tool.clone())
                                     }
@@ -1571,7 +1631,7 @@ mod unix {
                             if !tool.wired {
                                 step = Step::Setup(tool);
                             } else {
-                                step = Step::Standby(tool);
+                                step = Step::Permissions(tool);
                             }
                         }
                         MenuOutcome::Hotkey(_) => {}
@@ -1624,19 +1684,78 @@ mod unix {
                                 .cloned()
                                 .unwrap_or(tool);
                             chosen_tool = Some(refreshed.clone());
-                            step = Step::Standby(refreshed);
+                            step = Step::Permissions(refreshed);
                         }
                         MenuOutcome::Hotkey(_) | MenuOutcome::Selected(_) => {
                             step = Step::Setup(tool);
                         }
                     }
                 }
-                Step::Standby(tool) => {
+                Step::Permissions(tool) => {
+                    let runtime = tool.spec.name;
+                    let Some(flag) =
+                        agentdocker_core::access::full_access_flag(runtime).filter(|_| {
+                            !agentdocker_core::access::options(runtime, &args.arguments).resume
+                        })
+                    else {
+                        step = Step::Standby(tool, false);
+                        continue;
+                    };
+                    let label = tool.spec.label;
+                    let program = tool.spec.clis.first().copied().unwrap_or(runtime);
+                    let sandbox = if runtime == "codex" {
+                        " Codex runs without its sandbox."
+                    } else {
+                        ""
+                    };
+                    let header = [format!(
+                        "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 3: Permissions"
+                    )];
+                    let choices = [
+                        "Ask before acting".to_owned(),
+                        "Full access".to_owned(),
+                        "Back".to_owned(),
+                    ];
+                    let notes = [
+                        format!(
+                            "{label} asks before it runs commands or changes files, by its own settings."
+                        ),
+                        format!(
+                            "{label} can run commands and change files, in this project and outside it, without asking you.{sandbox}\nStarts {program} with {flag}."
+                        ),
+                    ];
+                    // Enter always means Ask, including after Back. Nothing
+                    // has touched the arguments a plain fallback will use.
+                    step = match menu_with_notes(
+                        &mut term,
+                        &header,
+                        (&choices, &notes),
+                        0,
+                        true,
+                        &[],
+                        esc_label,
+                    )? {
+                        MenuOutcome::Cancel => {
+                            term.finish();
+                            return Ok(cancel_decision());
+                        }
+                        MenuOutcome::Back | MenuOutcome::Selected(2) => {
+                            if fixed_tool.is_some() {
+                                Step::Role
+                            } else {
+                                Step::Tool
+                            }
+                        }
+                        MenuOutcome::Selected(1) => Step::Standby(tool, true),
+                        _ => Step::Standby(tool, false),
+                    };
+                }
+                Step::Standby(tool, full) => {
                     if tool.spec.standby {
                         let default_span =
                             crate::format::span_secs(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
                         let header = vec![format!(
-                            "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 3: Idle wake ({})",
+                            "\x1b[1mAgentDocker · {project_name}\x1b[0m  —  Step 4: Idle wake ({})",
                             tool.spec.label
                         )];
                         let items = vec![
@@ -1652,7 +1771,16 @@ mod unix {
                                 return Ok(cancel_decision());
                             }
                             MenuOutcome::Back | MenuOutcome::Selected(2) => {
-                                step = if fixed_tool.is_some() {
+                                step = if agentdocker_core::access::full_access_flag(tool.spec.name)
+                                    .is_some()
+                                    && !agentdocker_core::access::options(
+                                        tool.spec.name,
+                                        &args.arguments,
+                                    )
+                                    .resume
+                                {
+                                    Step::Permissions(tool)
+                                } else if fixed_tool.is_some() {
                                     Step::Role
                                 } else {
                                     Step::Tool
@@ -1660,32 +1788,38 @@ mod unix {
                             }
                             MenuOutcome::Selected(0) => {
                                 chosen_standby = Some(agentdocker_core::agent::STANDBY_LAUNCH_SECS);
-                                step = Step::Launch(tool);
+                                step = Step::Launch(tool, full);
                             }
                             MenuOutcome::Selected(1) => {
                                 chosen_standby = Some(0);
-                                step = Step::Launch(tool);
+                                step = Step::Launch(tool, full);
                             }
                             MenuOutcome::Hotkey(_) | MenuOutcome::Selected(_) => {
-                                step = Step::Standby(tool);
+                                step = Step::Standby(tool, full);
                             }
                         }
                     } else {
                         chosen_standby = None;
-                        step = Step::Launch(tool);
+                        step = Step::Launch(tool, full);
                     }
                 }
-                Step::Launch(tool) => {
+                Step::Launch(tool, full) => {
                     // Always restore cooked mode and clear picker BEFORE exec/spawn.
                     term.finish();
                     let launch_role = chosen_role.flatten();
+                    let mut user_args = args.arguments;
+                    if let Some(flag) = permission_args(tool.spec.name, full, &mut user_args) {
+                        eprintln!(
+                            "You gave {flag} after --, so the Permissions choice was not applied."
+                        );
+                    }
                     let _ = chosen_tool;
                     return Ok(StartDecision::Launch(Box::new(PendingLaunch {
                         tool,
                         project_root,
                         role: launch_role,
                         standby_secs: chosen_standby,
-                        user_args: args.arguments,
+                        user_args,
                     })));
                 }
             }
@@ -2288,6 +2422,64 @@ mod tests {
             None,
             false
         ));
+    }
+
+    #[test]
+    fn permission_choice_applies_once_and_keeps_tool_options_intact() {
+        let words = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (runtime, flag) in [
+            ("claude-code", "--dangerously-skip-permissions"),
+            ("antigravity", "--dangerously-skip-permissions"),
+            ("codex", "--dangerously-bypass-approvals-and-sandbox"),
+        ] {
+            for full in [false, true, false] {
+                let mut args = words(&["--model", "mine"]);
+                assert_eq!(permission_args(runtime, full, &mut args), None);
+                let expected = if full {
+                    words(&[flag, "--model", "mine"])
+                } else {
+                    words(&["--model", "mine"])
+                };
+                assert_eq!(args, expected);
+            }
+        }
+        for (tool, raw, full, option) in [
+            (
+                "claude-code",
+                vec!["--permission-mode=plan"],
+                true,
+                "--permission-mode",
+            ),
+            ("antigravity", vec!["--sandbox"], true, "--sandbox"),
+            (
+                "codex",
+                vec![
+                    "--config",
+                    "sandbox_workspace_write.writable_roots=['private']",
+                ],
+                true,
+                "--config",
+            ),
+            ("codex", vec!["--yolo"], false, "--yolo"),
+        ] {
+            let mut args = words(&raw);
+            assert_eq!(
+                permission_args(tool, full, &mut args).as_deref(),
+                Some(option)
+            );
+            assert_eq!(args, raw);
+        }
+        for (tool, raw) in [
+            ("claude-code", vec!["--continue"]),
+            ("codex", vec!["resume", "thread"]),
+            ("antigravity", vec!["--conversation=id"]),
+            ("opencode", vec![]),
+            ("custom", vec![]),
+        ] {
+            let mut args = words(&raw);
+            assert_eq!(permission_args(tool, true, &mut args), None);
+            assert_eq!(args, raw);
+        }
     }
 
     #[test]

@@ -199,6 +199,10 @@ mod terminal_reconnect {
             }
         ));
         let mut prior = old.clone();
+        prior.spec.command = vec![
+            "claude".into(),
+            "--permission-mode=bypassPermissions".into(),
+        ];
         for (before, after, mcp_first) in [("original", "second", true), ("second", "third", false)]
         {
             let answer = daemon.handle(reserve(&prior, pid, before)).await;
@@ -206,6 +210,7 @@ mod terminal_reconnect {
                 panic!("{answer:?}")
             };
             assert_eq!(agent.id, old.id);
+            assert!(agent.spec.started_with_full_access());
             assert_eq!(agent.status, AgentStatus::Created);
             assert!(!agent.managed && !agent.spec.tty && !agent.spec.restore);
             assert!(
@@ -19758,18 +19763,26 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
     )
     .unwrap();
     let mut events = daemon.subscribe_events();
+    // The server has traced the relaunch to the person. Only that
+    // supervised resume carries the recorded approval/sandbox override.
+    let mut human_launch = codex_relaunch_spec();
+    human_launch.labels.insert(
+        agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+        agentdocker_core::HUMAN.into(),
+    );
     let Response::Agent {
         agent: resumed_codex,
     } = daemon
         .handle(Request::ResumeSession {
             agent: codex.id.to_string(),
-            spec: codex_relaunch_spec(),
+            spec: human_launch,
         })
         .await
     else {
         panic!("expected Codex ResumeSession to succeed");
     };
     assert_eq!(resumed_codex.id, codex.id);
+    assert!(resumed_codex.spec.started_with_full_access());
     assert_eq!(resumed_codex.spec.name, "codex-rev");
     assert_eq!(resumed_codex.roles(), vec!["reviewer"]);
     assert!(resumed_codex.input_binding.is_none());
@@ -19878,6 +19891,7 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
             "/opt/agy".into(),
             "--model".into(),
             "gemini-example-high".into(),
+            "--dangerously-skip-permissions".into(),
         ],
         allow_agentdocker_tools: true,
         ..AgentSpec::default()
@@ -20011,6 +20025,14 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
         panic!("expected non-person Antigravity ResumeSession without allow opt-in to succeed");
     };
     assert!(!agent_resumed_agy.spec.allow_agentdocker_tools);
+    assert!(!agent_resumed_agy.spec.full_access);
+    assert!(
+        !agent_resumed_agy
+            .spec
+            .command
+            .iter()
+            .any(|word| word == "--dangerously-skip-permissions")
+    );
     assert!(
         !agent_resumed_agy
             .spec
@@ -20038,6 +20060,9 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
         let mut state = lock(&daemon.state);
         let rec = state.registry.get_mut(&agy.id).unwrap();
         rec.spec.allow_agentdocker_tools = true;
+        rec.spec
+            .command
+            .push("--dangerously-skip-permissions".into());
         rec.spec.labels.insert(
             agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
             agentdocker_core::HUMAN.into(),
@@ -20070,6 +20095,7 @@ async fn resume_session_supports_codex_and_antigravity_and_guards_dead_bindings(
     assert_eq!(resumed_agy.spec.name, "neon-agy");
     assert_eq!(resumed_agy.roles(), vec!["implementer"]);
     assert!(resumed_agy.spec.allow_agentdocker_tools);
+    assert!(resumed_agy.spec.started_with_full_access());
     assert_eq!(
         resumed_agy
             .spec

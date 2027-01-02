@@ -188,6 +188,7 @@ fn without_daemon_labels(request: &mut Request) {
     | Request::ResumeTerminal { spec, .. }
     | Request::ResumeSession { spec, .. } = request
     {
+        spec.full_access = false;
         spec.labels.remove(agentdocker_core::agent::ROLE_LABEL);
         spec.labels
             .remove(agentdocker_core::agent::LAUNCHED_BY_LABEL);

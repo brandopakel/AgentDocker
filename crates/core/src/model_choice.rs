@@ -435,7 +435,7 @@ fn last_setting(runtime: &str, given: &[String], which: Setting) -> Option<Strin
 /// terminal (`agentdocker codex-input [--resume <uuid>] -- codex …`), the
 /// Codex program's, or, for a managed Antigravity wrapper (`agentdocker agy
 /// --managed-program <agy> … -- …`), the `agy` program's.
-fn provider_command(command: &[String]) -> (Option<&str>, &[String]) {
+pub(crate) fn provider_command(command: &[String]) -> (Option<&str>, &[String]) {
     match command {
         [_, wrapper, separator, program, rest @ ..]
             if wrapper == "codex-input" && separator == "--" =>

@@ -41,9 +41,9 @@ fn ps_in_a_pipe_prints_what_it_prints_today() {
 }
 
 const PS: &str = "\
-AGENT ID       NAME       PROJECT   BRANCH   HEAD   RUNTIME       MODEL   STATUS    INPUT                    DOING   PID    CREATED
-aaaaaaaaaaaa   writer     -         -        -      claude-code   -       running   Can't receive messages   -       4242   2m ago
-bbbbbbbbbbbb   reviewer   -         -        -      codex         -       running   Can't receive messages   -       4242   2m ago
+AGENT ID       NAME       PROJECT   BRANCH   HEAD   RUNTIME       MODEL   ACCESS   STATUS    INPUT                    DOING   PID    CREATED
+aaaaaaaaaaaa   writer     -         -        -      claude-code   -                running   Can't receive messages   -       4242   2m ago
+bbbbbbbbbbbb   reviewer   -         -        -      codex         -                running   Can't receive messages   -       4242   2m ago
 ";
 
 /// `ps` in a pipe where a provider reported tokens: the column that is
@@ -58,9 +58,9 @@ fn ps_in_a_pipe_has_a_tokens_column_when_tokens_were_reported() {
 }
 
 const PS_TOKENS: &str = "\
-AGENT ID       NAME       PROJECT   BRANCH   HEAD   RUNTIME       MODEL   STATUS    INPUT                    DOING   TOKENS 24H   PID    CREATED
-aaaaaaaaaaaa   writer     -         -        -      claude-code   -       running   Can't receive messages   -       15.4K        4242   2m ago
-bbbbbbbbbbbb   reviewer   -         -        -      codex         -       running   Can't receive messages   -       -            4242   2m ago
+AGENT ID       NAME       PROJECT   BRANCH   HEAD   RUNTIME       MODEL   ACCESS   STATUS    INPUT                    DOING   TOKENS 24H   PID    CREATED
+aaaaaaaaaaaa   writer     -         -        -      claude-code   -                running   Can't receive messages   -       15.4K        4242   2m ago
+bbbbbbbbbbbb   reviewer   -         -        -      codex         -                running   Can't receive messages   -       -            4242   2m ago
 ";
 
 /// `ps --input-details` in a pipe for two browser agents, one heard from
@@ -105,9 +105,9 @@ fn ps_in_a_pipe_says_a_connector_gone_quiet_is_not_connected() {
 }
 
 const PS_CONNECTORS: &str = "\
-AGENT ID       NAME         PROJECT   BRANCH   HEAD   RUNTIME            MODEL   STATUS          INPUT                      DOING   PID   CREATED
-aaaaaaaaaaaa   here         -         -        -      claude-in-chrome   -       running         Waits until it checks in   -       -     2m ago
-bbbbbbbbbbbb   gone-quiet   -         -        -      claude-in-chrome   -       not connected   Waits until it checks in   -       -     2m ago
+AGENT ID       NAME         PROJECT   BRANCH   HEAD   RUNTIME            MODEL   ACCESS   STATUS          INPUT                      DOING   PID   CREATED
+aaaaaaaaaaaa   here         -         -        -      claude-in-chrome   -                running         Waits until it checks in   -       -     2m ago
+bbbbbbbbbbbb   gone-quiet   -         -        -      claude-in-chrome   -                not connected   Waits until it checks in   -       -     2m ago
 ";
 const PS_CONNECTORS_DETAIL: &str = "\
 \x20 here (aaaaaaaaaaaa): Waits until it checks in

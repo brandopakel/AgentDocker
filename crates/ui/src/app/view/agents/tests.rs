@@ -110,6 +110,24 @@ fn every_runtime_says_its_own_tool_and_decision_without_guessing_a_model() {
 }
 
 #[test]
+fn agents_mark_only_known_full_access() {
+    let app = window();
+    let marked = |agent: &AgentRecord| {
+        seen(app.session_row(agent, Layout::Table, Utc::now(), Colors::new(false)))
+            .reads("Full access")
+    };
+    let mut agent = session("codex");
+    assert!(!marked(&agent));
+    agent.spec.full_access = true;
+    assert!(!marked(&agent));
+    agent.spec.labels.insert(
+        agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+        agentdocker_core::HUMAN.into(),
+    );
+    assert!(marked(&agent));
+}
+
+#[test]
 fn agents_view_model_prefers_reported_over_launch_spec_and_blanks_unknown() {
     let app = window();
     let make = |spec_model: Option<&str>, session_id: &str, reported: Option<(&str, &str)>| {

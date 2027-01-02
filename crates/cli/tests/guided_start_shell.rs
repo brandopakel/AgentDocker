@@ -322,6 +322,24 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
             "fix the bug",
         ]
 
+        # Each new picker starts at Ask. Esc from Permissions launches
+        # plain with exactly the original prompt, even after moving to Full.
+        for key, full in [(b"\x1b[B\r", True), (b"\r", False), (b"\x1b[B\x1b", False)]:
+            pid, fd = spawn_pty([str(bin_dir / "agentdocker"), "start", "--from-shell", "claude-code", "--", "fix the bug"])
+            wait_text(fd, "Step 1: Role")
+            os.write(fd, b"\r")
+            screen = wait_text(fd, "Esc start plain")
+            assert "Permissions" in screen and "❯ Ask before acting" in screen, screen
+            assert "outside" in screen and "--dangerously-skip-permissions" in screen, screen
+            os.write(fd, key)
+            wait_text(fd, "STUB_OK:claude:")
+            _, st = os.waitpid(pid, 0)
+            os.close(fd)
+            assert os.waitstatus_to_exitcode(st) == 0
+            launched = json.loads(invocations.read_text(encoding="utf-8").splitlines()[-1])
+            assert launched["args"].count("--dangerously-skip-permissions") == int(full), launched
+            assert launched["args"][-1] == "fix the bug"
+
         # 4. Ctrl-C on Step 1 restores cooked termios and exits 130 starting nothing
         invocations.write_text("", encoding="utf-8")
         pid, fd = spawn_pty([str(bin_dir / "agentdocker"), "start", "--from-shell", "claude-code"])
@@ -385,6 +403,8 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         wait_text(fd, "Step 1: Role")
         os.write(fd, b"\r")  # Select default index 0 (`Lead`)
 
+        wait_text(fd, "Step 3: Permissions")
+        os.write(fd, b"\r")
         matched = None
         end = time.monotonic() + 8.0
         while time.monotonic() < end:
@@ -429,7 +449,13 @@ print(f"STUB_OK:{{tool}}:{{os.getpid()}}:{{' '.join(sys.argv[1:])}}", flush=True
         )
         wait_text(agy_fd, "Step 1: Role")
         os.write(agy_fd, b"\r")
-        wait_text(agy_fd, "Step 3: Idle wake")
+        wait_text(agy_fd, "Step 3: Permissions")
+        os.write(agy_fd, b"\x1b[B\r")
+        wait_text(agy_fd, "Step 4: Idle wake")
+        os.write(agy_fd, b"\x7f")
+        wait_text(agy_fd, "❯ Ask before acting")
+        os.write(agy_fd, b"\x1b[B\r")
+        wait_text(agy_fd, "Step 4: Idle wake")
 
         agy_hooks_path = user_home / ".gemini" / "config" / "hooks.json"
         agy_hooks = json.loads(agy_hooks_path.read_text(encoding="utf-8"))

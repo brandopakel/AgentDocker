@@ -6054,6 +6054,7 @@ impl App {
             restart: Default::default(),
             depends_on: Vec::new(),
             allow_agentdocker_tools: false,
+            full_access: false,
         })
     }
 }

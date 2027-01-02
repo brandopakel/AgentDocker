@@ -98,6 +98,13 @@ impl App {
         // Prefer the latest root-turn report for this conversation, falling
         // back to the launch spec's model when none has been reported.
         let model = agent.effective_model();
+        let access = agent.spec.access_detail().map(|detail| {
+            use crate::app::chip::{Chip, Tone};
+            facts.push("Full access".to_owned());
+            Chip::new(format!("access-{id}"), None, "Full access", Tone::Attention)
+                .detail(detail)
+                .view(c)
+        });
         if let Some(model) = model {
             facts.push(model.to_owned());
         }
@@ -255,7 +262,7 @@ impl App {
         let content = layout.arrange([
             named,
             role.into(),
-            cell_text(tool, c),
+            column![cell_text(tool, c)].extend(access).spacing(4).into(),
             column![].extend(model).into(),
             column![].extend(card).into(),
             state.into(),

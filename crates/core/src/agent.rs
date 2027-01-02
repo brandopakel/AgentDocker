@@ -115,6 +115,10 @@ pub struct AgentSpec {
     /// ([`LAUNCHED_BY_LABEL`]), and never shell commands or another server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_agentdocker_tools: bool,
+    /// The verified human launch explicitly requested full access. Evidence
+    /// for display only. Never turn this bit back into tool arguments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_access: bool,
 }
 
 /// When a managed agent that has exited should be started again.

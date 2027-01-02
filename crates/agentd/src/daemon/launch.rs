@@ -508,6 +508,11 @@ impl Daemon {
             .get(agentdocker_core::agent::LAUNCHED_BY_LABEL)
             .cloned();
         let requester_is_person = request_launched_by.as_deref() == Some(agentdocker_core::HUMAN);
+        if !requester_is_person {
+            // Even a client replaying the old command directly cannot
+            // carry the person's bypass into its relaunch.
+            spec.omit_reconnect_bypass();
+        }
         if !requester_is_person && spec.allow_agentdocker_tools {
             return Response::error(
                 ErrorCode::Forbidden,
@@ -549,6 +554,16 @@ impl Daemon {
             allow_agentdocker_tools,
             ..spec
         };
+        // A native Codex session restores this conversation's own policy.
+        // Its registration replaces the bridge command with native options
+        // (no overrides). Keep the original evidence across later resumes.
+        if terminal.is_some()
+            && requester_is_person
+            && ended.spec.runtime == "codex"
+            && ended.spec.started_with_full_access()
+        {
+            record.spec.full_access = true;
+        }
         if record.spec.runtime == "antigravity" {
             if agentdocker_core::identity::is_managed_antigravity_wrapper(&record.spec.command) {
                 if record
@@ -1457,6 +1472,7 @@ impl Daemon {
 /// provider's CLI ([`agentdocker_core::model_choice::hold_to_command`]):
 /// a launch marks them as its run's, so they must be what runs.
 pub(super) fn held_to_command(spec: &mut AgentSpec) -> Result<(), Box<Response>> {
+    spec.record_access();
     agentdocker_core::model_choice::hold_to_command(spec)
         .map_err(|why| Box::new(Response::error(ErrorCode::Invalid, why)))
 }

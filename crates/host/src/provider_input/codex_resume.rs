@@ -13,36 +13,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-/// Top-level Codex config roots that represent permission overrides. Codex's
-/// `--remote` TUI restores these from the thread's saved rollout and rejects
-/// direct `-c` overrides on remote resume.
-pub const CODEX_PERMISSION_CONFIG_ROOTS: &[&str] = &[
-    "approval_policy",
-    "approvals_reviewer",
-    "default_permissions",
-    "sandbox_mode",
-    "sandbox_workspace_write",
-    "permissions",
-    "network",
-];
-
-/// If `key_value` (`key=value` passed to `-c`/`--config`) targets one of
-/// [`CODEX_PERMISSION_CONFIG_ROOTS`] (including quoted spellings), returns that
-/// root name.
-pub fn codex_permission_override_root(key_value: &str) -> Option<&str> {
-    let (key, _) = key_value.split_once('=')?;
-    let root = key
-        .trim()
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .trim_matches(['"', '\'']);
-    CODEX_PERMISSION_CONFIG_ROOTS
-        .iter()
-        .copied()
-        .find(|&candidate| candidate == root)
-}
+pub use agentdocker_core::access::{CODEX_PERMISSION_CONFIG_ROOTS, codex_permission_override_root};
 
 /// Extract the recorded Codex executable from either a managed `codex-input`
 /// wrapper command or a direct/recorded native launch command.
@@ -399,6 +370,17 @@ mod tests {
         .unwrap();
         assert_eq!(second.spec.command, plan.spec.command);
         assert_eq!(codex_recorded_program(&plan.spec), Some("/opt/codex"));
+        for mut spec in [plan.spec, second.spec] {
+            spec.labels.insert(
+                agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+                agentdocker_core::HUMAN.into(),
+            );
+            spec.record_access();
+            assert!(spec.started_with_full_access());
+            assert!(spec.omit_reconnect_bypass());
+            assert_eq!(recorded_raw_arguments(&spec), plan.native_options);
+            assert!(!spec.omit_reconnect_bypass());
+        }
     }
 
     #[test]

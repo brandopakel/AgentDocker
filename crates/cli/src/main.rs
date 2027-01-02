@@ -3690,6 +3690,11 @@ async fn run() -> Result<()> {
                 },
             )?;
             if input_details {
+                for agent in &agents {
+                    if let Some(detail) = agent.spec.access_detail() {
+                        eprintln!("{}  {detail}", agent.id.short());
+                    }
+                }
                 for issue in readiness_details(&agents, &decisions) {
                     if caps.human {
                         // For a person: what is said of an agent cannot
@@ -5592,6 +5597,7 @@ async fn run() -> Result<()> {
                 restart,
                 depends_on: Vec::new(),
                 allow_agentdocker_tools: false,
+                full_access: false,
             };
             if args.claude_channel {
                 agentdocker_host::provider_input::enable_claude_channel(
@@ -5652,6 +5658,7 @@ async fn run() -> Result<()> {
                 restart: Default::default(),
                 depends_on: Vec::new(),
                 allow_agentdocker_tools: false,
+                full_access: false,
             };
             let request = Request::Register {
                 spec,
@@ -7440,6 +7447,9 @@ async fn print_activity(client: &Client, activity: &[AgentActivity]) {
 /// never null.
 fn inspect_json(agent: &AgentRecord, known: agentdocker_core::restart::Known) -> Result<Value> {
     let mut json = serde_json::to_value(agent)?;
+    if let Some(detail) = agent.spec.access_detail() {
+        json["access_detail"] = detail.into();
+    }
     if let (agentdocker_core::restart::Known::Known(view), Some(object)) =
         (known, json.as_object_mut())
     {
@@ -7737,6 +7747,12 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
                     .to_owned(),
                 a.spec.runtime.clone(),
                 a.effective_model().unwrap_or("-").to_owned(),
+                if a.spec.started_with_full_access() {
+                    "full"
+                } else {
+                    ""
+                }
+                .to_owned(),
                 {
                     let known =
                         agentdocker_core::restart::Outlook::known_for(restarts.get(&a.id), a);
@@ -7827,6 +7843,7 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
             "-".to_owned(),
             p.runtime.clone(),
             "-".to_owned(),
+            String::new(),
             status_cell,
             input_cell,
             "-".to_owned(),
@@ -7852,8 +7869,8 @@ fn agent_table(fleet: &Fleet<'_>, now: chrono::DateTime<chrono::Utc>, human: boo
         row
     }));
     let mut headers = vec![
-        "AGENT ID", "NAME", "PROJECT", "BRANCH", "HEAD", "RUNTIME", "MODEL", "STATUS", "INPUT",
-        "DOING",
+        "AGENT ID", "NAME", "PROJECT", "BRANCH", "HEAD", "RUNTIME", "MODEL", "ACCESS", "STATUS",
+        "INPUT", "DOING",
     ];
     if with_tokens {
         headers.push("TOKENS 24H");
@@ -9939,6 +9956,30 @@ mod ps_table_tests {
                 command: "agentdocker reconnect 3333aaaa4444".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn only_a_known_human_full_access_launch_is_marked_in_ps_and_inspect() {
+        let mut full = record("id-full", "one", "2026-01-02T03:00:00Z");
+        full.spec.labels.insert(
+            agentdocker_core::agent::LAUNCHED_BY_LABEL.into(),
+            agentdocker_core::HUMAN.into(),
+        );
+        full.spec.full_access = true;
+        let unknown = record("id-unknown", "two", "2026-01-02T03:00:00Z");
+        let agents = [full, unknown];
+        let made = table(&agents, &BTreeMap::new(), "2026-01-02T03:04:05Z", false);
+        assert_eq!(cell(&made, 0, "ACCESS"), "full");
+        assert_eq!(cell(&made, 1, "ACCESS"), "");
+        let inspect =
+            |a| super::inspect_json(a, agentdocker_core::restart::Known::Unknown).unwrap();
+        assert!(
+            inspect(&agents[0])["access_detail"]
+                .as_str()
+                .unwrap()
+                .contains("Claude Code")
+        );
+        assert!(inspect(&agents[1]).get("access_detail").is_none());
     }
 
     #[test]
