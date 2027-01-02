@@ -2,6 +2,9 @@
 //! borrowing any account/profile. The private daemon records the exact launch.
 #![cfg(unix)]
 
+#[path = "support/person.rs"]
+mod person;
+
 use agentdocker_core::{AgentRecord, AgentSpec, AgentStatus};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -332,30 +335,45 @@ fn codex_and_antigravity_reconnect_cli_preserve_options_and_resolve_namesakes() 
     };
     let older = make_codex(old_uuid, 30);
     let newer = make_codex(new_uuid, 5);
-    let worker = serve_many(&socket, vec![older, newer.clone()], 2);
-    let output = cli(root.path(), &socket, &["reconnect", "codex", "--detach"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    // An env-cleared child of the test process can still have a provider
+    // ancestor. Exercise both callers explicitly against the private socket.
+    let worker = serve_many(&socket, vec![older, newer.clone()], 4);
+    let home = root.path().join("state");
+    let args = ["reconnect", "codex", "--detach"];
+    let human = person::run_as_person(root.path(), &home, &socket, &args, &[]);
+    assert!(human.success(), "{}", human.stderr);
+    let agent = person::run_direct(
+        root.path(),
+        &home,
+        &socket,
+        &args,
+        &[("AGENTDOCKER_AGENT_ID", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
     );
+    assert!(agent.success(), "{}", agent.stderr);
     let requests = worker.join().unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        newer.id.as_str()
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(&format!("Bringing back codex ({},", newer.id.short())));
-    assert!(stderr.contains("agentdocker attach codex"));
-    assert_eq!(requests[1]["op"], "resume_session");
-    assert_eq!(requests[1]["agent"], newer.id.as_str());
-    let cmd = requests[1]["spec"]["command"].as_array().unwrap();
-    assert!(cmd.iter().any(|w| w == new_uuid));
-    assert!(cmd.iter().any(|w| w == "approval_policy=\"never\""));
-    assert!(
-        cmd.iter()
-            .any(|w| w == "sandbox_mode=\"danger-full-access\"")
-    );
+    for (output, request, full) in [(&human, &requests[1], true), (&agent, &requests[3], false)] {
+        assert_eq!(output.stdout.trim(), newer.id.as_str());
+        assert!(
+            output
+                .stderr
+                .contains(&format!("Bringing back codex ({},", newer.id.short()))
+        );
+        assert!(output.stderr.contains("agentdocker attach codex"));
+        assert_eq!(
+            output.stderr.contains("The bypass option was omitted."),
+            !full
+        );
+        assert_eq!(request["op"], "resume_session");
+        assert_eq!(request["agent"], newer.id.as_str());
+        let cmd = request["spec"]["command"].as_array().unwrap();
+        assert!(cmd.iter().any(|w| w == new_uuid));
+        for setting in [
+            "approval_policy=\"never\"",
+            "sandbox_mode=\"danger-full-access\"",
+        ] {
+            assert_eq!(cmd.iter().any(|w| w == setting), full, "{cmd:?}");
+        }
+    }
 
     // 2. Antigravity detached reconnect resumes /clear conversation, preserves recorded program,
     //    leaves spec.allow_agentdocker_tools false (so daemon carries it only for the person),

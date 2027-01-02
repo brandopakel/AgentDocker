@@ -3100,6 +3100,9 @@ impl App {
         if let Some(team) = team_chip(agent, c) {
             body = body.push(row![team].align_y(Center));
         }
+        if let Some(detail) = agent.spec.access_detail() {
+            body = body.push(small(detail, c));
+        }
         if let Some(model) = model_and_effort(agent) {
             body = body.push(small(model, c));
         }

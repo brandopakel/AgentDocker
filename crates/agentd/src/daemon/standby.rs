@@ -522,6 +522,7 @@ impl State {
                 && current.spec.command.is_empty()
             {
                 current.spec.command = command;
+                current.spec.record_access();
                 changed = true;
             }
             if grant.allow_agentdocker_tools

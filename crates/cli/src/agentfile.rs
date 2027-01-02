@@ -599,6 +599,7 @@ impl Agentfile {
                     restart: entry.restart_policy(),
                     depends_on: entry.depends_on.clone(),
                     allow_agentdocker_tools: entry.allow_agentdocker_tools,
+                    full_access: false,
                 };
                 let notes = launch::apply(&mut spec, &entry, host)
                     .with_context(|| format!("agent `{name}`"))?;

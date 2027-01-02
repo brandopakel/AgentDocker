@@ -4,6 +4,7 @@
 //! clocks. Callers pass `now` explicitly so the state machines are trivially
 //! testable and deterministic.
 
+pub mod access;
 pub mod agent;
 pub mod agentfile;
 pub mod board;

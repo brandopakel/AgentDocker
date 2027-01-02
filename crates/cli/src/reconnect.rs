@@ -307,8 +307,9 @@ async fn reconnect_on(
     match record.spec.runtime.as_str() {
         "claude-code" => {
             let program = resolve_claude_program(&record.spec, options.claude);
-            let plan = plan_claude_reconnect(&record, &session, &program, &me)
+            let mut plan = plan_claude_reconnect(&record, &session, &program, &me)
                 .context("cannot reconstruct the Claude session launch")?;
+            omit_agent_bypass(&mut plan.spec);
             announce();
             if plan.used_defaults {
                 eprintln!(
@@ -337,8 +338,11 @@ async fn reconnect_on(
         "codex" => {
             let native_required = mode == ReconnectMode::ForegroundNative;
             let program = resolve_codex_program(&record.spec, options.codex, native_required)?;
-            let plan = plan_codex_reconnect(&record, &session, &program, &me)
+            let mut plan = plan_codex_reconnect(&record, &session, &program, &me)
                 .context("cannot reconstruct the Codex session launch")?;
+            if !native_required {
+                omit_agent_bypass(&mut plan.spec);
+            }
             announce();
             if plan.used_defaults {
                 eprintln!(
@@ -396,8 +400,18 @@ async fn reconnect_on(
         }
         "antigravity" => {
             let program = resolve_antigravity_program(&record.spec, options.agy)?;
-            let plan = plan_antigravity_reconnect(&record, &session, &program, &me)
+            let mut plan = plan_antigravity_reconnect(&record, &session, &program, &me)
                 .context("cannot reconstruct the Antigravity CLI session launch")?;
+            if omit_agent_bypass(&mut plan.spec) {
+                // The foreground path execs agy with the unwrapped argv.
+                let sep = plan
+                    .spec
+                    .command
+                    .iter()
+                    .position(|arg| arg == "--")
+                    .context("missing Antigravity argument separator")?;
+                plan.agy_arguments = plan.spec.command[sep + 1..].to_vec();
+            }
             announce();
             if plan.used_defaults {
                 eprintln!(
@@ -441,6 +455,19 @@ async fn reconnect_on(
             }
         },
     }
+}
+
+fn omit_agent_bypass(spec: &mut agentdocker_core::AgentSpec) -> bool {
+    if (std::env::var_os("AGENTDOCKER_AGENT_ID").is_some_and(|id| !id.is_empty())
+        || crate::sender::ensure_person_offline(None).is_err())
+        && spec.omit_reconnect_bypass()
+    {
+        eprintln!(
+            "Only a person can bring back this session with full access. The bypass option was omitted."
+        );
+        return true;
+    }
+    false
 }
 
 fn notice_tool_approval(name: &str) {

@@ -745,6 +745,7 @@ impl State {
             agentdocker_core::agent::LAUNCHED_BY_LABEL.to_owned(),
             by.clone(),
         );
+        record.spec.record_access();
         let event = Event::new(
             EventKind::AgentLaunchedBy {
                 agent: id.clone(),
@@ -1643,6 +1644,7 @@ mod tests {
                     spec: AgentSpec {
                         name: name.into(),
                         runtime: "claude-code".into(),
+                        command: vec!["claude".into(), "--dangerously-skip-permissions".into()],
                         workdir: Some(tmp.path().to_owned()),
                         ..AgentSpec::default()
                     },
@@ -1685,6 +1687,7 @@ mod tests {
                 .write_starter(&person.id, pid, birth, Starter::Person, now)
                 .unwrap();
             assert!(marked.launched_by_person());
+            assert!(marked.spec.started_with_full_access());
             for again in [Starter::Person, Starter::Agent, Starter::Unknown] {
                 assert!(
                     state
@@ -1698,6 +1701,7 @@ mod tests {
                 .write_starter(&agents.id, pid, birth, Starter::Agent, now)
                 .unwrap();
             assert_eq!(label(&marked).as_deref(), Some("agent"));
+            assert!(!marked.spec.full_access);
             assert!(!marked.persons());
             assert!(
                 state

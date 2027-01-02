@@ -135,6 +135,7 @@ fn agent_column(header: &str) -> Column {
         "AGENT ID" => Column::identity(header),
         "NAME" => Column::always(header).cut_to(8),
         "STATUS" => Column::always(header).cut_to(12),
+        "ACCESS" => Column::always(header),
         "INPUT" | "DOING" => Column::always(header).cut_to(10),
         "PROJECT" => Column::optional(header, 1),
         "TOKENS 24H" => Column::optional(header, 2),
@@ -646,7 +647,7 @@ AD-4   done                  3d        Ship it                          reviewer
         }
     }
 
-    const PS: [&str; 13] = [
+    const PS: [&str; 14] = [
         "AGENT ID",
         "NAME",
         "PROJECT",
@@ -654,6 +655,7 @@ AD-4   done                  3d        Ship it                          reviewer
         "HEAD",
         "RUNTIME",
         "MODEL",
+        "ACCESS",
         "STATUS",
         "INPUT",
         "DOING",
@@ -672,6 +674,7 @@ AD-4   done                  3d        Ship it                          reviewer
                 "fcfd61e",
                 "claude-code",
                 "-",
+                "full",
                 "running",
                 "Receiving",
                 "editing src/api/router.rs",
@@ -687,6 +690,7 @@ AD-4   done                  3d        Ship it                          reviewer
                 "fcfd61e",
                 "codex",
                 "-",
+                "",
                 "exited (2)",
                 "Can't receive messages",
                 "-",
@@ -702,6 +706,7 @@ AD-4   done                  3d        Ship it                          reviewer
                 "-",
                 "claude-code",
                 "-",
+                "",
                 "unadopted",
                 "Not connected",
                 "-",
@@ -724,10 +729,10 @@ AD-4   done                  3d        Ship it                          reviewer
         assert_eq!(
             plain,
             "\
-AGENT ID       NAME       PROJECT   BRANCH   HEAD      RUNTIME       MODEL   STATUS       INPUT                    DOING                       TOKENS 24H   PID    CREATED
-aaaaaaaaaaaa   writer     app       main     fcfd61e   claude-code   -       running      Receiving                editing src/api/router.rs   15.4K        4242   2m ago
-bbbbbbbbbbbb   reviewer   app       main     fcfd61e   codex         -       exited (2)   Can't receive messages   -                           -            -      3h ago
--              claude     app       -        -         claude-code   -       unadopted    Not connected            -                           -            5151   1m ago
+AGENT ID       NAME       PROJECT   BRANCH   HEAD      RUNTIME       MODEL   ACCESS   STATUS       INPUT                    DOING                       TOKENS 24H   PID    CREATED
+aaaaaaaaaaaa   writer     app       main     fcfd61e   claude-code   -       full     running      Receiving                editing src/api/router.rs   15.4K        4242   2m ago
+bbbbbbbbbbbb   reviewer   app       main     fcfd61e   codex         -                exited (2)   Can't receive messages   -                           -            -      3h ago
+-              claude     app       -        -         claude-code   -                unadopted    Not connected            -                           -            5151   1m ago
 "
         );
         let said = agents(&PS, ps_rows(), &tones, 2, &[], caps(Some(200), true));
@@ -753,13 +758,13 @@ bbbbbbbbbbbb   reviewer   app       main     fcfd61e   codex         -       exi
             "{eighty}"
         );
         assert!(
-            eighty.starts_with("AGENT ID       NAME       STATUS       INPUT"),
+            eighty.starts_with("AGENT ID       NAME       ACCESS   STATUS       INPUT"),
             "{eighty}"
         );
         for line in eighty.lines().take(4) {
             assert!(text::width(line) <= 80, "{line:?}");
         }
-        let wider = agents(&PS, ps_rows(), &tones, 2, &[], caps(Some(110), false));
+        let wider = agents(&PS, ps_rows(), &tones, 2, &[], caps(Some(119), false));
         assert!(
             wider.contains("PROJECT"),
             "the project is the last to go: {wider}"
@@ -785,6 +790,7 @@ bbbbbbbbbbbb   reviewer   app       main     fcfd61e   codex         -       exi
                 "-",
                 "claude-code",
                 "-",
+                "",
                 "unadopted",
                 "Not connected",
                 "-",
