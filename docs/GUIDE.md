@@ -2662,8 +2662,20 @@ Current behaviour that the sections above do not already state, by area.
 - The app forgets the note it keeps about a failed answer once the question
   it belonged to is gone.
 
-- The dock icon counts the questions waiting on you, across projects, and
+- The Dock icon counts the questions waiting on you, across projects, and
   Command/Ctrl+N opens Launch agent.
+
+- On macOS, **AgentDocker's dock** sits at the top centre of the chosen screen
+  (under the notch where present) while the app runs and replaces the menu-bar
+  item. At rest it shows a quiet pill of active session avatars; hovering or
+  opening a waiting request reveals each session's standing badge, a session
+  list, and anchored cards where you can answer questions in place, copy a held
+  message's fix command, open the session, or pause every project with live
+  agents (sending the reason *Paused by the person, from the dock*). Focus it
+  from the keyboard with **Window → Focus dock** or **Jump to… → Focus dock**.
+  Switching it off in Settings → **AgentDocker's dock** restores the menu-bar
+  item unchanged. Screen sharing and recording show the dock and its cards;
+  switch it off before sharing your screen if you want it out of view.
 
 - **Back and Forward** are the two arrows beside the mark at the top of the
   sidebar, and Command/Ctrl+[ and Command/Ctrl+] (or the mouse's side

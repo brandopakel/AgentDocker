@@ -7,11 +7,11 @@
 //!
 //! The marks are the vendors' trademarks, shown only to say which tool a
 //! session is. They come from the svgl.app library of official logos
-//! (`claude-ai-icon`, `openai`/`openai_dark`, `gemini`, `copilot`/
-//! `copilot_dark`, `cursor_light`/`cursor_dark`, `windsurf-light`/
+//! (`claude-ai-icon`, `openai`/`openai_dark`, `gemini`, `antigravity`,
+//! `copilot`/`copilot_dark`, `cursor_light`/`cursor_dark`, `windsurf-light`/
 //! `windsurf-dark`, `vscode`, `opencode`/`opencode-dark`; OpenCode's
 //! background square removed), rasterised once to 96-pixel transparent
-//! PNGs with resvg and embedded, the way the cube mark is: the build has no
+//! PNGs and embedded, the way the cube mark is: the build has no
 //! SVG renderer, and one small decode per mark is all they cost. Marks
 //! drawn in one colour come in a light and a dark variant.
 use iced::widget::image::Handle;
@@ -21,6 +21,7 @@ pub enum Logo {
     Claude,
     OpenAi,
     Gemini,
+    Antigravity,
     Copilot,
     Cursor,
     Windsurf,
@@ -29,16 +30,26 @@ pub enum Logo {
 }
 
 impl Logo {
-    const ALL: [Logo; 8] = [
+    const ALL: [Logo; 9] = [
         Logo::Claude,
         Logo::OpenAi,
         Logo::Gemini,
+        Logo::Antigravity,
         Logo::Copilot,
         Logo::Cursor,
         Logo::Windsurf,
         Logo::VsCode,
         Logo::OpenCode,
     ];
+
+    /// The mark of a model maker from core's model-maker table.
+    pub fn for_maker(maker: agentdocker_core::model_maker::ModelMaker) -> Self {
+        match maker {
+            agentdocker_core::model_maker::ModelMaker::Anthropic => Logo::Claude,
+            agentdocker_core::model_maker::ModelMaker::OpenAi => Logo::OpenAi,
+            agentdocker_core::model_maker::ModelMaker::Google => Logo::Gemini,
+        }
+    }
 
     /// The mark of a runtime by its registry name (`claude-code`, `codex`,
     /// …), falling back to its vendor for a runtime this list does not name.
@@ -47,6 +58,7 @@ impl Logo {
             "claude-code" | "claude-desktop" | "claude-browser" => Some(Logo::Claude),
             "codex" | "codex-desktop" | "chatgpt" | "chatgpt-browser" => Some(Logo::OpenAi),
             "gemini-cli" => Some(Logo::Gemini),
+            "antigravity" => Some(Logo::Antigravity),
             "copilot" => Some(Logo::Copilot),
             "cursor" => Some(Logo::Cursor),
             "windsurf" => Some(Logo::Windsurf),
@@ -63,6 +75,7 @@ impl Logo {
             "anthropic" | "claude" => Some(Logo::Claude),
             "openai" => Some(Logo::OpenAi),
             "google" | "gemini" => Some(Logo::Gemini),
+            "antigravity" => Some(Logo::Antigravity),
             "github" => Some(Logo::Copilot),
             "cursor" => Some(Logo::Cursor),
             "codeium" | "windsurf" => Some(Logo::Windsurf),
@@ -71,23 +84,15 @@ impl Logo {
         }
     }
 
-    /// The mark of a model by its name: `claude-…`, `gpt-…`, `o3`, `gemini-…`.
+    /// The mark of a model by its name, from core's exact family table.
     pub fn for_model(model: &str) -> Option<Logo> {
-        let model = model.to_ascii_lowercase();
-        let model = model.rsplit('/').next().unwrap_or(&model);
-        if model.starts_with("claude") {
-            Some(Logo::Claude)
-        } else if model.starts_with("gpt")
-            || model.starts_with("codex")
-            || model.starts_with("chatgpt")
-            || (model.starts_with('o') && model[1..].starts_with(|ch: char| ch.is_ascii_digit()))
-        {
-            Some(Logo::OpenAi)
-        } else if model.starts_with("gemini") {
-            Some(Logo::Gemini)
-        } else {
-            None
-        }
+        agentdocker_core::model_maker::model_maker(model).map(Logo::for_maker)
+    }
+
+    /// Raw embedded 96x96 PNG bytes for native platform renderers.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn png_bytes(self, dark: bool) -> &'static [u8] {
+        self.bytes(dark)
     }
 
     fn bytes(self, dark: bool) -> &'static [u8] {
@@ -96,6 +101,7 @@ impl Logo {
             (Logo::OpenAi, false) => include_bytes!("../logos/openai-light.png"),
             (Logo::OpenAi, true) => include_bytes!("../logos/openai-dark.png"),
             (Logo::Gemini, _) => include_bytes!("../logos/gemini.png"),
+            (Logo::Antigravity, _) => include_bytes!("../logos/antigravity.png"),
             (Logo::Copilot, false) => include_bytes!("../logos/copilot-light.png"),
             (Logo::Copilot, true) => include_bytes!("../logos/copilot-dark.png"),
             (Logo::Cursor, false) => include_bytes!("../logos/cursor-light.png"),
@@ -168,6 +174,7 @@ mod tests {
         assert_eq!(Logo::for_runtime("codex"), Some(Logo::OpenAi));
         assert_eq!(Logo::for_runtime("chatgpt-browser"), Some(Logo::OpenAi));
         assert_eq!(Logo::for_runtime("gemini-cli"), Some(Logo::Gemini));
+        assert_eq!(Logo::for_runtime("antigravity"), Some(Logo::Antigravity));
         assert_eq!(Logo::for_runtime("copilot"), Some(Logo::Copilot));
         assert_eq!(Logo::for_runtime("opencode"), Some(Logo::OpenCode));
         // No mark for these: the monogram stays.

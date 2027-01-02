@@ -6,6 +6,7 @@
 //! runtimes on this machine, the journal, leases, and appearance.
 
 mod accessibility;
+mod agent_dock;
 mod app;
 mod catalog;
 mod client;
@@ -59,6 +60,8 @@ fn main() -> iced::Result {
     let mut smoke_deadline = None;
     let mut smoke_scenario = None;
     let mut notification_open = None;
+    let mut background = false;
+    let mut dock_test_mode = agent_dock::model::DockTestMode::Off;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--version" | "-V") => {
@@ -162,9 +165,38 @@ fn main() -> iced::Result {
                         .unwrap_or_else(|| usage_error("--smoke-deadline requires 1-600 seconds")),
                 );
             }
+            Some("--background") => {
+                background = true;
+            }
+            Some("--test-dock") => {
+                if std::env::var_os("AGENTDOCKER_HOME").is_none() {
+                    usage_error("--test-dock requires an explicit AGENTDOCKER_HOME fixture");
+                }
+                dock_test_mode = agent_dock::model::DockTestMode::Beneath;
+            }
+            Some("--test-dock-float") => {
+                if std::env::var_os("AGENTDOCKER_HOME").is_none() {
+                    usage_error("--test-dock-float requires an explicit AGENTDOCKER_HOME fixture");
+                }
+                dock_test_mode = agent_dock::model::DockTestMode::Floating;
+            }
+            Some("--audit-dock-a11y") => {
+                if std::env::var_os("AGENTDOCKER_HOME").is_none() {
+                    usage_error("--audit-dock-a11y requires an explicit AGENTDOCKER_HOME fixture");
+                }
+                let out = args
+                    .next()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| usage_error("--audit-dock-a11y requires an output path"));
+                if let Err(err) = agent_dock::run_accessibility_audit(&out) {
+                    eprintln!("{err:#}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             Some("--help" | "-h") => {
                 println!(
-                    "agentdocker-ui [--version] [--notify TITLE BODY] [--notify-json JSON] [--notification-status] [--open-notification JSON] \
+                    "agentdocker-ui [--version] [--background] [--notify TITLE BODY] [--notify-json JSON] [--notification-status] [--open-notification JSON] \
                      [--smoke-test OUTPUT --expect-pid PID --smoke-deadline SECONDS --smoke-scenario JSON]"
                 );
                 return Ok(());
@@ -203,6 +235,7 @@ fn main() -> iced::Result {
             "notification belongs to another daemon; use its AGENTDOCKER_HOME and AGENTDOCKER_SOCKET",
         );
     }
+    let start_background = background && notification_open.is_none();
     let initial = notification_open.map_or(
         notification_route::Activation::Focus,
         notification_route::Activation::Open,
@@ -225,7 +258,12 @@ fn main() -> iced::Result {
     let desktop = iced::application(
         move || {
             let (app, task) = app::App::boot();
-            (app.with_smoke(smoke.clone()), task)
+            (
+                app.with_smoke(smoke.clone())
+                    .with_background(start_background)
+                    .with_dock_test_mode(dock_test_mode),
+                task,
+            )
         },
         app::App::update,
         app::App::view,

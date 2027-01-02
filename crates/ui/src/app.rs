@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 mod activity_meter;
+mod agent_dock;
 mod alerts;
 mod board;
 mod card_keys;
@@ -17,7 +18,7 @@ mod icons;
 #[cfg(test)]
 mod interaction;
 mod link;
-mod logos;
+pub(crate) mod logos;
 mod menu;
 mod messages;
 mod motion;
@@ -781,6 +782,23 @@ impl App {
         self
     }
 
+    /// Start with the main window hidden when AgentDocker's dock or the
+    /// menu-bar item keeps the app alive without an open window.
+    pub fn with_background(mut self, background: bool) -> Self {
+        if background && self.keeps_running_when_closed() {
+            self.shell.hidden = true;
+            self.shell.unfocused = true;
+        }
+        self
+    }
+
+    /// Label the dock as test data (and keep it beneath normal windows unless
+    /// floating verification is requested). Used only for isolated fixtures.
+    pub fn with_dock_test_mode(mut self, mode: crate::agent_dock::model::DockTestMode) -> Self {
+        self.shell.dock_ui.test_mode = mode;
+        self
+    }
+
     pub fn new() -> Self {
         // Clean up temporary copies of project files opened more than 24h ago.
         agentdocker_host::dirs::clean_app_temp_files(
@@ -1456,6 +1474,8 @@ impl App {
         match result {
             Ok(readiness) => {
                 control.error = None;
+                self.shell.dock_ui.pause_pending.remove(&request.project);
+                self.shell.dock_ui.pause_errors.remove(&request.project);
                 if request.action == PauseAction::Pause {
                     control.draft = None;
                 }
@@ -1467,7 +1487,14 @@ impl App {
                 }
                 self.send(Cmd::Pauses);
             }
-            Err(error) => control.error = Some(error),
+            Err(error) => {
+                self.shell.dock_ui.pause_pending.remove(&request.project);
+                self.shell
+                    .dock_ui
+                    .pause_errors
+                    .insert(request.project.clone(), error.clone());
+                control.error = Some(error);
+            }
         }
     }
 
@@ -2676,9 +2703,36 @@ impl App {
             EventKind::InboxAcknowledged { .. } | EventKind::MessagesCaughtUp { .. } => {
                 self.send(Cmd::Activity)
             }
-            EventKind::AgentActivityReported { .. }
-            | EventKind::AgentJudgedNeedsYou { .. }
-            | EventKind::AgentJudgmentCleared { .. } => {
+            EventKind::AgentActivityReported { agent, observation } => {
+                // Routine Working heartbeats for an agent already known to be
+                // live and Working do not change standing or dock state; keep
+                // its timestamp current in place instead of triggering two
+                // daemon refreshes and extra software-renderer repaints.
+                let same_working = observation.activity
+                    == agentdocker_core::ReportedActivity::Working
+                    && observation.reason.is_none()
+                    && observation.detail.is_none()
+                    && matches!(
+                        self.activity.get(agent.as_str()),
+                        Some(Activity::Working { .. })
+                    )
+                    && self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == *agent && a.status.is_live());
+                if same_working {
+                    self.activity.insert(
+                        agent.to_string(),
+                        Activity::Working {
+                            since: observation.observed_at,
+                        },
+                    );
+                } else {
+                    self.send(Cmd::Agents);
+                    self.send(Cmd::Activity);
+                }
+            }
+            EventKind::AgentJudgedNeedsYou { .. } | EventKind::AgentJudgmentCleared { .. } => {
                 self.send(Cmd::Agents);
                 self.send(Cmd::Activity);
             }
@@ -9999,5 +10053,78 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert_eq!(omitted, "Paused · 2 sessions have not been told.");
+    }
+
+    #[test]
+    fn routine_working_heartbeat_refreshes_in_place_without_daemon_roundtrip() {
+        let (tx_cmd, commands) = queue::channel();
+        let (messages, results) = sync_channel(MESSAGE_CAPACITY);
+        let mut app = App::bare(tx_cmd, results);
+        let worker = record("worker-1", "codex", Some(100));
+        let id = worker.id.clone();
+        let id_str = id.to_string();
+        let t0 = Utc::now() - chrono::Duration::seconds(30);
+        let t1 = Utc::now();
+        app.agents.push(worker);
+        app.activity
+            .insert(id_str.clone(), Activity::Working { since: t0 });
+        for _ in commands.try_iter() {}
+
+        // Routine Working heartbeat while already live & Working: updates
+        // timestamp in place without queueing Cmd::Agents or Cmd::Activity.
+        messages
+            .send(Msg::Event(Box::new(agentdocker_core::Event {
+                seq: 1,
+                at: t1,
+                kind: EventKind::AgentActivityReported {
+                    agent: id.clone(),
+                    observation: agentdocker_core::ActivityObservation {
+                        activity: agentdocker_core::ReportedActivity::Working,
+                        observed_at: t1,
+                        reason: None,
+                        detail: None,
+                        source: None,
+                        evidence: None,
+                        tool: None,
+                        turn_end: None,
+                    },
+                },
+            })))
+            .unwrap();
+        app.drain();
+        assert_eq!(
+            app.activity.get(&id_str),
+            Some(&Activity::Working { since: t1 })
+        );
+        assert!(
+            commands.try_iter().next().is_none(),
+            "routine Working heartbeat should not trigger redundant refreshes"
+        );
+
+        // Transition to Waiting(Permission) must still refresh immediately.
+        let t2 = Utc::now();
+        messages
+            .send(Msg::Event(Box::new(agentdocker_core::Event {
+                seq: 2,
+                at: t2,
+                kind: EventKind::AgentActivityReported {
+                    agent: id,
+                    observation: agentdocker_core::ActivityObservation {
+                        activity: agentdocker_core::ReportedActivity::Waiting,
+                        observed_at: t2,
+                        reason: Some(agentdocker_core::WaitReason::Permission),
+                        detail: Some("Bash: git status".into()),
+                        source: None,
+                        evidence: None,
+                        tool: None,
+                        turn_end: None,
+                    },
+                },
+            })))
+            .unwrap();
+        app.drain();
+        let queued: Vec<_> = commands.try_iter().collect();
+        assert!(queued.iter().any(|c| matches!(c, Cmd::Agents)));
+        assert!(queued.iter().any(|c| matches!(c, Cmd::Activity)));
     }
 }

@@ -38,6 +38,7 @@ pub mod link;
 pub mod memory;
 pub mod message;
 pub mod model_choice;
+pub mod model_maker;
 pub mod notification;
 pub mod paths;
 pub mod permissions;

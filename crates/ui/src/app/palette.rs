@@ -910,6 +910,16 @@ impl App {
                 ));
             }
         }
+        if self.dock_wanted() {
+            items.push(action(
+                "focus-dock",
+                "Focus dock",
+                "Move keyboard focus to AgentDocker’s dock".to_owned(),
+                Icon::Sessions,
+                Hint::None,
+                Run::send(Message::FocusDock, None),
+            ));
+        }
         items.push(action(
             "add-project",
             "Add project…",
