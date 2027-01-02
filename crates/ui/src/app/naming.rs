@@ -28,6 +28,16 @@ use agentdocker_core::AgentRecord;
 
 use super::agent_tool_label;
 
+// A tool default like "agy-2" is already the short, addressable name.
+fn needs_word(agent: &AgentRecord) -> bool {
+    agent.name_is_generated()
+        && !agent
+            .spec
+            .labels
+            .get(agentdocker_core::agent::NAME_LABEL)
+            .is_some_and(|kind| kind == agentdocker_core::agent::TOOL_NAME)
+}
+
 /// How much of an id tells two sessions with one word apart.
 const TIE_CHARS: usize = 4;
 
@@ -87,7 +97,7 @@ impl<'a> Naming<'a> {
 
     /// The name a person reads for a record.
     pub fn display(&self, agent: &AgentRecord) -> String {
-        if !agent.name_is_generated() {
+        if !needs_word(agent) {
             return agent.spec.name.clone();
         }
         let tool = agent_tool_label(agent);
@@ -120,7 +130,7 @@ impl<'a> Naming<'a> {
             .agents
             .iter()
             .filter(|a| {
-                a.name_is_generated()
+                needs_word(a)
                     && a.spec.runtime == agent.spec.runtime
                     && a.project.as_ref().map(|p| p.id()) == project
             })
@@ -227,6 +237,20 @@ mod tests {
             source: agentdocker_core::ProjectSource::Directory,
         });
         record
+    }
+
+    #[test]
+    fn the_tool_default_is_the_same_in_the_app_and_at_the_terminal() {
+        let mut session = record("ignored", "antigravity", "123", "project");
+        agentdocker_core::agent::LaunchName::for_start("antigravity", None, None)
+            .apply(&mut session.spec);
+        session.spec.name = "agy-2".into();
+        let sessions = [session];
+        let aliases = BTreeMap::new();
+        assert_eq!(
+            Naming::new(&sessions, &aliases).display(&sessions[0]),
+            "agy-2"
+        );
     }
 
     fn on(record: &mut AgentRecord, branch: &str) {

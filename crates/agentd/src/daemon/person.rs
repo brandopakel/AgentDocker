@@ -2448,6 +2448,7 @@ mod tests {
                 role: "reviewer".into(),
                 replace: Vec::new(),
             }),
+            name: None,
             standby_secs: None,
             command: None,
             allow_agentdocker_tools: false,

@@ -3302,6 +3302,7 @@ impl Daemon {
                 pid,
                 born,
                 role,
+                name,
                 standby_secs,
                 command,
                 allow_agentdocker_tools,
@@ -3320,6 +3321,7 @@ impl Daemon {
                     pid,
                     born,
                     role,
+                    name,
                     standby_secs,
                     command,
                     allow_agentdocker_tools,
@@ -5801,13 +5803,17 @@ impl State {
                 format!("an agent named `{name}` is already live; pick another name"),
             );
         }
-        record.spec.name = name.clone();
-        // Marked chosen, not merely unlabelled: a name spelled like the
-        // adapter's own (`codex-<pid>`) must not be inferred generated again.
-        record.spec.labels.insert(
-            agentdocker_core::agent::NAME_LABEL.to_owned(),
-            agentdocker_core::agent::CHOSEN_NAME.to_owned(),
-        );
+        agentdocker_core::agent::LaunchName {
+            base: name,
+            generated: false,
+        }
+        .apply(&mut record.spec);
+        self.record_rename(record, now)
+    }
+
+    fn record_rename(&mut self, record: AgentRecord, now: DateTime<Utc>) -> Response {
+        let id = record.id.clone();
+        let name = record.spec.name.clone();
         let event = agentdocker_core::Event::new(
             EventKind::AgentRenamed {
                 agent: id.clone(),
@@ -6537,7 +6543,7 @@ impl State {
                 record.process_group = None;
                 record.session = None;
                 record.terminal = None;
-                self.free_name(&mut record);
+                self.free_name(&mut record, &[]);
                 record.status = AgentStatus::Running;
                 record.begin_run();
                 // A contact says nothing of the model the conversation was
@@ -6674,7 +6680,7 @@ impl State {
             return Some(refusal);
         }
         if !record.status.is_live() {
-            self.free_name(&mut record);
+            self.free_name(&mut record, &[]);
         }
         record.pid = Some(pid);
         record.process_started_at = Some(born);
@@ -6710,30 +6716,30 @@ impl State {
         Some(Response::Agent { agent: record })
     }
 
-    /// Give `record` a name no other live agent holds: its own, or one made
-    /// from its id when another took it while it was ended.
-    fn free_name(&self, record: &mut AgentRecord) {
-        let id = record.id.clone();
+    /// Keep the requested spelling unless another live record holds it.
+    /// During a fold the temporary registration goes away in this same write.
+    fn free_name(&self, record: &mut AgentRecord, retiring: &[AgentId]) {
         let taken = |name: &str| {
-            self.registry
-                .live()
-                .any(|a| a.id != id && a.spec.name == name)
+            self.registry.live().any(|other| {
+                other.id != record.id && other.spec.name == name && !retiring.contains(&other.id)
+            })
         };
-        if !taken(&record.spec.name) {
-            return;
+        if taken(&record.spec.name) {
+            use agentdocker_core::agent::{
+                CHOSEN_NAME, GENERATED_NAME, NAME_LABEL, available_name,
+            };
+            let kind = if record.name_is_generated() {
+                GENERATED_NAME
+            } else {
+                CHOSEN_NAME
+            };
+            record.spec.name = available_name(&record.spec.name, taken);
+            record
+                .spec
+                .labels
+                .entry(NAME_LABEL.to_owned())
+                .or_insert_with(|| kind.to_owned());
         }
-        let base = default_name(&id);
-        let mut name = base.clone();
-        let mut n = 2;
-        while taken(&name) {
-            name = format!("{base}-{n}");
-            n += 1;
-        }
-        record.spec.name = name;
-        record.spec.labels.insert(
-            agentdocker_core::agent::NAME_LABEL.to_owned(),
-            agentdocker_core::agent::GENERATED_NAME.to_owned(),
-        );
     }
 
     fn touch(&mut self, id: &AgentId) {
@@ -7736,6 +7742,9 @@ impl State {
             );
             readiness.observe(issue);
         }
+        if let Destination::Agent(id) = &envelope.to {
+            readiness.recipient_name = self.registry.get(id).map(|agent| agent.spec.name.clone());
+        }
         Response::Sent {
             message: envelope.id,
             subscribers,
@@ -8207,6 +8216,22 @@ impl State {
                 return refusal;
             }
         }
+        // Only guided registrations and card starts request numbering.
+        // Explicit run names (including Agentfile keys) still get NameTaken.
+        use agentdocker_core::agent::{CHOSEN_NAME, NAME_LABEL, TOOL_NAME};
+        let label = record.spec.labels.get(NAME_LABEL).map(String::as_str);
+        if matches!(label, Some(TOOL_NAME)) || (!record.managed && label == Some(CHOSEN_NAME)) {
+            let requested = record.spec.name.clone();
+            self.free_name(&mut record, &[]);
+            // Run policy is keyed by name. A numbered card launcher must
+            // pass it under the final name too, before insertion and spawn.
+            if record.managed
+                && record.spec.name != requested
+                && let Some(refusal) = self.run_refusal(&record)
+            {
+                return refusal;
+            }
+        }
         if let Err(err) = self.registry.insert(record.clone()) {
             return registry_error(err);
         }
@@ -8508,6 +8533,21 @@ impl State {
         }
         let now = Utc::now();
         let mut canonical = prior.clone();
+        // A session learned late can fold a named launcher onto an older
+        // generated record. A name chosen on the earlier record wins.
+        if prior.name_is_generated()
+            && fresh
+                .spec
+                .labels
+                .get(agentdocker_core::agent::NAME_LABEL)
+                .is_some_and(|kind| kind == agentdocker_core::agent::CHOSEN_NAME)
+        {
+            agentdocker_core::agent::LaunchName {
+                base: fresh.spec.name.clone(),
+                generated: false,
+            }
+            .apply(&mut canonical.spec);
+        }
         canonical.pid = Some(pid);
         canonical.process_started_at = fresh.process_started_at;
         canonical.process_group = fresh.process_group;
@@ -8576,7 +8616,10 @@ impl State {
             .collect();
         for record in &folded {
             for (key, value) in &record.spec.labels {
-                if key == agentdocker_core::agent::ROLE_LABEL {
+                if matches!(
+                    key.as_str(),
+                    agentdocker_core::agent::ROLE_LABEL | agentdocker_core::agent::NAME_LABEL
+                ) {
                     continue;
                 }
                 canonical
@@ -8663,6 +8706,8 @@ impl State {
         now: chrono::DateTime<Utc>,
         clear_controller_pins: &[AgentId],
     ) -> Result<AgentRecord, String> {
+        let mut canonical = canonical;
+        self.free_name(&mut canonical, retired);
         let kept = canonical.id.clone();
         let plan = self
             .store

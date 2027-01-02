@@ -89,6 +89,12 @@ fn ps_at_a_terminal_is_for_a_person() {
     assert!(text.contains("\u{1b}[32mrunning\u{1b}[0m"), "{text:?}");
     assert!(text.starts_with("\u{1b}[1mAGENT ID\u{1b}[0m"), "{text:?}");
     let plain = strip(&text);
+    assert_eq!(
+        plain
+            .matches("Use a NAME, an AGENT ID or the start of an ID in any command.")
+            .count(),
+        1
+    );
     assert!(plain.contains("\naaaaaaaaaaaa   writer "), "{plain}");
     assert!(plain.contains("\nbbbbbbbbbbbb   reviewer "), "{plain}");
     assert!(plain.contains("not shown at this width: "), "{plain}");
@@ -111,6 +117,33 @@ fn ps_at_a_terminal_is_for_a_person() {
             .ends_with("TOKENS 24H   PID    CREATED"),
         "{wide}"
     );
+}
+
+#[test]
+fn ps_marks_the_generated_name_separately_and_only_for_people() {
+    let mut answers = ps_answers(day());
+    answers[0]["agents"][1]["spec"]["name"] = json!("codex-2");
+    answers[0]["agents"][1]["spec"]["labels"]["name"] = json!("tool");
+    let args = &["ps", "--no-discover"];
+    let human = run(at_a_terminal(80), answers.clone(), args);
+    assert!(human.text().contains(
+        "codex-2 is a generated name. Rename it with: agentdocker rename codex-2 <new name>"
+    ));
+    assert!(!human.text().contains("writer is a generated name."));
+    let mut history = answers.clone();
+    history.remove(1); // -a already has the full list.
+    history[0]["agents"][1]["status"] = json!({"state": "exited", "code": 0});
+    let all = run(at_a_terminal(80), history, &["ps", "-a", "--no-discover"]);
+    assert!(
+        all.text().contains("codex-2 is a generated name."),
+        "{}",
+        all.text()
+    );
+    assert!(!all.text().contains("agentdocker rename codex-2"));
+    let plain = capture(answers, args);
+    assert!(plain.text().contains("codex-2"));
+    assert!(!plain.text().contains("generated name"));
+    assert!(!plain.text().contains("Use a NAME"));
 }
 
 /// At a terminal, `--format plain` is what a pipe gets, byte for byte;
@@ -543,7 +576,7 @@ fn a_terminal_of_no_width_is_the_narrowest() {
     let text = strip(&said.text());
     // Too narrow for the table: a block an agent, nothing left out.
     assert!(text.starts_with("aaaaaaaaaaaa\n  NAME"), "{text}");
-    assert!(!text.contains("AGENT ID"), "{text}");
+    assert!(!text.contains("AGENT ID   NAME"), "{text}");
     assert!(
         text.contains("  STATUS") && text.contains("running"),
         "{text}"

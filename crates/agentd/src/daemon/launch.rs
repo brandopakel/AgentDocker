@@ -683,6 +683,7 @@ impl Daemon {
             if let Some(refused) = state.removal_refuses_record(&record) {
                 return refused;
             }
+            state.free_name(&mut record, &[]);
             let now = Utc::now();
             let mut events = Vec::with_capacity(2);
             if had_binding {
@@ -1057,6 +1058,7 @@ impl Daemon {
             {
                 return refusal;
             }
+            state.apply_launch_name(&mut record);
             let terminal = state.bind_terminal(&record, authorized.as_ref());
             let proven = terminal.or_else(|| match record.pid {
                 Some(pid)

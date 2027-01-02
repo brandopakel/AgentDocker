@@ -494,6 +494,7 @@ mod unix {
             standby_secs,
             launch_project,
             launch_role,
+            None,
             launch_command,
             allow_agentdocker_tools,
             None,
@@ -510,6 +511,7 @@ mod unix {
         standby_secs: u64,
         launch_project: Option<String>,
         launch_role: Option<agentdocker_core::LaunchRole>,
+        launch_name: Option<agentdocker_core::agent::LaunchName>,
         launch_command: Option<Vec<String>>,
         allow_agentdocker_tools: bool,
         preopened_pty: Option<Pty>,
@@ -566,6 +568,7 @@ mod unix {
 
         if standby_secs > 0
             || launch_role.is_some()
+            || launch_name.is_some()
             || launch_command.is_some()
             || allow_agentdocker_tools
         {
@@ -575,6 +578,7 @@ mod unix {
                 pid: child_pid,
                 born: child_born,
                 role: launch_role.clone(),
+                name: launch_name,
                 standby_secs: (standby_secs > 0).then_some(standby_secs),
                 command: launch_command,
                 allow_agentdocker_tools,

@@ -1169,6 +1169,15 @@ async fn card_starts_launch_the_input_adapter_and_queue_the_assignment() {
             "started by the person, by hand or by their rule"
         );
         assert_eq!(queued, 1, "the card is durably queued once");
+        assert_eq!(
+            agent.spec.name,
+            if runtime == "codex" {
+                "codex"
+            } else {
+                "claude"
+            }
+        );
+        assert!(agent.name_is_generated());
         if runtime == "codex" {
             assert_eq!(lines[..4], ["1", "", "codex-input", "--"]);
             assert_eq!(lines[4], provider.to_str().unwrap());

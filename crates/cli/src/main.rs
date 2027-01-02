@@ -6102,6 +6102,11 @@ async fn run() -> Result<()> {
                         "accepted by AgentDocker; provider receipt unconfirmed (`agentdocker delivery {message}` shows where it stands)"
                     );
                     if let Some(readiness) = recipient_readiness {
+                        if out::Caps::stdout(out::Look::default()).human
+                            && let Some(name) = &readiness.recipient_name
+                        {
+                            eprintln!("Recipient: {}", out::text::shown(name));
+                        }
                         format::send_readiness(&readiness);
                     } else {
                         eprintln!("recipient input readiness unavailable from this daemon");
@@ -7669,6 +7674,24 @@ fn print_agents(
         unread,
         caps,
     ))?;
+    if !fleet.agents.is_empty() {
+        out::print("Use a NAME, an AGENT ID or the start of an ID in any command.\n")?;
+        for agent in fleet.agents.iter().filter(|a| a.name_is_generated()) {
+            let name = out::text::shown(&agent.spec.name);
+            if agent.status.is_live() {
+                let target = gate::shell_word(&agent.spec.name)
+                    .filter(|word| !word.starts_with('-'))
+                    .unwrap_or_else(|| agent.id.to_string());
+                out::print(&format!(
+                    "{name} is a generated name. Rename it with: agentdocker rename {target} <new name>\n"
+                ))?;
+            } else {
+                // Finished sessions keep their names. A command with that
+                // name could even rename somebody else's live session.
+                out::print(&format!("{name} is a generated name.\n"))?;
+            }
+        }
+    }
     Ok(table.decisions)
 }
 

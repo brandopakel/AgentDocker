@@ -10,6 +10,9 @@ pub const MAX_DETAILS: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendReadiness {
+    /// A direct send's recipient as named when queued, even when ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_name: Option<String>,
     pub recipients: usize,
     pub needs_attention: usize,
     pub details: Vec<RecipientReadiness>,

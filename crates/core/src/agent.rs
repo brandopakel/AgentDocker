@@ -1071,11 +1071,64 @@ pub fn check_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The base name requested by a launcher. Choosing a role is a choice of
+/// name too. Only the tool fallback is marked for renaming in the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchName {
+    pub base: String,
+    pub generated: bool,
+}
+
+impl LaunchName {
+    pub fn for_start(runtime: &str, role: Option<&str>, typed: Option<&str>) -> Self {
+        let chosen = typed.or(role);
+        let tool = crate::runtime::spec(runtime)
+            .and_then(|spec| spec.clis.first().copied())
+            .unwrap_or(runtime);
+        Self {
+            base: chosen.unwrap_or(tool).to_owned(),
+            generated: chosen.is_none(),
+        }
+    }
+
+    pub fn apply(&self, spec: &mut AgentSpec) {
+        spec.name.clone_from(&self.base);
+        spec.labels.insert(
+            NAME_LABEL.into(),
+            if self.generated {
+                TOOL_NAME
+            } else {
+                CHOSEN_NAME
+            }
+            .into(),
+        );
+    }
+}
+
+/// The first free spelling of a base name. A client can suggest it, but
+/// only the daemon, holding the registry for the write, can allocate it.
+pub fn available_name(base: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+    if !taken(base) && check_name(base).is_ok() {
+        return base.to_owned();
+    }
+    for n in 2u64.. {
+        let suffix = format!("-{n}");
+        let stem: String = base.chars().take(NAME_CHARS - suffix.len()).collect();
+        let candidate = format!("{stem}{suffix}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("more live sessions than session numbers")
+}
+
 /// Label an adapter sets when it made the name up from a runtime and an
 /// identifier rather than a person choosing it.
 pub const NAME_LABEL: &str = "name";
 /// The value of [`NAME_LABEL`] for a made-up name.
 pub const GENERATED_NAME: &str = "generated";
+/// A no-role launch uses the tool's command as a readable generated name.
+pub const TOOL_NAME: &str = "tool";
 /// The value of [`NAME_LABEL`] for a name a person chose with `rename`. It
 /// overrides every inference from the name's shape: `codex-4242` chosen for
 /// the process 4242 is a chosen name, not the adapter's.
@@ -1358,7 +1411,7 @@ impl AgentRecord {
     /// record's own pid or session id, never by how the name looks.
     pub fn name_is_generated(&self) -> bool {
         match self.spec.labels.get(NAME_LABEL).map(String::as_str) {
-            Some(GENERATED_NAME) => return true,
+            Some(GENERATED_NAME | TOOL_NAME) => return true,
             Some(CHOSEN_NAME) => return false,
             _ => {}
         }
@@ -2538,6 +2591,29 @@ mod restart_tests {
             serde_json::from_str::<AgentSpec>(&json).unwrap().restart,
             RestartPolicy::Always
         );
+    }
+
+    #[test]
+    fn launch_names_distinguish_the_tool_default_from_a_choice() {
+        for (runtime, tool) in [
+            ("claude-code", "claude"),
+            ("codex", "codex"),
+            ("antigravity", "agy"),
+        ] {
+            let default = LaunchName::for_start(runtime, None, None);
+            assert_eq!(default.base, tool);
+            assert!(default.generated);
+            let role = LaunchName::for_start(runtime, Some("reviewer"), None);
+            assert_eq!(role.base, "reviewer");
+            assert!(!role.generated);
+            let given = LaunchName::for_start(runtime, Some("reviewer"), Some(tool));
+            assert_eq!(given.base, tool);
+            assert!(!given.generated);
+        }
+        let name = "界".repeat(NAME_CHARS);
+        let numbered = available_name(&name, |s| s == name || s.ends_with("-2"));
+        assert_eq!(numbered, format!("{}-3", "界".repeat(NAME_CHARS - 2)));
+        assert!(check_name(&numbered).is_ok());
     }
 
     #[test]

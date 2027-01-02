@@ -13,6 +13,7 @@
 
 use super::*;
 use agentdocker_core::HUMAN;
+use agentdocker_core::agent::LaunchName;
 use agentdocker_core::agent::{
     Standby, StandbyEnd, StandbyEnded, StandingBy, check_role, standby_change,
 };
@@ -55,10 +56,17 @@ pub(super) struct LaunchGrant {
     born: DateTime<Utc>,
     project: Option<ProjectId>,
     role: Option<LaunchRole>,
+    name: Option<LaunchName>,
     standby_secs: Option<u64>,
     command: Option<Vec<String>>,
     allow_agentdocker_tools: bool,
     at: DateTime<Utc>,
+}
+
+impl LaunchGrant {
+    fn matches_project(&self, agent: &AgentRecord) -> bool {
+        self.project.is_none() || agent.project.as_ref().map(ProjectRef::id) == self.project
+    }
 }
 
 /// Whether a session of `runtime` can stand by on this platform: its
@@ -288,6 +296,7 @@ impl State {
             born,
             project: None,
             role: None,
+            name: None,
             standby_secs: Some(bound_secs),
             command: None,
             allow_agentdocker_tools: false,
@@ -306,6 +315,7 @@ impl State {
         pid: u32,
         born: DateTime<Utc>,
         role: Option<LaunchRole>,
+        name: Option<LaunchName>,
         standby_secs: Option<u64>,
         command: Option<Vec<String>>,
         allow_agentdocker_tools: bool,
@@ -321,11 +331,20 @@ impl State {
             );
         }
         let standby_secs = standby_secs.filter(|secs| *secs > 0);
-        if role.is_none() && standby_secs.is_none() && command.is_none() && !allow_agentdocker_tools
+        if let Some(name) = &name
+            && let Err(reason) = agentdocker_core::agent::check_name(&name.base)
+        {
+            return Response::error(ErrorCode::Invalid, reason);
+        }
+        if name.is_none()
+            && role.is_none()
+            && standby_secs.is_none()
+            && command.is_none()
+            && !allow_agentdocker_tools
         {
             return Response::error(
                 ErrorCode::Invalid,
-                "prepare_launch requires a role, standby bound, launch command, or tool opt-in",
+                "prepare_launch requires a name, role, standby bound, launch command, or tool opt-in",
             );
         }
         if let Some(words) = &command {
@@ -398,6 +417,7 @@ impl State {
             born,
             project,
             role,
+            name,
             standby_secs,
             command,
             allow_agentdocker_tools,
@@ -414,6 +434,19 @@ impl State {
             })
             .cloned();
         if let Some(existing) = existing {
+            // A PTY child can register before its launcher reports its pid.
+            // Never displace a name chosen on an existing conversation.
+            if let Some(name) = &grant.name
+                && existing.name_is_generated()
+                && grant.matches_project(&existing)
+            {
+                let mut named = existing.clone();
+                name.apply(&mut named.spec);
+                self.free_name(&mut named, &[]);
+                if let error @ Response::Error { .. } = self.record_rename(named, Utc::now()) {
+                    return error;
+                }
+            }
             self.apply_grant_to_record(&existing, grant);
             return self.write_failure().unwrap_or(Response::Ok);
         }
@@ -425,6 +458,24 @@ impl State {
         let launches = &mut self.standbys.launches;
         launches.retain(|existing| existing.pid != grant.pid);
         launches.push(grant);
+    }
+
+    /// Install the request on the incoming registration only. The record,
+    /// including its final suffix, is written before the grant is consumed.
+    pub(super) fn apply_launch_name(&self, record: &mut AgentRecord) {
+        if let Some(name) = self
+            .standbys
+            .launches
+            .iter()
+            .find(|grant| {
+                record.pid == Some(grant.pid)
+                    && record.process_started_at == Some(grant.born)
+                    && grant.matches_project(record)
+            })
+            .and_then(|grant| grant.name.as_ref())
+        {
+            name.apply(&mut record.spec);
+        }
     }
 
     /// Apply a pending pre-launch grant (`prepare_launch` / `standby_launch`)
@@ -2900,6 +2951,7 @@ mod tests {
                         role: "lead".into(),
                         replace: vec![old_lead.id.clone()],
                     }),
+                    name: None,
                     standby_secs: None,
                     command: None,
                     allow_agentdocker_tools: false,
@@ -2923,6 +2975,7 @@ mod tests {
                         role: "lead".into(),
                         replace: vec![old_lead.id.clone()],
                     }),
+                    name: None,
                     standby_secs: Some(3600),
                     command: None,
                     allow_agentdocker_tools: false,
@@ -3014,6 +3067,7 @@ mod tests {
                         role: "lead".into(),
                         replace: Vec::new(),
                     }),
+                    name: None,
                     standby_secs: None,
                     command: None,
                     allow_agentdocker_tools: false,
@@ -3126,6 +3180,7 @@ mod tests {
                         role: "reviewer".into(),
                         replace: Vec::new(),
                     }),
+                    name: None,
                     standby_secs: None,
                     command: None,
                     allow_agentdocker_tools: false,
@@ -3150,6 +3205,7 @@ mod tests {
                         role: "implementer".into(),
                         replace: Vec::new(),
                     }),
+                    name: None,
                     standby_secs: None,
                     command: None,
                     allow_agentdocker_tools: false,
@@ -3173,6 +3229,7 @@ mod tests {
                         role: "lead".into(),
                         replace: Vec::new(),
                     }),
+                    name: None,
                     standby_secs: None,
                     command: None,
                     allow_agentdocker_tools: false,
@@ -3219,6 +3276,7 @@ mod tests {
                         role: "tester".into(),
                         replace: Vec::new(),
                     }),
+                    name: None,
                     standby_secs: None,
                     command: None,
                     allow_agentdocker_tools: false,
@@ -3427,6 +3485,7 @@ mod tests {
                         role: "lead".into(),
                         replace: vec![old_lead.id.clone()],
                     }),
+                    name: None,
                     standby_secs: Some(3600),
                     command: None,
                     allow_agentdocker_tools: false,
