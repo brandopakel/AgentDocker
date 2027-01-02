@@ -498,7 +498,8 @@ class VerifyOrder(unittest.TestCase):
                 "    assert os.environ['HOME'] != os.getcwd()\n"
                 "    assert os.environ['CARGO_HOME'] == os.path.join(os.getcwd(), '.cargo')\n"
                 "    assert os.environ['RUSTUP_HOME'] == os.path.join(os.getcwd(), '.rustup')\n"
-                "    open(os.path.expanduser('~/.agentdocker/.hidden'), 'w').close()\n"
+                "    os.mkdir(os.path.expanduser('~/.agentdocker/hooks'))\n"
+                "    open(os.path.expanduser('~/.agentdocker/hooks/.hidden'), 'w').write('private fixture')\n"
                 "fail = os.environ.get('CARGO_FAIL_LABEL', '')\n"
                 "if fail:\n"
                 "    target, code = fail.split(':', 1)\n"
@@ -551,6 +552,9 @@ class VerifyOrder(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("changed the default daemon home", result.stderr)
+                path = "state.db" if step == "installer" else "hooks/.hidden"
+                self.assertIn("unexpected entry .agentdocker/" + path, result.stderr)
+                self.assertNotIn("private fixture", result.stderr)
 
     def test_check_and_quick_run_all_non_compiling_steps_before_first_compile(self):
         result, events, _ = self.run_order_fixture("check", changed=["crates/alpha/src/lib.rs"])

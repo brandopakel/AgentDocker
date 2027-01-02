@@ -4901,8 +4901,9 @@ impl App {
                         || (now.focused && at.elapsed() >= Duration::from_secs(30))
                 }
             };
-            if due {
-                let path = agentdocker_host::notify::viewing_path(&agentdocker_host::dirs::home());
+            // A bare app has no state home. Never write into its working directory.
+            if due && !self.home.as_os_str().is_empty() {
+                let path = agentdocker_host::notify::viewing_path(&self.home);
                 if let Ok(text) = serde_json::to_string(&now) {
                     let _ = std::fs::write(path, text);
                 }
@@ -6286,6 +6287,16 @@ mod tests {
         let (tx, commands) = queue::channel();
         let (messages, rx) = sync_channel(MESSAGE_CAPACITY);
         (App::bare(tx, rx), commands, messages)
+    }
+
+    // A window publishes viewing.json on update, even without a daemon.
+    fn windowed_app() -> (App, tempfile::TempDir) {
+        let (mut app, _, _) = app();
+        let home = tempfile::tempdir().unwrap();
+        app.home = home.path().to_owned();
+        app.shell.draft_home = app.home.clone();
+        app.shell.window = Some(window::Id::unique());
+        (app, home)
     }
 
     fn stored_plan(id: &str, revision: u64, title: &str, body: &str) -> agentdocker_core::Plan {
@@ -9699,9 +9710,12 @@ mod tests {
     /// always has and nothing is shown.
     #[test]
     fn closing_goes_to_the_menu_bar_only_while_the_item_is_on() {
-        let (mut app, _, _) = app();
-        app.shell.window = Some(window::Id::unique());
+        let (mut app, home) = windowed_app();
         let _ = app.update(Message::Tick);
+        assert_eq!(
+            agentdocker_host::notify::Viewing::read(home.path()).unwrap(),
+            app.shell.viewing.as_ref().unwrap().0
+        );
         let offered = crate::status_item::offered();
         assert_eq!(
             app.shell.status_item,
@@ -9761,12 +9775,12 @@ mod tests {
     #[test]
     fn close_without_saving_does_not_outlive_the_close_it_was_chosen_for() {
         let close = || Message::Event(iced::Event::Window(window::Event::CloseRequested));
-        let (mut app, _, _) = app();
-        app.shell.window = Some(window::Id::unique());
+        let (mut app, home) = windowed_app();
         app.shell.drafts = crate::drafts::Persistence::loaded();
         app.shell.drafts.changed();
         // The close starts the flush (generation 1) and waits for it.
         let _ = app.update(close());
+        assert!(agentdocker_host::notify::Viewing::read(home.path()).is_some());
         assert!(app.shell.closing && app.shell.drafts.saving());
         let _ = app.update(Message::DraftsSaved(1, Err("disk full".into())));
         assert!(

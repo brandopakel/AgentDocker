@@ -338,6 +338,11 @@ step() {
   fi
   if ! rmdir "$HOME/.agentdocker"; then
     echo "verify.sh: a step changed the default daemon home. Give the test a private AGENTDOCKER_HOME." >&2
+    # Show escaped relative names, never file contents or symlink targets.
+    local entry
+    while IFS= read -r -d '' entry; do
+      printf 'verify.sh: unexpected entry %q\n' "${entry#"$HOME/"}" >&2
+    done < <(find "$HOME/.agentdocker" -mindepth 1 -print0)
     if [ "$status" -eq 0 ]; then status=1; fi
   fi
   record_step_end "$status"
