@@ -1431,11 +1431,31 @@ async fn maybe_report_claude_model<B: Backend>(
     let Some((model, turn)) = input.claude_reported_model() else {
         return;
     };
-    if agent
-        .reported_model
-        .as_ref()
-        .is_some_and(|reported| reported.session == input.session_id && reported.model == model)
-    {
+    if agent.reported_model.as_ref().is_some_and(|reported| {
+        if reported.session != input.session_id {
+            return false;
+        }
+        if reported.model == model {
+            return true;
+        }
+        // Claude's `Stop` transcript records carry the bare API model id
+        // without `[1m]` context-window modifiers. Keep an already-recorded
+        // `[…]` suffix (such as from `SessionStart`) when the base model is
+        // unchanged so a 1M session is never downgraded to bare id.
+        if input.hook_event_name == "Stop" {
+            let (existing_base, existing_suffix) =
+                agentdocker_core::model_choice::claude_split_context_window(&reported.model);
+            let (new_base, new_suffix) =
+                agentdocker_core::model_choice::claude_split_context_window(&model);
+            if existing_suffix.is_some()
+                && new_suffix.is_none()
+                && agentdocker_core::model_choice::claude_same_model_base(existing_base, new_base)
+            {
+                return true;
+            }
+        }
+        false
+    }) {
         return;
     }
     let report = Request::ReportModel {
@@ -9319,6 +9339,64 @@ mod tests {
         assert!(matches!(
             &changed.requests()[0],
             Request::ReportModel { model, .. } if model == "claude-opus-4-6"
+        ));
+
+        // A bare `Stop` transcript model for the same base model must not
+        // overwrite a `[1m]` suffix already recorded from `SessionStart`.
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("sess.jsonl");
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "sessionId": "01234567-89ab-cdef-0123-456789abcdef",
+                    "message": {"id": "m-stop", "model": "claude-opus-4-6"}
+                })
+            ),
+        )
+        .unwrap();
+        me.reported_model = Some(agentdocker_core::evidence::ReportedModel {
+            model: "claude-opus-4-6[1m]".into(),
+            session: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            turn: "session_start:startup".into(),
+            observed_at: now,
+            source: agentdocker_core::evidence::ReportSource::ClaudeHook,
+        });
+        let stop_same_base = HookInput {
+            session_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            hook_event_name: "Stop".into(),
+            transcript_path: Some(transcript.clone()),
+            ..Default::default()
+        };
+        let preserved = Mock::with(vec![]);
+        maybe_report_claude_model(&preserved, &me, &stop_same_base, now).await;
+        assert!(
+            preserved.requests().is_empty(),
+            "bare Stop id for the same base model must preserve [1m]: {:?}",
+            preserved.requests()
+        );
+
+        // Switching to a different base model on Stop still updates the report.
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "sessionId": "01234567-89ab-cdef-0123-456789abcdef",
+                    "message": {"id": "m-stop-2", "model": "claude-sonnet-4-6"}
+                })
+            ),
+        )
+        .unwrap();
+        let switched_stop = Mock::with(vec![Response::Ok]);
+        maybe_report_claude_model(&switched_stop, &me, &stop_same_base, now).await;
+        assert_eq!(switched_stop.requests().len(), 1);
+        assert!(matches!(
+            &switched_stop.requests()[0],
+            Request::ReportModel { model, .. } if model == "claude-sonnet-4-6"
         ));
     }
 

@@ -35,10 +35,26 @@ fn codex_home() -> Option<PathBuf> {
 
 /// `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`.
 fn claude_settings() -> Option<PathBuf> {
+    claude_settings_for_env(None)
+}
+
+fn claude_settings_for_env(recorded_config_dir: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = recorded_config_dir.filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(dir).join("settings.json"));
+    }
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|p| !p.is_empty()) {
         Some(dir) => Some(PathBuf::from(dir).join("settings.json")),
         None => std::env::home_dir().map(|home| home.join(".claude").join("settings.json")),
     }
+}
+
+/// Read Claude Code's configured default model from `settings.json` (read-only),
+/// respecting a session's recorded `CLAUDE_CONFIG_DIR` environment override first.
+pub(crate) fn claude_settings_model_for_env(
+    env: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let path = claude_settings_for_env(env.get("CLAUDE_CONFIG_DIR").map(String::as_str))?;
+    claude(read(&path).as_deref()).default_model
 }
 
 fn read(path: &Path) -> Option<String> {

@@ -135,11 +135,11 @@ impl ReportedModel {
     /// The report `record` keeps of its current session, if any: one of
     /// another session (or of none) is no word on this one.
     pub fn of_session(record: &crate::AgentRecord) -> Option<ReportedModel> {
-        let session = record.spec.labels.get("session_id")?;
+        let session = crate::identity::resumed_session_id(record)?;
         record
             .reported_model
             .as_ref()
-            .filter(|reported| &reported.session == session)
+            .filter(|reported| reported.session == session)
             .cloned()
     }
 

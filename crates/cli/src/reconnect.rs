@@ -15,7 +15,7 @@ use agentdocker_core::identity::{
 use agentdocker_core::{AgentRecord, ProjectId, ProjectRef, ProjectSource, Request, Response};
 use agentdocker_host::provider_input::{
     antigravity_recorded_program, codex_recorded_program, plan_antigravity_reconnect,
-    plan_codex_reconnect, reconnect_claude,
+    plan_claude_reconnect, plan_codex_reconnect,
 };
 use agentdocker_host::runtimes::{self, Roots};
 use anyhow::{Context, Result, anyhow, bail};
@@ -306,16 +306,19 @@ async fn reconnect_on(
     let me = std::env::current_exe().context("cannot find this executable")?;
     match record.spec.runtime.as_str() {
         "claude-code" => {
-            let used_defaults = record.spec.command.is_empty();
             let program = resolve_claude_program(&record.spec, options.claude);
-            let spec = reconnect_claude(&record.spec, &session, &program, &me)
+            let plan = plan_claude_reconnect(&record, &session, &program, &me)
                 .context("cannot reconstruct the Claude session launch")?;
             announce();
-            if used_defaults {
+            if plan.used_defaults {
                 eprintln!(
                     "Note: no launch options were recorded for this session; bringing it back with Claude Code's defaults."
                 );
             }
+            if let Some(notice) = &plan.unmapped_model_notice {
+                eprintln!("Note: {notice}");
+            }
+            let spec = plan.spec;
             match mode {
                 ReconnectMode::ForegroundNative => {
                     let mut command = claude_terminal_command(client, &spec);
@@ -334,13 +337,16 @@ async fn reconnect_on(
         "codex" => {
             let native_required = mode == ReconnectMode::ForegroundNative;
             let program = resolve_codex_program(&record.spec, options.codex, native_required)?;
-            let plan = plan_codex_reconnect(&record.spec, &session, &program, &me)
+            let plan = plan_codex_reconnect(&record, &session, &program, &me)
                 .context("cannot reconstruct the Codex session launch")?;
             announce();
             if plan.used_defaults {
                 eprintln!(
                     "Note: no launch options were recorded for this session; bringing it back with Codex's defaults."
                 );
+            }
+            if let Some(notice) = &plan.unmapped_model_notice {
+                eprintln!("Note: {notice}");
             }
             match mode {
                 ReconnectMode::ForegroundNative => {
@@ -390,13 +396,16 @@ async fn reconnect_on(
         }
         "antigravity" => {
             let program = resolve_antigravity_program(&record.spec, options.agy)?;
-            let plan = plan_antigravity_reconnect(&record.spec, &session, &program, &me)
+            let plan = plan_antigravity_reconnect(&record, &session, &program, &me)
                 .context("cannot reconstruct the Antigravity CLI session launch")?;
             announce();
             if plan.used_defaults {
                 eprintln!(
                     "Note: no launch options were recorded for this session; bringing it back with the Antigravity CLI's defaults."
                 );
+            }
+            if let Some(notice) = &plan.unmapped_model_notice {
+                eprintln!("Note: {notice}");
             }
             match mode {
                 ReconnectMode::ForegroundNative => {
@@ -680,8 +689,15 @@ mod tests {
             .into(),
             ..Default::default()
         };
+        let previous = AgentRecord::new(previous, false, chrono::Utc::now());
         let me = std::env::current_exe().unwrap();
-        let spec = reconnect_claude(&previous, "selected", Path::new("claude"), &me).unwrap();
+        let spec = agentdocker_host::provider_input::reconnect_claude(
+            &previous,
+            "selected",
+            Path::new("claude"),
+            &me,
+        )
+        .unwrap();
         let cmd = claude_terminal_command(&client, &spec);
         assert_eq!(cmd.get_current_dir(), Some(dir.path()));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
@@ -839,6 +855,99 @@ mod tests {
                 req["spec"]["env"][agentdocker_core::readiness::CLAUDE_CHANNEL_INPUT_ENV],
                 "1"
             );
+        }
+    }
+
+    /// `reconnect_on` (shared by `agentdocker reconnect` and `agentdocker start`
+    /// -> Bring back) restores each session's own reported model in both
+    /// detached (`ResumeSession`) and interactive (`ResumeTerminal`) paths.
+    #[tokio::test]
+    async fn reconnect_and_bring_back_share_active_model_restoration_in_both_orders() {
+        use agentdocker_core::evidence::{ReportSource, ReportedModel};
+
+        let root = tempfile::Builder::new()
+            .prefix("ad-recon-model-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let empty_claude_cfg = root.path().join("empty-claude-cfg");
+        let empty_claude_cfg_str = empty_claude_cfg.to_string_lossy().into_owned();
+        let now = chrono::Utc::now();
+        let make = |name: &str, sid: &str, model: &str| {
+            let mut spec = AgentSpec {
+                name: name.into(),
+                runtime: "claude-code".into(),
+                command: vec!["recorded-claude".into()],
+                workdir: Some(root.path().to_path_buf()),
+                tty: true,
+                ..Default::default()
+            };
+            spec.env
+                .insert("CLAUDE_CONFIG_DIR".into(), empty_claude_cfg_str.clone());
+            spec.labels.insert("session_id".into(), sid.into());
+            let mut rec = AgentRecord::new(spec, false, now);
+            rec.status = AgentStatus::Exited { code: Some(0) };
+            rec.reported_model = Some(ReportedModel {
+                model: model.into(),
+                session: sid.into(),
+                turn: "m-1".into(),
+                observed_at: now,
+                source: ReportSource::ClaudeHook,
+            });
+            rec
+        };
+        let first_rec = make("product", "sess-product", "claude-sonnet-4-6");
+        let second_rec = make("reviewer", "sess-reviewer", "claude-opus-4-6");
+        let all = [first_rec.clone(), second_rec.clone()];
+
+        for (order_idx, pair) in [[&first_rec, &second_rec], [&second_rec, &first_rec]]
+            .iter()
+            .enumerate()
+        {
+            for (item_idx, rec) in pair.iter().enumerate() {
+                let sock = root
+                    .path()
+                    .join(format!("bring-back-{order_idx}-{item_idx}.sock"));
+                let listener = UnixListener::bind(&sock).unwrap();
+                let mut reply = (*rec).clone();
+                reply.status = AgentStatus::Running;
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let resp = json!({"type": "agent", "agent": reply});
+                    writeln!(stream, "{resp}").unwrap();
+                    req
+                });
+                let client = Client::new(Some(sock)).with_start_timeout(None);
+                reconnect_on(
+                    &client,
+                    (*rec).clone(),
+                    &all,
+                    None,
+                    Options {
+                        detach: true,
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+                let req = server.join().unwrap();
+                let expected = rec.reported_model.as_ref().unwrap().model.as_str();
+                assert_eq!(req["op"], "resume_session");
+                assert_eq!(req["spec"]["model"], expected);
+                let cmd: Vec<&str> = req["spec"]["command"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(cmd.iter().filter(|&&w| w == "--model").count(), 1);
+                assert!(cmd.windows(2).any(|w| w == ["--model", expected]));
+            }
         }
     }
 }

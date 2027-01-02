@@ -10,7 +10,9 @@ pub use antigravity_resume::{
     AntigravityReconnectPlan, antigravity_recorded_program, plan_antigravity_reconnect,
     reconnect_antigravity, sanitize_antigravity_launch_command,
 };
-pub use claude_resume::{reconnect_claude, sanitize_claude_launch_command};
+pub use claude_resume::{
+    ClaudeReconnectPlan, plan_claude_reconnect, reconnect_claude, sanitize_claude_launch_command,
+};
 pub use codex_resume::{
     CODEX_PERMISSION_CONFIG_ROOTS, CodexReconnectPlan, codex_permission_override_root,
     codex_recorded_program, plan_codex_reconnect, reconnect_codex,

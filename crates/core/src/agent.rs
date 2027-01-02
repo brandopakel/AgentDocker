@@ -1476,7 +1476,7 @@ impl AgentRecord {
         if report.observed_at > now {
             return Err(ReportRefusal::Invalid("a report from the future"));
         }
-        if self.spec.labels.get("session_id") != Some(&report.session) {
+        if crate::identity::resumed_session_id(self) != Some(report.session.as_str()) {
             return Err(ReportRefusal::OtherSession);
         }
         if self.process_started_at != generation {
@@ -1491,19 +1491,55 @@ impl AgentRecord {
         Ok(true)
     }
 
-    /// The model this session is running, shared by `ps`, the app's Agents
-    /// view, and AgentDocker's dock: the current conversation's reported
-    /// model when one is known, the model named at launch when none has been
-    /// reported, and `None` only when neither is known. An earlier
-    /// conversation's report is ignored, unvalidated values are rejected
-    /// (`plain_choice`), and when both are present the reported model wins.
-    pub fn effective_model(&self) -> Option<&str> {
-        if let Some(session) = self.spec.labels.get("session_id")
+    /// The active model for `session` (the conversation being resumed or
+    /// inspected): the reported model when its report names `session`,
+    /// otherwise the model named at launch (`spec.model`), and `None` when
+    /// neither is known. Unvalidated values are rejected (`plain_choice`).
+    pub fn effective_model_for(&self, session: &str) -> Option<&str> {
+        if !session.is_empty()
             && let Some(reported) = self.reported_model.as_ref()
-            && &reported.session == session
+            && reported.session == session
             && crate::model_choice::plain_choice(&reported.model)
         {
             return Some(reported.model.as_str());
+        }
+        self.spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && crate::model_choice::plain_choice(model))
+    }
+
+    /// Any raw non-empty model string recorded for `session` (its report for
+    /// `session` or its launch `spec.model`) that failed `plain_choice`, used
+    /// only so reconnect can surface a one-time notice instead of silently
+    /// ignoring an unmappable value when `effective_model_for(session)` is `None`.
+    pub fn unvalidated_model_for(&self, session: &str) -> Option<&str> {
+        if !session.is_empty()
+            && let Some(reported) = self.reported_model.as_ref()
+            && reported.session == session
+        {
+            let trimmed = reported.model.trim();
+            if !trimmed.is_empty() && !crate::model_choice::plain_choice(trimmed) {
+                return Some(trimmed);
+            }
+        }
+        self.spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && !crate::model_choice::plain_choice(model))
+    }
+
+    /// The model this session is running, shared by `ps`, the app's Agents
+    /// view, and reconnect: the current conversation's reported model when one
+    /// is known, the model named at launch when none has been reported, and
+    /// `None` only when neither is known. An earlier conversation's report is
+    /// ignored, unvalidated values are rejected (`plain_choice`), and when
+    /// both are present the reported model wins.
+    pub fn effective_model(&self) -> Option<&str> {
+        if let Some(session) = crate::identity::resumed_session_id(self) {
+            return self.effective_model_for(session);
         }
         self.spec
             .model
@@ -2204,6 +2240,19 @@ mod tests {
             None
         );
         assert_eq!(make(Some("-bad"), Some("s1"), None).effective_model(), None);
+
+        // 5. Switched conversation (`record.conversation` set after /clear):
+        //    report from the active conversation wins, while an older
+        //    conversation's report never leaks onto the switched conversation.
+        let mut switched = make(Some("launch-m"), Some("s1"), Some(("s2", "reported-s2")));
+        switched.conversation = Some("s2".into());
+        assert_eq!(switched.effective_model(), Some("reported-s2"));
+        assert_eq!(switched.effective_model_for("s2"), Some("reported-s2"));
+        assert_eq!(switched.effective_model_for("s1"), Some("launch-m"));
+        let mut stale_after_clear = make(None, Some("s1"), Some(("s1", "reported-s1")));
+        stale_after_clear.conversation = Some("s2".into());
+        assert_eq!(stale_after_clear.effective_model(), None);
+        assert_eq!(stale_after_clear.effective_model_for("s2"), None);
     }
 
     #[test]

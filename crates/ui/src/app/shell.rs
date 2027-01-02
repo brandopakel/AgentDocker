@@ -5702,12 +5702,15 @@ impl App {
     /// attached) comes back as the error under the button.
     pub(super) fn reconnect(&mut self, id: &str, cli: Result<PathBuf, String>) {
         if self.link.is_up() && !self.shell.starting() {
-            match self.reconnect_spec(id, cli) {
-                Ok(spec) => {
+            match self.reconnect_plan(id, cli) {
+                Ok((spec, notice)) => {
                     self.shell.start = Some(Starting::Reconnect(id.to_owned()));
                     // A reconnect beginning again clears the reconnect's
                     // alert and no other's.
                     self.shell.alerts.clear(Source::Reconnect);
+                    if let Some(notice) = notice {
+                        self.say(notice);
+                    }
                     self.send(Cmd::Resume(id.to_owned(), Box::new(spec)));
                 }
                 Err(error) => self.shell.alerts.raise(Source::Reconnect, error),
@@ -5717,11 +5720,20 @@ impl App {
 
     /// The launch that reconnects an ended Claude Code, Codex, or Antigravity
     /// CLI session under its own record, id, roles, cards, and queue.
+    #[cfg(test)]
     pub(super) fn reconnect_spec(
         &self,
         id: &str,
         cli: Result<PathBuf, String>,
     ) -> Result<agentdocker_core::AgentSpec, String> {
+        self.reconnect_plan(id, cli).map(|(spec, _)| spec)
+    }
+
+    fn reconnect_plan(
+        &self,
+        id: &str,
+        cli: Result<PathBuf, String>,
+    ) -> Result<(agentdocker_core::AgentSpec, Option<String>), String> {
         let agent = self
             .agents
             .iter()
@@ -5750,26 +5762,24 @@ impl App {
                     .map(PathBuf::from)
                     .or_else(|| installed("claude-code"))
                     .ok_or("Claude Code is not installed here")?;
-                agentdocker_host::provider_input::reconnect_claude(
-                    &agent.spec,
-                    session,
-                    &program,
-                    &cli,
+                let plan = agentdocker_host::provider_input::plan_claude_reconnect(
+                    agent, session, &program, &cli,
                 )
-                .map_err(|error| format!("Cannot reconstruct the Claude session launch: {error}"))
+                .map_err(|error| {
+                    format!("Cannot reconstruct the Claude session launch: {error}")
+                })?;
+                Ok((plan.spec, plan.unmapped_model_notice))
             }
             "codex" => {
                 let program = agentdocker_host::provider_input::codex_recorded_program(&agent.spec)
                     .map(PathBuf::from)
                     .or_else(|| installed("codex"))
                     .ok_or("Codex is not installed here")?;
-                agentdocker_host::provider_input::reconnect_codex(
-                    &agent.spec,
-                    session,
-                    &program,
-                    &cli,
+                let plan = agentdocker_host::provider_input::plan_codex_reconnect(
+                    agent, session, &program, &cli,
                 )
-                .map_err(|error| format!("Cannot reconstruct the Codex session launch: {error}"))
+                .map_err(|error| format!("Cannot reconstruct the Codex session launch: {error}"))?;
+                Ok((plan.spec, plan.unmapped_model_notice))
             }
             "antigravity" => {
                 let program =
@@ -5777,15 +5787,13 @@ impl App {
                         .map(PathBuf::from)
                         .or_else(|| installed("antigravity"))
                         .ok_or("Antigravity CLI is not installed here")?;
-                agentdocker_host::provider_input::reconnect_antigravity(
-                    &agent.spec,
-                    session,
-                    &program,
-                    &cli,
+                let plan = agentdocker_host::provider_input::plan_antigravity_reconnect(
+                    agent, session, &program, &cli,
                 )
                 .map_err(|error| {
                     format!("Cannot reconstruct the Antigravity CLI session launch: {error}")
-                })
+                })?;
+                Ok((plan.spec, plan.unmapped_model_notice))
             }
             other => match agentdocker_core::identity::reconnect_support(other) {
                 agentdocker_core::identity::ReconnectSupport::Unsupported(reason) => Err(reason),
@@ -12819,6 +12827,131 @@ mod tests {
         assert_eq!(
             app.agents[0].status,
             agentdocker_core::AgentStatus::Exited { code: Some(0) }
+        );
+    }
+
+    #[test]
+    fn desktop_reconnect_restores_each_sessions_reported_model_across_runtimes() {
+        use agentdocker_core::evidence::{ReportSource, ReportedModel};
+        let (mut app, commands, _) = app();
+        let cli = tempfile::NamedTempFile::new().unwrap();
+        let empty_claude_cfg = tempfile::tempdir().unwrap();
+        let empty_claude_cfg_str = empty_claude_cfg.path().to_string_lossy().into_owned();
+        let now = Utc::now();
+        let codex_uuid = "11111111-1111-4111-8111-111111111111";
+
+        let make = |id: &str,
+                    runtime: &str,
+                    command: Vec<String>,
+                    session: &str,
+                    model: &str,
+                    source: ReportSource| {
+            let mut spec = agentdocker_core::AgentSpec {
+                name: id.into(),
+                runtime: runtime.into(),
+                command,
+                workdir: Some("/fixture/project".into()),
+                labels: BTreeMap::from([("session_id".into(), session.into())]),
+                ..Default::default()
+            };
+            if runtime == "claude-code" {
+                spec.tty = true;
+                spec.env
+                    .insert("CLAUDE_CONFIG_DIR".into(), empty_claude_cfg_str.clone());
+            }
+            let mut rec = AgentRecord::new(spec, false, now);
+            rec.id = id.into();
+            rec.status = agentdocker_core::AgentStatus::Exited { code: Some(0) };
+            rec.reported_model = Some(ReportedModel {
+                model: model.into(),
+                session: session.into(),
+                turn: "t-1".into(),
+                observed_at: now,
+                source,
+            });
+            rec
+        };
+
+        app.agents = vec![
+            make(
+                "ended-claude",
+                "claude-code",
+                vec!["/fixture/claude".into()],
+                "claude-sess",
+                "claude-opus-4-6",
+                ReportSource::ClaudeHook,
+            ),
+            make(
+                "ended-codex",
+                "codex",
+                vec!["/fixture/codex".into()],
+                codex_uuid,
+                "gpt-5.4",
+                ReportSource::CodexHook,
+            ),
+            make(
+                "ended-agy",
+                "antigravity",
+                vec![
+                    "/fixture/agy".into(),
+                    "--conversation".into(),
+                    "agy-conv".into(),
+                ],
+                "agy-conv",
+                "gemini-4-neon-xhigh",
+                ReportSource::AntigravityHook,
+            ),
+        ];
+
+        let claude = app
+            .reconnect_spec("ended-claude", Ok(cli.path().into()))
+            .unwrap();
+        assert_eq!(claude.model.as_deref(), Some("claude-opus-4-6"));
+        assert!(
+            claude
+                .command
+                .windows(2)
+                .any(|w| w == ["--model", "claude-opus-4-6"])
+        );
+
+        let codex = app
+            .reconnect_spec("ended-codex", Ok(cli.path().into()))
+            .unwrap();
+        assert_eq!(codex.model.as_deref(), Some("gpt-5.4"));
+        assert!(
+            codex
+                .command
+                .windows(2)
+                .any(|w| w == ["-c", "model=\"gpt-5.4\""])
+        );
+
+        if !cfg!(windows) {
+            let agy = app
+                .reconnect_spec("ended-agy", Ok(cli.path().into()))
+                .unwrap();
+            assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-xhigh"));
+            assert!(
+                agy.command
+                    .windows(2)
+                    .any(|w| w == ["--model", "gemini-4-neon-xhigh"])
+            );
+        }
+
+        // An unmappable recorded model still reconnects on the tool's default
+        // and surfaces the actionable notice in the desktop status toast.
+        app.link.connected(super::link::Report::Stream);
+        app.agents[0].reported_model.as_mut().unwrap().model = "<synthetic>".into();
+        app.reconnect("ended-claude", Ok(cli.path().into()));
+        assert!(
+            matches!(commands.try_iter().next(), Some(Cmd::Resume(id, _)) if id == "ended-claude"),
+            "unmappable model must still launch reconnect on the tool's default"
+        );
+        assert!(
+            app.status.contains("<synthetic>")
+                && app.status.contains("current default")
+                && app.status.contains("inside the session"),
+            "desktop Reconnect here must surface unmapped-model notice: {}",
+            app.status
         );
     }
 

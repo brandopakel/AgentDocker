@@ -1,7 +1,10 @@
 //! Reconstruct a recorded Antigravity CLI launch for `agentdocker reconnect`
 //! and desktop **Reconnect here** without replaying initial prompts, old
 //! conversation selectors, or session-only `--settings` snapshots.
-use agentdocker_core::AgentSpec;
+use agentdocker_core::model_choice::{
+    ReconnectModel, reconnect_model, unmapped_reconnect_model_notice,
+};
+use agentdocker_core::{AgentRecord, AgentSpec};
 use std::{io, path::Path};
 
 fn invalid(message: &'static str) -> io::Error {
@@ -78,9 +81,15 @@ fn recorded_raw_arguments(previous: &AgentSpec) -> &[String] {
     previous.command.get(1..).unwrap_or_default()
 }
 
+struct KeptOption<'a> {
+    flag: &'a str,
+    value: Option<&'a str>,
+    tokens: &'a [String],
+}
+
 /// Parse and retain safe Antigravity options in order, discarding prompts,
 /// `--settings` snapshots, and old conversation selectors.
-fn resume_options(args: &[String]) -> io::Result<Vec<String>> {
+fn parse_resume_options(args: &[String]) -> io::Result<Vec<KeptOption<'_>>> {
     let mut retained = Vec::new();
     let mut index = 0;
     let mut prompt = false;
@@ -110,25 +119,84 @@ fn resume_options(args: &[String]) -> io::Result<Vec<String>> {
         let (arity, keep) = option(flag)?;
         let start = index;
         index += 1;
-        match arity {
+        let value = match arity {
             Arity::Flag if inline.is_some() => {
                 return Err(invalid(
                     "Cannot safely reconstruct an Antigravity flag with a value",
                 ));
             }
             Arity::Required if inline.is_none() => {
-                if index == args.len() {
+                let Some(next) = args.get(index) else {
                     return Err(invalid(
                         "A recorded Antigravity option is missing its value",
                     ));
-                }
+                };
                 index += 1;
+                Some(next.as_str())
             }
-            _ => {}
-        }
+            _ => inline,
+        };
         if keep {
-            retained.extend_from_slice(&args[start..index]);
+            retained.push(KeptOption {
+                flag,
+                value,
+                tokens: &args[start..index],
+            });
         }
+    }
+    Ok(retained)
+}
+
+fn resume_options(args: &[String]) -> io::Result<Vec<String>> {
+    Ok(parse_resume_options(args)?
+        .into_iter()
+        .flat_map(|opt| opt.tokens.iter().cloned())
+        .collect())
+}
+
+fn resume_options_with_model(
+    args: &[String],
+    active_model: Option<(&str, &[String])>,
+    recorded_effort: Option<&str>,
+) -> io::Result<Vec<String>> {
+    let parsed = parse_resume_options(args)?;
+    let model_tier = active_model
+        .map(|(model, _)| model)
+        .and_then(agentdocker_core::model_choice::antigravity_model_effort);
+    let keep_existing_model = active_model.is_some_and(|(model, _)| {
+        let mut models = parsed.iter().filter(|opt| opt.flag == "--model");
+        matches!(models.next(), Some(opt) if opt.value == Some(model)) && models.next().is_none()
+    });
+    let mut retained = Vec::new();
+    let mut has_effort = false;
+    for opt in parsed {
+        if opt.flag == "--model" && active_model.is_some() && !keep_existing_model {
+            continue;
+        }
+        if opt.flag == "--effort" {
+            if let Some(tier) = model_tier
+                && opt.value.is_some_and(|val| !val.eq_ignore_ascii_case(tier))
+            {
+                // Drop a stale launch `--effort` that contradicts the active
+                // model's own thinking-level suffix (e.g. switched to
+                // `gemini-4-neon-xhigh` after launching with `--effort low`).
+                continue;
+            }
+            has_effort = true;
+        }
+        retained.extend(opt.tokens.iter().cloned());
+    }
+    if let Some((_, model_args)) = active_model
+        && !keep_existing_model
+    {
+        retained.extend(model_args.iter().cloned());
+    }
+    if !has_effort
+        && model_tier.is_none()
+        && let Some(effort) =
+            recorded_effort.filter(|e| agentdocker_core::model_choice::plain_choice(e))
+    {
+        retained.extend(["--effort".to_owned(), effort.to_owned()]);
     }
     Ok(retained)
 }
@@ -162,13 +230,17 @@ pub struct AntigravityReconnectPlan {
     pub allow_agentdocker_tools: bool,
     /// True when the ended record carried no recorded launch command.
     pub used_defaults: bool,
+    /// User-facing notice when a recorded model id could not be mapped to a
+    /// safe CLI flag, so reconnect fell back to existing launch options.
+    pub unmapped_model_notice: Option<String>,
 }
 
 /// Build an Antigravity CLI reconnect plan from `previous`, validating the
-/// conversation id, executable, CLI path, and recorded options. Fails closed
-/// on unknown/ambiguous options and on Windows.
+/// conversation id, executable, CLI path, and recorded options, and restoring
+/// the session's active model (`reported_model` for `conversation`, else its
+/// launch model). Fails closed on unknown/ambiguous options and on Windows.
 pub fn plan_antigravity_reconnect(
-    previous: &AgentSpec,
+    previous: &AgentRecord,
     conversation: &str,
     program: &Path,
     cli: &Path,
@@ -178,7 +250,8 @@ pub fn plan_antigravity_reconnect(
             "Antigravity CLI reconnect is not supported on Windows",
         ));
     }
-    if previous.runtime != "antigravity"
+    let prev_spec = &previous.spec;
+    if prev_spec.runtime != "antigravity"
         || !agentdocker_core::identity::plain_session_id(conversation)
         || program.as_os_str().is_empty()
     {
@@ -191,8 +264,29 @@ pub fn plan_antigravity_reconnect(
             "Antigravity reconnect requires the matching absolute AgentDocker CLI",
         ));
     }
-    let used_defaults = previous.command.is_empty();
-    let kept = resume_options(recorded_raw_arguments(previous))?;
+    let used_defaults = prev_spec.command.is_empty();
+    let mapped = reconnect_model("antigravity", previous, conversation);
+    let mut unmapped_model_notice = None;
+    let active_model = match &mapped {
+        ReconnectModel::Apply { model, args } => Some((model.as_str(), args.as_slice())),
+        ReconnectModel::Unmapped { model } => {
+            unmapped_model_notice = Some(unmapped_reconnect_model_notice("antigravity", model));
+            None
+        }
+        ReconnectModel::None => None,
+    };
+    let recorded_effort = prev_spec
+        .labels
+        .get(agentdocker_core::model_choice::EFFORT_LABEL)
+        .map(String::as_str);
+    let kept = resume_options_with_model(
+        recorded_raw_arguments(prev_spec),
+        active_model,
+        recorded_effort,
+    )?;
+    let resolved_model = active_model
+        .map(|(model, _)| model.to_owned())
+        .or_else(|| agentdocker_core::model_choice::given_choices("antigravity", &kept).0);
     let mut agy_arguments = kept;
     agy_arguments.extend(["--conversation".to_owned(), conversation.to_owned()]);
 
@@ -213,13 +307,13 @@ pub fn plan_antigravity_reconnect(
     // traced to the person and drops it otherwise, whereas an explicit `true`
     // from a non-person caller is refused as Forbidden.
     let spec = AgentSpec {
-        name: previous.name.clone(),
-        runtime: previous.runtime.clone(),
-        provider: previous.provider.clone(),
-        model: previous.model.clone(),
+        name: prev_spec.name.clone(),
+        runtime: prev_spec.runtime.clone(),
+        provider: prev_spec.provider.clone(),
+        model: resolved_model,
         command,
-        workdir: previous.workdir.clone(),
-        env: previous.env.clone(),
+        workdir: prev_spec.workdir.clone(),
+        env: prev_spec.env.clone(),
         tty: true,
         allow_agentdocker_tools: false,
         ..Default::default()
@@ -228,8 +322,9 @@ pub fn plan_antigravity_reconnect(
     Ok(AntigravityReconnectPlan {
         spec,
         agy_arguments,
-        allow_agentdocker_tools: previous.allow_agentdocker_tools,
+        allow_agentdocker_tools: prev_spec.allow_agentdocker_tools,
         used_defaults,
+        unmapped_model_notice,
     })
 }
 
@@ -237,7 +332,7 @@ pub fn plan_antigravity_reconnect(
 /// `Request::ResumeSession` (desktop app **Reconnect here** and CLI
 /// `--detach` / non-TTY).
 pub fn reconnect_antigravity(
-    previous: &AgentSpec,
+    previous: &AgentRecord,
     conversation: &str,
     program: &Path,
     cli: &Path,
@@ -248,6 +343,11 @@ pub fn reconnect_antigravity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentdocker_core::evidence::{ReportSource, ReportedModel};
+
+    fn record(spec: AgentSpec) -> AgentRecord {
+        AgentRecord::new(spec, false, chrono::Utc::now())
+    }
 
     #[test]
     fn antigravity_reconnect_keeps_options_strips_prompts_and_settings_and_avoids_double_wrap() {
@@ -255,7 +355,7 @@ mod tests {
             return;
         }
         let cli = tempfile::NamedTempFile::new().unwrap();
-        let previous = AgentSpec {
+        let previous = record(AgentSpec {
             name: "neon".into(),
             runtime: "antigravity".into(),
             command: vec![
@@ -274,13 +374,14 @@ mod tests {
             workdir: Some("/work/app".into()),
             allow_agentdocker_tools: true,
             ..Default::default()
-        };
+        });
         let plan =
             plan_antigravity_reconnect(&previous, "conv-latest", Path::new("/opt/agy"), cli.path())
                 .unwrap();
         assert!(!plan.used_defaults);
         assert!(plan.allow_agentdocker_tools);
         assert!(!plan.spec.allow_agentdocker_tools);
+        assert_eq!(plan.spec.model.as_deref(), Some("gemini-example-high"));
         assert_eq!(
             plan.agy_arguments,
             [
@@ -317,10 +418,15 @@ mod tests {
         assert!(!plan.spec.command.iter().any(|w| w.contains("settings")));
         assert_eq!(antigravity_recorded_program(&plan.spec), Some("/opt/agy"));
 
-        // Reconnecting a previously reconnected managed agy spec does not double-wrap.
-        let second =
-            plan_antigravity_reconnect(&plan.spec, "conv-next", Path::new("/opt/agy"), cli.path())
-                .unwrap();
+        // Reconnecting a previously reconnected managed agy spec does not double-wrap
+        // or duplicate `--model`.
+        let second = plan_antigravity_reconnect(
+            &record(plan.spec.clone()),
+            "conv-next",
+            Path::new("/opt/agy"),
+            cli.path(),
+        )
+        .unwrap();
         assert_eq!(
             second.agy_arguments,
             [
@@ -335,20 +441,175 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_reconnect_restores_each_sessions_reported_model_and_replaces_stale_launch_model()
+    {
+        if cfg!(windows) {
+            return;
+        }
+        let cli = tempfile::NamedTempFile::new().unwrap();
+        let now = chrono::Utc::now();
+        let make = |name: &str, conv: &str, model: &str| {
+            let mut spec = AgentSpec {
+                name: name.into(),
+                runtime: "antigravity".into(),
+                command: vec!["/opt/agy".into(), "--conversation".into(), conv.into()],
+                workdir: Some("/work/app".into()),
+                ..Default::default()
+            };
+            spec.labels.insert("session_id".into(), conv.into());
+            let mut rec = AgentRecord::new(spec, false, now);
+            rec.reported_model = Some(ReportedModel {
+                model: model.into(),
+                session: conv.into(),
+                turn: "step-1".into(),
+                observed_at: now,
+                source: ReportSource::AntigravityHook,
+            });
+            rec
+        };
+
+        let carbon = make("carbon", "conv-carbon", "gemini-4-carbon-high");
+        let neon = make("neon", "conv-neon", "gemini-4-neon-xhigh");
+
+        // Reconnecting in either order restores each session's own reported model.
+        for (first, second) in [(&carbon, &neon), (&neon, &carbon)] {
+            let first_conv = first.spec.labels["session_id"].as_str();
+            let second_conv = second.spec.labels["session_id"].as_str();
+            let first_expected = first.reported_model.as_ref().unwrap().model.as_str();
+            let second_expected = second.reported_model.as_ref().unwrap().model.as_str();
+
+            let p1 =
+                plan_antigravity_reconnect(first, first_conv, Path::new("/opt/agy"), cli.path())
+                    .unwrap();
+            let p2 =
+                plan_antigravity_reconnect(second, second_conv, Path::new("/opt/agy"), cli.path())
+                    .unwrap();
+            assert_eq!(p1.spec.model.as_deref(), Some(first_expected));
+            assert_eq!(
+                p1.agy_arguments,
+                ["--model", first_expected, "--conversation", first_conv]
+            );
+            assert_eq!(p2.spec.model.as_deref(), Some(second_expected));
+            assert_eq!(
+                p2.agy_arguments,
+                ["--model", second_expected, "--conversation", second_conv]
+            );
+        }
+
+        // Launched with `--model A --effort low` and later switched via `/model` to `B`
+        // replaces stale `--model A` (never passing `--model` twice) and drops
+        // contradicting `--effort low`, while keeping option values like `--agent --model`.
+        let mut switched_spec = AgentSpec {
+            name: "neon".into(),
+            runtime: "antigravity".into(),
+            model: Some("gemini-4-carbon-low".into()),
+            command: vec![
+                "/opt/agy".into(),
+                "--model=gemini-4-carbon-low".into(),
+                "--effort".into(),
+                "low".into(),
+                "--agent".into(),
+                "--model".into(),
+                "--mode".into(),
+                "auto".into(),
+            ],
+            workdir: Some("/work/app".into()),
+            ..Default::default()
+        };
+        switched_spec
+            .labels
+            .insert("session_id".into(), "conv-switched".into());
+        let mut switched = AgentRecord::new(switched_spec, false, now);
+        switched.reported_model = Some(ReportedModel {
+            model: "gemini-4-neon-xhigh".into(),
+            session: "conv-switched".into(),
+            turn: "step-4".into(),
+            observed_at: now,
+            source: ReportSource::AntigravityHook,
+        });
+        let plan = plan_antigravity_reconnect(
+            &switched,
+            "conv-switched",
+            Path::new("/opt/agy"),
+            cli.path(),
+        )
+        .unwrap();
+        assert_eq!(plan.spec.model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(
+            plan.agy_arguments,
+            [
+                "--agent",
+                "--model",
+                "--mode",
+                "auto",
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--conversation",
+                "conv-switched",
+            ]
+        );
+    }
+
+    #[test]
     fn antigravity_reconnect_fails_closed_on_unknown_options() {
         if cfg!(windows) {
             return;
         }
         let cli = tempfile::NamedTempFile::new().unwrap();
-        let previous = AgentSpec {
+        let previous = record(AgentSpec {
             name: "neon".into(),
             runtime: "antigravity".into(),
             command: vec!["agy".into(), "--mystery-option".into(), "value".into()],
             workdir: Some("/work/app".into()),
             ..Default::default()
-        };
+        });
         assert!(
             plan_antigravity_reconnect(&previous, "conv-1", Path::new("agy"), cli.path()).is_err()
+        );
+    }
+
+    #[test]
+    fn antigravity_reconnect_keeps_todays_options_when_reported_model_does_not_map() {
+        if cfg!(windows) {
+            return;
+        }
+        let cli = tempfile::NamedTempFile::new().unwrap();
+        let now = chrono::Utc::now();
+        let mut spec = AgentSpec {
+            name: "neon".into(),
+            runtime: "antigravity".into(),
+            command: vec![
+                "/opt/agy".into(),
+                "--mode".into(),
+                "auto".into(),
+                "--conversation".into(),
+                "conv-unmapped".into(),
+            ],
+            workdir: Some("/work/app".into()),
+            ..Default::default()
+        };
+        spec.labels
+            .insert("session_id".into(), "conv-unmapped".into());
+        let mut rec = AgentRecord::new(spec, false, now);
+        rec.reported_model = Some(ReportedModel {
+            model: "Gemini Neon (XHigh)".into(),
+            session: "conv-unmapped".into(),
+            turn: "step-1".into(),
+            observed_at: now,
+            source: ReportSource::AntigravityHook,
+        });
+        let plan =
+            plan_antigravity_reconnect(&rec, "conv-unmapped", Path::new("/opt/agy"), cli.path())
+                .unwrap();
+        assert_eq!(plan.spec.model, None);
+        assert!(
+            plan.unmapped_model_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Gemini Neon (XHigh)") && n.contains("current default"))
+        );
+        assert_eq!(
+            plan.agy_arguments,
+            ["--mode", "auto", "--conversation", "conv-unmapped"]
         );
     }
 }
