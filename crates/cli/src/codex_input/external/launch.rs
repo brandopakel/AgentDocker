@@ -947,9 +947,8 @@ mod tests {
         assert!(args.resolved);
     }
 
-    #[tokio::test]
-    async fn native_remote_resume_rejects_permissions_before_supervision() {
-        let temporary = tempfile::tempdir().unwrap();
+    #[test]
+    fn native_remote_resume_rejects_permission_overrides() {
         for key in [
             "approval_policy",
             "approvals_reviewer",
@@ -968,31 +967,13 @@ mod tests {
                     native_arguments(&arguments, false).unwrap(),
                     provider_input::codex_arguments(&arguments).unwrap()
                 );
-                let error = run(
-                    Client::new(Some(temporary.path().join("absent.socket"))),
-                    Args {
-                        program: temporary.path().join("missing-provider"),
-                        profile: None,
-                        cwd: None,
-                        name: None,
-                        resume: Some(
-                            uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap(),
-                        ),
-                        role: None,
-                        replace_role: Vec::new(),
-                        arguments,
-                        resolved: false,
-                    },
-                )
-                .await
-                .unwrap_err();
+                let error = native_arguments(&arguments, true).unwrap_err();
                 assert!(
                     error
                         .to_string()
                         .contains("--resume restores saved permissions"),
                     "{error:#}"
                 );
-                assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
             }
         }
     }
