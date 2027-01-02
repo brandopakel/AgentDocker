@@ -2,7 +2,7 @@
 //! Read the policy by commit, never from the checkout or a PR's head.
 use agentdocker_core::gate::full_commit;
 use agentdocker_core::target::{
-    GitHubCheckRun, Policy, Runs, Target, WorkflowRun, evaluate_target,
+    BranchHistory, GitHubCheckRun, Policy, Runs, Target, WorkflowRun, evaluate_target,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -33,6 +33,7 @@ pub fn parse_gate_config(text: &str) -> Result<Policy, String> {
     policy.required_checks = checks;
     for files in [
         &mut policy.default_branch_push_workflows,
+        &mut policy.default_branch_trailing_workflows,
         &mut policy.scheduled_workflows,
     ] {
         let mut seen = std::collections::BTreeSet::new();
@@ -51,6 +52,15 @@ pub fn parse_gate_config(text: &str) -> Result<Policy, String> {
                 "invalid {GATE_CONFIG_PATH}: expected up to 16 literal workflow filenames per list"
             ));
         }
+    }
+    if let Some(file) = policy
+        .default_branch_trailing_workflows
+        .iter()
+        .find(|file| policy.default_branch_push_workflows.contains(file))
+    {
+        return Err(format!(
+            "invalid {GATE_CONFIG_PATH}: {file} is both a tip and a trailing workflow"
+        ));
     }
     Ok(policy)
 }
@@ -312,6 +322,93 @@ query($owner: String!, $name: String!, $number: Int!) {
         Ok(latest)
     }
 
+    fn trailing(&self, branch: &str, file: &str, limit: usize) -> Runs {
+        // One page per workflow. No finished evidence in this bounded
+        // window is a hold, never a reason to trust an older cached result.
+        // Leave room for the first over-limit push and retries without
+        // downloading a hundred full Actions records for every short queue.
+        let count = (limit + 2).clamp(10, 100);
+        let page: RunPage = self.api(&[
+            &format!(
+                "repos/{}/actions/workflows/{file}/runs?event=push&per_page={count}",
+                self.repo
+            ),
+            "--method",
+            "GET",
+            "-f",
+            &format!("branch={branch}"),
+        ])?;
+        let mut runs = page.workflow_runs;
+        let mut numbers = std::collections::BTreeSet::new();
+        if runs.len() != page.total_count.min(count)
+            || runs.iter().any(|r| {
+                r.event != "push"
+                    || r.head_branch != branch
+                    || r.path != format!(".github/workflows/{file}")
+                    || !numbers.insert(r.run_number)
+            })
+        {
+            return Err("incomplete or mismatched trailing workflow response".into());
+        }
+        // GitHub lists only the latest attempt of each run. Recover a
+        // decisive previous result during a retry, including a red one.
+        if let Some(retry) = runs
+            .iter()
+            .filter(|r| r.status == "completed" || r.run_attempt > 1)
+            .max_by_key(|r| r.run_number)
+            .filter(|r| r.status != "completed")
+        {
+            let attempt = retry.run_attempt - 1;
+            let previous: WorkflowRun = self.api(&[&format!(
+                "repos/{}/actions/runs/{}/attempts/{attempt}",
+                self.repo, retry.id
+            )])?;
+            if previous.id != retry.id
+                || previous.run_number != retry.run_number
+                || previous.head_sha != retry.head_sha
+                || previous.run_attempt != attempt
+                || previous.status != "completed"
+            {
+                return Err("missing or mismatched previous attempt".into());
+            }
+            runs.push(previous);
+        }
+        Ok(runs)
+    }
+
+    /// Follow only explicit first-parent edges. GitHub's commit list also
+    /// contains side branches and the local checkout can be stale or shallow.
+    fn first_parents(&self, tip: &str, limit: usize) -> Result<Vec<String>, String> {
+        let mut chain = vec![tip.to_string()];
+        // Share one walk across workflows. Re-anchor at a missing parent
+        // after a large merge. A truncated walk cannot prove a distant run.
+        for _ in 0..4 {
+            let sha = chain.last().unwrap();
+            let edges: Vec<(String, Option<String>)> = self.api(&[
+                &format!("repos/{}/commits?sha={sha}&per_page=100", self.repo),
+                "--jq",
+                "map([.sha, .parents[0].sha])",
+            ])?;
+            if edges.first().is_none_or(|(start, _)| start != sha) {
+                return Err("missing first-parent history".into());
+            }
+            let edges: std::collections::BTreeMap<_, _> = edges.into_iter().collect();
+            while let Some(parent) = edges.get(chain.last().unwrap()) {
+                let Some(parent) = parent else {
+                    return Ok(chain);
+                };
+                if !full_commit(parent) || chain.contains(parent) {
+                    return Err("invalid first-parent history".into());
+                }
+                chain.push(parent.clone());
+                if chain.len() == limit + 2 {
+                    return Ok(chain);
+                }
+            }
+        }
+        Ok(chain)
+    }
+
     pub fn target(&self, branch: &str, sha: &str, default: &str, config: &BaseConfig) -> Target {
         if branch.is_empty() || default.is_empty() || !full_commit(sha) {
             return Target::unknown(branch, sha, "missing live base or default branch");
@@ -331,7 +428,33 @@ query($owner: String!, $name: String!, $number: Int!) {
             .iter()
             .map(|file| (file.clone(), self.schedule(branch, file)))
             .collect();
-        evaluate_target(branch, sha, policy, pushes, checks, &schedules)
+        let trailing = policy
+            .default_branch_trailing_workflows
+            .iter()
+            .map(|file| {
+                (
+                    file.clone(),
+                    self.trailing(branch, file, policy.trailing_limit()),
+                )
+            })
+            .collect();
+        let mut history = BranchHistory {
+            schedules,
+            trailing,
+            ..Default::default()
+        };
+        if history.trailing.values().any(|runs| {
+            runs.as_ref().is_ok_and(|runs| {
+                !runs
+                    .iter()
+                    .any(|r| r.status == "completed" && r.head_sha == sha)
+            })
+        }) {
+            history.first_parents = self
+                .first_parents(sha, policy.trailing_limit())
+                .unwrap_or_default();
+        }
+        evaluate_target(branch, sha, policy, pushes, checks, &history)
     }
 
     /// One desktop read serves every PR in this repository. The CLI already
@@ -389,10 +512,11 @@ mod tests {
         );
         let policy =
             parse_gate_config(include_str!("../../../.config/agentdocker/gate.toml")).unwrap();
+        assert_eq!(policy.default_branch_push_workflows, ["ci.yml"]);
+        assert_eq!(policy.trailing_limit(), 3);
         assert_eq!(
-            policy.default_branch_push_workflows,
+            policy.default_branch_trailing_workflows,
             [
-                "ci.yml",
                 "containers.yml",
                 "desktop.yml",
                 "cli-release.yml",
@@ -400,6 +524,26 @@ mod tests {
             ]
         );
         assert_eq!(policy.scheduled_workflows, ["fuzz.yml"]);
+    }
+
+    #[test]
+    fn trailing_policy_is_disjoint_and_zero_requires_the_tip() {
+        let policy = "required_checks=['test']\ndefault_branch_push_workflows=['ci.yml']\n";
+        let read = |value: &str| {
+            parse_gate_config(&format!(
+                "{policy}default_branch_trailing_workflows={value}"
+            ))
+        };
+        assert_eq!(read("['job.yml']").unwrap().trailing_limit(), 3);
+        assert_eq!(
+            read("['job.yml']\ntrailing_max_merges=0")
+                .unwrap()
+                .trailing_limit(),
+            0
+        );
+        assert!(read("['ci.yml']").is_err());
+        assert!(read("['../job.yml']").is_err());
+        assert!(read("[]\ntrailing_max_merges=-1").is_err());
     }
 
     #[test]

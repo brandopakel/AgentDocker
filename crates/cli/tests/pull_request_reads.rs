@@ -1085,6 +1085,10 @@ if args[:2]==["repo","view"]:
     emit(owner=dict(login="example"),name="app")
 assert args[0]=="api"
 url=args[1]
+if args[1:3]==["--method","POST"]:
+    assert mode=="trailing-watch" and args[3].endswith("/statuses/"+head) and "state=success" in args
+    pathlib.Path("published").write_text(head)
+    emit()
 if url=="graphql":
     query=args[args.index("-f")+1]
     if "object(expression:" in query:
@@ -1092,6 +1096,8 @@ if url=="graphql":
         if mode=="partial":
             emit(data=dict(repository={}))
         policy="required_checks=['linux']\ndefault_branch_push_workflows=['ci.yml']\nscheduled_workflows=['fuzz.yml']"
+        if mode.startswith("trailing"):
+            policy="required_checks=['linux']\ndefault_branch_push_workflows=['ci.yml']\ndefault_branch_trailing_workflows=['desktop.yml']"
         blob=dict(__typename="Blob",isBinary=False,isTruncated=False,text=policy)
         emit(data=dict(repository=dict(object=blob)))
     tip="d"*40 if mode=="moved" and "reviewThreads" not in query else base
@@ -1105,9 +1111,25 @@ if "/check-runs" in url:
     check=dict(id=101,name="linux",head_sha=sha,status="completed",conclusion="success",
                app=dict(slug="github-actions"),check_suite=dict(id=17))
     emit(total_count=1,check_runs=[check])
-assert "branch=main" in args
 run=dict(id=41,event="push",path=".github/workflows/ci.yml",head_branch="main",head_sha=base,
          check_suite_id=17,run_attempt=1,status="completed",conclusion="success")
+if mode.startswith("trailing"):
+    previous=dict(run,id=56,run_number=7,head_sha="e"*40,path=".github/workflows/desktop.yml",check_suite_id=19)
+    if "/commits?" in url:
+        assert "sha="+base in url and "--jq" in args
+        # A side commit in the results does not increase the distance.
+        print(json.dumps([[base,"e"*40],["f"*40,"e"*40],["e"*40,None]]))
+        sys.exit()
+    if "/attempts/" in url:
+        assert url.endswith("/runs/56/attempts/1")
+        emit(**dict(previous,conclusion="failure"))
+    if "/workflows/desktop.yml/runs?" in url:
+        assert "branch=main" in args and "event=push" in url and "head_sha" not in url
+        current=dict(previous,id=58,run_number=12,head_sha=base,status="queued",conclusion=None)
+        if mode in ("trailing-retry","trailing-repair"):
+            previous.update(run_attempt=2,status="in_progress",conclusion=None)
+        emit(total_count=2,workflow_runs=[current,previous])
+assert "branch=main" in args
 if "/actions/runs?" in url:
     assert "event=push" in url and "head_sha="+base in url
 else:
@@ -1194,6 +1216,27 @@ emit(total_count=1,workflow_runs=[run])
         assert_eq!(requests[1]["op"], "review_gate");
         String::from_utf8(out.stdout).unwrap()
     };
+    let trailing = gate("trailing-watch", &["--publish"], 0);
+    assert_eq!(
+        std::fs::read_to_string(setting.here.join("published")).unwrap(),
+        "b".repeat(40)
+    );
+    for expected in [
+        "merge=ready",
+        "trailing desktop.yml green",
+        "1 merge behind",
+        "pending",
+        "run 56 attempt 1 at eeeeeeee",
+    ] {
+        assert!(trailing.contains(expected), "{trailing}");
+    }
+    let retry = gate("trailing-retry", &[], 1);
+    assert!(
+        retry.contains("trailing desktop.yml failed") && retry.contains("run 56 attempt 1"),
+        "{retry}"
+    );
+    let repaired = gate("trailing-repair", &["--repair", "56"], 0);
+    assert!(repaired.contains("merge=ready") && repaired.contains("target=failed repair=56"));
     let red = gate("red", &[], 1);
     assert!(
         red.contains("gate=approved merge=waiting ci=green threads=0"),
